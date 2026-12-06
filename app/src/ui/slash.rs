@@ -5,7 +5,7 @@
 //! `execute` functions do. Strings are from `design/snapshot/dumps/STRINGS/en-US.json`; rows and sizes from
 //! `design/dom/channel/autocomplete-slash-darker-cozy.json` and `apps-launcher-darker-cozy.json`.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use super::{Root, avatar_source, color, editor_style, icon, status_dot_sized};
 use crate::editor::{Editor, EditorEvent};
@@ -465,9 +465,11 @@ pub(super) struct Pending {
     pub filled: Vec<Filled>,
     /// Ordered list of option names currently shown as pills in the composer.
     pub order: Vec<String>,
-    /// Options left empty (when required) or invalid; rendered with a red outline.
-    pub invalid: HashSet<String>,
-    /// Free text typed outside the option pills when `focused` is `None`.
+    /// Options left empty (when required) or invalid, mapped to their error message; rendered with a red outline.
+    pub invalid: HashMap<String, String>,
+    /// Uncommitted raw text kept for invalid options so newly typed text is preserved when navigating away.
+    pub drafts: HashMap<String, String>,
+    /// Filter/free text typed outside the option pills when `focused` is `None`.
     pub trailing_text: String,
     /// The option currently focused in the composer editor (`None` when choosing a subcommand or cursor is outside pills).
     pub focused: Option<String>,
@@ -506,8 +508,8 @@ impl Pending {
             .collect()
     }
 
-    /// Required options not currently materialized in `self.order` (e.g. after backspacing a required pill).
-    pub(super) fn available_required(&self) -> Vec<Opt> {
+    /// All required options not currently materialized in `self.order` (unfiltered, for `+N more` counts).
+    pub(super) fn all_available_required(&self) -> Vec<Opt> {
         if self.choosing_subcommand() {
             return Vec::new();
         }
@@ -518,8 +520,8 @@ impl Pending {
             .collect()
     }
 
-    /// Unmaterialized optional options (shown in the `Options` popup and `+N option`).
-    pub(super) fn available_optionals(&self) -> Vec<Opt> {
+    /// All optional options not currently materialized in `self.order` (unfiltered, for `+N option(s)` counts).
+    pub(super) fn all_available_optionals(&self) -> Vec<Opt> {
         if self.choosing_subcommand() {
             return Vec::new();
         }
@@ -530,7 +532,30 @@ impl Pending {
             .collect()
     }
 
-    /// All unmaterialized options (required first, then optional) for popup keyboard navigation.
+    fn matches_filter(&self, opt: &Opt) -> bool {
+        let query = self.trailing_text.trim().to_lowercase();
+        query.is_empty()
+            || opt.name.to_lowercase().contains(&query)
+            || opt.description.to_lowercase().contains(&query)
+    }
+
+    /// Required options not currently materialized in `self.order`, filtered by `trailing_text`.
+    pub(super) fn available_required(&self) -> Vec<Opt> {
+        self.all_available_required()
+            .into_iter()
+            .filter(|opt| self.matches_filter(opt))
+            .collect()
+    }
+
+    /// Unmaterialized optional options, filtered by `trailing_text`.
+    pub(super) fn available_optionals(&self) -> Vec<Opt> {
+        self.all_available_optionals()
+            .into_iter()
+            .filter(|opt| self.matches_filter(opt))
+            .collect()
+    }
+
+    /// All filtered unmaterialized options (required first, then optional) for popup keyboard navigation.
     pub(super) fn available_addable(&self) -> Vec<Opt> {
         let mut out = self.available_required();
         out.extend(self.available_optionals());
@@ -561,6 +586,7 @@ impl Pending {
 
     fn upsert_filled(&mut self, opt: Opt, value: Value, shown: String) {
         self.invalid.remove(&opt.name);
+        self.drafts.remove(&opt.name);
         if let Some(existing) = self.filled.iter_mut().find(|step| {
             !matches!(step.opt.kind, SUB_COMMAND | SUB_COMMAND_GROUP) && step.opt.name == opt.name
         }) {
@@ -569,6 +595,19 @@ impl Pending {
             existing.shown = shown;
         } else {
             self.filled.push(Filled { opt, value, shown });
+        }
+    }
+
+    fn mark_invalid(&mut self, name: &str, reason: &str, draft: Option<String>) {
+        self.clear_filled(name);
+        self.invalid.insert(name.to_owned(), reason.to_owned());
+        match draft {
+            Some(text) if !text.is_empty() => {
+                self.drafts.insert(name.to_owned(), text);
+            }
+            _ => {
+                self.drafts.remove(name);
+            }
         }
     }
 
@@ -985,7 +1024,8 @@ impl Root {
             cmd,
             filled: Vec::new(),
             order,
-            invalid: HashSet::new(),
+            invalid: HashMap::new(),
+            drafts: HashMap::new(),
             trailing_text: String::new(),
             focused,
             selected: 0,
@@ -994,25 +1034,51 @@ impl Root {
         let text = text.to_owned();
         self.composer
             .update(cx, |composer, _| composer.set_text(&text));
+        self.request_slash_member_avatars();
         self.request_slash_autocomplete(cx);
         cx.notify();
     }
 
+    /// Requests uncached avatars for member choices when a `USER` / `MENTIONABLE` slash option is active.
+    fn request_slash_member_avatars(&mut self) {
+        let is_members = self
+            .slash
+            .pending
+            .as_ref()
+            .and_then(Pending::active_option)
+            .is_some_and(|opt| matches!(opt.kind, USER | MENTIONABLE));
+        if !is_members {
+            return;
+        }
+        let sources: Vec<(String, String)> = self
+            .mention_candidates()
+            .iter()
+            .take(25)
+            .map(|(user, _)| avatar_source(user))
+            .collect();
+        for (key, url) in sources {
+            self.request_image(key, url);
+        }
+    }
+
     /// Called when the composer editor text is edited while a slash command is active.
     pub(super) fn slash_composer_edited(&mut self, cx: &mut Context<Self>) {
+        let text = self.composer.read(cx).text().to_owned();
         let Some(pending) = self.slash.pending.as_mut() else {
             return;
         };
-        let text = self.composer.read(cx).text().to_owned();
         if let Some(focused) = pending.focused.as_deref() {
             if !text.trim().is_empty() {
                 pending.invalid.remove(focused);
+                pending.drafts.remove(focused);
                 self.slash.notice = None;
             }
         } else {
             pending.trailing_text = text;
+            pending.selected = 0;
             self.slash.notice = None;
         }
+        self.request_slash_member_avatars();
     }
 
     fn clear_slash_autocomplete(&mut self) {
@@ -1228,11 +1294,16 @@ impl Root {
         }
         if text.trim().is_empty() {
             if let Some(pending) = self.slash.pending.as_mut() {
-                pending.clear_filled(&opt.name);
                 if opt.required {
-                    pending.invalid.insert(opt.name.clone());
+                    pending.mark_invalid(
+                        &opt.name,
+                        "This option is required. Specify a value.",
+                        None,
+                    );
                 } else {
+                    pending.clear_filled(&opt.name);
                     pending.invalid.remove(&opt.name);
+                    pending.drafts.remove(&opt.name);
                 }
             }
             if strict && opt.required {
@@ -1250,6 +1321,7 @@ impl Root {
         {
             if let Some(pending) = self.slash.pending.as_mut() {
                 pending.invalid.remove(&opt.name);
+                pending.drafts.remove(&opt.name);
             }
             return Ok(());
         }
@@ -1268,7 +1340,7 @@ impl Root {
                 return Ok(());
             }
             if let Some(pending) = self.slash.pending.as_mut() {
-                pending.invalid.insert(opt.name.clone());
+                pending.mark_invalid(&opt.name, "No match", Some(text));
             }
             if strict {
                 return Err("No match");
@@ -1297,7 +1369,7 @@ impl Root {
             }
             Err(reason) => {
                 if let Some(pending) = self.slash.pending.as_mut() {
-                    pending.invalid.insert(opt.name.clone());
+                    pending.mark_invalid(&opt.name, reason, Some(text));
                 }
                 if strict {
                     Err(reason)
@@ -1320,35 +1392,42 @@ impl Root {
             return;
         }
         let _ = self.commit_focused(false, cx);
-        let (next_text, show_invalid) = {
+        let (next_text, notice) = {
             let Some(pending) = self.slash.pending.as_mut() else {
                 return;
             };
+            let was_outside = pending.focused.is_none();
             if let Some(name) = target.as_deref() {
+                let added = !pending.order.iter().any(|n| n == name);
                 pending.ensure_in_order(name);
+                if was_outside && added {
+                    pending.trailing_text.clear();
+                }
             }
             pending.focused = target.clone();
             pending.selected = 0;
             let text = match target.as_deref() {
                 Some(name) => pending
-                    .filled_for(name)
-                    .map(|step| step.shown.clone())
+                    .drafts
+                    .get(name)
+                    .cloned()
+                    .or_else(|| pending.filled_for(name).map(|step| step.shown.clone()))
                     .unwrap_or_default(),
                 None => pending.trailing_text.clone(),
             };
-            let invalid = target
+            let notice = target
                 .as_deref()
-                .is_some_and(|name| pending.invalid.contains(name));
-            (text, invalid)
+                .and_then(|name| pending.invalid.get(name).cloned());
+            (text, notice)
         };
-        self.slash.notice =
-            show_invalid.then(|| "This option is required. Specify a value.".to_owned());
+        self.slash.notice = notice;
         self.composer.update(cx, |composer, _| {
             composer.set_text(&next_text);
             if caret_start {
                 composer.set_caret_start();
             }
         });
+        self.request_slash_member_avatars();
         self.request_slash_autocomplete(cx);
         cx.notify();
     }
@@ -1435,22 +1514,15 @@ impl Root {
             }
             return;
         }
-        // Commit current option (accepting highlighted choice if a picker option has choices).
-        let _ = self.commit_focused(false, cx);
-        let Some(pending) = self.slash.pending.as_ref() else {
-            return;
-        };
+        // Forward Tab: `focus_option` commits the current option once before moving.
         let visible = pending.visible_options();
-        let has_addable = !pending.available_addable().is_empty();
         let current_idx = pending
             .focused
             .as_deref()
             .and_then(|name| visible.iter().position(|opt| opt.name == name));
         let next = match current_idx {
             Some(idx) if idx + 1 < visible.len() => Some(visible[idx + 1].name.clone()),
-            Some(_) if has_addable => None,
-            Some(_) => None,
-            None => None,
+            _ => None,
         };
         self.focus_option(next, false, cx);
     }
@@ -1518,6 +1590,7 @@ impl Root {
         {
             self.run_pending(cx);
         } else {
+            self.request_slash_member_avatars();
             self.request_slash_autocomplete(cx);
         }
         cx.notify();
@@ -1532,10 +1605,32 @@ impl Root {
         let current = pending.active_option();
         let Some(opt) = current else {
             if run {
+                let addable = pending.available_addable();
+                let req_count = pending.available_required().len();
+                let should_pick_addable = !addable.is_empty()
+                    && (!text.trim().is_empty() || pending.selected < req_count);
+                if should_pick_addable {
+                    let at = pending.selected.min(addable.len() - 1);
+                    let name = addable[at].name.clone();
+                    self.focus_option(Some(name), false, cx);
+                    return;
+                }
                 if let Some(missing) = missing_required(&pending.cmd, &pending.filled) {
+                    if let Some(pending) = self.slash.pending.as_mut() {
+                        pending.mark_invalid(
+                            &missing.name,
+                            "This option is required. Specify a value.",
+                            None,
+                        );
+                    }
                     self.focus_option(Some(missing.name), false, cx);
-                    self.slash.notice = Some("This option is required. Specify a value.".to_owned());
-                    cx.notify();
+                } else if let Some(first_invalid) = pending
+                    .order
+                    .iter()
+                    .find(|name| pending.invalid.contains_key(*name))
+                    .cloned()
+                {
+                    self.focus_option(Some(first_invalid), false, cx);
                 } else {
                     self.run_pending(cx);
                 }
@@ -1633,6 +1728,7 @@ impl Root {
         if let Some(cur_name) = pending.focused.take() {
             pending.clear_filled(&cur_name);
             pending.invalid.remove(&cur_name);
+            pending.drafts.remove(&cur_name);
             pending.order.retain(|name| name != &cur_name);
             pending.selected = 0;
             let trailing = pending.trailing_text.clone();
@@ -1645,8 +1741,10 @@ impl Root {
             if let Some(last) = visible.last() {
                 let last_name = last.name.clone();
                 let last_text = pending
-                    .filled_for(&last_name)
-                    .map(|step| step.shown.clone())
+                    .drafts
+                    .get(&last_name)
+                    .cloned()
+                    .or_else(|| pending.filled_for(&last_name).map(|step| step.shown.clone()))
                     .unwrap_or_default();
                 pending.focused = Some(last_name);
                 pending.selected = 0;
@@ -1661,6 +1759,7 @@ impl Root {
                 pending.filled.truncate(sub_pos);
                 pending.order.clear();
                 pending.invalid.clear();
+                pending.drafts.clear();
                 pending.focused = None;
                 pending.selected = 0;
                 self.composer
@@ -1669,7 +1768,12 @@ impl Root {
                 self.slash.pending = None;
             }
         }
-        self.slash.notice = None;
+        self.slash.notice = self
+            .slash
+            .pending
+            .as_ref()
+            .and_then(|p| p.focused.as_deref().and_then(|n| p.invalid.get(n).cloned()));
+        self.request_slash_member_avatars();
         self.request_slash_autocomplete(cx);
         cx.notify();
     }
@@ -1986,10 +2090,10 @@ impl Root {
                 }
             }
             "left" if !keys.modifiers.shift => {
-                if self.composer.read(cx).collapsed_caret() == Some(0) {
-                    if self.step_option(-1, false, cx) {
-                        return true;
-                    }
+                if self.composer.read(cx).collapsed_caret() == Some(0)
+                    && self.step_option(-1, false, cx)
+                {
+                    return true;
                 }
                 return false;
             }
@@ -2010,12 +2114,16 @@ impl Root {
                         (opt.required
                             && !matches!(opt.kind, SUB_COMMAND)
                             && empty
-                            && !p.invalid.contains(&opt.name))
+                            && !p.invalid.contains_key(&opt.name))
                         .then_some(opt.name)
                     });
                     if let Some(name) = flag_first {
                         if let Some(pending) = self.slash.pending.as_mut() {
-                            pending.invalid.insert(name);
+                            pending.mark_invalid(
+                                &name,
+                                "This option is required. Specify a value.",
+                                None,
+                            );
                         }
                         self.slash.notice =
                             Some("This option is required. Specify a value.".to_owned());
@@ -2530,13 +2638,13 @@ impl Root {
         self.slash
             .pending
             .as_ref()
-            .and_then(|p| p.focused.as_deref().map(|n| p.invalid.contains(n)))
+            .and_then(|p| p.focused.as_deref().map(|n| p.invalid.contains_key(n)))
             .unwrap_or(false)
     }
 
-    fn pill_value_el(opt: &Opt, shown: Option<String>) -> AnyElement {
-        match shown {
-            Some(val) if matches!(opt.kind, USER | ROLE | MENTIONABLE | CHANNEL) => {
+    fn pill_value_el(opt: &Opt, shown: Option<String>, draft: Option<String>) -> AnyElement {
+        match (shown, draft) {
+            (Some(val), _) if matches!(opt.kind, USER | ROLE | MENTIONABLE | CHANNEL) => {
                 let prefix = if opt.kind == CHANNEL { "#" } else { "@" };
                 let label = if val.starts_with(prefix) {
                     val
@@ -2554,16 +2662,16 @@ impl Root {
                             .px(px(4.))
                             .py(px(1.))
                             .rounded(px(3.))
-                            .bg(gpui::hsla(235. / 360., 0.856, 0.647, 0.30))
+                            .bg(color("--mention-background"))
                             .text_size(px(14.))
                             .line_height(px(18.))
                             .font_weight(FontWeight(500.))
-                            .text_color(gpui::hsla(235. / 360., 0.85, 0.88, 1.0))
+                            .text_color(color("--mention-foreground"))
                             .child(label),
                     )
                     .into_any_element()
             }
-            Some(val) => div()
+            (Some(val), _) => div()
                 .h_full()
                 .px(px(6.))
                 .bg(color("--background-mod-subtle"))
@@ -2573,7 +2681,17 @@ impl Root {
                 .text_color(color("--text-strong"))
                 .child(val)
                 .into_any_element(),
-            None => div()
+            (None, Some(raw)) => div()
+                .h_full()
+                .px(px(6.))
+                .bg(color("--background-mod-subtle"))
+                .flex()
+                .items_center()
+                .text_size(px(14.))
+                .text_color(color("--text-feedback-critical"))
+                .child(raw)
+                .into_any_element(),
+            (None, None) => div()
                 .h_full()
                 .w(px(14.))
                 .bg(color("--background-mod-subtle"))
@@ -2710,9 +2828,10 @@ impl Root {
             let shown = pending
                 .filled_for(&opt.name)
                 .map(|step| step.shown.clone());
-            let is_invalid = pending.invalid.contains(&opt.name);
+            let draft = pending.drafts.get(&opt.name).cloned();
+            let is_invalid = pending.invalid.contains_key(&opt.name);
             let target_name = opt.name.clone();
-            let value_el = Self::pill_value_el(&opt, shown);
+            let value_el = Self::pill_value_el(&opt, shown, draft);
             chips.push(
                 div()
                     .id(("slash-leading-pill", index))
@@ -2784,9 +2903,10 @@ impl Root {
                     let shown = pending
                         .filled_for(&opt.name)
                         .map(|step| step.shown.clone());
-                    let is_invalid = pending.invalid.contains(&opt.name);
+                    let draft = pending.drafts.get(&opt.name).cloned();
+                    let is_invalid = pending.invalid.contains_key(&opt.name);
                     let target_name = opt.name.clone();
-                    let value_el = Self::pill_value_el(&opt, shown);
+                    let value_el = Self::pill_value_el(&opt, shown, draft);
                     trailing.push(
                         div()
                             .id(("slash-trailing-pill", index))
@@ -2860,8 +2980,8 @@ impl Root {
                 );
             }
         }
-        let missing_req = pending.available_required();
-        let optionals = pending.available_optionals();
+        let missing_req = pending.all_available_required();
+        let optionals = pending.all_available_optionals();
         if let Some(first) = missing_req.first().or_else(|| optionals.first()) {
             let total = missing_req.len() + optionals.len();
             let label = if !missing_req.is_empty() {
@@ -3687,5 +3807,127 @@ mod tests {
         assert_eq!(parsed[0].value, json!(42));
         assert_eq!(parsed[1].label, "two");
         assert_eq!(parsed[1].value, json!(7));
+    }
+
+    #[test]
+    fn pending_order_removal_and_readdition_preserves_materialized_order() {
+        let cmd = built_in(
+            -14,
+            "msg",
+            Builtin::Msg,
+            "Message user",
+            vec![
+                Opt::new("user", USER, "The user to message", true),
+                Opt::new("message", STRING, "Message to send", true),
+                Opt::new("silent", BOOLEAN, "Send silently", false),
+            ],
+        );
+        let order = Pending::default_order(&cmd, &[]);
+        assert_eq!(order, vec!["user", "message"]);
+        let mut pending = Pending {
+            cmd,
+            filled: Vec::new(),
+            order,
+            invalid: HashMap::new(),
+            drafts: HashMap::new(),
+            trailing_text: String::new(),
+            focused: Some("user".to_owned()),
+            selected: 0,
+        };
+        assert_eq!(pending.all_available_required().len(), 0);
+        assert_eq!(
+            pending
+                .all_available_optionals()
+                .iter()
+                .map(|o| o.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["silent"]
+        );
+        // Removing `user` surfaces it under `available_required`; re-adding appends it after `message`.
+        pending.order.retain(|name| name != "user");
+        assert_eq!(
+            pending
+                .available_required()
+                .iter()
+                .map(|o| o.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["user"]
+        );
+        pending.ensure_in_order("user");
+        assert_eq!(
+            pending
+                .visible_options()
+                .iter()
+                .map(|o| o.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["message", "user"]
+        );
+    }
+
+    #[test]
+    fn pending_mark_invalid_clears_stale_value_and_keeps_draft_and_reason() {
+        let count_opt = Opt::new("count", INTEGER, "How many", true);
+        let cmd = built_in(-99, "roll", Builtin::Me, "Roll", vec![count_opt.clone()]);
+        let mut pending = Pending {
+            order: Pending::default_order(&cmd, &[]),
+            cmd,
+            filled: Vec::new(),
+            invalid: HashMap::new(),
+            drafts: HashMap::new(),
+            trailing_text: String::new(),
+            focused: Some("count".to_owned()),
+            selected: 0,
+        };
+        pending.upsert_filled(count_opt.clone(), json!(5), "5".to_owned());
+        assert_eq!(pending.filled_for("count").unwrap().value, json!(5));
+        // Editing to invalid text clears the stale valid entry and preserves the draft & exact reason.
+        pending.mark_invalid("count", "Enter a whole number", Some("abc".to_owned()));
+        assert!(pending.filled_for("count").is_none());
+        assert_eq!(pending.drafts.get("count").map(String::as_str), Some("abc"));
+        assert_eq!(
+            pending.invalid.get("count").map(String::as_str),
+            Some("Enter a whole number")
+        );
+        // Filling a valid value clears both invalid reason and draft.
+        pending.upsert_filled(count_opt, json!(12), "12".to_owned());
+        assert!(pending.invalid.is_empty());
+        assert!(pending.drafts.is_empty());
+        assert_eq!(pending.filled_for("count").unwrap().value, json!(12));
+    }
+
+    #[test]
+    fn pending_trailing_text_filters_required_and_optional_addables() {
+        let cmd = built_in(
+            -12,
+            "ban",
+            Builtin::Ban,
+            "Ban user",
+            vec![
+                Opt::new("user", USER, "The user to ban", true),
+                Opt::new("reason", STRING, "The reason for banning", false),
+                Opt::new("silent", BOOLEAN, "Hide announcement", false),
+            ],
+        );
+        let pending = Pending {
+            cmd,
+            filled: Vec::new(),
+            order: Vec::new(),
+            invalid: HashMap::new(),
+            drafts: HashMap::new(),
+            trailing_text: "sil".to_owned(),
+            focused: None,
+            selected: 0,
+        };
+        assert_eq!(pending.all_available_required().len(), 1);
+        assert_eq!(pending.all_available_optionals().len(), 2);
+        assert!(pending.available_required().is_empty());
+        assert_eq!(
+            pending
+                .available_addable()
+                .iter()
+                .map(|o| o.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["silent"]
+        );
     }
 }

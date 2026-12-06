@@ -16753,14 +16753,9 @@ impl Root {
                                     .on_mouse_down(MouseButton::Left, |_, window, _| {
                                         window.prevent_default();
                                     })
-                                    .child(if self.slash.pending.is_some() {
-                                        div().flex().items_center().child(emoji_button).into_any_element()
-                                    } else if show_chat_buttons {
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(8.))
-                                            .children(preview_button)
+                                    .when(show_chat_buttons, |this| {
+                                        let slash_active = self.slash.pending.is_some();
+                                        this.children(preview_button)
                                             // Not in the pinned client: SendTimestamps' button
                                             // (`plugin_hooks/send_timestamps.rs`).
                                             .children(self.send_timestamps_button(cx))
@@ -16776,18 +16771,16 @@ impl Root {
                                             .children(self.ingtoninator_button(cx))
                                             .children(self.sekai_stickers_button(cx))
                                             .when(
-                                                !docked
+                                                !slash_active
+                                                    && !docked
                                                     && !plugin_hooks::declutter::hides_gift_button(),
                                                 |this| this.child(gift_button),
                                             )
-                                            .when(!docked && !condensed, |this| {
+                                            .when(!slash_active && !docked && !condensed, |this| {
                                                 this.child(gif_button).child(sticker_button)
                                             })
                                             .child(emoji_button)
-                                            .child(apps_button)
-                                            .into_any_element()
-                                    } else {
-                                        div().into_any_element()
+                                            .when(!slash_active, |this| this.child(apps_button))
                                     })
                                     .children(self.message_fetch_timer_badge(cx))
                                     .children(hide_chat_button)
