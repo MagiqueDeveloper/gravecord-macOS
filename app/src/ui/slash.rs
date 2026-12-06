@@ -5,7 +5,9 @@
 //! `execute` functions do. Strings are from `design/snapshot/dumps/STRINGS/en-US.json`; rows and sizes from
 //! `design/dom/channel/autocomplete-slash-darker-cozy.json` and `apps-launcher-darker-cozy.json`.
 
-use super::{Root, color, editor_style, icon};
+use std::collections::HashSet;
+
+use super::{Root, avatar_source, color, editor_style, icon, status_dot_sized};
 use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
 use dc_state::{Channel, ChannelKind, Id, permissions};
@@ -461,7 +463,128 @@ pub(super) struct Filled {
 pub(super) struct Pending {
     pub cmd: Cmd,
     pub filled: Vec<Filled>,
+    /// Ordered list of option names currently shown as pills in the composer.
+    pub order: Vec<String>,
+    /// Options left empty (when required) or invalid; rendered with a red outline.
+    pub invalid: HashSet<String>,
+    /// Free text typed outside the option pills when `focused` is `None`.
+    pub trailing_text: String,
+    /// The option currently focused in the composer editor (`None` when choosing a subcommand or cursor is outside pills).
+    pub focused: Option<String>,
     pub selected: usize,
+}
+
+impl Pending {
+    /// Whether the command is still waiting for a subcommand or subcommand-group choice.
+    pub(super) fn choosing_subcommand(&self) -> bool {
+        active_options(&self.cmd, &self.filled)
+            .iter()
+            .any(|option| matches!(option.kind, SUB_COMMAND | SUB_COMMAND_GROUP))
+    }
+
+    /// The option currently focused in the composer, or the synthetic subcommand picker when choosing a subcommand.
+    pub(super) fn active_option(&self) -> Option<Opt> {
+        if self.choosing_subcommand() {
+            return current_option(&self.cmd, &self.filled);
+        }
+        let name = self.focused.as_deref()?;
+        active_options(&self.cmd, &self.filled)
+            .iter()
+            .find(|option| option.name == name)
+            .cloned()
+    }
+
+    /// The ordered list of option pills currently materialized in the composer.
+    pub(super) fn visible_options(&self) -> Vec<Opt> {
+        if self.choosing_subcommand() {
+            return Vec::new();
+        }
+        let options = active_options(&self.cmd, &self.filled);
+        self.order
+            .iter()
+            .filter_map(|name| options.iter().find(|opt| &opt.name == name).cloned())
+            .collect()
+    }
+
+    /// Required options not currently materialized in `self.order` (e.g. after backspacing a required pill).
+    pub(super) fn available_required(&self) -> Vec<Opt> {
+        if self.choosing_subcommand() {
+            return Vec::new();
+        }
+        active_options(&self.cmd, &self.filled)
+            .iter()
+            .filter(|opt| opt.required && !self.order.iter().any(|n| n == &opt.name))
+            .cloned()
+            .collect()
+    }
+
+    /// Unmaterialized optional options (shown in the `Options` popup and `+N option`).
+    pub(super) fn available_optionals(&self) -> Vec<Opt> {
+        if self.choosing_subcommand() {
+            return Vec::new();
+        }
+        active_options(&self.cmd, &self.filled)
+            .iter()
+            .filter(|opt| !opt.required && !self.order.iter().any(|n| n == &opt.name))
+            .cloned()
+            .collect()
+    }
+
+    /// All unmaterialized options (required first, then optional) for popup keyboard navigation.
+    pub(super) fn available_addable(&self) -> Vec<Opt> {
+        let mut out = self.available_required();
+        out.extend(self.available_optionals());
+        out
+    }
+
+    /// Initial pill order for a command (or after choosing a subcommand): all required options.
+    fn default_order(cmd: &Cmd, filled: &[Filled]) -> Vec<String> {
+        let options = active_options(cmd, filled);
+        if options
+            .iter()
+            .any(|option| matches!(option.kind, SUB_COMMAND | SUB_COMMAND_GROUP))
+        {
+            return Vec::new();
+        }
+        options
+            .iter()
+            .filter(|option| option.required)
+            .map(|option| option.name.clone())
+            .collect()
+    }
+
+    fn ensure_in_order(&mut self, name: &str) {
+        if !self.order.iter().any(|n| n == name) {
+            self.order.push(name.to_owned());
+        }
+    }
+
+    fn upsert_filled(&mut self, opt: Opt, value: Value, shown: String) {
+        self.invalid.remove(&opt.name);
+        if let Some(existing) = self.filled.iter_mut().find(|step| {
+            !matches!(step.opt.kind, SUB_COMMAND | SUB_COMMAND_GROUP) && step.opt.name == opt.name
+        }) {
+            existing.opt = opt;
+            existing.value = value;
+            existing.shown = shown;
+        } else {
+            self.filled.push(Filled { opt, value, shown });
+        }
+    }
+
+    fn clear_filled(&mut self, name: &str) {
+        self.filled.retain(|step| {
+            matches!(step.opt.kind, SUB_COMMAND | SUB_COMMAND_GROUP) || step.opt.name != name
+        });
+    }
+
+    fn filled_for(&self, name: &str) -> Option<&Filled> {
+        self.filled.iter().find(|step| {
+            !matches!(step.opt.kind, SUB_COMMAND | SUB_COMMAND_GROUP)
+                && step.opt.name == name
+                && !step.value.is_null()
+        })
+    }
 }
 
 /// The options now being asked: the command's, or those of the sub-command or group chosen so far.
@@ -555,7 +678,7 @@ pub(super) fn autocomplete_options(filled: &[Filled], focused: &Opt, query: &str
                 }));
                 return out;
             }
-            if !step.value.is_null() {
+            if !step.value.is_null() && step.opt.name != focused.name {
                 out.push(json!({"type": step.opt.kind, "name": step.opt.name, "value": step.value}));
             }
         }
@@ -683,7 +806,7 @@ pub(super) fn text_content(which: Builtin, message: &str) -> Option<String> {
 pub(super) fn parse_value(opt: &Opt, text: &str) -> Result<(Value, String), &'static str> {
     let text = text.trim();
     if text.is_empty() && opt.required {
-        return Err("This field is required");
+        return Err("This option is required. Specify a value.");
     }
     match opt.kind {
         STRING => {
@@ -856,9 +979,15 @@ impl Root {
         self.slash.list = None;
         self.slash.notice = None;
         self.clear_slash_autocomplete();
+        let order = Pending::default_order(&cmd, &[]);
+        let focused = order.first().cloned();
         self.slash.pending = Some(Pending {
             cmd,
             filled: Vec::new(),
+            order,
+            invalid: HashSet::new(),
+            trailing_text: String::new(),
+            focused,
             selected: 0,
         });
         self.autocomplete.open = None;
@@ -867,6 +996,23 @@ impl Root {
             .update(cx, |composer, _| composer.set_text(&text));
         self.request_slash_autocomplete(cx);
         cx.notify();
+    }
+
+    /// Called when the composer editor text is edited while a slash command is active.
+    pub(super) fn slash_composer_edited(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.slash.pending.as_mut() else {
+            return;
+        };
+        let text = self.composer.read(cx).text().to_owned();
+        if let Some(focused) = pending.focused.as_deref() {
+            if !text.trim().is_empty() {
+                pending.invalid.remove(focused);
+                self.slash.notice = None;
+            }
+        } else {
+            pending.trailing_text = text;
+            self.slash.notice = None;
+        }
     }
 
     fn clear_slash_autocomplete(&mut self) {
@@ -886,7 +1032,7 @@ impl Root {
             self.clear_slash_autocomplete();
             return;
         }
-        let Some(opt) = current_option(&pending.cmd, &pending.filled) else {
+        let Some(opt) = pending.active_option() else {
             self.clear_slash_autocomplete();
             return;
         };
@@ -949,7 +1095,7 @@ impl Root {
             .slash
             .pending
             .as_ref()
-            .and_then(|p| current_option(&p.cmd, &p.filled))
+            .and_then(Pending::active_option)
             .map_or(STRING, |opt| opt.kind);
         let choices = data["choices"]
             .as_array()
@@ -1053,38 +1199,320 @@ impl Root {
         let Some(pending) = &self.slash.pending else {
             return Vec::new();
         };
-        let Some(opt) = current_option(&pending.cmd, &pending.filled) else {
+        let Some(opt) = pending.active_option() else {
             return Vec::new();
         };
         self.option_choices(&opt, self.composer.read(cx).text())
     }
 
-    /// Fills the current option with `value` and asks the next one, or runs the command when nothing required is left
-    /// and `run` is set.
+    /// Saves the currently focused option's composer text into `pending.filled` (or `trailing_text` when outside pills).
+    /// When `strict` is true (Enter/Tab), returns `Err(message)` on missing required or invalid values.
+    /// When `strict` is false (clicking another option or arrowing away), silently keeps/clears without blocking navigation.
+    fn commit_focused(&mut self, strict: bool, cx: &mut Context<Self>) -> Result<(), &'static str> {
+        let text = self.composer.read(cx).text().to_owned();
+        let opt = {
+            let Some(pending) = self.slash.pending.as_mut() else {
+                return Ok(());
+            };
+            if pending.focused.is_none() && !pending.choosing_subcommand() {
+                pending.trailing_text = text;
+                return Ok(());
+            }
+            let Some(opt) = pending.active_option() else {
+                return Ok(());
+            };
+            opt
+        };
+        if matches!(opt.kind, SUB_COMMAND) && opt.name == "subcommand" {
+            return Ok(());
+        }
+        if text.trim().is_empty() {
+            if let Some(pending) = self.slash.pending.as_mut() {
+                pending.clear_filled(&opt.name);
+                if opt.required {
+                    pending.invalid.insert(opt.name.clone());
+                } else {
+                    pending.invalid.remove(&opt.name);
+                }
+            }
+            if strict && opt.required {
+                return Err("This option is required. Specify a value.");
+            }
+            return Ok(());
+        }
+        let Some(pending) = self.slash.pending.as_ref() else {
+            return Ok(());
+        };
+        // Preserve an already-resolved value (e.g. a user/channel/role ID) if the user didn't change the displayed text.
+        if pending
+            .filled_for(&opt.name)
+            .is_some_and(|step| step.shown == text)
+        {
+            if let Some(pending) = self.slash.pending.as_mut() {
+                pending.invalid.remove(&opt.name);
+            }
+            return Ok(());
+        }
+        let needs_pick = matches!(
+            opt.kind,
+            SUB_COMMAND | USER | CHANNEL | ROLE | MENTIONABLE | BOOLEAN
+        ) || !opt.choices.is_empty();
+        if needs_pick {
+            let choices = self.option_choices(&opt, &text);
+            let at = pending.selected.min(choices.len().saturating_sub(1));
+            if let Some(choice) = choices.get(at) {
+                let (value, shown) = (choice.value.clone(), choice.label.clone());
+                if let Some(pending) = self.slash.pending.as_mut() {
+                    pending.upsert_filled(opt, value, shown);
+                }
+                return Ok(());
+            }
+            if let Some(pending) = self.slash.pending.as_mut() {
+                pending.invalid.insert(opt.name.clone());
+            }
+            if strict {
+                return Err("No match");
+            }
+            return Ok(());
+        }
+        if opt.autocomplete && strict {
+            let choices = self.option_choices(&opt, &text);
+            if !choices.is_empty() {
+                let at = pending.selected.min(choices.len() - 1);
+                if let Some(choice) = choices.get(at) {
+                    let (value, shown) = (choice.value.clone(), choice.label.clone());
+                    if let Some(pending) = self.slash.pending.as_mut() {
+                        pending.upsert_filled(opt, value, shown);
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        match parse_value(&opt, &text) {
+            Ok((value, shown)) => {
+                if let Some(pending) = self.slash.pending.as_mut() {
+                    pending.upsert_filled(opt, value, shown);
+                }
+                Ok(())
+            }
+            Err(reason) => {
+                if let Some(pending) = self.slash.pending.as_mut() {
+                    pending.invalid.insert(opt.name.clone());
+                }
+                if strict {
+                    Err(reason)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    /// Moves composer focus to `target` option (or `None` to exit the pill onto the command bar).
+    /// When `caret_start` is true (e.g. pressing Right into the next pill), places the caret at offset 0.
+    pub(super) fn focus_option(
+        &mut self,
+        target: Option<String>,
+        caret_start: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.slash.pending.is_none() {
+            return;
+        }
+        let _ = self.commit_focused(false, cx);
+        let (next_text, show_invalid) = {
+            let Some(pending) = self.slash.pending.as_mut() else {
+                return;
+            };
+            if let Some(name) = target.as_deref() {
+                pending.ensure_in_order(name);
+            }
+            pending.focused = target.clone();
+            pending.selected = 0;
+            let text = match target.as_deref() {
+                Some(name) => pending
+                    .filled_for(name)
+                    .map(|step| step.shown.clone())
+                    .unwrap_or_default(),
+                None => pending.trailing_text.clone(),
+            };
+            let invalid = target
+                .as_deref()
+                .is_some_and(|name| pending.invalid.contains(name));
+            (text, invalid)
+        };
+        self.slash.notice =
+            show_invalid.then(|| "This option is required. Specify a value.".to_owned());
+        self.composer.update(cx, |composer, _| {
+            composer.set_text(&next_text);
+            if caret_start {
+                composer.set_caret_start();
+            }
+        });
+        self.request_slash_autocomplete(cx);
+        cx.notify();
+    }
+
+    /// Steps left (`delta < 0`) or right (`delta > 0`) between visible option pills and the outside-pill command bar.
+    /// Returns `true` if focus moved.
+    fn step_option(&mut self, delta: isize, caret_start: bool, cx: &mut Context<Self>) -> bool {
+        let Some(pending) = self.slash.pending.as_ref() else {
+            return false;
+        };
+        if pending.choosing_subcommand() {
+            return false;
+        }
+        let visible = pending.visible_options();
+        let current_idx = pending
+            .focused
+            .as_deref()
+            .and_then(|name| visible.iter().position(|opt| opt.name == name));
+        let next_target: Option<Option<String>> = if delta < 0 {
+            match current_idx {
+                Some(idx) if idx > 0 => Some(Some(visible[idx - 1].name.clone())),
+                None if !visible.is_empty() => {
+                    Some(Some(visible[visible.len() - 1].name.clone()))
+                }
+                _ => None,
+            }
+        } else {
+            match current_idx {
+                Some(idx) if idx + 1 < visible.len() => {
+                    Some(Some(visible[idx + 1].name.clone()))
+                }
+                Some(_) => Some(None),
+                None => None,
+            }
+        };
+        if let Some(target) = next_target {
+            self.focus_option(target, caret_start, cx);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// `Tab` / `Shift+Tab` navigation between options (accepting the highlighted pick on forward Tab).
+    fn tab_option(&mut self, backwards: bool, cx: &mut Context<Self>) {
+        let Some(pending) = self.slash.pending.as_ref() else {
+            return;
+        };
+        if pending.choosing_subcommand() {
+            if !backwards {
+                self.advance_pending(false, cx);
+            }
+            return;
+        }
+        if backwards {
+            let visible = pending.visible_options();
+            if visible.is_empty() {
+                return;
+            }
+            let target = match pending
+                .focused
+                .as_deref()
+                .and_then(|name| visible.iter().position(|opt| opt.name == name))
+            {
+                Some(idx) if idx > 0 => visible[idx - 1].name.clone(),
+                Some(_) => visible[visible.len() - 1].name.clone(),
+                None => visible[visible.len() - 1].name.clone(),
+            };
+            self.focus_option(Some(target), false, cx);
+            return;
+        }
+        // Forward Tab
+        if pending.focused.is_none() {
+            let addable = pending.available_addable();
+            if !addable.is_empty() {
+                let at = pending.selected.min(addable.len() - 1);
+                let name = addable[at].name.clone();
+                self.focus_option(Some(name), false, cx);
+                return;
+            }
+            let visible = pending.visible_options();
+            if let Some(first) = visible.first() {
+                self.focus_option(Some(first.name.clone()), false, cx);
+            }
+            return;
+        }
+        // Commit current option (accepting highlighted choice if a picker option has choices).
+        let _ = self.commit_focused(false, cx);
+        let Some(pending) = self.slash.pending.as_ref() else {
+            return;
+        };
+        let visible = pending.visible_options();
+        let has_addable = !pending.available_addable().is_empty();
+        let current_idx = pending
+            .focused
+            .as_deref()
+            .and_then(|name| visible.iter().position(|opt| opt.name == name));
+        let next = match current_idx {
+            Some(idx) if idx + 1 < visible.len() => Some(visible[idx + 1].name.clone()),
+            Some(_) if has_addable => None,
+            Some(_) => None,
+            None => None,
+        };
+        self.focus_option(next, false, cx);
+    }
+
+    /// Fills the current option with `value` and moves focus to the next unfilled/subsequent option,
+    /// or runs the command when nothing required is left and `run` is set.
     fn fill_option(&mut self, value: Value, shown: String, run: bool, cx: &mut Context<Self>) {
         let Some(pending) = self.slash.pending.as_mut() else {
             return;
         };
-        let Some(opt) = current_option(&pending.cmd, &pending.filled) else {
+        let Some(opt) = pending.active_option() else {
             return;
         };
         // A chosen sub-command (or group) is recorded as the option it names.
-        let opt = if opt.kind == SUB_COMMAND && opt.name == "subcommand" {
+        let is_sub = opt.kind == SUB_COMMAND && opt.name == "subcommand";
+        if is_sub {
             let chosen = value.as_str().unwrap_or_default();
-            active_options(&pending.cmd, &pending.filled)
+            let sub_opt = active_options(&pending.cmd, &pending.filled)
                 .iter()
                 .find(|option| option.name == chosen)
                 .cloned()
-                .unwrap_or(opt)
+                .unwrap_or(opt);
+            pending.filled.push(Filled {
+                opt: sub_opt,
+                value,
+                shown,
+            });
+            pending.order = Pending::default_order(&pending.cmd, &pending.filled);
+            pending.focused = pending.order.first().cloned();
         } else {
-            opt
-        };
-        pending.filled.push(Filled { opt, value, shown });
+            let cur_name = opt.name.clone();
+            pending.ensure_in_order(&cur_name);
+            pending.upsert_filled(opt, value, shown);
+            // Advance focus to the next unfilled visible option, or leave outside pills (`None`).
+            let visible = pending.visible_options();
+            let idx = visible.iter().position(|o| o.name == cur_name);
+            let next_after = idx.and_then(|i| {
+                visible[i + 1..]
+                    .iter()
+                    .find(|o| pending.filled_for(&o.name).is_none())
+                    .map(|o| o.name.clone())
+            });
+            pending.focused = next_after.or_else(|| {
+                visible
+                    .iter()
+                    .find(|o| pending.filled_for(&o.name).is_none())
+                    .map(|o| o.name.clone())
+            });
+        }
         pending.selected = 0;
+        let next_text = match pending.focused.as_deref() {
+            Some(name) => pending
+                .filled_for(name)
+                .map(|step| step.shown.clone())
+                .unwrap_or_default(),
+            None => pending.trailing_text.clone(),
+        };
         self.slash.notice = None;
         self.composer
-            .update(cx, |composer, _| composer.set_text(""));
+            .update(cx, |composer, _| composer.set_text(&next_text));
         if run
+            && !is_sub
             && let Some(pending) = &self.slash.pending
             && missing_required(&pending.cmd, &pending.filled).is_none()
         {
@@ -1101,21 +1529,23 @@ impl Root {
             return;
         };
         let text = self.composer.read(cx).text().to_owned();
-        let current = current_option(&pending.cmd, &pending.filled);
+        let current = pending.active_option();
         let Some(opt) = current else {
             if run {
-                self.run_pending(cx);
+                if let Some(missing) = missing_required(&pending.cmd, &pending.filled) {
+                    self.focus_option(Some(missing.name), false, cx);
+                    self.slash.notice = Some("This option is required. Specify a value.".to_owned());
+                    cx.notify();
+                } else {
+                    self.run_pending(cx);
+                }
             }
             return;
         };
         if should_skip_optional(&opt, &text) {
-            // An optional option left empty is skipped before auto-selecting fixed/entity choices.
             if let Some(pending) = self.slash.pending.as_mut() {
-                pending.filled.push(Filled {
-                    opt,
-                    value: Value::Null,
-                    shown: String::new(),
-                });
+                pending.clear_filled(&opt.name);
+                pending.focused = None;
                 pending.selected = 0;
             }
             if run {
@@ -1124,6 +1554,22 @@ impl Root {
                 self.request_slash_autocomplete(cx);
             }
             cx.notify();
+            return;
+        }
+        // If this option is already filled with the exact displayed text, keep its resolved value on Enter.
+        if pending
+            .filled_for(&opt.name)
+            .is_some_and(|step| step.shown == text)
+        {
+            if run {
+                if let Some(missing) = missing_required(&pending.cmd, &pending.filled) {
+                    self.focus_option(Some(missing.name), false, cx);
+                } else {
+                    self.run_pending(cx);
+                }
+            } else {
+                self.tab_option(false, cx);
+            }
             return;
         }
         let needs_pick = matches!(
@@ -1176,23 +1622,52 @@ impl Root {
             return;
         }
         self.advance_pending(true, cx);
-        if self.slash.pending.is_some() {
-            self.finish_if_ready(cx);
-        }
     }
 
-    /// Backspace on an empty composer takes the last chip back into the text, or drops the command.
+    /// Backspace on an empty composer removes the current option pill (moving cursor outside pills),
+    /// or steps back into the previous pill / pops a subcommand / cancels the command.
     pub(super) fn back_pending(&mut self, cx: &mut Context<Self>) {
         let Some(pending) = self.slash.pending.as_mut() else {
             return;
         };
-        match pending.filled.pop() {
-            Some(step) => {
-                let text = step.shown;
+        if let Some(cur_name) = pending.focused.take() {
+            pending.clear_filled(&cur_name);
+            pending.invalid.remove(&cur_name);
+            pending.order.retain(|name| name != &cur_name);
+            pending.selected = 0;
+            let trailing = pending.trailing_text.clone();
+            self.composer.update(cx, |composer, _| {
+                composer.set_text(&trailing);
+                composer.set_caret_start();
+            });
+        } else {
+            let visible = pending.visible_options();
+            if let Some(last) = visible.last() {
+                let last_name = last.name.clone();
+                let last_text = pending
+                    .filled_for(&last_name)
+                    .map(|step| step.shown.clone())
+                    .unwrap_or_default();
+                pending.focused = Some(last_name);
+                pending.selected = 0;
                 self.composer
-                    .update(cx, |composer, _| composer.set_text(&text));
+                    .update(cx, |composer, _| composer.set_text(&last_text));
+            } else if let Some(sub_pos) = pending
+                .filled
+                .iter()
+                .rposition(|step| matches!(step.opt.kind, SUB_COMMAND | SUB_COMMAND_GROUP))
+            {
+                let sub = pending.filled.remove(sub_pos);
+                pending.filled.truncate(sub_pos);
+                pending.order.clear();
+                pending.invalid.clear();
+                pending.focused = None;
+                pending.selected = 0;
+                self.composer
+                    .update(cx, |composer, _| composer.set_text(&sub.shown));
+            } else {
+                self.slash.pending = None;
             }
-            None => self.slash.pending = None,
         }
         self.slash.notice = None;
         self.request_slash_autocomplete(cx);
@@ -1488,8 +1963,17 @@ impl Root {
             return false;
         }
         match keys.key.as_str() {
-            "up" | "down" => {
-                let count = self.pending_choices(cx).len();
+            "up" | "down" if !keys.modifiers.shift => {
+                let choice_count = self.pending_choices(cx).len();
+                let count = if choice_count > 0 {
+                    choice_count
+                } else {
+                    self.slash
+                        .pending
+                        .as_ref()
+                        .filter(|p| p.focused.is_none())
+                        .map_or(0, |p| p.available_addable().len())
+                };
                 if count == 0 {
                     return false;
                 }
@@ -1501,7 +1985,51 @@ impl Root {
                     };
                 }
             }
-            "tab" if !keys.modifiers.shift => self.advance_pending(false, cx),
+            "left" if !keys.modifiers.shift => {
+                if self.composer.read(cx).collapsed_caret() == Some(0) {
+                    if self.step_option(-1, false, cx) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            "right" if !keys.modifiers.shift => {
+                let (caret, len, empty) = {
+                    let editor = self.composer.read(cx);
+                    (
+                        editor.collapsed_caret(),
+                        editor.text().len(),
+                        editor.text().trim().is_empty(),
+                    )
+                };
+                if caret == Some(len) {
+                    // On first Right from an empty required option, flag it invalid with the red outline & notice
+                    // (matching official Discord); a second Right steps to the next pill.
+                    let flag_first = self.slash.pending.as_ref().and_then(|p| {
+                        let opt = p.active_option()?;
+                        (opt.required
+                            && !matches!(opt.kind, SUB_COMMAND)
+                            && empty
+                            && !p.invalid.contains(&opt.name))
+                        .then_some(opt.name)
+                    });
+                    if let Some(name) = flag_first {
+                        if let Some(pending) = self.slash.pending.as_mut() {
+                            pending.invalid.insert(name);
+                        }
+                        self.slash.notice =
+                            Some("This option is required. Specify a value.".to_owned());
+                        cx.notify();
+                        return true;
+                    }
+                    if self.step_option(1, true, cx) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            "tab" if !keys.modifiers.shift => self.tab_option(false, cx),
+            "tab" | "backtab" => self.tab_option(true, cx),
             "enter" if !keys.modifiers.shift => {
                 self.submit_pending(cx);
                 if std::mem::take(&mut self.slash.open_gif) {
@@ -1735,22 +2263,54 @@ impl Root {
     /// The `/` list: the rail of applications on the left, the commands by application on the right.
     pub(super) fn slash_popup(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let list = self.slash.list.as_ref()?;
+        let active_group = list.commands.get(list.selected).map(group_key);
         let mut rail: Vec<AnyElement> = Vec::new();
         let mut rows: Vec<AnyElement> = Vec::new();
         let mut last: Option<&str> = None;
         for (index, command) in list.commands.iter().enumerate() {
             if last != Some(group_key(command)) {
+                let first_group = last.is_none();
                 last = Some(group_key(command));
                 let group_start = index;
+                let header_row_index = rows.len();
+                let group_active = active_group == Some(group_key(command));
+                let rail_group = gpui::SharedString::from(format!("slash-rail-item-{index}"));
                 rail.push(
                     div()
                         .id(("slash-rail", index))
-                        .size(px(32.))
-                        .mb(px(8.))
-                        .rounded(px(4.))
+                        .group(rail_group.clone())
+                        .relative()
+                        .w_full()
+                        .h(px(36.))
+                        .mb(px(6.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .cursor_pointer()
-                        .hover(|style| style.bg(color("--interactive-background-hover")))
-                        .child(self.command_icon(command, 32.))
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(0.))
+                                .w(px(4.))
+                                .rounded_r(px(4.))
+                                .bg(color("--text-strong"))
+                                .when(group_active, |pill| pill.h(px(24.)))
+                                .when(!group_active, |pill| {
+                                    pill.h(px(0.)).group_hover(rail_group, |style| style.h(px(14.)))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .size(px(32.))
+                                .rounded(px(8.))
+                                .overflow_hidden()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(!group_active, |icon_box| icon_box.opacity(0.75))
+                                .hover(|style| style.opacity(1.0))
+                                .child(self.command_icon(command, 32.)),
+                        )
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
@@ -1759,7 +2319,7 @@ impl Root {
                                 {
                                     list.selected =
                                         group_start.min(list.commands.len().saturating_sub(1));
-                                    list.scroll.scroll_to_item(list.selected);
+                                    list.scroll.scroll_to_item(header_row_index);
                                 }
                                 cx.stop_propagation();
                                 cx.notify();
@@ -1770,6 +2330,7 @@ impl Root {
                 rows.push(
                     div()
                         .h(px(32.))
+                        .when(!first_group, |header| header.mt(px(8.)))
                         .px(px(8.))
                         .flex()
                         .items_center()
@@ -1780,43 +2341,91 @@ impl Root {
                                 .text_size(px(14.))
                                 .line_height(px(18.))
                                 .font_weight(FontWeight(600.))
-                                .text_color(color("--text-default"))
+                                .text_color(color("--text-strong"))
                                 .child(command.app_name.clone()),
                         )
                         .into_any_element(),
                 );
             }
             let selected = index == list.selected;
+            let required_pills: Vec<AnyElement> = command
+                .options
+                .iter()
+                .filter(|opt| {
+                    opt.required && !matches!(opt.kind, SUB_COMMAND | SUB_COMMAND_GROUP)
+                })
+                .map(|opt| {
+                    div()
+                        .flex_none()
+                        .px(px(5.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(color("--background-base-lower"))
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .font_weight(FontWeight(500.))
+                        .text_color(color("--text-default"))
+                        .child(opt.name.clone())
+                        .into_any_element()
+                })
+                .collect();
+            let optional_count = command
+                .options
+                .iter()
+                .filter(|opt| {
+                    !opt.required && !matches!(opt.kind, SUB_COMMAND | SUB_COMMAND_GROUP)
+                })
+                .count();
             rows.push(
                 div()
                     .id(("slash-row", index))
-                    .h(px(56.))
-                    .px(px(8.))
-                    .pt(px(8.))
-                    .rounded(px(3.))
+                    .h(px(52.))
+                    .px(px(10.))
+                    .rounded(px(4.))
                     .cursor_pointer()
                     .when(selected, |row| row.bg(color("--background-mod-subtle")))
                     .hover(|row| row.bg(color("--background-mod-subtle")))
                     .flex()
+                    .items_center()
                     .justify_between()
                     .child(
                         div()
                             .min_w(px(0.))
+                            .flex_1()
                             .child(
                                 div()
-                                    .text_size(px(16.))
-                                    .line_height(px(20.))
-                                    .font_weight(FontWeight(500.))
-                                    .text_color(color("--text-strong"))
-                                    .child(format!("/{}", command.name)),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(px(15.))
+                                            .line_height(px(20.))
+                                            .font_weight(FontWeight(600.))
+                                            .text_color(color("--text-strong"))
+                                            .child(format!("/{}", command.name)),
+                                    )
+                                    .children(required_pills)
+                                    .when(optional_count > 0, |row| {
+                                        row.child(
+                                            div()
+                                                .flex_none()
+                                                .text_size(px(12.))
+                                                .line_height(px(16.))
+                                                .text_color(color("--text-muted"))
+                                                .child(format!("+{optional_count} optional")),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
-                                    .mt(px(4.))
+                                    .mt(px(2.))
                                     .text_size(px(12.))
                                     .line_height(px(16.))
                                     .text_color(color("--text-muted"))
-                                    .overflow_hidden()
+                                    .truncate()
                                     .child(command.description.clone()),
                             ),
                     )
@@ -1824,7 +2433,6 @@ impl Root {
                         div()
                             .flex_none()
                             .ml(px(16.))
-                            .mt(px(12.))
                             .text_size(px(12.))
                             .line_height(px(16.))
                             .text_color(color("--text-muted"))
@@ -1845,22 +2453,35 @@ impl Root {
                 .id("slash-popup")
                 .absolute()
                 .left(px(0.))
-                .right(px(8.))
+                .right(px(0.))
                 .bottom(relative(1.))
                 .mb(px(8.))
                 .max_h(px(LIST_HEIGHT))
                 .occlude()
-                .rounded(px(5.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(color("--border-subtle"))
                 .overflow_hidden()
                 .bg(color("--background-surface-high"))
+                .shadow(vec![gpui::BoxShadow {
+                    color: gpui::hsla(0., 0., 0., 0.28),
+                    offset: gpui::point(px(0.), px(8.)),
+                    blur_radius: px(16.),
+                    spread_radius: px(0.),
+                    inset: false,
+                }])
                 .flex()
                 .child(
                     div()
-                        .w(px(48.))
+                        .w(px(52.))
                         .flex_none()
-                        .bg(color("--background-base-lowest"))
-                        .p(px(8.))
-                        .pt(px(16.))
+                        .bg(color("--background-base-lower"))
+                        .border_r_1()
+                        .border_color(color("--border-subtle"))
+                        .py(px(10.))
+                        .flex()
+                        .flex_col()
+                        .items_center()
                         .children(rail),
                 )
                 .child(
@@ -1871,99 +2492,542 @@ impl Root {
                         .overflow_y_scroll()
                         .track_scroll(&list.scroll)
                         .py(px(8.))
-                        .pl(px(8.))
-                        .pr(px(16.))
+                        .px(px(8.))
                         .children(rows),
                 )
                 .into_any_element(),
         )
     }
 
-    /// The chips in front of the editor: the command, then each option as `name value`.
-    pub(super) fn pending_chips(&self, cx: &Context<Self>) -> Option<AnyElement> {
+    /// The command's app icon (or Built-In `/` badge) shown on the left of the composer while a slash command is active.
+    pub(super) fn slash_composer_icon(&self) -> Option<AnyElement> {
         let pending = self.slash.pending.as_ref()?;
-        let chip = |text: String, strong: bool| {
+        Some(
             div()
-                .h(px(22.))
-                .px(px(6.))
-                .mr(px(4.))
-                .rounded(px(3.))
+                .mt(px(17.))
+                .pl(px(5.))
+                .flex_none()
                 .flex()
                 .items_center()
-                .text_size(px(14.))
-                .when(strong, |chip| {
-                    chip.bg(color("--background-mod-strong"))
-                        .font_weight(FontWeight(600.))
-                        .text_color(color("--text-strong"))
-                })
-                .when(!strong, |chip| {
-                    chip.bg(color("--background-mod-subtle"))
-                        .text_color(color("--text-default"))
-                })
-                .child(text)
-        };
-        let mut chips = vec![chip(format!("/{}", pending.cmd.name), true).into_any_element()];
-        for step in &pending.filled {
-            if matches!(step.opt.kind, SUB_COMMAND | SUB_COMMAND_GROUP) {
-                chips.push(chip(step.opt.name.clone(), true).into_any_element());
-                continue;
-            }
-            if step.value.is_null() {
-                continue;
-            }
-            chips.push(
+                .justify_center()
+                .child(self.command_icon(&pending.cmd, 22.))
+                .into_any_element(),
+        )
+    }
+
+    /// The active option name when the composer editor is currently filling a non-subcommand option.
+    pub(super) fn slash_active_option_name(&self) -> Option<String> {
+        let pending = self.slash.pending.as_ref()?;
+        let opt = pending.active_option()?;
+        (!matches!(opt.kind, SUB_COMMAND)).then_some(opt.name)
+    }
+
+    /// Whether the currently focused option pill should render with a red error border.
+    pub(super) fn slash_active_is_invalid(&self) -> bool {
+        if self.slash.notice.is_some() {
+            return true;
+        }
+        self.slash
+            .pending
+            .as_ref()
+            .and_then(|p| p.focused.as_deref().map(|n| p.invalid.contains(n)))
+            .unwrap_or(false)
+    }
+
+    fn pill_value_el(opt: &Opt, shown: Option<String>) -> AnyElement {
+        match shown {
+            Some(val) if matches!(opt.kind, USER | ROLE | MENTIONABLE | CHANNEL) => {
+                let prefix = if opt.kind == CHANNEL { "#" } else { "@" };
+                let label = if val.starts_with(prefix) {
+                    val
+                } else {
+                    format!("{prefix}{val}")
+                };
                 div()
+                    .h_full()
+                    .px(px(4.))
+                    .bg(color("--background-mod-subtle"))
                     .flex()
                     .items_center()
                     .child(
                         div()
-                            .mr(px(4.))
+                            .px(px(4.))
+                            .py(px(1.))
+                            .rounded(px(3.))
+                            .bg(gpui::hsla(235. / 360., 0.856, 0.647, 0.30))
                             .text_size(px(14.))
-                            .text_color(color("--text-muted"))
-                            .child(step.opt.name.clone()),
+                            .line_height(px(18.))
+                            .font_weight(FontWeight(500.))
+                            .text_color(gpui::hsla(235. / 360., 0.85, 0.88, 1.0))
+                            .child(label),
                     )
-                    .child(chip(step.shown.clone(), false))
-                    .into_any_element(),
-            );
+                    .into_any_element()
+            }
+            Some(val) => div()
+                .h_full()
+                .px(px(6.))
+                .bg(color("--background-mod-subtle"))
+                .flex()
+                .items_center()
+                .text_size(px(14.))
+                .text_color(color("--text-strong"))
+                .child(val)
+                .into_any_element(),
+            None => div()
+                .h_full()
+                .w(px(14.))
+                .bg(color("--background-mod-subtle"))
+                .into_any_element(),
         }
-        if let Some(opt) = current_option(&pending.cmd, &pending.filled)
-            && !matches!(opt.kind, SUB_COMMAND)
+    }
+
+    /// The attached top header bar inside the composer card while a slash command is active:
+    /// bold option name + inline description (or red validation error) on the left, circular close button on the right.
+    pub(super) fn slash_info_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let pending = self.slash.pending.as_ref()?;
+        let opt = pending.active_option();
+        let label = opt
+            .as_ref()
+            .map(|o| o.name.clone())
+            .unwrap_or_else(|| format!("/{}", pending.cmd.name));
+        let (detail, is_error) = if let Some(notice) = &self.slash.notice {
+            (notice.clone(), true)
+        } else if let Some(desc) = opt
+            .as_ref()
+            .map(|o| o.description.as_str())
+            .filter(|d| !d.is_empty())
         {
+            (desc.to_owned(), false)
+        } else {
+            (pending.cmd.description.clone(), false)
+        };
+        Some(
+            div()
+                .id("slash-info-bar")
+                .h(px(38.))
+                .px(px(16.))
+                .border_b_1()
+                .border_color(color("--border-subtle"))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(14.))
+                                .line_height(px(18.))
+                                .font_weight(FontWeight(600.))
+                                .text_color(color("--text-strong"))
+                                .child(label),
+                        )
+                        .when(!detail.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_size(px(14.))
+                                    .line_height(px(18.))
+                                    .text_color(color(if is_error {
+                                        "--text-feedback-critical"
+                                    } else {
+                                        "--text-muted"
+                                    }))
+                                    .child(detail),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .id("slash-cancel")
+                        .size(px(18.))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(color("--interactive-icon-default"))
+                        .hover(|style| style.bg(color("--interactive-icon-hover")))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon("close", 12., "--background-base-lower"))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.slash.pending = None;
+                                this.slash.notice = None;
+                                this.clear_slash_autocomplete();
+                                this.composer
+                                    .update(cx, |composer, _| composer.set_text(""));
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// The command name, chosen subcommands, and clickable option pills before the active option pill.
+    pub(super) fn pending_chips(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let pending = self.slash.pending.as_ref()?;
+        let mut chips: Vec<AnyElement> = vec![
+            div()
+                .mr(px(6.))
+                .text_size(px(15.))
+                .line_height(px(22.))
+                .font_weight(FontWeight(600.))
+                .text_color(color("--text-strong"))
+                .child(format!("/{}", pending.cmd.name))
+                .into_any_element(),
+        ];
+        for step in &pending.filled {
+            if matches!(step.opt.kind, SUB_COMMAND | SUB_COMMAND_GROUP) {
+                chips.push(
+                    div()
+                        .mr(px(6.))
+                        .text_size(px(15.))
+                        .line_height(px(22.))
+                        .font_weight(FontWeight(600.))
+                        .text_color(color("--text-strong"))
+                        .child(step.opt.name.clone())
+                        .into_any_element(),
+                );
+            }
+        }
+        let focused = pending.focused.as_deref();
+        for (index, opt) in pending.visible_options().into_iter().enumerate() {
+            if Some(opt.name.as_str()) == focused {
+                break;
+            }
+            let shown = pending
+                .filled_for(&opt.name)
+                .map(|step| step.shown.clone());
+            let is_invalid = pending.invalid.contains(&opt.name);
+            let target_name = opt.name.clone();
+            let value_el = Self::pill_value_el(&opt, shown);
             chips.push(
                 div()
-                    .mr(px(4.))
-                    .text_size(px(14.))
-                    .text_color(color("--text-muted"))
-                    .child(opt.name.clone())
+                    .id(("slash-leading-pill", index))
+                    .mr(px(6.))
+                    .h(px(26.))
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(color(if is_invalid {
+                        "--text-feedback-critical"
+                    } else {
+                        "--border-subtle"
+                    }))
+                    .hover(|pill| {
+                        pill.border_color(color(if is_invalid {
+                            "--text-feedback-critical"
+                        } else {
+                            "--interactive-icon-default"
+                        }))
+                    })
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            window.prevent_default();
+                            this.focus_option(Some(target_name.clone()), false, cx);
+                            let focus = this.composer.read(cx).focus_handle(cx);
+                            window.focus(&focus, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .h_full()
+                            .px(px(8.))
+                            .bg(color("--background-base-lower"))
+                            .flex()
+                            .items_center()
+                            .text_size(px(14.))
+                            .text_color(color("--text-default"))
+                            .child(opt.name),
+                    )
+                    .child(value_el)
                     .into_any_element(),
             );
         }
-        let _ = cx;
         Some(
             div()
                 .flex()
                 .items_center()
-                .h(px(22.))
                 .children(chips)
                 .into_any_element(),
         )
     }
 
-    /// The list under the chips while an option takes a pick, with the option's description and any notice.
-    pub(super) fn option_popup(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// Clickable option pills after the active option pill, plus the optional argument count (`+1 option`).
+    pub(super) fn slash_trailing_chips(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let pending = self.slash.pending.as_ref()?;
-        let opt = current_option(&pending.cmd, &pending.filled)?;
-        let choices = self.option_choices(&opt, self.composer.read(cx).text());
-        let hint = if self.slash.notice.is_some() {
-            self.slash.notice.clone()
-        } else if opt.description.is_empty() {
-            None
-        } else {
-            Some(opt.description.clone())
-        };
-        if choices.is_empty() && hint.is_none() {
+        if pending.choosing_subcommand() {
             return None;
         }
+        let mut trailing: Vec<AnyElement> = Vec::new();
+        if let Some(focused) = pending.focused.as_deref() {
+            let visible = pending.visible_options();
+            if let Some(pos) = visible.iter().position(|opt| opt.name == focused) {
+                for (index, opt) in visible.into_iter().skip(pos + 1).enumerate() {
+                    let shown = pending
+                        .filled_for(&opt.name)
+                        .map(|step| step.shown.clone());
+                    let is_invalid = pending.invalid.contains(&opt.name);
+                    let target_name = opt.name.clone();
+                    let value_el = Self::pill_value_el(&opt, shown);
+                    trailing.push(
+                        div()
+                            .id(("slash-trailing-pill", index))
+                            .ml(px(6.))
+                            .h(px(26.))
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(color(if is_invalid {
+                                "--text-feedback-critical"
+                            } else {
+                                "--border-subtle"
+                            }))
+                            .hover(|pill| {
+                                pill.border_color(color(if is_invalid {
+                                    "--text-feedback-critical"
+                                } else {
+                                    "--interactive-icon-default"
+                                }))
+                            })
+                            .overflow_hidden()
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    window.prevent_default();
+                                    this.focus_option(Some(target_name.clone()), false, cx);
+                                    let focus = this.composer.read(cx).focus_handle(cx);
+                                    window.focus(&focus, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .h_full()
+                                    .px(px(8.))
+                                    .bg(color("--background-base-lower"))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(14.))
+                                    .text_color(color("--text-default"))
+                                    .child(opt.name),
+                            )
+                            .child(value_el)
+                            .into_any_element(),
+                    );
+                }
+            }
+            if !pending.trailing_text.is_empty() {
+                trailing.push(
+                    div()
+                        .id("slash-trailing-text")
+                        .ml(px(6.))
+                        .text_size(px(15.))
+                        .line_height(px(22.))
+                        .text_color(color("--text-default"))
+                        .cursor_text()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                window.prevent_default();
+                                this.focus_option(None, false, cx);
+                                let focus = this.composer.read(cx).focus_handle(cx);
+                                window.focus(&focus, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(pending.trailing_text.clone())
+                        .into_any_element(),
+                );
+            }
+        }
+        let missing_req = pending.available_required();
+        let optionals = pending.available_optionals();
+        if let Some(first) = missing_req.first().or_else(|| optionals.first()) {
+            let total = missing_req.len() + optionals.len();
+            let label = if !missing_req.is_empty() {
+                format!("+{total} more")
+            } else if total == 1 {
+                "+1 option".to_owned()
+            } else {
+                format!("+{total} options")
+            };
+            let first_name = first.name.clone();
+            trailing.push(
+                div()
+                    .id("slash-more-options")
+                    .ml(px(8.))
+                    .flex_none()
+                    .cursor_pointer()
+                    .text_size(px(14.))
+                    .line_height(px(20.))
+                    .text_color(color("--text-muted"))
+                    .hover(|el| el.text_color(color("--text-default")))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            window.prevent_default();
+                            this.focus_option(Some(first_name.clone()), false, cx);
+                            let focus = this.composer.read(cx).focus_handle(cx);
+                            window.focus(&focus, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(label)
+                    .into_any_element(),
+            );
+        }
+        if trailing.is_empty() {
+            return None;
+        }
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .children(trailing)
+                .into_any_element(),
+        )
+    }
+
+    /// The choices dropdown above the composer while an option offers selectable picks,
+    /// or the `Options` list when optional arguments can be added.
+    pub(super) fn option_popup(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let pending = self.slash.pending.as_ref()?;
+        let opt = pending.active_option();
+        let choices = opt
+            .as_ref()
+            .map(|o| self.option_choices(o, self.composer.read(cx).text()))
+            .unwrap_or_default();
+        if choices.is_empty() {
+            if pending.focused.is_some() {
+                return None;
+            }
+            let required = pending.available_required();
+            let optionals = pending.available_optionals();
+            if required.is_empty() && optionals.is_empty() {
+                return None;
+            }
+            let mut body: Vec<AnyElement> = Vec::new();
+            let mut row_idx = 0usize;
+            let mut push_section = |title: &'static str, items: Vec<Opt>, is_second: bool| {
+                if items.is_empty() {
+                    return;
+                }
+                body.push(
+                    div()
+                        .px(px(10.))
+                        .pt(px(if is_second { 8. } else { 2. }))
+                        .pb(px(6.))
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .font_weight(FontWeight(600.))
+                        .text_color(color("--text-muted"))
+                        .child(title)
+                        .into_any_element(),
+                );
+                for candidate in items {
+                    let index = row_idx;
+                    row_idx += 1;
+                    let selected = index == pending.selected;
+                    let opt_name = candidate.name.clone();
+                    body.push(
+                        div()
+                            .id(("slash-addable", index))
+                            .h(px(36.))
+                            .px(px(10.))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .when(selected, |row| row.bg(color("--background-mod-subtle")))
+                            .hover(|row| row.bg(color("--background-mod-subtle")))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    window.prevent_default();
+                                    this.focus_option(Some(opt_name.clone()), false, cx);
+                                    let focus = this.composer.read(cx).focus_handle(cx);
+                                    window.focus(&focus, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight(500.))
+                                    .text_color(color("--text-strong"))
+                                    .child(candidate.name),
+                            )
+                            .child(
+                                div()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(color("--text-muted"))
+                                    .child(candidate.description),
+                            )
+                            .into_any_element(),
+                    );
+                }
+            };
+            let had_req = !required.is_empty();
+            push_section("Required options", required, false);
+            push_section("Options", optionals, had_req);
+            return Some(
+                div()
+                    .id("slash-options")
+                    .absolute()
+                    .left(px(0.))
+                    .right(px(0.))
+                    .bottom(relative(1.))
+                    .mb(px(8.))
+                    .max_h(px(LIST_HEIGHT))
+                    .occlude()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(color("--border-subtle"))
+                    .bg(color("--background-surface-high"))
+                    .shadow(vec![gpui::BoxShadow {
+                        color: gpui::hsla(0., 0., 0., 0.28),
+                        offset: gpui::point(px(0.), px(8.)),
+                        blur_radius: px(16.),
+                        spread_radius: px(0.),
+                        inset: false,
+                    }])
+                    .p(px(8.))
+                    .child(
+                        div()
+                            .id("slash-options-scroll")
+                            .max_h(px(300.))
+                            .overflow_y_scroll()
+                            .children(body),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let opt = opt?;
+        let is_members = matches!(opt.kind, USER | MENTIONABLE);
         let rows: Vec<AnyElement> = choices
             .into_iter()
             .enumerate()
@@ -1971,27 +3035,88 @@ impl Root {
                 let selected = index == pending.selected;
                 let value = choice.value.clone();
                 let shown = choice.label.clone();
-                div()
+                let user = is_members
+                    .then(|| choice.value.as_str().and_then(|id| id.parse::<Id>().ok()))
+                    .flatten()
+                    .and_then(|uid| self.stores.users.get(&uid));
+                let row = div()
                     .id(("slash-choice", index))
-                    .h(px(32.))
-                    .px(px(8.))
-                    .rounded(px(3.))
+                    .h(px(if user.is_some() { 40. } else { 34. }))
+                    .px(px(10.))
+                    .rounded(px(4.))
                     .flex()
                     .items_center()
+                    .justify_between()
                     .cursor_pointer()
-                    .text_size(px(14.))
-                    .text_color(color("--text-default"))
                     .when(selected, |row| row.bg(color("--background-mod-subtle")))
                     .hover(|row| row.bg(color("--background-mod-subtle")))
-                    .child(choice.label)
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
                             this.fill_option(value.clone(), shown.clone(), false, cx);
                             cx.stop_propagation();
                         }),
+                    );
+                if let Some(user) = user {
+                    let (key, _) = avatar_source(user);
+                    let status = self
+                        .stores
+                        .known_status(user.id)
+                        .cloned()
+                        .unwrap_or_else(|| "offline".to_owned());
+                    let avatar = div()
+                        .relative()
+                        .size(px(24.))
+                        .flex_none()
+                        .child(
+                            div()
+                                .size(px(24.))
+                                .rounded_full()
+                                .overflow_hidden()
+                                .bg(color("--background-mod-strong"))
+                                .children(self.images.get(&key).map(|image| {
+                                    img(image.clone()).size(px(24.)).rounded_full()
+                                })),
+                        )
+                        .child(status_dot_sized(
+                            &status,
+                            "--background-surface-high",
+                            8.,
+                            3.,
+                        ));
+                    row.child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(avatar)
+                            .child(
+                                div()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight(500.))
+                                    .text_color(color("--text-strong"))
+                                    .child(choice.label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .ml(px(12.))
+                            .text_size(px(12.))
+                            .text_color(color("--text-muted"))
+                            .child(user.username.clone()),
                     )
                     .into_any_element()
+                } else {
+                    row.text_size(px(14.))
+                        .text_color(color("--text-default"))
+                        .child(choice.label)
+                        .into_any_element()
+                }
             })
             .collect();
         Some(
@@ -1999,34 +3124,36 @@ impl Root {
                 .id("slash-options")
                 .absolute()
                 .left(px(0.))
-                .right(px(8.))
+                .right(px(0.))
                 .bottom(relative(1.))
                 .mb(px(8.))
                 .max_h(px(LIST_HEIGHT))
                 .occlude()
-                .rounded(px(5.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(color("--border-subtle"))
                 .bg(color("--background-surface-high"))
+                .shadow(vec![gpui::BoxShadow {
+                    color: gpui::hsla(0., 0., 0., 0.28),
+                    offset: gpui::point(px(0.), px(8.)),
+                    blur_radius: px(16.),
+                    spread_radius: px(0.),
+                    inset: false,
+                }])
                 .p(px(8.))
-                .child(
-                    div()
-                        .h(px(32.))
-                        .px(px(8.))
-                        .flex()
-                        .items_center()
-                        .text_size(px(14.))
-                        .font_weight(FontWeight(600.))
-                        .text_color(color("--text-default"))
-                        .child(opt.name.clone()),
-                )
-                .children(hint.map(|hint| {
-                    div()
-                        .px(px(8.))
-                        .pb(px(8.))
-                        .text_size(px(12.))
-                        .line_height(px(16.))
-                        .text_color(color("--text-muted"))
-                        .child(hint)
-                }))
+                .when(is_members, |popup| {
+                    popup.child(
+                        div()
+                            .px(px(10.))
+                            .pt(px(2.))
+                            .pb(px(6.))
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .font_weight(FontWeight(600.))
+                            .text_color(color("--text-muted"))
+                            .child("Members"),
+                    )
+                })
                 .child(
                     div()
                         .id("slash-options-scroll")

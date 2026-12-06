@@ -452,6 +452,8 @@ pub struct Editor {
     tokens: Option<TokenSource>,
     /// A one-line field whose text ends at the right edge (`text-align: end`).
     align_end: bool,
+    /// Sizes horizontally to its text up to the available width, then wraps onto new lines (inline slash option pill).
+    fit_content: bool,
     /// Keeps the visual column across short lines and the side of a soft-wrap boundary.
     vertical: Option<VerticalMove>,
     tab_stop: bool,
@@ -502,6 +504,7 @@ impl Editor {
             masked: false,
             keeps_text: false,
             align_end: false,
+            fit_content: false,
             spell: None,
             markdown: false,
             tokens: None,
@@ -879,9 +882,18 @@ impl Editor {
         self.buffer.insert(text);
     }
 
+    pub fn set_caret_start(&mut self) {
+        self.vertical = None;
+        self.buffer.set_caret(0);
+    }
+
     pub fn set_placeholder(&mut self, placeholder: String) {
         self.placeholder = placeholder.into();
         self.placeholder_message = None;
+    }
+
+    pub fn set_fit_content(&mut self, fit_content: bool) {
+        self.fit_content = fit_content;
     }
 
     /// The placeholder is an en-US message (`dc_intl::tr`), so it follows the interface language while shown.
@@ -1441,7 +1453,8 @@ impl Render for Editor {
         self.sync_spell(cx);
         div()
             .id("editor")
-            .w_full()
+            .when(!self.fit_content, |this| this.w_full())
+            .when(self.fit_content, |this| this.max_w_full().min_w(px(0.)))
             .track_focus(&self.focus)
             .cursor(CursorStyle::IBeam)
             .on_key_down(cx.listener(Self::on_key))
@@ -1829,24 +1842,61 @@ impl Element for EditorElement {
         _: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
         window: &mut Window,
-        _: &mut App,
+        cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
+        let fit_content = self.editor.read(cx).fit_content;
         let mut style = Style::default();
-        style.size.width = gpui::relative(1.).into();
+        if fit_content {
+            style.max_size.width = gpui::relative(1.).into();
+        } else {
+            style.size.width = gpui::relative(1.).into();
+        }
         let editor = self.editor.clone();
         let id = window.request_measured_layout(style, move |known, available, window, cx| {
-            let width = known.width.or(match available.width {
-                gpui::AvailableSpace::Definite(width) => Some(width),
-                _ => None,
-            });
-            let line_height = px(editor.read(cx).style.line_height);
-            let lines = shape(editor.read(cx), width, window);
-            let height: Pixels = lines
-                .iter()
-                .map(|(line, _)| line.height(line_height))
-                .fold(px(0.), |sum, height| sum + height);
-            let measured: Size<Pixels> = size(width.unwrap_or(px(0.)), height.max(line_height));
-            measured
+            let editor = editor.read(cx);
+            let line_height = px(editor.style.line_height);
+            if editor.fit_content {
+                let min_w = px(12.);
+                let max_w = known.width.or(match available.width {
+                    gpui::AvailableSpace::Definite(width) => Some(width),
+                    _ => None,
+                });
+                let lines = shape(editor, max_w, window);
+                let height: Pixels = lines
+                    .iter()
+                    .map(|(line, _)| line.height(line_height))
+                    .fold(px(0.), |sum, height| sum + height)
+                    .max(line_height);
+                let width = if let Some(known_w) = known.width {
+                    known_w
+                } else if matches!(available.width, gpui::AvailableSpace::MinContent) {
+                    min_w
+                } else {
+                    let content_w = lines
+                        .iter()
+                        .map(|(line, _)| line.width(line_height))
+                        .fold(px(0.), Pixels::max)
+                        + px(4.);
+                    let desired = content_w.ceil().max(min_w);
+                    match max_w {
+                        Some(limit) => desired.min(limit),
+                        None => desired,
+                    }
+                };
+                size(width, height)
+            } else {
+                let width = known.width.or(match available.width {
+                    gpui::AvailableSpace::Definite(width) => Some(width),
+                    _ => None,
+                });
+                let lines = shape(editor, width, window);
+                let height: Pixels = lines
+                    .iter()
+                    .map(|(line, _)| line.height(line_height))
+                    .fold(px(0.), |sum, height| sum + height);
+                let measured: Size<Pixels> = size(width.unwrap_or(px(0.)), height.max(line_height));
+                measured
+            }
         });
         (id, ())
     }

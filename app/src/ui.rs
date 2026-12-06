@@ -1832,6 +1832,7 @@ impl Root {
                 this.send_typed(content.clone(), cx);
             }
             EditorEvent::Edited => {
+                this.slash_composer_edited(cx);
                 this.party_mode_on_type();
                 if this.pref_on("chat_emoji_convert_emoticons", true)
                     && let Some(converted) = emoticons::convert(composer.read(cx).text())
@@ -15858,8 +15859,17 @@ impl Root {
                 dc_intl::t!("8lzR/R", channel = channel)
             }
         };
-        self.composer
-            .update(cx, |composer, _| composer.set_placeholder(placeholder));
+        let placeholder = if self.slash.pending.is_some() {
+            String::new()
+        } else {
+            placeholder
+        };
+        let active_slash_option = self.slash_active_option_name();
+        let active_slash_invalid = self.slash_active_is_invalid();
+        self.composer.update(cx, |composer, _| {
+            composer.set_placeholder(placeholder);
+            composer.set_fit_content(self.slash.pending.is_some());
+        });
         let ping = self.reply_ping;
         let reply_bar = self.replying.as_ref().map(|message| {
             let own = self
@@ -16548,6 +16558,7 @@ impl Root {
                     .children(self.upload_area(cx))
                     .children(reply_bar)
                     .children(self.schedule_bar(cx))
+                    .children(self.slash_info_bar(cx))
                     .child(match self.voice_bar(cx) {
                         Some(bar) => bar,
                         None => div()
@@ -16567,8 +16578,9 @@ impl Root {
                                     });
                                 }),
                             )
-                            .child(
-                                div()
+                            .child(match self.slash_composer_icon() {
+                                Some(slash_icon) => slash_icon,
+                                None => div()
                                     .id("attach")
                                     .mt(px(12.))
                                     .cursor_pointer()
@@ -16591,14 +16603,15 @@ impl Root {
                                         } else {
                                             this.toggle_plus_menu(cx);
                                         }
-                                    }))),
-                            )
+                                    })))
+                                    .into_any_element(),
+                            })
                             .child(
                                 div()
-                                    .ml(px(20.))
+                                    .ml(px(if self.slash.pending.is_some() { 14. } else { 20. }))
                                     .flex_1()
                                     .min_w(px(0.))
-                                    .py(px(17.))
+                                    .py(px(if self.slash.pending.is_some() { 14. } else { 17. }))
                                     .parity("composer-text")
                                     // `scrollableContainer_2x8-Qn`: at most `50vh`
                                     // (`--custom-channel-textarea-text-area-max-height`), then the text scrolls and
@@ -16613,6 +16626,18 @@ impl Root {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                            if this
+                                                .slash
+                                                .pending
+                                                .as_ref()
+                                                .is_some_and(|p| p.focused.is_some())
+                                            {
+                                                this.focus_option(None, false, cx);
+                                                let focus =
+                                                    this.composer.read(cx).focus_handle(cx);
+                                                window.focus(&focus, cx);
+                                                return;
+                                            }
                                             this.composer.update(cx, |editor, cx| {
                                                 editor.on_mouse_down(event, window, cx);
                                             });
@@ -16622,18 +16647,78 @@ impl Root {
                                     .flex_wrap()
                                     .items_center()
                                     .children(self.pending_chips(cx))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            // The text area has no minimum of its own (`.textArea_2x8-Qn` fills the
-                                            // scroller): a narrow window clips the hint under the buttons instead of
-                                            // pushing it over them. After a command's chip the editor keeps 80px so
-                                            // it wraps onto its own line.
-                                            .min_w(px(if self.slash.pending.is_some() {
-                                                80.
+                                    .child(match active_slash_option {
+                                        Some(opt_name) => div()
+                                            .max_w_full()
+                                            .min_w(px(0.))
+                                            .rounded(px(4.))
+                                            .border_1()
+                                            .border_color(color(if active_slash_invalid {
+                                                "--text-feedback-critical"
                                             } else {
-                                                0.
+                                                "--text-brand"
                                             }))
+                                            .overflow_hidden()
+                                            .flex()
+                                            .items_stretch()
+                                            .min_h(px(26.))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, window, cx| {
+                                                    let focus =
+                                                        this.composer.read(cx).focus_handle(cx);
+                                                    window.focus(&focus, cx);
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .px(px(8.))
+                                                    .py(px(2.))
+                                                    .bg(color("--background-base-lower"))
+                                                    .flex()
+                                                    .items_start()
+                                                    .text_size(px(14.))
+                                                    .line_height(px(20.))
+                                                    .text_color(color("--text-default"))
+                                                    .child(opt_name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink(1.)
+                                                    .min_w(px(0.))
+                                                    .max_w_full()
+                                                    .px(px(6.))
+                                                    .py(px(2.))
+                                                    .bg(color("--background-mod-subtle"))
+                                                    .on_mouse_up(
+                                                        MouseButton::Right,
+                                                        cx.listener(
+                                                            |this,
+                                                             event: &gpui::MouseUpEvent,
+                                                             window,
+                                                             cx| {
+                                                                this.open_composer_menu(
+                                                                    event.position,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ),
+                                                    )
+                                                    .child(self.composer.clone()),
+                                            )
+                                            .into_any_element(),
+                                        None => div()
+                                            .when(self.slash.pending.is_none(), |el| {
+                                                el.flex_1().min_w(px(0.))
+                                            })
+                                            .when(self.slash.pending.is_some(), |el| {
+                                                el.flex_shrink(1.)
+                                                    .min_w(px(0.))
+                                                    .max_w_full()
+                                            })
                                             .on_mouse_up(
                                                 MouseButton::Right,
                                                 cx.listener(
@@ -16649,8 +16734,10 @@ impl Root {
                                                     },
                                                 ),
                                             )
-                                            .child(self.composer.clone()),
-                                    )
+                                            .child(self.composer.clone())
+                                            .into_any_element(),
+                                    })
+                                    .children(self.slash_trailing_chips(cx))
                                     .child(caret_follow(
                                         self.composer.clone(),
                                         self.composer_scroll.clone(),
@@ -16666,8 +16753,14 @@ impl Root {
                                     .on_mouse_down(MouseButton::Left, |_, window, _| {
                                         window.prevent_default();
                                     })
-                                    .when(show_chat_buttons, |this| {
-                                        this.children(preview_button)
+                                    .child(if self.slash.pending.is_some() {
+                                        div().flex().items_center().child(emoji_button).into_any_element()
+                                    } else if show_chat_buttons {
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .children(preview_button)
                                             // Not in the pinned client: SendTimestamps' button
                                             // (`plugin_hooks/send_timestamps.rs`).
                                             .children(self.send_timestamps_button(cx))
@@ -16692,6 +16785,9 @@ impl Root {
                                             })
                                             .child(emoji_button)
                                             .child(apps_button)
+                                            .into_any_element()
+                                    } else {
+                                        div().into_any_element()
                                     })
                                     .children(self.message_fetch_timer_badge(cx))
                                     .children(hide_chat_button)
