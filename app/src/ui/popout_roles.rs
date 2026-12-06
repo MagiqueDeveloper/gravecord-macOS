@@ -424,7 +424,7 @@ impl Root {
         });
         let focus = input.read(cx).focus_handle(cx);
         let blur = cx.on_blur(&focus, window, |this, _, cx| {
-            this.close_layer(Layer::Profile, cx);
+            this.close_layer(Layer::RolePicker, cx);
         });
         self.role_picker = Some(Picker {
             guild,

@@ -975,11 +975,10 @@ fn injected_image_status() -> u16 {
 /// Pictures drawn from vector files (Lottie, Rive) at once, each on a blocking thread. Without a limit a picker of
 /// forty stickers starts forty threads that each render a frame.
 static IMAGE_DRAWS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(6);
-/// Lottie stills drawn at once. Parsing and preparing one file holds some 30 MB for a moment, and the segment heap kept
-/// the pages that six at once had freed committed: a sticker picker opening took the process from 120 to 440 MB. Two at
-/// a time draw a picker's forty stills in about 150 ms instead of 90, and the picker fills in as soon (one at a time
-/// left some cells blank 100 ms longer).
-static LOTTIE_STILLS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+/// Lottie stills drawn at once. Parsing and preparing one file holds a multi-copy AST (~30x the JSON), and
+/// overlapping prepares bloat and fragment the Windows segment heap; serializing stills to one at a time pairs with
+/// `lottie`'s prepare lock so at most one AST peak is live at once.
+static LOTTIE_STILLS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 /// Reads and writes of the picture cache on disk at once. Each ran on its own blocking thread: a settings page asking
 /// for a hundred pictures started a hundred threads (45 to 160), and the heap kept what they had touched.
 static DISK_CACHE_IO: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);

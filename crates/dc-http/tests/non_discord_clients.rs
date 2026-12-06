@@ -137,7 +137,7 @@ const IDENTITY_ALLOWED: &[(&str, &str)] = &[
     ),
     (
         "app/src/ui/rest_captcha.rs",
-        "the captcha page an authenticated REST request retries through, with the browser identity that request carries",
+        "the in-app interactive widget at https://discord.com/__gravecord/captcha, matching app/src/ui/login.rs",
     ),
     (
         "crates/dc-gateway/src/lib.rs",

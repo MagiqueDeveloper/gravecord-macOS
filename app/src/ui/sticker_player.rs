@@ -30,7 +30,7 @@ pub(super) const PREFIX: &str = "stickeranim:";
 
 /// Most bytes of decoded frames kept at once, all clips together. Frames inside the playing window of a clip on
 /// screen are not evicted, so a screen of playing stickers can pass it by that window.
-const TOTAL_BUDGET: usize = 32 * 1024 * 1024;
+const TOTAL_BUDGET: usize = 8 * 1024 * 1024;
 /// Most bytes of one decoded APNG or GIF clip; a larger one is decoded at a smaller size.
 const CLIP_BUDGET: usize = 16 * 1024 * 1024;
 /// Most bytes of downloaded animations kept for reuse (a Lottie file is kept as its JSON).
@@ -39,9 +39,9 @@ const ENCODED_BUDGET: usize = 8 * 1024 * 1024;
 /// when a sticker needs to play.
 const ART_IDLE: Duration = Duration::from_secs(30);
 /// Lottie frames rendered ahead of the playhead.
-const LOOKAHEAD: usize = 8;
+const LOOKAHEAD: usize = 4;
 /// Lottie frames one background job renders.
-const BATCH: usize = 4;
+const BATCH: usize = 2;
 /// Background jobs at once, all clips together.
 const MAX_JOBS: usize = 3;
 /// A frame that claims no time is held this long, as browsers hold it.
@@ -574,6 +574,7 @@ impl Cache {
                 }
             }
         }
+        let had_clips = !self.clips.is_empty();
         let gone: Vec<ClipKey> = self
             .clips
             .iter()
@@ -586,6 +587,10 @@ impl Cache {
                 self.retired
                     .extend(clip.frames.into_values().map(|frame| frame.image));
             }
+        }
+        if had_clips && self.clips.is_empty() {
+            crate::lottie::release_prepared();
+            crate::heap_trim::wake();
         }
         self.drop_idle_arts(Instant::now());
         // Downloads nothing drew are dropped oldest first while they are over their budget.
@@ -1281,7 +1286,7 @@ mod tests {
         let Some(Job::Render { frames, .. }) = first.job else {
             panic!("a render job");
         };
-        assert_eq!(frames, vec![0, 1, 2, 3]);
+        assert_eq!(frames, vec![0, 1]);
         assert!(first.image.is_none());
         assert_eq!(cache.jobs, 1);
         let wake = first.wake.expect("a wake");
@@ -1291,7 +1296,7 @@ mod tests {
         let Some(Job::Render { frames, .. }) = second.job else {
             panic!("a second job");
         };
-        assert_eq!(frames, vec![4, 5, 6, 7]);
+        assert_eq!(frames, vec![2, 3]);
         // Three jobs at most.
         cache.jobs = MAX_JOBS;
         assert!(

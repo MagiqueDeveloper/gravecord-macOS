@@ -44,6 +44,7 @@ const CELLS_IDLE_MS: u64 = 30_000;
 /// Untracked disk-backed still images belonging to closed transient surfaces (sticker picker, Discover, Settings app
 /// icons, Quests, Nitro) expire after this long without access and reload from `img-cache` when revisited.
 const CLOSED_SURFACE_IDLE_MS: u64 = 30_000;
+const CLOSED_SURFACE_IDLE: Duration = Duration::from_millis(CLOSED_SURFACE_IDLE_MS);
 /// Untracked images still held with encoded bytes whose decoded asset (if laid out outside a clip and never painted)
 /// can be cleared from GPUI's asset cache after this long without access.
 const UNPAINTED_IDLE_MS: u64 = 15_000;
@@ -82,6 +83,8 @@ impl ProfileLru {
 thread_local! {
     static SHOP_LEFT_AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
     static DISCOVER_LEFT_AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    static STICKER_PICKER_LEFT_AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    static GIF_PICKER_LEFT_AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
     static PROFILE_LRU: std::cell::RefCell<ProfileLru> = std::cell::RefCell::new(ProfileLru::default());
 }
 
@@ -383,10 +386,61 @@ impl Root {
         if !gone.is_empty() {
             super::image_cache::forget_unpainted(&gone, cx);
         }
-        let drop_shop_json =
-            (!shop_open && pressure) || elapsed_off_route(&SHOP_LEFT_AT, shop_open, now, CATALOG_JSON_IDLE);
+        let sticker_picker_open = self
+            .picker
+            .as_ref()
+            .is_some_and(|picker| picker.tab == super::picker::Tab::Stickers);
+        let gif_picker_open = self
+            .picker
+            .as_ref()
+            .is_some_and(|picker| picker.tab == super::picker::Tab::Gifs);
+        if (!sticker_picker_open && pressure)
+            || elapsed_off_route(
+                &STICKER_PICKER_LEFT_AT,
+                sticker_picker_open,
+                now,
+                CLOSED_SURFACE_IDLE,
+            )
+        {
+            self.sticker_ui.clear_picker();
+        }
+        if (!gif_picker_open && pressure)
+            || elapsed_off_route(
+                &GIF_PICKER_LEFT_AT,
+                gif_picker_open,
+                now,
+                CLOSED_SURFACE_IDLE,
+            )
+        {
+            self.gifs = None;
+            prune_idle_gif_search_json(&mut self.fetched);
+        }
+        let can_drop_shop = !shop_open
+            && self.shop.modal.is_none()
+            && self.shop.checkout.is_none()
+            && self.shop.fiat_checkout.is_none()
+            && self.shop_product_embed_preview.is_none();
+        let drop_shop_json = (can_drop_shop && pressure)
+            || elapsed_off_route(&SHOP_LEFT_AT, !can_drop_shop, now, CATALOG_JSON_IDLE);
         let drop_discover_json = (!discover_open && pressure)
             || elapsed_off_route(&DISCOVER_LEFT_AT, discover_open, now, CATALOG_JSON_IDLE);
+        if drop_shop_json {
+            let mut keep_skus = std::collections::HashSet::new();
+            if !self.shop.products.is_empty() {
+                keep_skus.extend(self.shop.wishlist.iter().cloned());
+                for (key, value) in &self.fetched {
+                    if key.starts_with("profile-wishlist:") {
+                        for (sku, _) in super::dm_profile::wishlist_entries(value) {
+                            keep_skus.insert(sku);
+                        }
+                    }
+                }
+            }
+            self.shop.release_idle_catalog(&keep_skus);
+        }
+        if drop_discover_json {
+            self.discover.release_idle_catalog();
+        }
         if drop_shop_json || drop_discover_json {
             prune_idle_catalog_json(
                 &mut self.fetched,
@@ -691,62 +745,46 @@ fn can_truncate_channel(
         && all_server_recoverable(messages, logged)
 }
 
-/// Releases duplicate raw `shop:*` and `discover:*` JSON trees from `fetched` after leaving those routes.
-/// Already-parsed entries stay marked in `requested` so reopening uses the typed store immediately; search/feed
-/// queries also leave `requested` so changing filters fetches cleanly. `shop:profile` and `profile:*` stay untouched.
+fn is_shop_catalog_key(key: &str) -> bool {
+    matches!(
+        key,
+        "shop:home" | "shop:orbs" | "shop:apps" | "shop:storefronts"
+    ) || key.starts_with("shop:search:")
+        || key.starts_with("shop:feed:")
+        || key.starts_with("shop:skus:")
+        || key.starts_with("shop:collections:")
+        || key.starts_with("shop:gameshop:")
+}
+
+fn is_discover_catalog_key(key: &str) -> bool {
+    key.starts_with("discover:servers:")
+        || key.starts_with("discover:apps:")
+        || key.starts_with("discover:app:")
+        || key.starts_with("discover:profile:")
+}
+
+/// Drops transient GIF search and trending-GIF result lists once the GIF picker has been closed.
+/// Keeps `gifs:trending` categories, account frecency favorites, and `GifCollections` intact.
+fn prune_idle_gif_search_json(fetched: &mut std::collections::HashMap<String, serde_json::Value>) {
+    fetched.retain(|key, _| key != "gifs:trending-gifs" && !key.starts_with("gifs:search:"));
+}
+
+/// Releases idle `shop:*` and `discover:*` catalog JSON from both `fetched` and `requested` after their parsed view
+/// state is dropped, so reopening Shop or Discover cleanly re-fetches instead of stalling behind a stale sentinel.
+/// `shop:purchases` keeps its `requested` mark (`owned_skus` stays cached); `shop:profile` and `profile:*` stay intact.
 fn prune_idle_catalog_json(
     fetched: &mut std::collections::HashMap<String, serde_json::Value>,
     requested: &mut std::collections::HashSet<String>,
     drop_shop: bool,
     drop_discover: bool,
 ) {
-    let mut remove_fetched = Vec::new();
-    let mut remove_requested = Vec::new();
-    for (key, value) in fetched.iter_mut() {
-        if drop_shop {
-            if key == "shop:home" || key == "shop:orbs" {
-                if !value.is_null() {
-                    // Keep the key present (`contains_key` sentinel) while freeing the parsed JSON payload.
-                    *value = serde_json::Value::Null;
-                }
-                continue;
-            }
-            if key.starts_with("shop:search:") || key.starts_with("shop:feed:") {
-                remove_fetched.push(key.clone());
-                remove_requested.push(key.clone());
-                continue;
-            }
-            if key.starts_with("shop:skus:")
-                || key.starts_with("shop:collections:")
-                || matches!(
-                    key.as_str(),
-                    "shop:apps" | "shop:purchases" | "shop:storefronts"
-                )
-            {
-                remove_fetched.push(key.clone());
-                continue;
-            }
-        }
-        if drop_discover
-            && (key.starts_with("discover:servers:")
-                || key.starts_with("discover:apps:")
-                || key.starts_with("discover:app:")
-                || key.starts_with("discover:lurk:")
-                || key.starts_with("discover:profile:"))
-        {
-            remove_fetched.push(key.clone());
-            if key.starts_with("discover:servers:search:")
-                || key.starts_with("discover:apps:search:")
-            {
-                remove_requested.push(key.clone());
-            }
-        }
+    if drop_shop {
+        fetched.retain(|key, _| key != "shop:purchases" && !is_shop_catalog_key(key));
+        requested.retain(|key| !is_shop_catalog_key(key));
     }
-    for key in remove_fetched {
-        fetched.remove(&key);
-    }
-    for key in remove_requested {
-        requested.remove(&key);
+    if drop_discover {
+        fetched.retain(|key, _| !key.starts_with("discover:lurk:") && !is_discover_catalog_key(key));
+        requested.retain(|key| !is_discover_catalog_key(key));
     }
 }
 
@@ -1018,12 +1056,16 @@ mod tests {
     }
 
     #[test]
-    fn idle_catalog_json_prunes_shop_and_discover_while_keeping_profiles_and_home_sentinel() {
+    fn idle_catalog_json_clears_shop_and_discover_reload_keys_while_keeping_profiles() {
         let mut fetched = std::collections::HashMap::from([
             ("shop:home".to_owned(), serde_json::json!({"blocks": [1, 2]})),
             ("shop:orbs".to_owned(), serde_json::json!({"blocks": [3]})),
             ("shop:skus:1:24".to_owned(), serde_json::json!([1, 2, 3])),
+            ("shop:collections:0".to_owned(), serde_json::json!([])),
             ("shop:apps".to_owned(), serde_json::json!([])),
+            ("shop:storefronts".to_owned(), serde_json::json!([])),
+            ("shop:gameshop:9".to_owned(), serde_json::json!({})),
+            ("shop:purchases".to_owned(), serde_json::json!([])),
             ("shop:search:99".to_owned(), serde_json::json!({})),
             ("shop:profile".to_owned(), serde_json::json!({"badges": []})),
             (
@@ -1034,25 +1076,112 @@ mod tests {
                 "discover:servers:search:1".to_owned(),
                 serde_json::json!({"guilds": []}),
             ),
+            (
+                "discover:apps:collections".to_owned(),
+                serde_json::json!([]),
+            ),
             ("profile:42".to_owned(), serde_json::json!({"user": {}})),
         ]);
         let mut requested: std::collections::HashSet<String> = fetched.keys().cloned().collect();
+        // A key previously stripped from `fetched` must still be cleared from `requested`.
+        requested.insert("shop:skus:stale:1".to_owned());
 
         prune_idle_catalog_json(&mut fetched, &mut requested, true, true);
-        assert_eq!(fetched.get("shop:home"), Some(&serde_json::Value::Null));
-        assert_eq!(fetched.get("shop:orbs"), Some(&serde_json::Value::Null));
-        assert!(requested.contains("shop:home"));
-        assert!(!fetched.contains_key("shop:skus:1:24"));
-        assert!(requested.contains("shop:skus:1:24"));
-        assert!(!fetched.contains_key("shop:apps"));
-        assert!(!fetched.contains_key("shop:search:99"));
-        assert!(!requested.contains("shop:search:99"));
+        for cleared in [
+            "shop:home",
+            "shop:orbs",
+            "shop:skus:1:24",
+            "shop:skus:stale:1",
+            "shop:collections:0",
+            "shop:apps",
+            "shop:storefronts",
+            "shop:gameshop:9",
+            "shop:search:99",
+            "discover:servers:featured",
+            "discover:servers:search:1",
+            "discover:apps:collections",
+        ] {
+            assert!(!fetched.contains_key(cleared), "fetched kept {cleared}");
+            assert!(!requested.contains(cleared), "requested kept {cleared}");
+        }
+        assert!(!fetched.contains_key("shop:purchases"));
+        assert!(requested.contains("shop:purchases"));
         assert!(fetched.contains_key("shop:profile"));
-        assert!(!fetched.contains_key("discover:servers:featured"));
-        assert!(requested.contains("discover:servers:featured"));
-        assert!(!fetched.contains_key("discover:servers:search:1"));
-        assert!(!requested.contains("discover:servers:search:1"));
         assert!(fetched.contains_key("profile:42"));
+    }
+
+    #[test]
+    fn idle_gif_search_prune_keeps_categories_and_frecency() {
+        let mut fetched = std::collections::HashMap::from([
+            ("gifs:trending".to_owned(), serde_json::json!({"categories": []})),
+            ("gifs:trending-gifs".to_owned(), serde_json::json!([])),
+            ("gifs:search:cats".to_owned(), serde_json::json!([])),
+            (
+                super::super::actions::FRECENCY_KEY.to_owned(),
+                serde_json::json!({"settings": "abc"}),
+            ),
+        ]);
+        prune_idle_gif_search_json(&mut fetched);
+        assert!(fetched.contains_key("gifs:trending"));
+        assert!(fetched.contains_key(super::super::actions::FRECENCY_KEY));
+        assert!(!fetched.contains_key("gifs:trending-gifs"));
+        assert!(!fetched.contains_key("gifs:search:cats"));
+    }
+
+    #[test]
+    fn shop_release_idle_catalog_keeps_wishlisted_products_and_clears_batches() {
+        let mut state = super::super::shop::State::default();
+        let make_product = |sku: &str| super::super::shop::data::Product {
+            sku_id: sku.to_owned(),
+            ..Default::default()
+        };
+        state
+            .products
+            .insert("keep".to_owned(), make_product("keep"));
+        state
+            .products
+            .insert("drop".to_owned(), make_product("drop"));
+        state
+            .sku_batches
+            .insert("shop:skus:drop:1".to_owned(), vec!["drop".to_owned()]);
+        state.absent.insert("missing".to_owned());
+        state.home = std::rc::Rc::new(super::super::shop::data::Home {
+            categories: vec![super::super::shop::data::Category::default()],
+            ..Default::default()
+        });
+        state.owned_skus.insert("owned".to_owned());
+
+        let keep = std::collections::HashSet::from(["keep".to_owned()]);
+        state.release_idle_catalog(&keep);
+        assert!(state.home.categories.is_empty());
+        assert!(state.products.contains_key("keep"));
+        assert!(!state.products.contains_key("drop"));
+        assert!(state.sku_batches.is_empty());
+        assert!(state.absent.is_empty());
+        assert!(state.owned_skus.contains("owned"));
+    }
+
+    #[test]
+    fn discover_release_idle_catalog_resets_loads_and_keeps_lurks() {
+        let mut state = super::super::discover::State::default();
+        state.servers.featured = super::super::discover::Load::Ready(Vec::new());
+        state
+            .servers
+            .by_category
+            .insert(1, super::super::discover::Load::Ready(Vec::new()));
+        state.servers.lurked.push(77);
+        state.apps.collections = super::super::discover::Load::Ready(Vec::new());
+        state
+            .apps
+            .details
+            .insert(9, super::super::discover::Load::Ready(serde_json::json!({})));
+
+        state.release_idle_catalog();
+        assert_eq!(state.servers.featured, super::super::discover::Load::Idle);
+        assert!(state.servers.by_category.is_empty());
+        assert_eq!(state.servers.lurked, vec![77]);
+        assert_eq!(state.apps.collections, super::super::discover::Load::Idle);
+        assert!(state.apps.details.is_empty());
     }
 
     #[test]

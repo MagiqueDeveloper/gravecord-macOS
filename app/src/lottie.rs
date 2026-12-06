@@ -18,13 +18,16 @@ static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 /// drawn from; the parsed file itself is dropped once it is prepared.
 type Prepared = rasterlottie::PreparedAnimation;
 
-/// Render workers. A file always goes to the same worker (`id % WORKERS`), because a prepared animation is not
-/// `Send`: it is parsed there once and every later batch for that file reuses it.
-const WORKERS: usize = 2;
+/// Render workers. A single worker caps total prepared animation memory at `WORKER_BUDGET`, saves a worker thread,
+/// and keeps every batch for a file on the thread holding its `!Send` prepared animation.
+const WORKERS: usize = 1;
 /// Estimated bytes of prepared animations one worker keeps (a prepared animation is about thirty times its JSON), and
 /// how long an unused one stays.
-const WORKER_BUDGET: usize = 48 * 1024 * 1024;
-const PREPARED_IDLE: std::time::Duration = std::time::Duration::from_secs(30);
+const WORKER_BUDGET: usize = 12 * 1024 * 1024;
+const PREPARED_IDLE: std::time::Duration = std::time::Duration::from_secs(10);
+/// Serializes `rasterlottie` `parse()` + `prepare()` across still decoders and the render worker so at most one
+/// thread holds the temporary multi-copy AST clone at once. Per-frame `render_frame()` runs outside this lock.
+static LOTTIE_PREPARE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 type Reply = Vec<(usize, Option<image::RgbaImage>)>;
 
@@ -79,6 +82,33 @@ pub fn release_prepared() {
     }
 }
 
+fn prepare_locked(json: &[u8]) -> Option<Prepared> {
+    let _guard = LOTTIE_PREPARE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let animation = parse(json)?;
+    Renderer::default().prepare(&animation).ok()
+}
+
+/// Drops the oldest cached entries until adding `needed` bytes fits within `budget` (or `kept` is empty when
+/// `needed` exceeds `budget`), freeing old ASTs before parsing the next file.
+fn evict_before_prepare(kept: &mut Vec<Kept>, needed: usize, budget: usize) {
+    let limit = budget.saturating_sub(needed);
+    while kept.iter().map(|entry| entry.bytes).sum::<usize>() > limit {
+        let Some(oldest) = (0..kept.len()).min_by_key(|index| kept[*index].used) else {
+            break;
+        };
+        kept.remove(oldest);
+    }
+}
+
+fn drop_kept(kept: &mut Vec<Kept>) {
+    if !kept.is_empty() || kept.capacity() > 0 {
+        *kept = Vec::new();
+        crate::heap_trim::wake();
+    }
+}
+
 fn worker(receive: std::sync::mpsc::Receiver<Job>) {
     let mut kept: Vec<Kept> = Vec::new();
     loop {
@@ -87,8 +117,8 @@ fn worker(receive: std::sync::mpsc::Receiver<Job>) {
                 let reply = task.reply.clone();
                 let _ = reply.send(render_task(&mut kept, &task));
             }
-            Ok(Job::Release) => kept = Vec::new(),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => kept.clear(),
+            Ok(Job::Release) => drop_kept(&mut kept),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => drop_kept(&mut kept),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
@@ -104,13 +134,13 @@ fn render_task(kept: &mut Vec<Kept>, task: &Task) -> Reply {
             Some(at)
         }
         None => {
+            let bytes = task.json.len().saturating_mul(30);
+            evict_before_prepare(kept, bytes, WORKER_BUDGET);
             let started = std::time::Instant::now();
-            let built = parse(&task.json)
-                .and_then(|animation| Renderer::default().prepare(&animation).ok());
+            let built = prepare_locked(&task.json);
             PARSE_US.fetch_add(started.elapsed().as_micros() as u64, Relaxed);
             PARSES.fetch_add(1, Relaxed);
             built.map(|prepared| {
-                let bytes = task.json.len() * 30;
                 kept.push(Kept {
                     id: task.id,
                     bytes,
@@ -121,13 +151,11 @@ fn render_task(kept: &mut Vec<Kept>, task: &Task) -> Reply {
             })
         }
     };
-    let result = at;
-    let reply = task
-        .indices
+    task.indices
         .iter()
         .map(|index| {
             let started = std::time::Instant::now();
-            let frame = result.and_then(|at| {
+            let frame = at.and_then(|at| {
                 let prepared = &kept[at].prepared;
                 let animation = prepared.animation();
                 let frame_at = animation.in_point + (*index).min(task.frames - 1) as f32;
@@ -141,20 +169,7 @@ fn render_task(kept: &mut Vec<Kept>, task: &Task) -> Reply {
             RENDERS.fetch_add(1, Relaxed);
             (*index, frame)
         })
-        .collect();
-    // Oldest first out until the estimate fits; the entry just used stays.
-    while kept.iter().map(|entry| entry.bytes).sum::<usize>() > WORKER_BUDGET && kept.len() > 1 {
-        let oldest = (0..kept.len())
-            .filter(|index| Some(*index) != result)
-            .min_by_key(|index| kept[*index].used);
-        match oldest {
-            Some(index) => {
-                kept.remove(index);
-            }
-            None => break,
-        }
-    }
-    reply
+        .collect()
 }
 
 /// The largest sticker file read (the official files are a few tens of KiB).
@@ -169,9 +184,14 @@ pub fn first_frame_png(json: &[u8], size: u32) -> Option<Vec<u8>> {
 
 /// Frame `frame` (in the animation's own frame numbers; `None` is its in point) as PNG bytes.
 pub fn frame_png(json: &[u8], size: u32, frame: Option<f32>) -> Option<Vec<u8>> {
-    let animation = parse(json)?;
+    let prepared = prepare_locked(json)?;
+    let animation = prepared.animation();
     let at = frame.unwrap_or(animation.in_point);
-    let (pixels, width, height) = straight_pixels(&animation, size, at)?;
+    let rendered = prepared
+        .render_frame(at, config_for(animation, size))
+        .ok()?;
+    drop(prepared);
+    let (pixels, width, height) = unpremultiply(rendered);
     let mut png = Vec::new();
     image::codecs::png::PngEncoder::new(&mut png)
         .write_image(&pixels, width, height, image::ExtendedColorType::Rgba8)
@@ -222,14 +242,6 @@ fn parse(json: &[u8]) -> Option<Animation> {
         return None;
     }
     Some(animation)
-}
-
-/// One frame as straight-alpha RGBA, `size` pixels on the longer side of the canvas.
-fn straight_pixels(animation: &Animation, size: u32, at: f32) -> Option<(Vec<u8>, u32, u32)> {
-    let rendered = Renderer::default()
-        .render_frame(animation, at, config_for(animation, size))
-        .ok()?;
-    Some(unpremultiply(rendered))
 }
 
 fn config_for(animation: &Animation, size: u32) -> RenderConfig {
@@ -395,5 +407,24 @@ mod tests {
     fn bad_input_is_refused() {
         assert!(first_frame_png(b"not json", 50).is_none());
         assert!(first_frame_png(&vec![b' '; MAX_JSON + 1], 50).is_none());
+    }
+
+    #[test]
+    fn evict_before_prepare_drops_oldest_entries_to_make_room() {
+        let now = std::time::Instant::now();
+        let entry = |id: u64, bytes: usize, age_secs: u64| Kept {
+            id,
+            bytes,
+            used: now - std::time::Duration::from_secs(age_secs),
+            prepared: prepare_locked(SQUARE.as_bytes()).expect("prepares"),
+        };
+        let mut kept = vec![entry(1, 5, 30), entry(2, 5, 10), entry(3, 2, 20)];
+        // Adding 6 bytes under a 12-byte budget requires existing entries <= 6 bytes.
+        evict_before_prepare(&mut kept, 6, 12);
+        let ids: Vec<u64> = kept.iter().map(|entry| entry.id).collect();
+        assert_eq!(ids, vec![2]);
+        // An entry larger than the whole budget empties the cache before parsing.
+        evict_before_prepare(&mut kept, 15, 12);
+        assert!(kept.is_empty());
     }
 }

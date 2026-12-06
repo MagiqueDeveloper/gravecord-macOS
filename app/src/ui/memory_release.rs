@@ -421,18 +421,33 @@ impl Root {
         schedule_hidden_purge(self.weak.clone(), hide, remaining, cx);
     }
 
-    /// EcoQoS while the client is in the background with nothing playing in real time (`crate::power`).
+    /// EcoQoS, priority class, and per-thread media policy while the client is in the background (`crate::power`).
     pub(crate) fn update_power_mode(&self, cx: &App) {
-        let media_playing = self.video_hub.borrow().media_playing(SHOWN.get())
-            || dc_voice::voice_player::engine().status().playing
-            || super::plugin_hooks::picture_in_picture::is_playing();
-        let mode = crate::power::mode(
+        let mode = power_mode(
             !client_unfocused(cx),
             self.call.is_some(),
-            media_playing,
+            self.video_hub.borrow().media_playing(SHOWN.get()),
+            dc_voice::voice_player::engine().status().playing,
+            super::plugin_hooks::picture_in_picture::is_playing(),
         );
-        crate::power::apply(mode);
+        crate::power::apply(mode, cx);
     }
+}
+
+/// Power mode decision from window focus, active voice call, and real-time media playback (including
+/// `VoiceMessagesInBackground` and `PictureInPicture`).
+fn power_mode(
+    focused: bool,
+    voice_connected: bool,
+    video_playing: bool,
+    voice_message_playing: bool,
+    pip_playing: bool,
+) -> crate::power::Mode {
+    crate::power::mode(
+        focused,
+        voice_connected,
+        video_playing || voice_message_playing || pip_playing,
+    )
 }
 
 #[cfg(test)]
@@ -522,5 +537,43 @@ mod tests {
         assert!(releases_sprite_composites(HiddenAgain));
         assert!(!releases_sprite_composites(Moderate));
         assert!(releases_sprite_composites(Critical));
+    }
+
+    #[test]
+    fn power_mode_covers_focus_idle_call_voice_messages_and_pip() {
+        use crate::power::Mode as PowerMode;
+
+        // Focused always stays Full regardless of active call or media.
+        assert_eq!(
+            power_mode(true, false, false, false, false),
+            PowerMode::Full
+        );
+        assert_eq!(power_mode(true, true, false, false, false), PowerMode::Full);
+        assert_eq!(power_mode(true, false, true, true, true), PowerMode::Full);
+
+        // Background with nothing active enters IdleBackground (EcoQoS + IDLE_PRIORITY_CLASS).
+        assert_eq!(
+            power_mode(false, false, false, false, false),
+            PowerMode::IdleBackground
+        );
+
+        // Background with a voice call, active video, VoiceMessagesInBackground, or PictureInPicture
+        // uses BackgroundMedia (normal priority + per-thread opt-out for real-time audio/video).
+        assert_eq!(
+            power_mode(false, true, false, false, false),
+            PowerMode::BackgroundMedia
+        );
+        assert_eq!(
+            power_mode(false, false, true, false, false),
+            PowerMode::BackgroundMedia
+        );
+        assert_eq!(
+            power_mode(false, false, false, true, false),
+            PowerMode::BackgroundMedia
+        );
+        assert_eq!(
+            power_mode(false, false, false, false, true),
+            PowerMode::BackgroundMedia
+        );
     }
 }

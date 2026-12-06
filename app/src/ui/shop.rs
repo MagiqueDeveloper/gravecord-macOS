@@ -248,6 +248,48 @@ impl State {
         self.pointer_in_trigger == Some(menu) || self.pointer_in_menu == Some(menu)
     }
 
+    /// Drops parsed Shop catalog structures while closed so idle memory is returned. Callers must also clear the
+    /// matching `shop:*` keys from `Root::fetched` and `Root::requested` so reopening re-fetches cleanly.
+    pub(super) fn release_idle_catalog(&mut self, keep_skus: &HashSet<String>) {
+        if !self.home.blocks.is_empty() || !self.home.categories.is_empty() {
+            self.home = std::rc::Rc::default();
+        }
+        if !self.orbs.blocks.is_empty() || !self.orbs.categories.is_empty() {
+            self.orbs = std::rc::Rc::default();
+        }
+        self.collections = Vec::new();
+        self.collections_total = 0;
+        self.catalog_pages = 0;
+        self.collection = None;
+        self.results = None;
+        self.results_key = String::new();
+        self.feed = Vec::new();
+        self.storefronts = HashMap::new();
+        self.game_shops = Vec::new();
+        self.storefront_apps = Vec::new();
+        self.sku_batches = HashMap::new();
+        self.absent = HashSet::new();
+        self.img_asked = HashMap::new();
+        self.img_seen = HashMap::new();
+        self.shelf_glide = HashMap::new();
+        if keep_skus.is_empty() {
+            self.products = HashMap::new();
+        } else {
+            self.products.retain(|sku, product| {
+                keep_skus.contains(sku)
+                    || product
+                        .variants
+                        .iter()
+                        .any(|variant| keep_skus.contains(&variant.sku_id))
+            });
+            if self.products.is_empty() {
+                self.products = HashMap::new();
+            } else {
+                self.products.shrink_to_fit();
+            }
+        }
+    }
+
     pub(super) fn close_menu(&mut self) {
         self.menu_open = None;
         self.pointer_in_trigger = None;
@@ -439,6 +481,15 @@ impl Root {
         if let Some(user) = self.stores.current_user.as_ref().map(|user| user.id) {
             self.shop_request("shop:profile", data::own_profile_route(user));
         }
+        if self.shop.tab == Tab::Browse {
+            self.shop_browse_enter();
+        }
+        if let Some(app) = self.shop.game_shop.as_ref().map(|view| view.app.clone()) {
+            self.shop_request(
+                &game_shop::storefront_key(&app),
+                game_shop::storefront_route(&app),
+            );
+        }
         cx.notify();
     }
 
@@ -466,10 +517,11 @@ impl Root {
         self.shop.close_menu();
         self.shop.modal = None;
         self.shop.scroll.set_offset(point(px(0.), px(0.)));
-        if tab == Tab::Browse {
-            self.shop_browse_enter();
-        } else if tab == Tab::GameServers {
-            self.shop_game_servers_enter();
+        match tab {
+            Tab::Featured => self.shop_request("shop:home", data::shop_home_route("home")),
+            Tab::Orbs => self.shop_request("shop:orbs", data::shop_home_route("orbs")),
+            Tab::Browse => self.shop_browse_enter(),
+            Tab::GameServers => self.shop_game_servers_enter(),
         }
         cx.notify();
     }

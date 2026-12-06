@@ -244,18 +244,21 @@ pub struct Client {
 struct PoolProfile {
     keep_alive_interval: Duration,
     keep_alive_timeout: Duration,
+    idle_timeout: Duration,
     max_idle_per_host: usize,
 }
 
 const API_POOL: PoolProfile = PoolProfile {
     keep_alive_interval: Duration::from_secs(20),
     keep_alive_timeout: Duration::from_secs(10),
+    idle_timeout: Duration::from_secs(30),
     max_idle_per_host: 32,
 };
 
 const CDN_POOL: PoolProfile = PoolProfile {
     keep_alive_interval: Duration::from_secs(30),
     keep_alive_timeout: Duration::from_secs(15),
+    idle_timeout: Duration::from_secs(30),
     max_idle_per_host: 16,
 };
 
@@ -623,6 +626,7 @@ fn pool_builder_with(
     let mut builder = chromium::builder_with(emulation)
         .default_headers(fixed_headers(identity)?)
         .tcp_nodelay(true)
+        .pool_idle_timeout(profile.idle_timeout)
         .pool_max_idle_per_host(profile.max_idle_per_host);
     if compact {
         builder = builder.dns_resolver(chromium::compact_dns_resolver());

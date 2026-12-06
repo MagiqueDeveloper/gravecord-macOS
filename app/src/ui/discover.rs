@@ -100,6 +100,27 @@ impl Default for State {
     }
 }
 
+impl State {
+    /// Drops parsed Discover catalog listings while closed so idle memory is returned. Callers must also clear the
+    /// matching `discover:*` keys from `Root::fetched` and `Root::requested` so reopening re-fetches cleanly.
+    pub(super) fn release_idle_catalog(&mut self) {
+        self.servers.featured = Load::Idle;
+        self.servers.by_category = std::collections::HashMap::new();
+        self.servers.categories = Vec::new();
+        self.servers.results = None;
+        self.servers.profiles = std::collections::HashMap::new();
+        self.servers.profile_times = std::collections::HashMap::new();
+        self.apps.collections = Load::Idle;
+        self.apps.categories = Vec::new();
+        self.apps.listing = std::collections::HashMap::new();
+        self.apps.search = None;
+        self.apps.details = std::collections::HashMap::new();
+        self.apps.similar = std::collections::HashMap::new();
+        self.apps.covers = std::collections::HashMap::new();
+        self.apps.banner_colors = std::collections::HashMap::new();
+    }
+}
+
 /// A text run with the page's usual metrics.
 pub(super) fn text(size: f32, line: f32, weight: f32, tint: &str) -> gpui::Div {
     div()

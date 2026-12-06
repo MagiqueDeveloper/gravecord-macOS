@@ -373,14 +373,13 @@ impl Catalog {
     }
 }
 
+/// Uncompressed en-US catalog emitted by `build.rs` into `.rdata` (file-backed, read-only, zero private heap).
+const EN_US_JSON: &str = include_str!(concat!(env!("OUT_DIR"), "/en-US.json"));
+
 fn en_us() -> &'static Catalog {
     static EN_US: OnceLock<Catalog> = OnceLock::new();
     EN_US.get_or_init(|| {
-        let bytes = zstd::decode_all(&include_bytes!("../data/en-US.json.zst")[..])
-            .expect("the en-US catalog decompresses");
-        let json = String::from_utf8(bytes).expect("the en-US catalog is UTF-8");
-        Catalog::from_static(DEFAULT_LOCALE, vec![Box::leak(json.into_boxed_str())])
-            .expect("the en-US catalog parses")
+        Catalog::from_static(DEFAULT_LOCALE, vec![EN_US_JSON]).expect("the en-US catalog parses")
     })
 }
 

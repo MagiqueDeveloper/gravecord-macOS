@@ -41,6 +41,16 @@ fn row(name: &'static str, size: Size, accuracy: Accuracy) -> Row {
         name,
         size,
         accuracy,
+        detail: false,
+    }
+}
+
+fn detail_row(name: &'static str, size: Size, accuracy: Accuracy) -> Row {
+    Row {
+        name,
+        size,
+        accuracy,
+        detail: true,
     }
 }
 
@@ -108,9 +118,13 @@ impl Root {
             };
             part.add(1, image.bytes().len());
         }
-        rows.push(row("images.encoded.cells", cells, Accuracy::Exact));
-        rows.push(row("images.encoded.drawn", drawn, Accuracy::Exact));
-        rows.push(row("images.encoded.not_drawn", other, Accuracy::Exact));
+        rows.push(detail_row("images.encoded.cells", cells, Accuracy::Exact));
+        rows.push(detail_row("images.encoded.drawn", drawn, Accuracy::Exact));
+        rows.push(detail_row(
+            "images.encoded.not_drawn",
+            other,
+            Accuracy::Exact,
+        ));
         rows.push(row("images.without_bytes", thin, Accuracy::Count));
         let mut generated = Size::default();
         for image in self.generated_images.borrow().values() {

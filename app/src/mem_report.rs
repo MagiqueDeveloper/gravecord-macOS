@@ -47,6 +47,8 @@ pub(crate) struct Row {
     pub name: &'static str,
     pub size: Size,
     pub accuracy: Accuracy,
+    /// Breakdown sub-row whose bytes are already included in a parent row (printed, excluded from `counted above`).
+    pub detail: bool,
 }
 
 /// Where the report goes when it was asked for: `mem-report.txt` in the app's data folder.
@@ -325,7 +327,9 @@ pub(crate) fn render(
     }
     let mut counted = 0u64;
     for row in rows {
-        counted += row.size.bytes as u64;
+        if !row.detail {
+            counted += row.size.bytes as u64;
+        }
         out.push_str(&format!(
             "  {:<32} {:>8} items {:>12} ({})\n",
             row.name,
@@ -936,20 +940,61 @@ mod tests {
             }],
             ..Default::default()
         };
-        let rows = [Row {
-            name: "images.decoded",
-            size: Size {
-                items: 3,
-                bytes: 40 << 20,
+        let rows = [
+            Row {
+                name: "images.decoded",
+                size: Size {
+                    items: 3,
+                    bytes: 40 << 20,
+                },
+                accuracy: Accuracy::Exact,
+                detail: false,
             },
-            accuracy: Accuracy::Exact,
-        }];
+            Row {
+                name: "images.encoded",
+                size: Size {
+                    items: 5,
+                    bytes: 10 << 20,
+                },
+                accuracy: Accuracy::Exact,
+                detail: false,
+            },
+            Row {
+                name: "images.encoded.cells",
+                size: Size {
+                    items: 2,
+                    bytes: 4 << 20,
+                },
+                accuracy: Accuracy::Exact,
+                detail: true,
+            },
+            Row {
+                name: "images.encoded.drawn",
+                size: Size {
+                    items: 2,
+                    bytes: 4 << 20,
+                },
+                accuracy: Accuracy::Exact,
+                detail: true,
+            },
+            Row {
+                name: "images.encoded.not_drawn",
+                size: Size {
+                    items: 1,
+                    bytes: 2 << 20,
+                },
+                accuracy: Accuracy::Exact,
+                detail: true,
+            },
+        ];
         let text = render(&process, &rows, true, 61, "periodic");
         assert!(text.contains("periodic, 61 s after start, window unfocused"));
         assert!(text.contains("images.decoded"));
+        assert!(text.contains("images.encoded.cells"));
         assert!(text.contains("(exact)"));
         assert!(text.contains("12.0 MiB rw+writecombine (3.0 MiB in the working set)"));
-        assert!(text.contains("heap allocated but not counted: 60.0 MiB"));
+        assert!(text.contains("counted above: 50.0 MiB"));
+        assert!(text.contains("heap allocated but not counted: 50.0 MiB"));
         assert!(text.contains("private outside the heaps: 180.0 MiB"));
     }
 }

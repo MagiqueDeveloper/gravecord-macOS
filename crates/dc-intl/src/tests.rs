@@ -543,9 +543,8 @@ fn paragraphs_split_at_their_p_tags() {
 /// gives, key for key: the same nodes, the same text, and no message for a value of another shape.
 #[test]
 fn messages_parse_on_first_lookup_as_the_whole_catalog_would() {
-    let bytes = zstd::decode_all(&include_bytes!("../data/en-US.json.zst")[..]).unwrap();
-    let json = String::from_utf8(bytes).unwrap();
-    let lazy = Catalog::parse(DEFAULT_LOCALE, &[&json]).unwrap();
+    let json = EN_US_JSON;
+    let lazy = Catalog::parse(DEFAULT_LOCALE, &[json]).unwrap();
     assert_eq!(lazy.parsed_count(), 0);
     assert!(lazy.get("no-such-key").is_none());
     assert_eq!(lazy.parsed_count(), 0);
@@ -560,7 +559,7 @@ fn messages_parse_on_first_lookup_as_the_whole_catalog_would() {
     lazy.each_message(|_, _| seen += 1);
     assert_eq!(lazy.parsed_count(), 1);
     let formatters = locale_data::formatters(DEFAULT_LOCALE);
-    let whole: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let whole: serde_json::Value = serde_json::from_str(json).unwrap();
     let whole = whole.as_object().unwrap();
     let mut messages = 0;
     for (key, value) in whole {

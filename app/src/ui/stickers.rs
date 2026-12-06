@@ -112,6 +112,10 @@ impl Stickers {
     pub(crate) fn has_staged(&self) -> bool {
         self.staged.is_some()
     }
+
+    pub(super) fn clear_picker(&mut self) {
+        self.picker = None;
+    }
 }
 
 /// Module 378058 `zg`: the picture's address for a sticker.
@@ -242,6 +246,12 @@ fn rows_of(
 /// Whether row `row` is among the rows the list shows or the one beyond them on either side.
 fn row_in_view(row: usize, visible: &std::ops::Range<usize>) -> bool {
     row + ROWS_BEYOND >= visible.start && row < visible.end + ROWS_BEYOND
+}
+
+/// Whether row `row` is strictly visible in the viewport (rows in the `ROWS_BEYOND` buffer show stills only so
+/// off-screen rows do not download or prepare Lottie animation ASTs).
+fn row_animates(row: usize, visible: &std::ops::Range<usize>) -> bool {
+    visible.contains(&row)
 }
 
 fn row_height(row: &StickerRow) -> f32 {
@@ -572,7 +582,7 @@ impl Root {
         picker.categories = categories;
         picker.list.reset(picker.rows.len());
         picker.visible = 0..VISIBLE_ROWS;
-        self.request_row_art(0..14);
+        self.request_row_art(0..7);
         cx.notify();
     }
 
@@ -1099,14 +1109,28 @@ impl Root {
                 let everywhere = crate::perf::legacy("picker");
                 #[cfg(not(feature = "capture"))]
                 let everywhere = false;
-                let in_view = everywhere
-                    || self
-                        .sticker_ui
+                let (in_view, strictly_visible) = if everywhere {
+                    (true, true)
+                } else {
+                    self.sticker_ui
                         .picker
                         .as_ref()
-                        .is_none_or(|picker| row_in_view(row, &picker.visible));
+                        .map_or((true, true), |picker| {
+                            (
+                                row_in_view(row, &picker.visible),
+                                row_animates(row, &picker.visible),
+                            )
+                        })
+                };
                 let picture = if in_view {
-                    self.sticker_art(sticker.id, sticker.format(), 96., inspected, false, cx)
+                    self.sticker_art(
+                        sticker.id,
+                        sticker.format(),
+                        96.,
+                        inspected,
+                        !strictly_visible,
+                        cx,
+                    )
                 } else {
                     None
                 };
@@ -1806,6 +1830,10 @@ mod tests {
         assert!(!row_in_view(15, &visible));
         assert!(!row_in_view(300, &visible));
         assert!(row_in_view(0, &(0..VISIBLE_ROWS)));
+        assert!(!row_animates(9, &visible));
+        assert!(row_animates(10, &visible));
+        assert!(row_animates(13, &visible));
+        assert!(!row_animates(14, &visible));
     }
 
     #[test]

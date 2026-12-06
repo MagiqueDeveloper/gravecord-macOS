@@ -517,7 +517,10 @@ impl Root {
         self.modal_open()
             + [
                 self.picker.is_some(),
-                self.gifs.is_some(),
+                self.picker
+                    .as_ref()
+                    .is_some_and(|picker| picker.tab == super::super::picker::Tab::Gifs)
+                    && self.gifs.is_some(),
                 self.pins_open.is_some(),
                 self.inbox.is_some(),
                 self.status_popout.is_some(),
