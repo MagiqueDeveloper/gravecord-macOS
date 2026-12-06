@@ -3,7 +3,7 @@
 
 use anyhow::{Context, Result};
 use dc_proto::pin;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// `design/tokens/font-faces.json`, the essential upright UI weights required before the first paint (`gg sans`).
 const CORE_FACES: [&str; 4] = [
@@ -28,17 +28,17 @@ const DEFERRED_FACES: [&str; 10] = [
     "f83f3e7b5185847e", // ABC Ginto Discord Nord 700 upright (the Discover hero)
 ];
 
-/// Faces read so far and their bytes, all of which the text system keeps for as long as the app runs.
+/// Faces registered so far and their on-disk bytes (mapped by DirectWrite on Windows).
 static LOADED_FACES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static LOADED_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-fn note_loaded(faces: &[Vec<u8>]) {
+fn note_loaded(count: usize, bytes: usize) {
     use std::sync::atomic::Ordering::Relaxed;
-    LOADED_FACES.fetch_add(faces.len(), Relaxed);
-    LOADED_BYTES.fetch_add(faces.iter().map(Vec::len).sum(), Relaxed);
+    LOADED_FACES.fetch_add(count, Relaxed);
+    LOADED_BYTES.fetch_add(bytes, Relaxed);
 }
 
-/// The faces read so far, for the memory report.
+/// The faces registered so far, for the memory report.
 pub(crate) fn loaded_size() -> crate::mem_size::Size {
     use std::sync::atomic::Ordering::Relaxed;
     crate::mem_size::Size {
@@ -55,21 +55,98 @@ pub(crate) fn cache_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-async fn face(client: &dc_http::Client, hash: &str) -> Result<Vec<u8>> {
+fn cached_file_len(path: &Path) -> Option<usize> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 {
+        return None;
+    }
+    usize::try_from(meta.len()).ok()
+}
+
+fn part_path(path: &Path) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(std::ffi::OsStr::to_os_string)
+        .unwrap_or_default();
+    name.push(".part");
+    path.with_file_name(name)
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    anyhow::ensure!(
+        !bytes.is_empty(),
+        "refusing to write empty font file: {}",
+        path.display()
+    );
+    let part = part_path(path);
+    if let Err(error) = std::fs::write(&part, bytes) {
+        let _ = std::fs::remove_file(&part);
+        return Err(error.into());
+    }
+    if let Err(error) = std::fs::rename(&part, path) {
+        let _ = std::fs::remove_file(&part);
+        if cached_file_len(path).is_some() {
+            return Ok(());
+        }
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+async fn face_path(client: &dc_http::Client, hash: &str) -> Result<(PathBuf, usize)> {
     let cached = cache_dir()?.join(format!("{hash}.ttf"));
-    if let Ok(bytes) = std::fs::read(&cached) {
-        return Ok(bytes);
+    if let Some(len) = cached_file_len(&cached) {
+        return Ok((cached, len));
     }
     let url = format!("{}/assets/{hash}.woff2", pin::WEBAPP_ORIGIN);
     let compressed = client.fetch_public(&url).await?;
     let bytes = wuff::decompress_woff2(&compressed)
         .map_err(|error| anyhow::anyhow!("{hash}: {error:?}"))?;
-    std::fs::write(&cached, &bytes)?;
-    Ok(bytes)
+    write_atomic(&cached, &bytes)?;
+    Ok((cached, bytes.len()))
 }
 
-fn load_cached_set(hashes: &[&str]) -> Option<Vec<Vec<u8>>> {
+fn cached_paths_in_dir(dir: &Path, hashes: &[&str]) -> Option<(Vec<PathBuf>, usize)> {
+    let mut paths = Vec::with_capacity(hashes.len());
+    let mut total_bytes = 0usize;
+    for hash in hashes {
+        let path = dir.join(format!("{hash}.ttf"));
+        let len = cached_file_len(&path)?;
+        total_bytes = total_bytes.checked_add(len)?;
+        paths.push(path);
+    }
+    Some((paths, total_bytes))
+}
+
+fn load_cached_path_set(hashes: &[&str]) -> Option<Vec<PathBuf>> {
     let dir = crate::storage::data_dir()?.join("fonts");
+    let (paths, total_bytes) = cached_paths_in_dir(&dir, hashes)?;
+    note_loaded(paths.len(), total_bytes);
+    Some(paths)
+}
+
+async fn load_path_set(client: &dc_http::Client, hashes: &[&str]) -> Result<Vec<PathBuf>> {
+    let entries =
+        futures_util::future::try_join_all(hashes.iter().map(|hash| face_path(client, hash)))
+            .await?;
+    let total_bytes: usize = entries.iter().map(|(_, len)| *len).sum();
+    let paths: Vec<PathBuf> = entries.into_iter().map(|(path, _)| path).collect();
+    note_loaded(paths.len(), total_bytes);
+    Ok(paths)
+}
+
+fn all_hashes() -> Vec<&'static str> {
+    CORE_FACES
+        .iter()
+        .chain(DEFERRED_FACES.iter())
+        .copied()
+        .collect()
+}
+
+/// Reads cached font bytes for transient off-thread rasterizers (`gif_maker`, `quoter`).
+pub fn load_cached() -> Option<Vec<Vec<u8>>> {
+    let dir = crate::storage::data_dir()?.join("fonts");
+    let hashes = all_hashes();
     let mut faces = Vec::with_capacity(hashes.len());
     for hash in hashes {
         let bytes = std::fs::read(dir.join(format!("{hash}.ttf"))).ok()?;
@@ -78,50 +155,33 @@ fn load_cached_set(hashes: &[&str]) -> Option<Vec<Vec<u8>>> {
         }
         faces.push(bytes);
     }
-    note_loaded(&faces);
     Some(faces)
 }
 
-async fn load_set(client: &dc_http::Client, hashes: &[&str]) -> Result<Vec<Vec<u8>>> {
-    let faces =
-        futures_util::future::try_join_all(hashes.iter().map(|hash| face(client, hash))).await?;
-    note_loaded(&faces);
-    Ok(faces)
+pub fn load_cached_paths() -> Option<Vec<PathBuf>> {
+    load_cached_path_set(&all_hashes())
 }
 
-#[cfg_attr(not(feature = "capture"), allow(dead_code))]
-pub fn load_cached() -> Option<Vec<Vec<u8>>> {
-    let mut faces = load_cached_set(&CORE_FACES)?;
-    faces.extend(load_cached_set(&DEFERRED_FACES)?);
-    Some(faces)
+pub async fn load_all_paths(client: &dc_http::Client) -> Result<Vec<PathBuf>> {
+    load_path_set(client, &all_hashes()).await
 }
 
-#[cfg_attr(not(feature = "capture"), allow(dead_code))]
-pub async fn load_all(client: &dc_http::Client) -> Result<Vec<Vec<u8>>> {
-    let all: Vec<&str> = CORE_FACES
-        .iter()
-        .chain(DEFERRED_FACES.iter())
-        .copied()
-        .collect();
-    load_set(client, &all).await
+pub fn load_cached_core_paths() -> Option<Vec<PathBuf>> {
+    load_cached_path_set(&CORE_FACES)
 }
 
-pub fn load_cached_core() -> Option<Vec<Vec<u8>>> {
-    load_cached_set(&CORE_FACES)
-}
-
-pub async fn load_core(client: &dc_http::Client) -> Result<Vec<Vec<u8>>> {
-    load_set(client, &CORE_FACES).await
+pub async fn load_core_paths(client: &dc_http::Client) -> Result<Vec<PathBuf>> {
+    load_path_set(client, &CORE_FACES).await
 }
 
 #[cfg_attr(feature = "capture", allow(dead_code))]
-pub fn load_cached_deferred() -> Option<Vec<Vec<u8>>> {
-    load_cached_set(&DEFERRED_FACES)
+pub fn load_cached_deferred_paths() -> Option<Vec<PathBuf>> {
+    load_cached_path_set(&DEFERRED_FACES)
 }
 
 #[cfg_attr(feature = "capture", allow(dead_code))]
-pub async fn load_deferred(client: &dc_http::Client) -> Result<Vec<Vec<u8>>> {
-    load_set(client, &DEFERRED_FACES).await
+pub async fn load_deferred_paths(client: &dc_http::Client) -> Result<Vec<PathBuf>> {
+    load_path_set(client, &DEFERRED_FACES).await
 }
 
 #[cfg(test)]
@@ -138,5 +198,52 @@ mod tests {
         assert_eq!(CORE_FACES.len(), 4);
         assert_eq!(DEFERRED_FACES.len(), 10);
         assert_eq!(seen.len(), 14);
+    }
+
+    #[test]
+    fn write_atomic_publishes_file_without_leaving_part_and_rejects_empty() {
+        let dir = std::env::temp_dir().join(format!("gravecord-fonts-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+
+        let target = dir.join("face.ttf");
+        let part = part_path(&target);
+        assert_eq!(part, dir.join("face.ttf.part"));
+
+        assert!(write_atomic(&target, &[]).is_err());
+        assert!(!target.exists());
+        assert!(!part.exists());
+
+        write_atomic(&target, b"OTTO").expect("atomic write");
+        assert_eq!(std::fs::read(&target).expect("read"), b"OTTO");
+        assert!(!part.exists());
+        assert_eq!(cached_file_len(&target), Some(4));
+
+        // Replacing an existing file overwrites cleanly without leaving `.part`.
+        write_atomic(&target, b"true1234").expect("atomic replace");
+        assert_eq!(std::fs::read(&target).expect("read"), b"true1234");
+        assert!(!part.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_paths_in_dir_requires_all_non_empty_files() {
+        let dir =
+            std::env::temp_dir().join(format!("gravecord-fonts-set-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+
+        std::fs::write(dir.join("a.ttf"), [1u8, 2, 3]).expect("write a");
+        std::fs::write(dir.join("b.ttf"), []).expect("write empty b");
+        assert!(cached_paths_in_dir(&dir, &["a", "b"]).is_none());
+        assert!(cached_paths_in_dir(&dir, &["a", "missing"]).is_none());
+
+        std::fs::write(dir.join("b.ttf"), [4u8, 5]).expect("write b");
+        let (paths, total) = cached_paths_in_dir(&dir, &["a", "b"]).expect("all present");
+        assert_eq!(paths, vec![dir.join("a.ttf"), dir.join("b.ttf")]);
+        assert_eq!(total, 5);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

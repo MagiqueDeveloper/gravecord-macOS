@@ -1,13 +1,16 @@
-//! Media Foundation H.264 decoder transform on its own multi-threaded CPU path, giving NV12 that is cropped here straight
-//! out of the locked output buffer. Adapted from Serein's `crates/platform/src/video/live_windows.rs` (MIT OR
-//! Apache-2.0).
+//! Media Foundation H.264 decoder transform (`CLSID_MSH264DecoderMFT`), giving NV12 cropped straight out of the
+//! output surface. Adapted from Serein's `crates/platform/src/video/live_windows.rs` (MIT OR Apache-2.0).
 //!
-//! Serein hands the transform a DXGI device manager for DXVA. Every picture then has to come back from the GPU through
-//! `ConvertToContiguousBuffer`, and on a 2560x1440 Go Live stream that read-back cost 42 ms a picture (worst 65 ms,
-//! `bench::bench_go_live_1440p60_picture_path`, RTX 3090): the decoder could not keep up with 30 fps, let alone 60. The
-//! CPU path of the same transform takes 7 ms a picture, so the call view gets every picture of a 60 fps stream.
+//! Live call and screen-share decoding (`Decoder::new()`) stays strictly on the transform's multi-threaded CPU path:
+//! on a 2560x1440 Go Live stream, GPU read-back via `ConvertToContiguousBuffer` cost 42 ms a picture (worst 65 ms,
+//! `bench::bench_go_live_1440p60_picture_path`, RTX 3090) vs 7 ms a picture on CPU.
+//!
+//! VOD playback (`Decoder::new_vod()`) omits low-latency mode so Main/High B-frame DPB reordering works, and opts
+//! into the shared reference-counted D3D11VA device (`decode/d3d11.rs`) with automatic fallback to CPU Media
+//! Foundation if D3D11VA fails at open or before producing the first valid output frame.
 #![allow(unsafe_code)]
 
+use super::d3d11::{D3d11Readback, MAX_OUTPUT_BYTES};
 use crate::mfrt::Runtime;
 use crate::picture::pack_plane;
 use crate::{Error, Layout, Picture, Result};
@@ -16,9 +19,12 @@ use windows::Win32::{
     System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
 };
 
-const MAX_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 /// 100 ns units per picture at a nominal 30 fps; only monotonicity matters to the decoder.
 const TICKS_PER_PICTURE: i64 = 333_333;
+/// Cap on access units buffered before the first D3D11VA output frame so a delayed pre-first-frame failure can replay
+/// from the opening keyframe on CPU MF without holding unbounded memory.
+const MAX_FALLBACK_REPLAY_FRAMES: usize = 32;
+const MAX_FALLBACK_REPLAY_BYTES: usize = 16 * 1024 * 1024;
 
 fn unavailable(what: &str, error: impl std::fmt::Display) -> Error {
     Error::unavailable(format!("Media Foundation H.264 decoder: {what}: {error}"))
@@ -28,9 +34,37 @@ fn failed(what: &str, error: impl std::fmt::Display) -> Error {
     Error::failed(format!("Media Foundation H.264 decoder: {what}: {error}"))
 }
 
-// Field order: COM objects release before the runtime shuts down.
+#[derive(Default)]
+struct FallbackReplay {
+    samples: Vec<(i64, Vec<u8>)>,
+    bytes: usize,
+    overflowed: bool,
+}
+
+impl FallbackReplay {
+    fn push(&mut self, pts_100ns: i64, access_unit: &[u8]) {
+        if self.overflowed {
+            return;
+        }
+        let next_bytes = self.bytes.saturating_add(access_unit.len());
+        if self.samples.len() >= MAX_FALLBACK_REPLAY_FRAMES
+            || next_bytes > MAX_FALLBACK_REPLAY_BYTES
+        {
+            self.samples.clear();
+            self.samples.shrink_to_fit();
+            self.bytes = 0;
+            self.overflowed = true;
+            return;
+        }
+        self.bytes = next_bytes;
+        self.samples.push((pts_100ns, access_unit.to_vec()));
+    }
+}
+
+// Field order: `transform` releases before `d3d11`, and both release before `_runtime` shuts down.
 pub(super) struct Decoder {
     transform: IMFTransform,
+    d3d11: Option<D3d11Readback>,
     _runtime: Runtime,
     waiter: crate::throttle::Waiter,
     pictures: i64,
@@ -38,6 +72,10 @@ pub(super) struct Decoder {
     released: i64,
     output: Option<OutputFormat>,
     provides_samples: bool,
+    produced_frame: bool,
+    replay: Option<FallbackReplay>,
+    #[cfg(test)]
+    inject_d3d11_error: bool,
 }
 
 /// How long a decode waits, in 1 ms steps, for a picture the transform's decoding threads are still finishing, while
@@ -53,17 +91,57 @@ struct OutputFormat {
 }
 
 impl Decoder {
+    /// Live call / screen-share decoder: low-latency mode, strictly on CPU.
     pub(super) fn new() -> Result<Self> {
-        Self::with_mode(true)
+        Self::with_mode(true, false)
     }
 
-    /// Decoder configured for VOD playback: omits `CODECAPI_AVLowLatencyMode` so B-frame DPB reordering works.
+    /// VOD decoder: omits `CODECAPI_AVLowLatencyMode` so B-frame DPB reordering works, trying shared D3D11VA first
+    /// and falling back to CPU Media Foundation on open failure.
     pub(super) fn new_vod() -> Result<Self> {
-        Self::with_mode(false)
+        Self::new_vod_with_hardware(true)
     }
 
-    fn with_mode(low_latency: bool) -> Result<Self> {
+    /// VOD decoder with explicit D3D11VA preference; when `use_d3d11` is true, falls back cleanly to CPU MF on open
+    /// failure.
+    pub(super) fn new_vod_with_hardware(use_d3d11: bool) -> Result<Self> {
+        if use_d3d11 {
+            match Self::with_mode(false, true) {
+                Ok(decoder) => Ok(decoder),
+                Err(error) => {
+                    tracing::debug!(
+                        "Media Foundation H.264 VOD D3D11VA unavailable, falling back to CPU: {error}"
+                    );
+                    Self::with_mode(false, false)
+                }
+            }
+        } else {
+            Self::with_mode(false, false)
+        }
+    }
+
+    pub(super) fn uses_d3d11(&self) -> bool {
+        self.d3d11.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn d3d11_device_id(&self) -> Option<u64> {
+        self.d3d11.as_ref().map(D3d11Readback::device_id)
+    }
+
+    #[cfg(test)]
+    pub(super) fn inject_d3d11_error_for_test(&mut self) {
+        self.inject_d3d11_error = true;
+    }
+
+    fn can_fallback_to_cpu(&self) -> bool {
+        self.d3d11.is_some() && !self.produced_frame
+    }
+
+    fn with_mode(low_latency: bool, use_d3d11: bool) -> Result<Self> {
         let runtime = Runtime::open()?;
+        // Declared before `transform` so early `?` returns drop `transform` before the shared D3D11 handle.
+        let mut d3d11 = None;
         // SAFETY: plain COM and Media Foundation calls on the thread that started the runtime; every out-pointer refers
         // to an initialized local.
         unsafe {
@@ -72,6 +150,25 @@ impl Decoder {
                     .map_err(|e| unavailable("create", e))?;
             if low_latency && let Ok(attributes) = transform.GetAttributes() {
                 let _ = attributes.SetUINT32(&CODECAPI_AVLowLatencyMode, 1);
+            }
+            if use_d3d11 {
+                let aware = transform
+                    .GetAttributes()
+                    .ok()
+                    .and_then(|attrs| attrs.GetUINT32(&MF_SA_D3D11_AWARE).ok())
+                    .unwrap_or(0)
+                    != 0;
+                if !aware {
+                    return Err(unavailable("D3D11", "transform is not D3D11-aware"));
+                }
+                let mut readback = D3d11Readback::open()?;
+                if let Err(error) =
+                    transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, readback.manager_raw())
+                {
+                    readback.check_error(error.code());
+                    return Err(unavailable("set D3D11 manager", error));
+                }
+                d3d11 = Some(readback);
             }
             let input = MFCreateMediaType().map_err(|e| unavailable("media type", e))?;
             input
@@ -85,12 +182,17 @@ impl Decoder {
                 .map_err(|e| unavailable("input type", e))?;
             let mut decoder = Self {
                 transform,
+                d3d11,
                 _runtime: runtime,
                 waiter: crate::throttle::Waiter::new(),
                 pictures: 0,
                 released: 0,
                 output: None,
                 provides_samples: false,
+                produced_frame: false,
+                replay: use_d3d11.then(FallbackReplay::default),
+                #[cfg(test)]
+                inject_d3d11_error: false,
             };
             decoder.negotiate_output()?;
             decoder
@@ -180,12 +282,46 @@ impl Decoder {
     }
 
     /// Queues one VOD Annex B access unit stamped with its true presentation time (`100 ns` units) and returns all
-    /// output pictures emitted so far along with their decoder-reordered timestamps.
+    /// output pictures emitted so far along with their decoder-reordered timestamps. If D3D11VA fails before
+    /// producing the first valid output frame, switches transparently to CPU Media Foundation and replays queued
+    /// access units from the opening keyframe.
     pub(super) fn decode_vod(
         &mut self,
         access_unit: &[u8],
         pts_100ns: i64,
     ) -> Result<Vec<(i64, Picture)>> {
+        match self.decode_vod_once(access_unit, pts_100ns) {
+            Ok(frames) => {
+                if !frames.is_empty() {
+                    self.produced_frame = true;
+                    self.replay = None;
+                } else if let Some(replay) = self.replay.as_mut() {
+                    replay.push(pts_100ns, access_unit);
+                }
+                Ok(frames)
+            }
+            Err(error) if self.can_fallback_to_cpu() => {
+                tracing::debug!(
+                    "Media Foundation H.264 VOD D3D11VA failed before first frame, falling back to CPU: {error}"
+                );
+                self.fallback_to_cpu_decode(access_unit, pts_100ns)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn decode_vod_once(
+        &mut self,
+        access_unit: &[u8],
+        pts_100ns: i64,
+    ) -> Result<Vec<(i64, Picture)>> {
+        #[cfg(test)]
+        if self.inject_d3d11_error && self.d3d11.is_some() {
+            self.inject_d3d11_error = false;
+            return Err(Error::failed(
+                "Media Foundation H.264 decoder: injected D3D11VA failure",
+            ));
+        }
         let sample = Self::make_sample(access_unit, pts_100ns, TICKS_PER_PICTURE)?;
         self.pictures += 1;
         let mut out = Vec::new();
@@ -195,19 +331,105 @@ impl Decoder {
                 Ok(()) => {}
                 Err(error) if error.code() == MF_E_NOTACCEPTING => {
                     out.extend(self.drain_all()?);
-                    self.transform
-                        .ProcessInput(0, &sample, 0)
-                        .map_err(|e| failed("process input", e))?;
+                    if let Err(e) = self.transform.ProcessInput(0, &sample, 0) {
+                        if let Some(d3d11) = self.d3d11.as_mut() {
+                            d3d11.check_error(e.code());
+                        }
+                        return Err(failed("process input", e));
+                    }
                 }
-                Err(error) => return Err(failed("process input", error)),
+                Err(error) => {
+                    if let Some(d3d11) = self.d3d11.as_mut() {
+                        d3d11.check_error(error.code());
+                    }
+                    return Err(failed("process input", error));
+                }
             }
         }
         out.extend(self.drain_all()?);
         Ok(out)
     }
 
+    fn fallback_to_cpu_decode(
+        &mut self,
+        current_au: &[u8],
+        current_pts: i64,
+    ) -> Result<Vec<(i64, Picture)>> {
+        let replay = self.replay.take().unwrap_or_default();
+        let cpu = Self::with_mode(false, false)?;
+        // Assigning replaces and immediately drops the old D3D11 transform + handle (trimming if last).
+        *self = cpu;
+        if replay.overflowed {
+            return Err(Error::failed(
+                "Media Foundation H.264 decoder: D3D11VA fallback replay budget exceeded",
+            ));
+        }
+        let mut out = Vec::new();
+        for (pts, au) in &replay.samples {
+            out.extend(self.decode_vod_once(au, *pts)?);
+        }
+        out.extend(self.decode_vod_once(current_au, current_pts)?);
+        if !out.is_empty() {
+            self.produced_frame = true;
+        }
+        Ok(out)
+    }
+
+    fn fallback_to_cpu_drain_eos(&mut self) -> Result<Vec<(i64, Picture)>> {
+        let replay = self.replay.take().unwrap_or_default();
+        let cpu = Self::with_mode(false, false)?;
+        *self = cpu;
+        if replay.overflowed {
+            return Err(Error::failed(
+                "Media Foundation H.264 decoder: D3D11VA fallback replay budget exceeded",
+            ));
+        }
+        let mut out = Vec::new();
+        for (pts, au) in &replay.samples {
+            out.extend(self.decode_vod_once(au, *pts)?);
+        }
+        out.extend(self.drain_eos_once()?);
+        if !out.is_empty() {
+            self.produced_frame = true;
+        }
+        Ok(out)
+    }
+
     /// Signals end-of-stream and drains all buffered B/P-frame pictures remaining inside the transform.
     pub(super) fn drain_eos(&mut self) -> Result<Vec<(i64, Picture)>> {
+        match self.drain_eos_once() {
+            Ok(frames) => {
+                if !frames.is_empty() {
+                    self.produced_frame = true;
+                    self.replay = None;
+                    return Ok(frames);
+                }
+                if self.can_fallback_to_cpu() && self.pictures > 0 {
+                    tracing::debug!(
+                        "Media Foundation H.264 VOD D3D11VA produced no frames by EOS, retrying on CPU"
+                    );
+                    return self.fallback_to_cpu_drain_eos();
+                }
+                Ok(frames)
+            }
+            Err(error) if self.can_fallback_to_cpu() => {
+                tracing::debug!(
+                    "Media Foundation H.264 VOD D3D11VA EOS drain failed before first frame, falling back to CPU: {error}"
+                );
+                self.fallback_to_cpu_drain_eos()
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn drain_eos_once(&mut self) -> Result<Vec<(i64, Picture)>> {
+        #[cfg(test)]
+        if self.inject_d3d11_error && self.d3d11.is_some() {
+            self.inject_d3d11_error = false;
+            return Err(Error::failed(
+                "Media Foundation H.264 decoder: injected D3D11VA EOS failure",
+            ));
+        }
         // SAFETY: valid COM transform state transitions on this thread.
         unsafe {
             self.transform
@@ -233,6 +455,9 @@ impl Decoder {
         }
         self.pictures = 0;
         self.released = 0;
+        if self.replay.is_some() {
+            self.replay = Some(FallbackReplay::default());
+        }
         Ok(())
     }
 
@@ -280,6 +505,7 @@ impl Decoder {
             let stride = current
                 .GetUINT32(&MF_MT_DEFAULT_STRIDE)
                 .ok()
+                .map(|raw| (raw as i32).unsigned_abs())
                 .filter(|stride| *stride >= width)
                 .unwrap_or(width);
             let mut crop = (0, 0, width, height);
@@ -305,8 +531,10 @@ impl Decoder {
                     crop = (x, y, w, h);
                 }
             }
-            if crop.2 as usize * crop.3 as usize > super::MAX_PICTURE_PIXELS
-                || (stride as usize) * (height as usize) * 3 / 2 > MAX_OUTPUT_BYTES
+            let total_rows = (height as usize).saturating_add((height as usize).div_ceil(2));
+            let output_bytes = (stride as usize).checked_mul(total_rows);
+            if (crop.2 as usize).saturating_mul(crop.3 as usize) > super::MAX_PICTURE_PIXELS
+                || output_bytes.is_none_or(|b| b > MAX_OUTPUT_BYTES)
             {
                 return Err(Error::failed(
                     "Media Foundation H.264 decoder: picture too large",
@@ -382,7 +610,12 @@ impl Decoder {
                         self.negotiate_output()?;
                         continue;
                     }
-                    Err(error) => return Err(failed("process output", error)),
+                    Err(error) => {
+                        if let Some(d3d11) = self.d3d11.as_mut() {
+                            d3d11.check_error(error.code());
+                        }
+                        return Err(failed("process output", error));
+                    }
                 }
             };
             let Some(sample) = sample else {
@@ -393,8 +626,35 @@ impl Decoder {
             })?;
             // SAFETY: valid IMFSample owned locally; failure defaults cleanly to monotonic fallback.
             let pts_100ns = unsafe { sample.GetSampleTime() }.unwrap_or(self.released);
-            on_sample(pts_100ns, read_picture(&sample, format)?);
+            let picture = self.read_sample(&sample, format)?;
+            on_sample(pts_100ns, picture);
         }
+    }
+
+    fn read_sample(&mut self, sample: &IMFSample, format: OutputFormat) -> Result<Picture> {
+        if let Some(readback) = self.d3d11.as_mut()
+            && let Some(picture) = readback.read_sample_texture(
+                sample,
+                MAX_OUTPUT_BYTES,
+                |bytes, tex_width, tex_height, row_pitch| {
+                    let surface_fmt = OutputFormat {
+                        width: tex_width,
+                        height: tex_height,
+                        stride: row_pitch,
+                        crop: (
+                            format.crop.0,
+                            format.crop.1,
+                            format.crop.2.min(tex_width.saturating_sub(format.crop.0)),
+                            format.crop.3.min(tex_height.saturating_sub(format.crop.1)),
+                        ),
+                    };
+                    crop_nv12(bytes, surface_fmt)
+                },
+            )?
+        {
+            return Ok(picture);
+        }
+        read_picture(sample, format)
     }
 }
 
@@ -456,10 +716,13 @@ fn crop_nv12(bytes: &[u8], format: OutputFormat) -> Result<Picture> {
         format.crop.2 as usize,
         format.crop.3 as usize,
     );
-    let luma_len = stride * height;
-    if x0 + width > format.width as usize
+    let luma_len = stride.checked_mul(height).ok_or_else(invalid)?;
+    let chroma_len = stride.checked_mul(height.div_ceil(2)).ok_or_else(invalid)?;
+    if width == 0
+        || out_height == 0
+        || x0 + width > format.width as usize
         || y0 + out_height > height
-        || bytes.len() < luma_len + stride * height.div_ceil(2)
+        || bytes.len() < luma_len.saturating_add(chroma_len)
     {
         return Err(invalid());
     }
@@ -612,5 +875,79 @@ mod tests {
         seek_out.extend(decoder.drain_eos().unwrap());
         assert_eq!(seek_out.len(), 1);
         assert_eq!(seek_out[0].0, 999_999);
+    }
+
+    #[test]
+    fn live_decoder_stays_strictly_on_cpu_without_d3d11() {
+        let live = Decoder::new().unwrap();
+        assert!(!live.uses_d3d11());
+        let vod_cpu = Decoder::new_vod_with_hardware(false).unwrap();
+        assert!(!vod_cpu.uses_d3d11());
+    }
+
+    #[test]
+    fn vod_d3d11_instances_share_single_device() {
+        let first = Decoder::new_vod().unwrap();
+        let second = Decoder::new_vod().unwrap();
+        if first.uses_d3d11() {
+            assert!(second.uses_d3d11());
+            assert_eq!(first.d3d11_device_id(), second.d3d11_device_id());
+        }
+    }
+
+    #[test]
+    fn vod_d3d11_falls_back_to_cpu_before_first_frame_and_replays() {
+        let mut generator = crate::synthetic::Generator::new(128, 96, 30, 900_000).unwrap();
+        let mut encoded = Vec::new();
+        for i in 0..8 {
+            if let Some(frame) = generator.next(i % 4 == 0).unwrap() {
+                encoded.push((i as i64 * TICKS_PER_PICTURE, frame));
+            }
+        }
+        assert!(encoded.len() >= 4);
+
+        // 1. Failure on the very first access unit replays cleanly on CPU MF.
+        let mut first_au = Decoder::new_vod().unwrap();
+        if !first_au.uses_d3d11() {
+            return;
+        }
+        first_au.inject_d3d11_error_for_test();
+        let mut out = Vec::new();
+        for (pts, frame) in &encoded {
+            out.extend(first_au.decode_vod(&frame.data, *pts).unwrap());
+        }
+        out.extend(first_au.drain_eos().unwrap());
+        assert!(!first_au.uses_d3d11());
+        assert_eq!(out.len(), encoded.len());
+        for (idx, (pts, picture)) in out.iter().enumerate() {
+            assert_eq!(*pts, encoded[idx].0);
+            assert_eq!((picture.width, picture.height), (128, 96));
+        }
+
+        // 2. Failure during EOS drain after buffering initial AU(s) replays from the keyframe on CPU MF.
+        let mut eos_fail = Decoder::new_vod().unwrap();
+        assert!(eos_fail.uses_d3d11());
+        let mut out = Vec::new();
+        let mut buffered_only = 0usize;
+        for (pts, frame) in &encoded {
+            let chunk = eos_fail.decode_vod(&frame.data, *pts).unwrap();
+            buffered_only += 1;
+            if chunk.is_empty() {
+                break;
+            }
+            out.extend(chunk);
+        }
+        if out.is_empty() {
+            eos_fail.inject_d3d11_error_for_test();
+            out.extend(eos_fail.drain_eos().unwrap());
+            assert!(!eos_fail.uses_d3d11());
+            assert_eq!(out.len(), buffered_only);
+            assert_eq!(out[0].0, encoded[0].0);
+        }
+    }
+
+    #[test]
+    fn max_output_bytes_is_64_mib() {
+        assert_eq!(MAX_OUTPUT_BYTES, 64 * 1024 * 1024);
     }
 }

@@ -169,6 +169,16 @@ impl Root {
             super::name_styles::perf_size(),
             Accuracy::Exact,
         ));
+        // On Windows, DirectWrite maps cached font files via `CreateFontFileReference` instead of
+        // copying them onto the process heap; mark as a detail row so the count and byte size stay
+        // visible without subtracting file-backed mappings from `heap allocated`.
+        #[cfg(target_os = "windows")]
+        rows.push(detail_row(
+            "fonts.loaded",
+            crate::fonts::loaded_size(),
+            Accuracy::Exact,
+        ));
+        #[cfg(not(target_os = "windows"))]
         rows.push(row(
             "fonts.loaded",
             crate::fonts::loaded_size(),

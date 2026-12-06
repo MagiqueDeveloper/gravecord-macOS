@@ -47,7 +47,7 @@ pub(crate) struct Row {
     pub name: &'static str,
     pub size: Size,
     pub accuracy: Accuracy,
-    /// Breakdown sub-row whose bytes are already included in a parent row (printed, excluded from `counted above`).
+    /// Breakdown sub-row or non-heap (e.g. file-backed) row (printed, excluded from heap `counted above`).
     pub detail: bool,
 }
 

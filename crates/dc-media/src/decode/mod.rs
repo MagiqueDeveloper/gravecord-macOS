@@ -1,5 +1,6 @@
 //! H.264 decoding of Annex B access units: the Windows Media Foundation decoder (`CLSID_MSH264DecoderMFT`, on its
-//! multi-threaded CPU path: see `mf.rs` for why not DXVA) first, openh264 when that is missing or fails to start.
+//! multi-threaded CPU path for live calls and shared D3D11VA for VOD: see `mf.rs`) first, openh264 when that is
+//! missing or fails to start.
 //!
 //! No threads live in here and nothing is shared: one [`Decoder`] per remote source, driven by whichever thread the
 //! caller picks. The hardware path keeps COM state on the thread that made it, so a `Decoder` is not `Send`; make it on
@@ -19,6 +20,8 @@ use std::collections::BinaryHeap;
 use std::marker::PhantomData;
 
 mod av1;
+#[cfg(windows)]
+mod d3d11;
 #[cfg(windows)]
 mod mf;
 #[cfg(windows)]
@@ -179,6 +182,9 @@ pub struct Decoder {
     inner: Option<Inner>,
     backend: Backend,
     vod: bool,
+    /// Whether VOD MF H.264 rebuilds should retry D3D11VA; cleared once pre-first-frame fallback picks CPU MF.
+    #[cfg(windows)]
+    vod_prefer_d3d11: bool,
     reorder: VodReorder,
     needs_keyframe: bool,
     /// The backend raised an error and is rebuilt at the next keyframe.
@@ -243,14 +249,34 @@ impl Decoder {
     }
 
     fn with(inner: Inner, backend: Backend, vod: bool) -> Self {
+        #[cfg(windows)]
+        let vod_prefer_d3d11 = match &inner {
+            Inner::Hardware(decoder) if vod => decoder.uses_d3d11(),
+            _ => false,
+        };
         Self {
             inner: Some(inner),
             backend,
             vod,
+            #[cfg(windows)]
+            vod_prefer_d3d11,
             reorder: VodReorder::new(if vod { VOD_MAX_REORDER } else { 0 }),
             needs_keyframe: true,
             dirty: false,
             _thread: PhantomData,
+        }
+    }
+
+    fn backend_label(&self) -> &'static str {
+        match self.backend {
+            Backend::Software => "openh264",
+            #[cfg(windows)]
+            Backend::Hardware => match self.inner.as_ref() {
+                Some(Inner::Hardware(decoder)) if decoder.uses_d3d11() => "MF H.264/D3D11",
+                _ => "MF H.264",
+            },
+            #[cfg(not(windows))]
+            Backend::Hardware => "MF H.264",
         }
     }
 
@@ -332,20 +358,24 @@ impl Decoder {
         let inner = self.inner.as_mut().ok_or(DecodeError::Failed)?;
         match inner {
             #[cfg(windows)]
-            Inner::Hardware(decoder) => match decoder.decode_vod(access_unit, pts_100ns) {
-                Ok(frames) => {
-                    for (pts, pic) in frames {
-                        self.reorder.push_ready(pts, pic);
+            Inner::Hardware(decoder) => {
+                let result = decoder.decode_vod(access_unit, pts_100ns);
+                self.vod_prefer_d3d11 = decoder.uses_d3d11();
+                match result {
+                    Ok(frames) => {
+                        for (pts, pic) in frames {
+                            self.reorder.push_ready(pts, pic);
+                        }
+                    }
+                    Err(error) => {
+                        tracing::debug!("MF VOD decode failed: {error}");
+                        self.needs_keyframe = true;
+                        self.dirty = true;
+                        self.reorder.clear();
+                        return Err(DecodeError::Failed);
                     }
                 }
-                Err(error) => {
-                    tracing::debug!("MF VOD decode failed: {error}");
-                    self.needs_keyframe = true;
-                    self.dirty = true;
-                    self.reorder.clear();
-                    return Err(DecodeError::Failed);
-                }
-            },
+            }
             Inner::Software(decoder) => {
                 let has_slice = h264::nals(access_unit).any(|nal| matches!(nal[0] & 31, 1..=5));
                 let options = DecodeOptions::new().flush_after_decode(Flush::NoFlush);
@@ -394,20 +424,24 @@ impl Decoder {
         if let Some(inner) = self.inner.as_mut() {
             match inner {
                 #[cfg(windows)]
-                Inner::Hardware(decoder) => match decoder.drain_eos() {
-                    Ok(frames) => {
-                        for (pts, pic) in frames {
-                            self.reorder.push_ready(pts, pic);
+                Inner::Hardware(decoder) => {
+                    let result = decoder.drain_eos();
+                    self.vod_prefer_d3d11 = decoder.uses_d3d11();
+                    match result {
+                        Ok(frames) => {
+                            for (pts, pic) in frames {
+                                self.reorder.push_ready(pts, pic);
+                            }
+                        }
+                        Err(error) => {
+                            tracing::debug!("MF VOD EOS drain failed: {error}");
+                            self.dirty = true;
+                            self.needs_keyframe = true;
+                            self.reorder.clear();
+                            return Err(DecodeError::Failed);
                         }
                     }
-                    Err(error) => {
-                        tracing::debug!("MF VOD EOS drain failed: {error}");
-                        self.dirty = true;
-                        self.needs_keyframe = true;
-                        self.reorder.clear();
-                        return Err(DecodeError::Failed);
-                    }
-                },
+                }
                 Inner::Software(decoder) => match decoder.flush_remaining() {
                     Ok(frames) => {
                         for yuv in frames {
@@ -465,7 +499,11 @@ impl Decoder {
             Backend::Software if self.vod => Inner::software_vod()?,
             Backend::Software => Inner::software()?,
             #[cfg(windows)]
-            Backend::Hardware if self.vod => Inner::Hardware(mf::Decoder::new_vod()?),
+            Backend::Hardware if self.vod => {
+                let decoder = mf::Decoder::new_vod_with_hardware(self.vod_prefer_d3d11)?;
+                self.vod_prefer_d3d11 = decoder.uses_d3d11();
+                Inner::Hardware(decoder)
+            }
             #[cfg(windows)]
             Backend::Hardware => Inner::Hardware(mf::Decoder::new()?),
             #[cfg(not(windows))]
@@ -595,10 +633,7 @@ impl VodDecoder {
                     Decoder::new_vod()?
                 };
                 let backend = dec.backend();
-                let backend_name = match backend {
-                    Backend::Hardware => "MF H.264",
-                    Backend::Software => "openh264",
-                };
+                let backend_name = dec.backend_label();
                 Ok(Self::wrap(
                     VodInner::H264(dec),
                     config,
@@ -633,11 +668,12 @@ impl VodDecoder {
         match config.codec {
             VideoCodec::H264 => {
                 let dec = Decoder::hardware_vod()?;
+                let backend_name = dec.backend_label();
                 Ok(Self::wrap(
                     VodInner::H264(dec),
                     config,
                     Backend::Hardware,
-                    "MF H.264",
+                    backend_name,
                 ))
             }
             #[cfg(any(windows, target_os = "linux"))]
@@ -722,29 +758,33 @@ impl VodDecoder {
             return Err(DecodeError::Invalid);
         }
         match &mut self.inner {
-            VodInner::H264(dec) => match dec.decode_vod(packet, pts_100ns) {
-                Ok(frames) => {
-                    if !frames.is_empty() {
-                        self.produced_frame = true;
-                    }
-                    Ok(frames)
-                }
-                Err(error) => {
-                    if self.backend == Backend::Hardware && !self.produced_frame {
-                        tracing::debug!(
-                            "MF H.264 decode failed before first frame, falling back to openh264: {error:?}"
-                        );
-                        if let Ok(mut sw) = Decoder::software_vod() {
-                            sw.set_vod_reorder(self.reorder.max_reorder);
-                            self.inner = VodInner::H264(sw);
-                            self.backend = Backend::Software;
-                            self.backend_name = "openh264";
-                            return self.decode(packet, pts_100ns, is_keyframe);
+            VodInner::H264(dec) => {
+                let result = dec.decode_vod(packet, pts_100ns);
+                self.backend_name = dec.backend_label();
+                match result {
+                    Ok(frames) => {
+                        if !frames.is_empty() {
+                            self.produced_frame = true;
                         }
+                        Ok(frames)
                     }
-                    Err(error)
+                    Err(error) => {
+                        if self.backend == Backend::Hardware && !self.produced_frame {
+                            tracing::debug!(
+                                "MF H.264 decode failed before first frame, falling back to openh264: {error:?}"
+                            );
+                            if let Ok(mut sw) = Decoder::software_vod() {
+                                sw.set_vod_reorder(self.reorder.max_reorder);
+                                self.inner = VodInner::H264(sw);
+                                self.backend = Backend::Software;
+                                self.backend_name = "openh264";
+                                return self.decode(packet, pts_100ns, is_keyframe);
+                            }
+                        }
+                        Err(error)
+                    }
                 }
-            },
+            }
             #[cfg(any(windows, target_os = "linux"))]
             VodInner::MfCodec(dec) => match dec.decode_vod(packet, pts_100ns, is_keyframe) {
                 Ok(frames) => {
@@ -797,7 +837,16 @@ impl VodDecoder {
 
     pub fn finish(&mut self) -> std::result::Result<Vec<(i64, Picture)>, DecodeError> {
         match &mut self.inner {
-            VodInner::H264(dec) => dec.finish_vod(),
+            VodInner::H264(dec) => {
+                let result = dec.finish_vod();
+                self.backend_name = dec.backend_label();
+                if let Ok(frames) = &result
+                    && !frames.is_empty()
+                {
+                    self.produced_frame = true;
+                }
+                result
+            }
             #[cfg(any(windows, target_os = "linux"))]
             VodInner::MfCodec(dec) => {
                 if let Ok(frames) = dec.drain_eos() {
@@ -831,7 +880,11 @@ impl VodDecoder {
     pub fn flush(&mut self) -> Result<()> {
         self.reorder.clear();
         match &mut self.inner {
-            VodInner::H264(dec) => dec.flush_vod(),
+            VodInner::H264(dec) => {
+                let result = dec.flush_vod();
+                self.backend_name = dec.backend_label();
+                result
+            }
             #[cfg(any(windows, target_os = "linux"))]
             VodInner::MfCodec(dec) => {
                 if let Err(error) = dec.flush() {
@@ -1149,8 +1202,96 @@ mod tests {
                     got.push(picture.map(|p| p.data));
                 }
             }
-            assert!(expected.iter().all(Option::is_some), "{:?}", whole.backend());
-            assert!(got == expected, "{:?}: pictures after the resume differ", whole.backend());
+            assert!(
+                expected.iter().all(Option::is_some),
+                "{:?}",
+                whole.backend()
+            );
+            assert!(
+                got == expected,
+                "{:?}: pictures after the resume differ",
+                whole.backend()
+            );
+        }
+    }
+
+    #[test]
+    fn vod_decoder_h264_round_trip_and_pre_first_frame_fallback() {
+        for (width, height) in [(64usize, 48usize), (128, 96)] {
+            let planes = yuv(&test_card(width, height), width, height);
+            let mut enc = encoder(width as u32, height as u32);
+            let mut encoded = Vec::new();
+            for i in 0..6 {
+                if let Some(frame) = enc.encode(&planes, Chroma::Planar, i == 0).unwrap() {
+                    encoded.push((i as i64 * 333_333, frame));
+                }
+            }
+            assert!(encoded.len() >= 4);
+
+            let cfg = VodConfig {
+                codec: VideoCodec::H264,
+                width: Some(width as u32),
+                height: Some(height as u32),
+                extra_data: Vec::new(),
+            };
+            let mut vod = VodDecoder::new(cfg.clone()).unwrap();
+            let mut frames = Vec::new();
+            for (pts, au) in &encoded {
+                frames.extend(vod.decode(&au.data, *pts, au.keyframe).unwrap());
+            }
+            frames.extend(vod.finish().unwrap());
+            assert_eq!(frames.len(), encoded.len(), "{width}x{height}");
+            assert_eq!(
+                (frames[0].1.width, frames[0].1.height),
+                (width as u32, height as u32)
+            );
+            let rgba = frames[0].1.to_rgba().unwrap();
+            let inside = rgb_at(&rgba, width, 32, 32);
+            assert!(
+                inside[0] >= 255 - 24 && inside[1] <= 24 && inside[2] <= 24,
+                "{width}x{height} ({}) red square decoded as {inside:?}",
+                vod.backend_name()
+            );
+
+            // Seek flush resets cleanly and decodes the keyframe again.
+            vod.flush().unwrap();
+            let mut after = vod
+                .decode(&encoded[0].1.data, 5_000_000, encoded[0].1.keyframe)
+                .unwrap();
+            after.extend(vod.finish().unwrap());
+            assert_eq!(after.len(), 1);
+            assert_eq!(after[0].0, 5_000_000);
+
+            #[cfg(windows)]
+            if width == 128 {
+                // Live decoder stays on CPU MF (never D3D11VA).
+                let live = Decoder::new().unwrap();
+                assert_eq!(live.backend_label(), "MF H.264");
+
+                // Pre-first-frame D3D11VA error transparently switches VodDecoder to CPU MF ("MF H.264")
+                // while keeping Backend::Hardware and preserving rebuild preference.
+                let mut fb = VodDecoder::new(cfg).unwrap();
+                if fb.backend_name() == "MF H.264/D3D11" {
+                    if let VodInner::H264(ref mut dec) = fb.inner
+                        && let Some(Inner::Hardware(ref mut mf_dec)) = dec.inner
+                    {
+                        mf_dec.inject_d3d11_error_for_test();
+                    }
+                    let mut out = Vec::new();
+                    for (pts, au) in &encoded {
+                        out.extend(fb.decode(&au.data, *pts, au.keyframe).unwrap());
+                    }
+                    out.extend(fb.finish().unwrap());
+                    assert_eq!(fb.backend(), Backend::Hardware);
+                    assert_eq!(fb.backend_name(), "MF H.264");
+                    assert_eq!(out.len(), encoded.len());
+                    if let VodInner::H264(ref mut dec) = fb.inner {
+                        assert!(!dec.vod_prefer_d3d11);
+                        dec.rebuild().unwrap();
+                        assert_eq!(dec.backend_label(), "MF H.264");
+                    }
+                }
+            }
         }
     }
 }

@@ -7,25 +7,16 @@
 //! `P010` surfaces; CPU-memory outputs (`IMF2DBuffer` or contiguous `NV12`/`P010`/`I420`) are handled as fallback.
 #![allow(unsafe_code)]
 
+use super::d3d11::{D3d11Readback, MAX_OUTPUT_BYTES};
 use super::{MAX_PICTURE_PIXELS, VideoCodec, VodConfig};
 use crate::mfrt::Runtime;
 use crate::picture::pack_plane;
 use crate::{Backend, Error, Layout, Picture, Result};
 use windows::{
-    Win32::{
-        Foundation::HMODULE,
-        Graphics::{
-            Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1},
-            Direct3D11::*,
-            Dxgi::Common::DXGI_FORMAT,
-        },
-        Media::MediaFoundation::*,
-        System::Com::CoTaskMemFree,
-    },
+    Win32::{Media::MediaFoundation::*, System::Com::CoTaskMemFree},
     core::{GUID, Interface},
 };
 
-const MAX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 const TICKS_PER_PICTURE: i64 = 333_333;
 
 fn codec_subtype(codec: VideoCodec) -> Option<GUID> {
@@ -65,155 +56,7 @@ impl Drop for Activated {
     }
 }
 
-struct D3d11Readback {
-    device: ID3D11Device,
-    context: ID3D11DeviceContext,
-    _manager: IMFDXGIDeviceManager,
-    staging: Option<(u32, u32, DXGI_FORMAT, ID3D11Texture2D)>,
-}
-
-impl D3d11Readback {
-    unsafe fn open() -> Result<Self> {
-        let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
-        let mut device: Option<ID3D11Device> = None;
-        let mut context: Option<ID3D11DeviceContext> = None;
-        // SAFETY: out-pointers point to stack locals; flags request standard video-capable hardware device.
-        unsafe {
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                Some(&levels),
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )
-            .map_err(|e| Error::unavailable(format!("D3D11 video device: {e}")))?;
-        }
-        let device = device.ok_or_else(|| Error::unavailable("D3D11 device was null"))?;
-        let context = context.ok_or_else(|| Error::unavailable("D3D11 context was null"))?;
-        // SAFETY: `ID3D11Multithread` is supported on D3D11 devices and required by MF DXVA.
-        unsafe {
-            if let Ok(mt) = device.cast::<ID3D11Multithread>() {
-                let _ = mt.SetMultithreadProtected(true);
-            }
-            let mut reset_token = 0u32;
-            let mut manager: Option<IMFDXGIDeviceManager> = None;
-            MFCreateDXGIDeviceManager(&mut reset_token, &mut manager)
-                .map_err(|e| Error::unavailable(format!("DXGI device manager: {e}")))?;
-            let manager =
-                manager.ok_or_else(|| Error::unavailable("DXGI device manager was null"))?;
-            manager
-                .ResetDevice(&device, reset_token)
-                .map_err(|e| Error::unavailable(format!("DXGI ResetDevice: {e}")))?;
-            Ok(Self {
-                device,
-                context,
-                _manager: manager,
-                staging: None,
-            })
-        }
-    }
-
-    unsafe fn read_texture(
-        &mut self,
-        texture: &ID3D11Texture2D,
-        subresource: u32,
-        format: OutputFormat,
-    ) -> Result<Picture> {
-        // SAFETY: `texture` is a valid D3D11 surface from `IMFDXGIBuffer`; staging texture is mapped only for the
-        // duration of the copy and always unmapped before returning.
-        unsafe {
-            let mut desc = D3D11_TEXTURE2D_DESC::default();
-            texture.GetDesc(&mut desc);
-            let need_new = match &self.staging {
-                Some((w, h, fmt, _)) => {
-                    *w != desc.Width || *h != desc.Height || *fmt != desc.Format
-                }
-                None => true,
-            };
-            if need_new {
-                let staging_desc = D3D11_TEXTURE2D_DESC {
-                    Width: desc.Width,
-                    Height: desc.Height,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: desc.Format,
-                    SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
-                        Count: 1,
-                        Quality: 0,
-                    },
-                    Usage: D3D11_USAGE_STAGING,
-                    BindFlags: 0,
-                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                    MiscFlags: 0,
-                };
-                let mut tex = None;
-                self.device
-                    .CreateTexture2D(&staging_desc, None, Some(&mut tex))
-                    .map_err(|e| Error::failed(format!("D3D11 staging texture: {e}")))?;
-                let tex = tex.ok_or_else(|| Error::failed("D3D11 staging texture was null"))?;
-                self.staging = Some((desc.Width, desc.Height, desc.Format, tex));
-            }
-            let (_, _, _, staging) = self
-                .staging
-                .as_ref()
-                .ok_or_else(|| Error::failed("missing staging texture"))?;
-            self.context
-                .CopySubresourceRegion(staging, 0, 0, 0, 0, texture, subresource, None);
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            self.context
-                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                .map_err(|e| Error::failed(format!("D3D11 map staging: {e}")))?;
-            struct UnmapGuard<'a> {
-                ctx: &'a ID3D11DeviceContext,
-                tex: &'a ID3D11Texture2D,
-            }
-            impl Drop for UnmapGuard<'_> {
-                fn drop(&mut self) {
-                    // SAFETY: balances `Map` above.
-                    unsafe {
-                        self.ctx.Unmap(self.tex, 0);
-                    }
-                }
-            }
-            let _guard = UnmapGuard {
-                ctx: &self.context,
-                tex: staging,
-            };
-            if mapped.pData.is_null() {
-                return Err(Error::failed("D3D11 mapped pointer was null"));
-            }
-            let row_pitch = mapped.RowPitch as usize;
-            let tex_height = desc.Height as usize;
-            let total_rows = tex_height.saturating_add(tex_height.div_ceil(2));
-            let total_bytes = row_pitch
-                .checked_mul(total_rows)
-                .ok_or_else(|| Error::failed("D3D11 surface size overflow"))?;
-            if total_bytes > MAX_OUTPUT_BYTES {
-                return Err(Error::failed("D3D11 output surface too large"));
-            }
-            let bytes = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), total_bytes);
-            let surface_fmt = OutputFormat {
-                width: desc.Width,
-                height: desc.Height,
-                stride: mapped.RowPitch,
-                crop: (
-                    format.crop.0,
-                    format.crop.1,
-                    format.crop.2.min(desc.Width.saturating_sub(format.crop.0)),
-                    format.crop.3.min(desc.Height.saturating_sub(format.crop.1)),
-                ),
-                kind: format.kind,
-            };
-            decode_surface(bytes, surface_fmt)
-        }
-    }
-}
-
-// Field order: COM objects release before `_activate` and `_runtime`.
+// Field order: COM objects release before `d3d11`, `_activate` and `_runtime`.
 pub(super) struct MfCodecDecoder {
     transform: IMFTransform,
     d3d11: Option<D3d11Readback>,
@@ -281,6 +124,8 @@ impl MfCodecDecoder {
         // SAFETY: standard COM/MF calls on this thread; objects are dropped in declaration order.
         unsafe {
             let activate = Activated(activate);
+            // Declared before `transform` so early `?` returns drop `transform` before the shared D3D11 handle.
+            let mut d3d11 = None;
             let transform: IMFTransform = activate
                 .0
                 .ActivateObject()
@@ -294,22 +139,21 @@ impl MfCodecDecoder {
             }
 
             // Enable hardware D3D11 DXVA decoding whenever requested and the MFT supports `MF_SA_D3D11_AWARE`.
-            let mut d3d11 = None;
             let mut backend = Backend::Software;
             let mut backend_name = "MF (CPU)";
             if use_d3d11
                 && let Ok(attrs) = transform.GetAttributes()
                 && attrs.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) != 0
-                && let Ok(readback) = D3d11Readback::open()
+                && let Ok(mut readback) = D3d11Readback::open()
             {
-                let raw_mgr = readback._manager.as_raw() as usize;
-                if transform
-                    .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, raw_mgr)
-                    .is_ok()
+                match transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, readback.manager_raw())
                 {
-                    d3d11 = Some(readback);
-                    backend = Backend::Hardware;
-                    backend_name = "MF/D3D11";
+                    Ok(()) => {
+                        d3d11 = Some(readback);
+                        backend = Backend::Hardware;
+                        backend_name = "MF/D3D11";
+                    }
+                    Err(error) => readback.check_error(error.code()),
                 }
             }
 
@@ -390,11 +234,20 @@ impl MfCodecDecoder {
                 Ok(()) => {}
                 Err(error) if error.code() == MF_E_NOTACCEPTING => {
                     out.extend(self.drain_all()?);
-                    self.transform.ProcessInput(0, &sample, 0).map_err(|e| {
-                        Error::failed(format!("MF {} ProcessInput: {e}", self.codec.label()))
-                    })?;
+                    if let Err(e) = self.transform.ProcessInput(0, &sample, 0) {
+                        if let Some(d3d11) = self.d3d11.as_mut() {
+                            d3d11.check_error(e.code());
+                        }
+                        return Err(Error::failed(format!(
+                            "MF {} ProcessInput: {e}",
+                            self.codec.label()
+                        )));
+                    }
                 }
                 Err(error) => {
+                    if let Some(d3d11) = self.d3d11.as_mut() {
+                        d3d11.check_error(error.code());
+                    }
                     return Err(Error::failed(format!(
                         "MF {} ProcessInput: {error}",
                         self.codec.label()
@@ -618,6 +471,9 @@ impl MfCodecDecoder {
                         continue;
                     }
                     Err(error) => {
+                        if let Some(d3d11) = self.d3d11.as_mut() {
+                            d3d11.check_error(error.code());
+                        }
                         return Err(Error::failed(format!(
                             "MF {} ProcessOutput: {error}",
                             self.codec.label()
@@ -639,23 +495,31 @@ impl MfCodecDecoder {
     }
 
     fn read_sample(&mut self, sample: &IMFSample, format: OutputFormat) -> Result<Picture> {
-        // SAFETY: reads either a D3D11 DXGI surface or a CPU MF buffer, balancing every lock/map.
+        if let Some(readback) = self.d3d11.as_mut()
+            && let Some(picture) = readback.read_sample_texture(
+                sample,
+                MAX_OUTPUT_BYTES,
+                |bytes, tex_width, tex_height, row_pitch| {
+                    let surface_fmt = OutputFormat {
+                        width: tex_width,
+                        height: tex_height,
+                        stride: row_pitch,
+                        crop: (
+                            format.crop.0,
+                            format.crop.1,
+                            format.crop.2.min(tex_width.saturating_sub(format.crop.0)),
+                            format.crop.3.min(tex_height.saturating_sub(format.crop.1)),
+                        ),
+                        kind: format.kind,
+                    };
+                    decode_surface(bytes, surface_fmt)
+                },
+            )?
+        {
+            return Ok(picture);
+        }
+        // SAFETY: reads a CPU MF buffer (`IMF2DBuffer` or contiguous `IMFMediaBuffer`), balancing every lock.
         unsafe {
-            if let Some(readback) = self.d3d11.as_mut()
-                && let Ok(buf) = sample.GetBufferByIndex(0)
-                && let Ok(dxgi_buf) = buf.cast::<IMFDXGIBuffer>()
-                && let Ok(subresource) = dxgi_buf.GetSubresourceIndex()
-            {
-                let mut raw_tex = std::ptr::null_mut();
-                if dxgi_buf
-                    .GetResource(&ID3D11Texture2D::IID, &mut raw_tex)
-                    .is_ok()
-                    && !raw_tex.is_null()
-                {
-                    let texture = ID3D11Texture2D::from_raw(raw_tex);
-                    return readback.read_texture(&texture, subresource, format);
-                }
-            }
             if let Ok(buf) = sample.GetBufferByIndex(0)
                 && let Ok(buf2d) = buf.cast::<IMF2DBuffer>()
             {

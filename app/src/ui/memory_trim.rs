@@ -635,7 +635,8 @@ struct IdleTrimState {
     pending_after_activity: bool,
 }
 
-/// Releases high-water GPUI arenas, spare frame/layout buffers, and glyph raster bounds.
+/// Releases high-water GPUI arenas, spare and oversized rendered frame/layout buffers, glyph raster bounds,
+/// and idle platform GPU driver staging memory.
 pub(super) fn trim_gpui_buffers(cx: &mut gpui::App) {
     cx.trim_frame_buffers();
 }
@@ -1361,14 +1362,16 @@ mod tests {
             t0 + Duration::from_secs(90),
         ));
 
-        // Zero new draws since last trim: never trims redundantly.
-        assert!(!idle_trim_due(
-            &mut state,
-            125,
-            Some(t0 + Duration::from_secs(89)),
-            shop,
-            t0 + Duration::from_secs(130),
-        ));
+        // Zero new draws since last trim: never trims redundantly across repeated 10 s idle ticks.
+        for secs in [100, 110, 120, 130] {
+            assert!(!idle_trim_due(
+                &mut state,
+                125,
+                Some(t0 + Duration::from_secs(89)),
+                shop,
+                t0 + Duration::from_secs(secs),
+            ));
+        }
     }
 
     #[test]
