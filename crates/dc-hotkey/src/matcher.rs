@@ -14,25 +14,25 @@ pub const GAMEPAD_BUTTON: u32 = 3;
 /// One part of a keybind: `[deviceType, code, platform]`.
 pub type Part = [u32; 3];
 
-/// Left and right of each modifier: shift, control, alt, windows. The recorder stores the left one (a window cannot
-/// tell them apart), so either side satisfies it.
+/// Left and right of each modifier: shift, control, alt, windows.
 const MODIFIER_PAIRS: [(u32, u32); 4] = [(160, 161), (162, 163), (164, 165), (91, 92)];
-
-fn sibling(code: u32) -> Option<u32> {
-    MODIFIER_PAIRS.iter().find_map(|&(left, right)| {
-        if code == left {
-            Some(right)
-        } else if code == right {
-            Some(left)
-        } else {
-            None
-        }
-    })
-}
 
 /// Shift, control, alt and windows, in any of their left, right or generic codes.
 fn is_modifier(code: u32) -> bool {
     matches!(code, 16..=18) || MODIFIER_PAIRS.iter().any(|&(l, r)| code == l || code == r)
+}
+
+/// Whether shortcut key `code` is satisfied by the currently held virtual-key codes.
+///
+/// Side-specific modifiers (`160..=165`, `91`, `92`) match strictly; legacy generic codes
+/// (`16`, `17`, `18`) match either side for backward compatibility.
+pub fn key_matches(code: u32, held: &[u32]) -> bool {
+    match code {
+        16 => held.contains(&16) || held.contains(&160) || held.contains(&161),
+        17 => held.contains(&17) || held.contains(&162) || held.contains(&163),
+        18 => held.contains(&18) || held.contains(&164) || held.contains(&165),
+        _ => held.contains(&code),
+    }
 }
 
 /// A part that is not a modifier key: a letter, a function key, a mouse button.
@@ -117,7 +117,7 @@ impl Matcher {
     }
 
     fn key_down(&self, code: u32) -> bool {
-        self.keys.contains(&code) || sibling(code).is_some_and(|other| self.keys.contains(&other))
+        key_matches(code, &self.keys)
     }
 
     fn part_down(&self, [kind, code, _]: &Part) -> bool {
@@ -226,15 +226,75 @@ mod tests {
     }
 
     #[test]
-    fn either_side_of_a_modifier_counts() {
-        let mut matcher = ctrl_f9();
-        matcher.key(163, true);
-        assert_eq!(matcher.key(F9, true), Some(true));
-        assert_eq!(matcher.key(163, false), Some(false));
-        assert_eq!(matcher.key(F9, false), None);
-        // Left satisfies a keybind recorded on the right, too.
-        let mut right = Matcher::new(vec![[KEYBOARD_MODIFIER_KEY, 163, 1]]);
-        assert_eq!(right.key(162, true), Some(true));
+    fn left_and_right_modifiers_match_strictly() {
+        for (left, right) in MODIFIER_PAIRS {
+            let mut left_only = Matcher::new(vec![[KEYBOARD_MODIFIER_KEY, left, 1]]);
+            assert_eq!(left_only.key(right, true), None, "{right} must not match {left}");
+            assert!(!left_only.is_held());
+            assert_eq!(left_only.key(right, false), None);
+            assert_eq!(left_only.key(left, true), Some(true));
+            assert_eq!(left_only.key(left, false), Some(false));
+
+            let mut right_only = Matcher::new(vec![[KEYBOARD_MODIFIER_KEY, right, 1]]);
+            assert_eq!(right_only.key(left, true), None, "{left} must not match {right}");
+            assert!(!right_only.is_held());
+            assert_eq!(right_only.key(left, false), None);
+            assert_eq!(right_only.key(right, true), Some(true));
+            assert_eq!(right_only.key(right, false), Some(false));
+
+            let mut left_combo = Matcher::new(vec![[KEYBOARD_KEY, left, 1], [KEYBOARD_KEY, F9, 1]]);
+            assert_eq!(left_combo.key(right, true), None);
+            assert_eq!(left_combo.key(F9, true), None);
+            assert_eq!(left_combo.key(right, false), None);
+            assert_eq!(left_combo.key(F9, false), None);
+            assert_eq!(left_combo.key(left, true), None);
+            assert_eq!(left_combo.key(F9, true), Some(true));
+            assert_eq!(left_combo.key(left, false), Some(false));
+        }
+    }
+
+    #[test]
+    fn right_and_left_modifier_combos_trigger_independently() {
+        let mut left = Matcher::new(vec![[KEYBOARD_KEY, 162, 1], [KEYBOARD_KEY, 160, 1]]);
+        let mut right = Matcher::new(vec![[KEYBOARD_KEY, 163, 1], [KEYBOARD_KEY, 161, 1]]);
+
+        // Right Ctrl + Right Shift activates only the right combo.
+        assert_eq!(left.key(163, true), None);
+        assert_eq!(right.key(163, true), None);
+        assert_eq!(left.key(161, true), None);
+        assert_eq!(right.key(161, true), Some(true));
+        assert!(!left.is_held());
+        assert!(right.is_held());
+
+        // Mixing Left Ctrl + Right Shift activates neither.
+        assert_eq!(right.key(163, false), Some(false));
+        assert_eq!(left.key(163, false), None);
+        assert_eq!(left.key(162, true), None);
+        assert_eq!(right.key(162, true), None);
+        assert!(!left.is_held());
+        assert!(!right.is_held());
+
+        // Adding Left Shift activates only the left combo.
+        assert_eq!(left.key(160, true), Some(true));
+        assert_eq!(right.key(160, true), None);
+        assert!(left.is_held());
+        assert!(!right.is_held());
+    }
+
+    #[test]
+    fn legacy_generic_modifier_codes_match_either_side() {
+        for (generic, left, right) in [(16, 160, 161), (17, 162, 163), (18, 164, 165)] {
+            let mut matcher = Matcher::new(vec![[KEYBOARD_KEY, generic, 1], [KEYBOARD_KEY, F9, 1]]);
+            assert_eq!(matcher.key(left, true), None);
+            assert_eq!(matcher.key(F9, true), Some(true));
+            assert_eq!(matcher.key(left, false), Some(false));
+            assert_eq!(matcher.key(F9, false), None);
+
+            assert_eq!(matcher.key(right, true), None);
+            assert_eq!(matcher.key(F9, true), Some(true));
+            assert_eq!(matcher.key(right, false), Some(false));
+            assert_eq!(matcher.key(F9, false), None);
+        }
     }
 
     #[test]

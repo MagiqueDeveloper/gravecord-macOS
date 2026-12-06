@@ -88,6 +88,11 @@ impl HoverPopout {
         self.shown && self.key.as_deref() == Some(key)
     }
 
+    /// Whether any hover popout is currently shown.
+    pub fn any_shown(&self) -> bool {
+        self.shown
+    }
+
     fn hovered(&self) -> bool {
         self.over_trigger || self.over_popout != 0
     }

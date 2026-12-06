@@ -140,6 +140,7 @@ mod tests {
                 Inert::Allow,
             ),
             (Request::EmojiSheet, Inert::Allow),
+            (Request::EmojiCells(vec!["sprite:0".into()]), Inert::Allow),
             (
                 Request::Presence {
                     status: "online".into(),

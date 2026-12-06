@@ -3014,6 +3014,33 @@ impl Root {
         // At 1080 CSS pixels and under the modal fills the window (`modal__F9ieB`): no margin, border, radius or
         // shadow, the 32px top bar kept clear above it and a 1px `--border-muted` line under that.
         let full = f32::from(window.viewport_size().width) <= FULL_WINDOW_MODAL;
+        // Resting, the dialog is opaque (its background is solid and its opacity 1): what it covers of the app is hidden,
+        // less its 1px border, whose colour may be translucent, and its rounded corners.
+        if pose.scrim >= 1.
+            && pose.opacity >= 1.
+            && pose.scale >= 1.
+            && !motion::is_leaving("settings")
+            && motion::settled(&motion::pose_keys("settings"))
+        {
+            let (width, height) = (
+                f32::from(window.viewport_size().width),
+                f32::from(window.viewport_size().height),
+            );
+            self.video_cover(if full {
+                super::video_tiles::Cover {
+                    rect: (0., 0., width, height),
+                    radius: 0.,
+                }
+            } else {
+                let pad = modal_padding(width);
+                let modal_width = (width - 2. * pad).min(1400.);
+                let left = (width - modal_width) / 2.;
+                super::video_tiles::Cover {
+                    rect: (left + 1., pad + 1., left + modal_width - 1., height - pad - 1.),
+                    radius: 12.,
+                }
+            });
+        }
         let modal = div()
             .parity_with_border("settings-modal", if full { 0. } else { 1. })
             .id("settings-modal")

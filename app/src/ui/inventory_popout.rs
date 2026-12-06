@@ -373,7 +373,7 @@ impl Root {
             let mut style = editor_style();
             style.size = 16.;
             style.line_height = 22.;
-            style.text = color("--text-default").into();
+            style.text = "--text-default".into();
             let mut editor = Editor::new(style, cx);
             editor.set_single_line(true);
             editor.set_max_utf16(REPLY_LIMIT);
@@ -408,14 +408,22 @@ impl Root {
         });
         self.request_image(avatar_url.clone(), avatar_url);
         // The source's hotrail uses the same frequent-emoji list as its picker.
-        if self.requested.insert("emoji-sheet".to_owned()) {
-            let _ = self.requests.send(Request::EmojiSheet);
-        }
+        let tone = self.skin_tone();
         for emoji in self.frequent_emoji().iter().take(5) {
-            if let picker::Item::Unicode(index) = emoji {
-                self.request_emoji_image(
-                    dc_tokens::emoji_data::EMOJIS[usize::from(*index)].surrogates,
-                );
+            match emoji {
+                picker::Item::Unicode(index) => {
+                    let surrogates =
+                        picker::toned(&dc_tokens::emoji_data::EMOJIS[usize::from(*index)], tone)
+                            .surrogates;
+                    self.request_emoji_image(surrogates);
+                }
+                picker::Item::Custom { id, animated, .. } => {
+                    let ext = if *animated { "gif" } else { "webp" };
+                    self.request_image(
+                        format!("custom:{id}"),
+                        format!("https://cdn.discordapp.com/emojis/{id}.{ext}?size=48"),
+                    );
+                }
             }
         }
         cx.notify();
@@ -881,13 +889,19 @@ impl Root {
                         ),
                 )
             });
+        let tone = self.skin_tone();
         let emoji = self
             .frequent_emoji()
             .into_iter()
             .take(5)
             .map(|item| {
-                let key = item.image_key(self.skin_tone());
-                let text = item.message_text(self.skin_tone());
+                let key = hotrail_image_key(&item, tone);
+                let text = item.message_text(tone);
+                let picture = self
+                    .images
+                    .get(&key)
+                    .or_else(|| self.images.get(&item.image_key(tone)))
+                    .cloned();
                 div()
                     .id(SharedString::from(format!("inventory-emoji-{key}")))
                     .w(px(24.))
@@ -895,12 +909,7 @@ impl Root {
                     .flex()
                     .items_center()
                     .cursor_pointer()
-                    .children(
-                        self.images
-                            .get(&key)
-                            .cloned()
-                            .map(|image| img(image).size(px(24.))),
-                    )
+                    .children(picture.map(|image| img(image).size(px(24.))))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.send_inventory_reply(id, text.clone(), false, cx)
                     }))
@@ -1020,9 +1029,42 @@ impl Root {
     }
 }
 
+/// Image key for an inventory hotrail emoji: uses individual `emoji:{surrogates}` assets for
+/// Unicode emoji so the popout never forces the full picker sprite sheets to load.
+fn hotrail_image_key(item: &picker::Item, tone: u8) -> String {
+    match item {
+        picker::Item::Unicode(index) => {
+            let emoji = picker::toned(&dc_tokens::emoji_data::EMOJIS[usize::from(*index)], tone);
+            format!("emoji:{}", emoji.surrogates)
+        }
+        picker::Item::Custom { id, .. } => format!("custom:{id}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hotrail_uses_individual_emoji_assets_without_sprite_sheets() {
+        let idx = dc_tokens::emoji_data::EMOJIS
+            .iter()
+            .position(|e| e.sprite.is_some() && e.has_diversity && !e.diversity_children.is_empty())
+            .expect("expected a sheeted emoji with skin tones");
+        let item = picker::Item::Unicode(idx as u16);
+        let base_key = hotrail_image_key(&item, 0);
+        assert!(base_key.starts_with("emoji:"), "got {base_key}");
+        assert!(!base_key.starts_with("sprite:") && !base_key.starts_with("dsprite:"));
+        let toned_key = hotrail_image_key(&item, 3);
+        assert!(toned_key.starts_with("emoji:"), "got {toned_key}");
+        assert_ne!(base_key, toned_key);
+        let custom = picker::Item::Custom {
+            id: 99,
+            name: "wave".into(),
+            animated: false,
+        };
+        assert_eq!(hotrail_image_key(&custom, 0), "custom:99");
+    }
 
     #[test]
     fn only_the_reply_that_timed_out_is_released() {

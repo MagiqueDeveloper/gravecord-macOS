@@ -225,6 +225,7 @@ impl Root {
         if !change.added.is_empty() || !change.removed.is_empty() {
             let playing = !self.detect.store.running_games().is_empty();
             self.auto_dnd_games_changed(playing, cx);
+            self.on_game_mode_changed(playing, cx);
         }
         self.sync_quest_heartbeats(cx);
         self.detect_changed(cx);

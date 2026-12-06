@@ -62,6 +62,32 @@ impl MouseTap {
     pub fn stop(self) {}
 }
 
+/// Never made on this platform; [`watch_modifiers`] refuses first.
+pub struct ModifierTap(());
+
+/// Refuses: this platform has no global modifier listener yet.
+pub fn watch_modifiers(
+    on_modifier: impl Fn(u32, bool) + Send + Sync + 'static,
+) -> Result<ModifierTap, &'static str> {
+    let _ = on_modifier;
+    Err("System-wide keybinds are not available on this platform")
+}
+
+impl ModifierTap {
+    pub fn stop(self) {}
+}
+
+/// Side-specific modifier query; `None` lets callers fall back to window modifier booleans.
+pub fn active_modifier_codes(
+    control: bool,
+    shift: bool,
+    alt: bool,
+    platform: bool,
+) -> Option<Vec<u32>> {
+    let _ = (control, shift, alt, platform);
+    None
+}
+
 pub fn raw_mouse_active() -> bool {
     false
 }

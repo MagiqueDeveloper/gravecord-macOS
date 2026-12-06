@@ -840,7 +840,7 @@ impl Root {
         if self.overlay_voice_switcher.search.is_none() {
             let editor = cx.new(|cx| {
                 let mut style = super::editor_style();
-                style.text = super::hsla("--text-strong");
+                style.text = "--text-strong".into();
                 let mut editor = Editor::new(style, cx);
                 editor.set_single_line(true);
                 editor.set_placeholder(dc_intl::t("UyA6ST").to_owned());

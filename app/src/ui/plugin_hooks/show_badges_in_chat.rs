@@ -73,6 +73,11 @@ pub(super) fn read_in(state: &State) -> Option<Settings> {
     })
 }
 
+/// Whether the plugin is active (not bypassed).
+pub(in crate::ui) fn on() -> bool {
+    !crate::plugins::bypassed() && crate::plugins::with(|state| state.is_on(ID))
+}
+
 fn current() -> Option<Settings> {
     if crate::plugins::bypassed() {
         return None;

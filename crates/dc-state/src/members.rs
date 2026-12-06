@@ -165,6 +165,74 @@ impl GuildMembers {
         self.index.remove(&guild);
     }
 
+    /// Total cached member entries across all guilds.
+    pub fn total_len(&self) -> usize {
+        self.guilds.values().map(Vec::len).sum()
+    }
+
+    /// Every user id present in any cached guild member list.
+    pub(crate) fn user_ids(&self) -> impl Iterator<Item = Id> + '_ {
+        self.guilds
+            .values()
+            .flat_map(|list| list.iter().map(|member| member.user.id))
+    }
+
+    /// Prunes oldest unprotected member entries down to `max_members`, evicting non-active guilds first,
+    /// rebuilding indices, dropping empty guilds, and shrinking sparse backing allocations.
+    pub fn prune_to(
+        &mut self,
+        max_members: usize,
+        active_guilds: &std::collections::HashSet<Id>,
+        is_protected: impl Fn(Id, Id) -> bool,
+    ) -> usize {
+        let total = self.total_len();
+        let mut removed = 0;
+        if total > max_members {
+            let excess = total - max_members;
+            let mut candidates: Vec<(bool, usize, Id, Id)> = Vec::new();
+            for (&guild, list) in &self.guilds {
+                let active = active_guilds.contains(&guild);
+                for (pos, member) in list.iter().enumerate() {
+                    if !is_protected(guild, member.user.id) {
+                        candidates.push((active, pos, guild, member.user.id));
+                    }
+                }
+            }
+            candidates.sort_unstable();
+            let mut drop_by_guild: HashMap<Id, std::collections::HashSet<Id>> = HashMap::new();
+            for (_, _, guild, user) in candidates.into_iter().take(excess) {
+                drop_by_guild.entry(guild).or_default().insert(user);
+            }
+            let mut empty_guilds = Vec::new();
+            for (guild, users) in drop_by_guild {
+                if let (Some(list), Some(index)) =
+                    (self.guilds.get_mut(&guild), self.index.get_mut(&guild))
+                {
+                    let before = list.len();
+                    list.retain(|member| !users.contains(&member.user.id));
+                    removed += before - list.len();
+                    if list.is_empty() {
+                        empty_guilds.push(guild);
+                    } else {
+                        index.clear();
+                        for (pos, member) in list.iter().enumerate() {
+                            index.insert(member.user.id, pos);
+                        }
+                        crate::shrink_vec_if_sparse(list);
+                        crate::shrink_map_if_sparse(index);
+                    }
+                }
+            }
+            for guild in empty_guilds {
+                self.guilds.remove(&guild);
+                self.index.remove(&guild);
+            }
+        }
+        crate::shrink_map_if_sparse(&mut self.guilds);
+        crate::shrink_map_if_sparse(&mut self.index);
+        removed
+    }
+
     /// `GUILD_MEMBERS_CHUNK`, `GUILD_CREATE` and anything else that carries a `members` array for one guild.
     pub fn apply_list(&mut self, guild: Id, members: &Value) {
         for member in members.as_array().into_iter().flatten() {
@@ -496,5 +564,42 @@ mod tests {
             Some(&user),
         );
         assert!(store.get(9, 77).unwrap().premium_since.is_none());
+    }
+
+    #[test]
+    fn prune_to_evicts_inactive_guilds_first_and_preserves_protected_members() {
+        let mut store = GuildMembers::default();
+        for user in 1..=6u64 {
+            let u = json!({"id": user.to_string(), "username": format!("u{user}")});
+            store.apply_member(10, &json!({"roles": ["1"]}), Some(&u));
+        }
+        for user in 101..=106u64 {
+            let u = json!({"id": user.to_string(), "username": format!("u{user}")});
+            store.apply_member(20, &json!({"roles": ["2"]}), Some(&u));
+        }
+        let active = std::collections::HashSet::from([10u64]);
+        // Protect self (101) in inactive guild 20 and visible author (1) in active guild 10.
+        let removed = store.prune_to(7, &active, |guild, user| {
+            (guild == 20 && user == 101) || (guild == 10 && user == 1)
+        });
+        assert_eq!(removed, 5);
+        assert_eq!(store.total_len(), 7);
+        // All 5 unprotected members of inactive guild 20 were evicted before touching active guild 10.
+        assert_eq!(store.of(20).len(), 1);
+        assert!(store.get(20, 101).is_some());
+        assert_eq!(store.of(10).len(), 6);
+        for (pos, member) in store.of(10).iter().enumerate() {
+            assert_eq!(store.get(10, member.user.id), Some(&store.of(10)[pos]));
+        }
+
+        // Pruning further evicts oldest unprotected members of active guild 10 while keeping protected ones.
+        let removed = store.prune_to(3, &active, |guild, user| {
+            (guild == 20 && user == 101) || (guild == 10 && user == 1)
+        });
+        assert_eq!(removed, 4);
+        assert_eq!(store.total_len(), 3);
+        assert!(store.get(20, 101).is_some());
+        assert!(store.get(10, 1).is_some());
+        assert!(store.get(10, 6).is_some());
     }
 }

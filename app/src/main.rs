@@ -82,7 +82,9 @@ use gpui::{
 };
 use gpui_platform::application;
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 /// Icons live in `app/assets/icons`, geometry extracted from the pinned build.
 struct Assets {
@@ -452,6 +454,71 @@ async fn open_link_when_ready(
     }
 }
 
+/// The window a later launch brings back, and for the main window its view, which opens the link the launch carried.
+type RestoreTarget =
+    Rc<RefCell<Option<(gpui::AnyWindowHandle, Option<gpui::Entity<shell::Shell>>)>>>;
+
+/// Answers later launches (`instance`): restores the window `target` names and tells the launch it was handled.
+fn serve_restore_requests(
+    mut requests: tokio::sync::mpsc::Receiver<()>,
+    target: RestoreTarget,
+    acknowledger: Option<instance::Acknowledger>,
+    cx: &mut App,
+) {
+    cx.spawn(async move |cx| {
+        while requests.recv().await.is_some() {
+            let current = target.borrow().clone();
+            if let Some((window, shell)) = current {
+                let main = shell.is_some();
+                if window
+                    .update(cx, |_, window, _| restore_target_window(window, main))
+                    .is_err()
+                {
+                    break;
+                }
+                // A second launch that carried a link left it in a file before signalling.
+                if let Some(shell) = shell
+                    && let Some(dir) = storage::data_dir()
+                    && let Some(url) = deep_link::take_pending(&dir)
+                {
+                    cx.spawn(async move |cx| open_link_when_ready(shell, url, cx).await)
+                        .detach();
+                }
+            }
+            // Tells the launch that asked that this instance is alive and handled it.
+            if let Some(acknowledger) = &acknowledger {
+                acknowledger.acknowledge();
+            }
+        }
+    })
+    .detach();
+}
+
+/// Brings back the window a later launch asked for: the main window through its own restore (tray, minimized), the
+/// update splash, which has neither, by activating it.
+fn restore_target_window(window: &mut gpui::Window, main: bool) {
+    if main {
+        notifications::restore_window(window);
+    } else {
+        window.activate_window();
+    }
+}
+
+/// Waits for the core faces to be registered; the first window to paint calls it, later calls do nothing.
+pub(crate) fn join_fonts(fonts: &RefCell<Option<std::thread::JoinHandle<Result<()>>>>) {
+    let Some(task) = fonts.borrow_mut().take() else {
+        return;
+    };
+    match task.join() {
+        Ok(Ok(())) => {}
+        #[cfg(target_os = "macos")]
+        Ok(Err(error)) => tracing::warn!(%error, "using system fonts"),
+        #[cfg(not(target_os = "macos"))]
+        Ok(Err(error)) => panic!("gg sans must load: {error:#}"),
+        Err(_) => panic!("gg sans must load"),
+    }
+}
+
 fn main() -> std::process::ExitCode {
     #[cfg(target_os = "macos")]
     if std::env::args_os()
@@ -600,6 +667,7 @@ fn run() -> Result<()> {
     if std::env::var_os("GRAVECORD_TEXT_GAMMA").is_none() {
         unsafe { std::env::set_var("GRAVECORD_TEXT_GAMMA", TEXT_GAMMA) };
     }
+    let process_started = std::time::Instant::now();
     start_trace::init();
     heap_trim::start();
     dc_proto::replay::set_stage_hook(start_trace::mark_ago);
@@ -675,6 +743,20 @@ fn run() -> Result<()> {
     if let Some(error) = instance_error {
         tracing::warn!(%error, "single-instance claim unavailable");
     }
+    // The launch's arguments, with those of the start that installed this version when an update just did: the setup
+    // starts the new version plainly, so the old one left them (`updater::launch::Carried`).
+    let primary = instance.is_some();
+    let carry = updater::launch::Carried::from_args(std::env::args())
+        .merged(updater::launch::carried_at_start(primary));
+    // An update is installed before the main window opens (`updater::launch`): a setup an earlier session staged at
+    // once, else one the feed offers within the check's deadline. The setup starts the new version.
+    #[cfg(feature = "capture")]
+    let launch = updater::launch::scripted()
+        .unwrap_or_else(|| updater::launch::begin(process_started, primary, carry.clone()));
+    #[cfg(not(feature = "capture"))]
+    let launch = updater::launch::begin(process_started, primary, carry.clone());
+    // A staged setup was started: the splash shows it until the setup closes the app; no session or cache is started.
+    let handing_over = matches!(launch, updater::launch::Start::Installed);
     if storage::is_capture_run() {
         tracing::info!("single instance (capture no-op)");
         // A capture run plays voice messages without a speaker: nothing is audible.
@@ -702,11 +784,13 @@ fn run() -> Result<()> {
     // With a stored login the network starts now, beside the fonts and the window: the gateway's connection, its
     // READY and the open channel's page do not wait for the first frame.
     let session = match &start {
-        shell::Start::Token(token) => Some(net::Session::start(runtime.handle(), token.clone())),
+        shell::Start::Token(token) if !handing_over => {
+            Some(net::Session::start(runtime.handle(), token.clone()))
+        }
         _ => None,
     };
     let cache_task = match &start {
-        shell::Start::Token(token) => {
+        shell::Start::Token(token) if !handing_over => {
             let account = ui::start_cache::token_account(token.expose());
             let requests = session.as_ref().map(|session| session.requests.clone());
             Some(std::thread::spawn(move || {
@@ -728,7 +812,11 @@ fn run() -> Result<()> {
     let handle = runtime.handle().clone();
     // The Run value's arguments (`--start-minimized`, `--start-inactive`). Minimized only means anything with a signed
     // in session: the tray icon that brings the window back exists from then on, and the login screen has none.
-    let flags = autostart::LaunchFlags::parse(std::env::args());
+    let flags = autostart::LaunchFlags {
+        minimized: carry.minimized,
+        inactive: carry.inactive,
+    };
+    let launch_link = carry.link;
     let hidden = flags.minimized
         && tray::AVAILABLE
         && !storage::is_capture_run()
@@ -818,282 +906,317 @@ fn run() -> Result<()> {
                 perf::checkpoint("fonts_added");
                 Ok(())
             });
-            let deferred_text_system = cx.text_system().clone();
-            let deferred_handle = handle.clone();
-            // Where the window was when it closed, when kept; else 1280 by 720, centred.
-            let min_size = size(px(940.), px(500.));
-            let (window_bounds, display_id) = window_state::bounds(
-                Bounds::centered(None, size(px(1280.), px(720.)), cx),
-                min_size,
-                cx,
-            );
-            let bounds = window_bounds.get_bounds();
-            let window = cx
-                .open_window(
-                    WindowOptions {
-                        window_bounds: Some(window_bounds),
-                        display_id,
-                        window_min_size: Some(min_size),
-                        titlebar: Some(TitlebarOptions {
-                            title: Some(
-                                crate::ui::plugin_hooks::title::window_base_title(
-                                    crate::branding::PRODUCT_NAME,
-                                )
-                                .into(),
-                            ),
-                            appears_transparent: true,
-                            ..Default::default()
-                        }),
-                        // No window and no flash when started to the tray; no focus theft when started by Windows.
-                        // Wayland has no hidden toplevel: on Linux a window started to the tray opens minimized.
-                        show: !hidden || cfg!(target_os = "linux"),
-                        focus: !hidden && !flags.inactive,
-                        // An unfocused window still scrolls under the pointer and plays what is on screen: its frames
-                        // come at the monitor's rate, as a focused one's do, not at gpui's 30 Hz for background
-                        // windows. It draws nothing while nothing changes either way.
-                        inactive_frame_interval: None,
-                        // Wayland matches the window to gravecord.desktop by it, the name dc_hotkey gives the portal.
-                        app_id: Some("gravecord".into()),
-                        window_decorations: Some(window_frame::wanted()),
-                        ..Default::default()
-                    },
-                    move |window, cx| {
-                        notifications::observe_window(window);
-                        start_trace::mark("window_created");
-                        let cached = cache_task.and_then(|task| task.join().ok()).flatten();
-                        start_trace::mark("cache_joined");
-                        let shell = cx.new(|cx| {
-                            shell::Shell::new(handle, start, cached, session, window, cx)
-                        });
-                        // Ensure core fonts are registered before GPUI's initial paint runs.
-                        match fonts_added.join() {
-                            Ok(Ok(())) => {}
-                            #[cfg(target_os = "macos")]
-                            Ok(Err(error)) => tracing::warn!(%error, "using system fonts"),
-                            #[cfg(not(target_os = "macos"))]
-                            Ok(Err(error)) => panic!("gg sans must load: {error:#}"),
-                            Err(_) => panic!("gg sans must load"),
-                        }
-                        start_trace::mark("fonts_added");
-                        shell
-                    },
-                )
-                .expect("the window must open");
-            #[cfg(target_os = "macos")]
-            mac_main_window.set(Some(window));
-            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-            {
-                // The desktop main-window close handler quits even when popouts remain.
-                // Close-to-tray intercepts the native close before the window is removed.
-                let main_window = window.window_id();
-                cx.on_window_closed(move |cx, closed| {
-                    if closed == main_window {
-                        storage::flush();
-                        cx.quit();
-                    }
-                })
-                .detach();
-            }
-            start_trace::mark("shell_built");
-            #[cfg(feature = "capture")]
-            perf::mark(&perf::WINDOW_MS);
-            #[cfg(feature = "capture")]
-            perf::checkpoint("window");
-            // Register secondary faces (italic, 800, mono, display) off the startup critical path and re-shape windows.
-            #[cfg(not(feature = "capture"))]
-            cx.spawn(async move |cx| {
-                let deferred = cx
-                    .background_executor()
-                    .spawn(async move {
-                        fonts::load_cached_deferred().or_else(|| {
-                            let font_client =
-                                dc_http::Client::new(Token::new(""), Identity::new()).ok()?;
-                            deferred_handle
-                                .block_on(fonts::load_deferred(&font_client))
-                                .ok()
-                        })
-                    })
-                    .await;
-                if let Some(faces) = deferred {
-                    match deferred_text_system
-                        .add_fonts(faces.into_iter().map(Cow::Owned).collect())
-                    {
-                        Ok(()) => {
-                            cx.update(|cx| cx.refresh_windows());
-                        }
-                        Err(error) => {
-                            tracing::warn!(%error, "deferred display fonts could not be registered");
-                        }
+            // The launch check ran beside the work above; the main window waits for its answer until the deadline.
+            let updating = match launch {
+                updater::launch::Start::Checking { progress, until } => {
+                    let decided = progress.wait_decided(until);
+                    start_trace::mark("launch_check_decided");
+                    match decided {
+                        updater::launch::Phase::Start => None,
+                        _ => Some(progress),
                     }
                 }
-            })
-            .detach();
+                updater::launch::Start::Installed => Some(updater::launch::Progress::handed_over()),
+                updater::launch::Start::Normal => None,
+            };
+            // The session started beside the check stays connected behind the splash and goes to the main window when
+            // it opens: one gateway session either way. Quitting for the setup stops it first.
+            let kept_session = Rc::new(RefCell::new(session));
+            // The first window to paint joins the fonts: the splash of a launch update, else the main window.
+            let fonts_added = Rc::new(RefCell::new(Some(fonts_added)));
+            // A later launch restores whichever window is up: the splash while an update runs, the main window after.
+            let restore_target: RestoreTarget = Rc::default();
+            if let Some(requests) = restore_requests {
+                serve_restore_requests(requests, restore_target.clone(), acknowledger, cx);
+            }
+            // Capture builds only: `--update-splash <state>` shows the launch update's splash in one state, for the
+            // parity capture; nothing is checked or downloaded.
             #[cfg(feature = "capture")]
-            let _ = (deferred_text_system, deferred_handle);
-            // Run-key refresh runs off the startup critical path.
-            let _ = std::thread::Builder::new()
-                .name("post-start".to_owned())
-                .spawn(|| {
-                    autostart::refresh_at_launch();
-                });
-            // Capture runs only: `GRAVECORD_START_FRAMES=<folder>` saves the window at fixed moments after the
-            // process started (`start-<ms>.png`), to see what the first seconds show.
-            #[cfg(feature = "capture")]
-            if let Some(folder) = std::env::var_os("GRAVECORD_START_FRAMES").map(PathBuf::from) {
-                cx.spawn(async move |cx| {
-                    for at in [0u64, 100, 250, 500, 1000, 1500, 2000, 3000] {
-                        let now = start_trace::now_ms();
-                        if at > now {
-                            cx.background_executor()
-                                .timer(std::time::Duration::from_millis(at - now))
-                                .await;
+            if let Some(status) = ui::update_splash::preview_status(std::env::args()) {
+                ui::update_splash::preview(
+                    cx,
+                    status,
+                    capture.map(|capture| (capture.path, capture.settle_ms)),
+                    &fonts_added,
+                );
+                return;
+            }
+            let main_fonts = fonts_added.clone();
+            let main_target = restore_target.clone();
+            let main_session = kept_session.clone();
+            let open_main = move |cx: &mut App| {
+                let session = main_session.borrow_mut().take();
+                let deferred_text_system = cx.text_system().clone();
+                let deferred_handle = handle.clone();
+                // Where the window was when it closed, when kept; else 1280 by 720, centred.
+                let min_size = size(px(940.), px(500.));
+                let (window_bounds, display_id) = window_state::bounds(
+                    Bounds::centered(None, size(px(1280.), px(720.)), cx),
+                    min_size,
+                    cx,
+                );
+                let bounds = window_bounds.get_bounds();
+                let window = cx
+                    .open_window(
+                        WindowOptions {
+                            window_bounds: Some(window_bounds),
+                            display_id,
+                            window_min_size: Some(min_size),
+                            titlebar: Some(TitlebarOptions {
+                                title: Some(
+                                    crate::ui::plugin_hooks::title::window_base_title(
+                                        crate::branding::PRODUCT_NAME,
+                                    )
+                                    .into(),
+                                ),
+                                appears_transparent: true,
+                                ..Default::default()
+                            }),
+                            // No window and no flash when started to the tray; no focus theft when started by Windows.
+                            // Wayland has no hidden toplevel: on Linux a window started to the tray opens minimized.
+                            show: !hidden || cfg!(target_os = "linux"),
+                            focus: !hidden && !flags.inactive,
+                            // An unfocused window still scrolls under the pointer and plays what is on screen: its frames
+                            // come at the monitor's rate, as a focused one's do, not at gpui's 30 Hz for background
+                            // windows. It draws nothing while nothing changes either way.
+                            inactive_frame_interval: None,
+                            // Wayland matches the window to gravecord.desktop by it, the name dc_hotkey gives the portal.
+                            app_id: Some("gravecord".into()),
+                            window_decorations: Some(window_frame::wanted()),
+                            ..Default::default()
+                        },
+                        move |window, cx| {
+                            notifications::observe_window(window);
+                            start_trace::mark("window_created");
+                            let cached = cache_task.and_then(|task| task.join().ok()).flatten();
+                            start_trace::mark("cache_joined");
+                            let shell = cx.new(|cx| {
+                                shell::Shell::new(handle, start, cached, session, window, cx)
+                            });
+                            // Ensure core fonts are registered before GPUI's initial paint runs.
+                            join_fonts(&main_fonts);
+                            start_trace::mark("fonts_added");
+                            shell
+                        },
+                    )
+                    .expect("the window must open");
+                #[cfg(target_os = "macos")]
+                mac_main_window.set(Some(window));
+                {
+                    let main_window = window.window_id();
+                    cx.on_window_closed(move |cx, closed| {
+                        ui::image_cache::window_closed(closed.as_u64(), cx);
+                        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+                        // The desktop main-window close handler quits even when popouts remain.
+                        // Close-to-tray intercepts the native close before the window is removed.
+                        if closed == main_window {
+                            storage::flush();
+                            cx.quit();
                         }
-                        let taken = start_trace::now_ms();
-                        cx.update(|cx| {
-                            write_capture(
-                                cx,
-                                window.into(),
-                                &folder.join(format!("start-{at}.png")),
-                            )
-                        });
-                        tracing::debug!(target: "gravecord::start", at, taken, "start frame");
-                    }
-                })
-                .detach();
-            }
-            let shell = window.entity(cx).expect("the shell exists");
-            // A health line every minute and a stall watchdog, into the log (`ui/render_health.rs`).
-            #[cfg(windows)]
-            ui::render_health::start(window.into(), cx);
-            if hidden && cfg!(target_os = "linux") {
-                let _ = window.update(cx, |_, window, _| window.minimize_window());
-            } else if hidden {
-                let _ = window.update(cx, |_, window, _| autostart::place_hidden(window, bounds));
-            } else if !flags.inactive {
-                cx.activate(true);
-            }
-
-            // A `discord://` link this launch was started with opens once the main view is ready.
-            if !storage::is_capture_run()
-                && let Some(url) = deep_link::url_from_args(std::env::args())
-                && deep_link::parse(&url).is_some()
-            {
-                let target = shell.clone();
-                cx.spawn(async move |cx| open_link_when_ready(target, url, cx).await)
+                        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+                        let _ = main_window;
+                    })
                     .detach();
-            }
-            #[cfg(target_os = "macos")]
-            if !storage::is_capture_run() {
-                let target = shell.clone();
+                }
+                start_trace::mark("shell_built");
+                #[cfg(feature = "capture")]
+                perf::mark(&perf::WINDOW_MS);
+                #[cfg(feature = "capture")]
+                perf::checkpoint("window");
+                // Register secondary faces (italic, 800, mono, display) off the startup critical path and re-shape windows.
+                #[cfg(not(feature = "capture"))]
                 cx.spawn(async move |cx| {
-                    while let Some(url) = mac_urls.recv().await {
-                        if window
-                            .update(cx, |_, window, _| notifications::restore_window(window))
-                            .is_err()
+                    let deferred = cx
+                        .background_executor()
+                        .spawn(async move {
+                            fonts::load_cached_deferred().or_else(|| {
+                                let font_client =
+                                    dc_http::Client::new(Token::new(""), Identity::new()).ok()?;
+                                deferred_handle
+                                    .block_on(fonts::load_deferred(&font_client))
+                                    .ok()
+                            })
+                        })
+                        .await;
+                    if let Some(faces) = deferred {
+                        match deferred_text_system
+                            .add_fonts(faces.into_iter().map(Cow::Owned).collect())
                         {
-                            break;
-                        }
-                        let target = target.clone();
-                        cx.spawn(async move |cx| open_link_when_ready(target, url, cx).await)
-                            .detach();
-                    }
-                })
-                .detach();
-            }
-            if let Some(mut requests) = restore_requests {
-                let link_target = shell.clone();
-                cx.spawn(async move |cx| {
-                    while requests.recv().await.is_some() {
-                        if window
-                            .update(cx, |_, window, _| notifications::restore_window(window))
-                            .is_err()
-                        {
-                            break;
-                        }
-                        // A second launch that carried a link left it in a file before signalling.
-                        if let Some(dir) = storage::data_dir()
-                            && let Some(url) = deep_link::take_pending(&dir)
-                        {
-                            let target = link_target.clone();
-                            cx.spawn(async move |cx| open_link_when_ready(target, url, cx).await)
-                                .detach();
-                        }
-                        // Tells the launch that asked that this instance is alive and handled it.
-                        if let Some(acknowledger) = &acknowledger {
-                            acknowledger.acknowledge();
-                        }
-                    }
-                })
-                .detach();
-            }
-
-            if let Some(capture) = capture {
-                cx.spawn(async move |cx| {
-                    loop {
-                        cx.background_executor()
-                            .timer(std::time::Duration::from_millis(100))
-                            .await;
-                        if shell.read_with(cx, |shell, cx| shell.ready(cx)) {
-                            break;
-                        }
-                    }
-                    // The harness drives the main view; a login capture has none.
-                    #[cfg(feature = "capture")]
-                    let root = shell.read_with(cx, |shell, _| shell.root());
-                    #[cfg(feature = "capture")]
-                    if let Some(text) = &capture.send {
-                        let script = format!("click 700 683; type {text}; key enter");
-                        let log = capture.path.with_extension("log");
-                        if let Some(root) = root.clone() {
-                            harness::run(&script, window.into(), root, log, cx).await;
-                        }
-                    }
-                    #[cfg(feature = "capture")]
-                    if let Some(script) = &capture.script {
-                        let log = capture.path.with_extension("log");
-                        if let Some(root) = root.clone() {
-                            harness::run(script, window.into(), root, log, cx).await;
-                        } else {
-                            harness::run_window_steps(script, window.into(), log, cx).await;
-                        }
-                    }
-                    #[cfg(feature = "capture")]
-                    if let Some(follow) = &capture.follow {
-                        let log = capture.path.with_extension("log");
-                        let mut done = 0;
-                        'follow: loop {
-                            cx.background_executor()
-                                .timer(std::time::Duration::from_millis(300))
-                                .await;
-                            let text = std::fs::read_to_string(follow).unwrap_or_default();
-                            let lines: Vec<String> = text.lines().map(str::to_owned).collect();
-                            for line in lines.iter().skip(done) {
-                                done += 1;
-                                let line = line.trim();
-                                if line == "quit" {
-                                    break 'follow;
-                                }
-                                if let Some(shot) = line.strip_prefix("shot ") {
-                                    let shot = PathBuf::from(shot.trim());
-                                    cx.update(|cx| write_capture(cx, window.into(), &shot));
-                                    continue;
-                                }
-                                if let Some(root) = root.clone() {
-                                    harness::run(line, window.into(), root, log.clone(), cx).await;
-                                }
+                            Ok(()) => {
+                                cx.update(|cx| cx.refresh_windows());
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "deferred display fonts could not be registered");
                             }
                         }
                     }
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_millis(capture.settle_ms))
-                        .await;
-                    cx.update(|cx| {
-                        write_capture(cx, window.into(), &capture.path);
-                        gpui::INERT.store(false, std::sync::atomic::Ordering::Relaxed);
-                        cx.quit();
-                    });
                 })
                 .detach();
+                #[cfg(feature = "capture")]
+                let _ = (deferred_text_system, deferred_handle);
+                // Run-key refresh runs off the startup critical path.
+                let _ = std::thread::Builder::new()
+                    .name("post-start".to_owned())
+                    .spawn(|| {
+                        autostart::refresh_at_launch();
+                    });
+                // Capture runs only: `GRAVECORD_START_FRAMES=<folder>` saves the window at fixed moments after the
+                // process started (`start-<ms>.png`), to see what the first seconds show.
+                #[cfg(feature = "capture")]
+                if let Some(folder) = std::env::var_os("GRAVECORD_START_FRAMES").map(PathBuf::from) {
+                    cx.spawn(async move |cx| {
+                        for at in [0u64, 100, 250, 500, 1000, 1500, 2000, 3000] {
+                            let now = start_trace::now_ms();
+                            if at > now {
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_millis(at - now))
+                                    .await;
+                            }
+                            let taken = start_trace::now_ms();
+                            cx.update(|cx| {
+                                write_capture(
+                                    cx,
+                                    window.into(),
+                                    &folder.join(format!("start-{at}.png")),
+                                )
+                            });
+                            tracing::debug!(target: "gravecord::start", at, taken, "start frame");
+                        }
+                    })
+                    .detach();
+                }
+                let shell = window.entity(cx).expect("the shell exists");
+                // A health line every minute and a stall watchdog, into the log (`ui/render_health.rs`).
+                #[cfg(windows)]
+                ui::render_health::start(window.into(), cx);
+                if hidden && cfg!(target_os = "linux") {
+                    let _ = window.update(cx, |_, window, _| window.minimize_window());
+                } else if hidden {
+                    let _ = window.update(cx, |_, window, _| autostart::place_hidden(window, bounds));
+                } else if !flags.inactive {
+                    cx.activate(true);
+                }
+
+                // A second launch can leave a link while the splash or the installer is taking over.
+                if !storage::is_capture_run() {
+                    let pending = primary
+                        .then(storage::data_dir)
+                        .flatten()
+                        .and_then(|dir| deep_link::take_pending(&dir));
+                    if let Some(url) = pending.or(launch_link) {
+                        let target = shell.clone();
+                        cx.spawn(async move |cx| open_link_when_ready(target, url, cx).await)
+                            .detach();
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                if !storage::is_capture_run() {
+                    let target = shell.clone();
+                    cx.spawn(async move |cx| {
+                        while let Some(url) = mac_urls.recv().await {
+                            if window
+                                .update(cx, |_, window, _| notifications::restore_window(window))
+                                .is_err()
+                            {
+                                break;
+                            }
+                            let target = target.clone();
+                            cx.spawn(async move |cx| open_link_when_ready(target, url, cx).await)
+                                .detach();
+                        }
+                    })
+                    .detach();
+                }
+                *main_target.borrow_mut() = Some((window.into(), Some(shell.clone())));
+
+                if let Some(capture) = capture {
+                    cx.spawn(async move |cx| {
+                        loop {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(100))
+                                .await;
+                            if shell.read_with(cx, |shell, cx| shell.ready(cx)) {
+                                break;
+                            }
+                        }
+                        // The harness drives the main view; a login capture has none.
+                        #[cfg(feature = "capture")]
+                        let root = shell.read_with(cx, |shell, _| shell.root());
+                        #[cfg(feature = "capture")]
+                        if let Some(text) = &capture.send {
+                            let script = format!("click 700 683; type {text}; key enter");
+                            let log = capture.path.with_extension("log");
+                            if let Some(root) = root.clone() {
+                                harness::run(&script, window.into(), root, log, cx).await;
+                            }
+                        }
+                        #[cfg(feature = "capture")]
+                        if let Some(script) = &capture.script {
+                            let log = capture.path.with_extension("log");
+                            if let Some(root) = root.clone() {
+                                harness::run(script, window.into(), root, log, cx).await;
+                            } else {
+                                harness::run_window_steps(script, window.into(), log, cx).await;
+                            }
+                        }
+                        #[cfg(feature = "capture")]
+                        if let Some(follow) = &capture.follow {
+                            let log = capture.path.with_extension("log");
+                            let mut done = 0;
+                            'follow: loop {
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_millis(300))
+                                    .await;
+                                let text = std::fs::read_to_string(follow).unwrap_or_default();
+                                let lines: Vec<String> = text.lines().map(str::to_owned).collect();
+                                for line in lines.iter().skip(done) {
+                                    done += 1;
+                                    let line = line.trim();
+                                    if line == "quit" {
+                                        break 'follow;
+                                    }
+                                    if let Some(shot) = line.strip_prefix("shot ") {
+                                        let shot = PathBuf::from(shot.trim());
+                                        cx.update(|cx| write_capture(cx, window.into(), &shot));
+                                        continue;
+                                    }
+                                    if let Some(root) = root.clone() {
+                                        harness::run(line, window.into(), root, log.clone(), cx).await;
+                                    }
+                                }
+                            }
+                        }
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(capture.settle_ms))
+                            .await;
+                        cx.update(|cx| {
+                            write_capture(cx, window.into(), &capture.path);
+                            gpui::INERT.store(false, std::sync::atomic::Ordering::Relaxed);
+                            cx.quit();
+                        });
+                    })
+                    .detach();
+                }
+            };
+            match updating {
+                None => open_main(cx),
+                Some(progress) => {
+                    let quit: ui::update_splash::Quit = Rc::new(move |cx: &mut App| {
+                        if let Some(session) = kept_session.borrow_mut().take() {
+                            session.task.abort();
+                        }
+                        cx.quit();
+                    });
+                    ui::update_splash::run(
+                        cx,
+                        progress,
+                        !hidden,
+                        &fonts_added,
+                        restore_target,
+                        Box::new(open_main),
+                        quit,
+                    )
+                }
             }
         });
     // Release the claim before media teardown, which can wait for a device driver.

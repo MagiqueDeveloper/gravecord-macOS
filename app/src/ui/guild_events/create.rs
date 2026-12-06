@@ -5,7 +5,7 @@
 //! Left out: the invite the official creates after the event and its success slide, the image crop modal, and the Stage
 //! channel option.
 
-use super::super::{Root, avatar_source, color, editor_style, hsla, icon};
+use super::super::{Root, avatar_source, color, editor_style, icon};
 use super::schedule::{
     self, Frequency, ScheduleError, date_label, default_start, filter_times, frequency_options,
     iso_utc, parse_time, relative_label, time_label, time_options,
@@ -245,7 +245,7 @@ fn field_editor(
     cx.new(|cx| {
         let mut style = editor_style();
         style.line_height = line_height;
-        style.placeholder = hsla("--input-placeholder-text-default");
+        style.placeholder = "--input-placeholder-text-default".into();
         let mut editor = Editor::new(style, cx);
         if area {
             editor.set_enter_inserts_newline(true);

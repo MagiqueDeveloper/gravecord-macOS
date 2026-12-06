@@ -205,6 +205,7 @@ mod typing_avatar;
 mod unread_badges;
 mod unread_dms;
 mod update_button;
+pub(crate) mod update_splash;
 mod vad_permission;
 mod voice_message;
 mod web_frames;
@@ -1047,6 +1048,7 @@ pub struct Root {
     /// The downloaded pictures, with the retry state of the ones asked for through `request_image`.
     images: image_retry::Images,
     requested: HashSet<String>,
+    emoji_cells: picker::CellLoadState,
     /// The select image and image crop modals (`image_crop`).
     image_crop: image_crop::State,
     /// Emoji Studio modal (module 894399, `emoji_studio`).
@@ -1659,6 +1661,8 @@ pub struct Root {
     ptt_hook: Option<dc_hotkey::Hook>,
     /// Global Raw Input mouse listener while recording a voice, keybind, or clip shortcut.
     mouse_record_tap: Option<dc_hotkey::MouseTap>,
+    /// Global side-specific modifier listener while recording a voice, keybind, or clip shortcut.
+    modifier_record_tap: Option<dc_hotkey::ModifierTap>,
     /// Push to talk is down, as far as the sounds know.
     ptt_down: bool,
     /// Users the voice connection reports as speaking.
@@ -1954,6 +1958,7 @@ impl Root {
             keys: Default::default(),
             images: image_retry::Images::default(),
             requested: HashSet::new(),
+            emoji_cells: picker::CellLoadState::default(),
             image_crop: Default::default(),
             emoji_studio: None,
             emoji_studio_generation: 0,
@@ -2336,6 +2341,7 @@ impl Root {
             updates,
             ptt_hook: None,
             mouse_record_tap: None,
+            modifier_record_tap: None,
             ptt_down: false,
             self_mute: false,
             self_deaf: false,
@@ -2640,7 +2646,11 @@ impl Root {
         };
         let is_image = matches!(
             &update,
-            Update::Image { .. } | Update::ImageFailed { .. } | Update::Images(_)
+            Update::Image { .. }
+                | Update::ImageFailed { .. }
+                | Update::Images(_)
+                | Update::EmojiSheetReady
+                | Update::EmojiSheetStale
         );
         let applying = std::time::Instant::now();
         self.apply_update(update, cx);
@@ -3373,6 +3383,12 @@ impl Root {
                     && let Some(button) = Self::mouse_button_from_code(code)
                 {
                     self.voice_mouse(button, down, cx);
+                }
+            }
+            Update::RawModifierKey { code, down } => {
+                // Always deliver releases so a modifier started while focused (e.g. Right Win) cannot stay stuck.
+                if self.is_recording_shortcut() && (!down || motion::window_active()) {
+                    self.record_raw_modifier(code, down, cx);
                 }
             }
             Update::ClipSaveKey => self.clips_save_key(cx),
@@ -4206,7 +4222,7 @@ impl Root {
                     return;
                 }
                 if key == dangerous_link::BAD_DOMAINS_KEY {
-                    self.blocked_domains_fetched(&body);
+                    self.blocked_domains_fetched(&body, cx);
                     return;
                 }
                 if key.starts_with(server_automod::AUTOMOD_PREFIX) {
@@ -4536,6 +4552,11 @@ impl Root {
             Update::Image { key, bytes, .. } if key.starts_with(notifications::ICON_PREFIX) => {
                 self.notification_icon(&key, Some(bytes), cx);
             }
+            Update::ImageFailed { key, .. } if key == "emoji-sheet" => {
+                self.emoji_cells.reset();
+                self.requested.remove("emoji-sheet");
+                return;
+            }
             Update::ImageFailed { key, failure, source } => {
                 if source
                     .as_deref()
@@ -4551,12 +4572,14 @@ impl Root {
                     self.inline_video_failed(&key);
                     cx.notify();
                 } else if self.image_crop_full_failed(&key, cx) {
+                    self.images.retries.forget(&key);
                 } else {
                     // Every other picture is asked for again.
                     self.image_retry_after_failure(key, failure, cx);
                 }
             }
             Update::Image { key, bytes, .. } if key.starts_with(image_crop::FULL_PREFIX) => {
+                self.image_arrived(&key);
                 self.image_crop_full_fetched(&key, bytes, cx);
             }
             Update::Image { key, bytes, .. } if key.starts_with(profile_effects::ART_PREFIX) => {
@@ -4578,6 +4601,7 @@ impl Root {
             Update::Image { key, bytes, .. }
                 if key == quests::HERO_VIDEO_KEY || key == quests::HOME_HERO_POSTER_KEY =>
             {
+                self.image_arrived(&key);
                 self.quests_hero_video_fetched(bytes, cx);
             }
             Update::Image { key, bytes, .. } if key.starts_with("text:") => {
@@ -4610,11 +4634,20 @@ impl Root {
                     self.start_picture_arrived(&key, &existing);
                     return;
                 }
+                let previous_thin_id = self.images.peek_thin_id(&key);
                 let format = image_format(&key, &bytes);
                 if !superseded {
                     self.image_arrived(&key);
                 }
                 let image = Arc::new(Image::from_bytes(format, bytes));
+                // A picture kept without its bytes gets them back: a refill that waited for them is decoded.
+                image_cache::adopt_bytes(&image, cx);
+                if let Some(old_id) = previous_thin_id {
+                    if old_id != image.id {
+                        image_cache::forget_awaiting_bytes(old_id, cx);
+                    }
+                    image_cache::clear_untracked_asset(&image, cx);
+                }
                 self.start_picture_arrived(&key, &image);
                 // The GIF picker is drawn by the main view alone: a tile arriving redraws it without the regions
                 // (a picker opening brings dozens, each of which rebuilt the message list).
@@ -4635,8 +4668,34 @@ impl Root {
             Update::Spinner(clip) => self.splash_clip(clip),
             Update::Images(images) => {
                 for (key, bytes) in images {
+                    self.emoji_cells.mark_loaded(&key);
+                    let format = if bytes.starts_with(b"BM") {
+                        ImageFormat::Bmp
+                    } else {
+                        ImageFormat::Png
+                    };
                     self.images
-                        .insert(key, Arc::new(Image::from_bytes(ImageFormat::Png, bytes)));
+                        .insert(key, Arc::new(Image::from_bytes(format, bytes)));
+                }
+            }
+            Update::EmojiSheetReady => {
+                self.emoji_cells.mark_ready();
+                self.request_visible_picker_cells();
+                self.request_open_autocomplete_emoji_cells();
+            }
+            Update::EmojiSheetStale => {
+                if !self.emoji_cells.ready && self.requested.contains("emoji-sheet") {
+                    return;
+                }
+                self.emoji_cells.reset();
+                self.requested.remove("emoji-sheet");
+                if self
+                    .picker
+                    .as_ref()
+                    .is_some_and(|picker| picker.tab == picker::Tab::Emoji)
+                    || self.autocomplete.open.is_some()
+                {
+                    self.ensure_emoji_sheet();
                 }
             }
             Update::SaveFailed {
@@ -5101,7 +5160,14 @@ impl Root {
             self.stream_privacy_code_modal.is_some(),
             self.vv.invite_suggestions_open,
             self.quest_bar_bounty.is_some(),
-            self.quests.activity_panel_card.is_some(),
+            self.quests
+                .activity_panel_card
+                .as_ref()
+                .is_some_and(|card| {
+                    plugin_hooks::questify::allows_account_panel_quest(
+                        card.enrolled || card.completed,
+                    )
+                }),
             self.quests.video_modal.is_some(),
             self.event_rsvp_picker.is_some(),
             self.quests.split_modal.is_some(),
@@ -5536,7 +5602,10 @@ impl Root {
 
     /// Drains any on-demand image wants or resting/evicted misses recorded while building views.
     pub(super) fn flush_image_demands(&mut self, cx: &mut Context<Self>) {
-        if self.images.has_pending_demands() || !self.avatar_wants.borrow().is_empty() {
+        if self.images.has_pending_demands()
+            || !self.avatar_wants.borrow().is_empty()
+            || image_cache::has_bytes_wanted()
+        {
             self.prepare_live_avatars();
             self.image_demands(cx);
         }
@@ -5545,13 +5614,43 @@ impl Root {
     /// Once a frame: the resting or evicted pictures the last frame drew without having them are asked for again,
     /// and a wake is set for the earliest resting one that is not due yet, so a still view still recovers.
     fn image_demands(&mut self, cx: &mut Context<Self>) {
+        let now = image_retry::now_ms();
+        // Pictures kept without their encoded bytes: a view drew one at a size the atlas has no tile for, so its bytes
+        // are fetched again; one the decoded cache let go is fetched whole as an evicted picture below.
+        for id in image_cache::take_bytes_wanted() {
+            let keys = self.images.keys_of(id);
+            if keys.is_empty() {
+                image_cache::clear_awaiting_bytes(id);
+                continue;
+            }
+            let mut any_active = false;
+            for (key, url) in keys {
+                if self.images.retries.is_tracked(&key) {
+                    match self.images.retries.demand(&key, Some(&url), now) {
+                        image_retry::Demand::Send(url) => {
+                            let _ = self.requests.send(Request::Image { key, url });
+                            any_active = true;
+                        }
+                        image_retry::Demand::Later(due) => self.images.wake_at(due),
+                        image_retry::Demand::Busy => any_active = true,
+                    }
+                } else {
+                    self.images.retries.sent(&key, &url);
+                    let _ = self.requests.send(Request::Image { key, url });
+                    any_active = true;
+                }
+            }
+            if !any_active {
+                image_cache::clear_awaiting_bytes(id);
+            }
+        }
+        self.images.forget_lost();
         for (key, url) in self.images.take_wants() {
             if self.images.take_evicted_url(&key).is_some() {
                 self.requested.remove(&key);
             }
             self.request_image(key, url);
         }
-        let now = image_retry::now_ms();
         for key in self.images.take_misses() {
             if self.images.contains_key(&key) && !self.images.has_thumbnail_source(&key) {
                 continue;
@@ -5593,8 +5692,11 @@ impl Root {
         failure: image_retry::Failure,
         cx: &mut Context<Self>,
     ) {
-        if self.images.contains_key(&key) && !self.images.has_thumbnail_source(&key) {
+        if self.images.has_bytes(&key) && !self.images.has_thumbnail_source(&key) {
             return;
+        }
+        if let Some(thin_id) = self.images.peek_thin_id(&key) {
+            image_cache::clear_awaiting_bytes(thin_id);
         }
         let Some(retry) =
             self.images
@@ -5611,7 +5713,7 @@ impl Root {
                 .timer(std::time::Duration::from_millis(retry.after_ms))
                 .await;
             let _ = this.update(cx, |this, _| {
-                if this.images.contains_key(&key) && !this.images.has_thumbnail_source(&key) {
+                if this.images.has_bytes(&key) && !this.images.has_thumbnail_source(&key) {
                     this.images.retries.arrived(&key);
                 } else if let Some(url) = this.images.retries.resend(&key) {
                     let _ = this.requests.send(Request::Image { key, url });
@@ -6433,10 +6535,10 @@ impl Root {
                         .rounded(px(8.))
                         .flex()
                         .items_center()
-                        .when(offline && !member_selected, |this| {
-                            this.opacity(0.3).hover(|style| style.opacity(1.0))
+                        .when(offline && !member_selected, |this| this.opacity(0.3))
+                        .hover(|style| {
+                            style.opacity(1.0).bg(color("--interactive-background-hover"))
                         })
-                        .hover(|style| style.bg(color("--interactive-background-hover")))
                         // `.clickable_J1Adu_:active .childContainer_J1Adu_` (56606): the pressed row.
                         .active(|style| style.bg(color("--interactive-background-active")))
                         .when(
@@ -12027,6 +12129,7 @@ impl Root {
         };
         let mut run_font: Font = font(if style.code { MONO } else { SANS });
         run_font.features = kerning();
+        run_font.fallbacks = Some(crate::intl::font_fallbacks());
         run_font.weight = match (
             style.bold,
             mention,
@@ -12201,17 +12304,7 @@ impl Root {
             _ => None,
         };
         let image = emoji_req
-            .and_then(|(key, url)| {
-                let found = self.images.get(&key).cloned().or_else(|| {
-                    // The still picture until the animated one is in, or when the setting is off.
-                    let still = key.replace("custom-animated:", "custom:");
-                    self.images.get(&still).cloned()
-                });
-                if found.is_none() {
-                    self.images.want(key, url);
-                }
-                found
-            })
+            .and_then(|(key, url)| resolve_inline_emoji(&self.images, key, url))
             .map(|image| (image, px(emoji_size)));
         Piece {
             text: self.span_label(span),
@@ -16725,15 +16818,19 @@ impl Root {
 fn editor_style() -> EditorStyle {
     let mut text_font: Font = font(SANS);
     text_font.features = kerning();
+    text_font.fallbacks = Some(crate::intl::font_fallbacks());
     EditorStyle {
         font: text_font,
         size: crate::editor::FONT_SIZE,
         line_height: crate::editor::LINE_HEIGHT,
-        text: hsla("--text-default"),
-        placeholder: hsla("--channel-text-area-placeholder"),
+        text: crate::editor::StyleColor::Token("--text-default"),
+        placeholder: crate::editor::StyleColor::Token("--channel-text-area-placeholder"),
         placeholder_italic: false,
-        selection: hsla_from(SELECTION),
-        caret: hsla("--text-default"),
+        selection: crate::editor::StyleColor::LightToken {
+            light: "--blue-230",
+            dark: hsla_from(SELECTION),
+        },
+        caret: crate::editor::StyleColor::Token("--text-default"),
     }
 }
 
@@ -17205,6 +17302,7 @@ impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(feature = "capture")]
         crate::perf::RENDERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.dismiss_layers_on_navigation(cx);
         window.set_ui_zoom(self.zoom_factor(), cx);
         // Before anything this frame asks for a picture, so each is sized for the pixels it will cover. Media proxy
         // copies asked for at another ratio (before the first frame, or before a zoom or display change) are asked for
@@ -17225,7 +17323,6 @@ impl Render for Root {
         self.location_frame();
         self.customize_frame(cx);
         self.drafts_frame(cx);
-        self.composer_voids_frame(cx);
         if std::mem::take(&mut self.chat_extra.back_to_login) {
             self.back_to_login(cx);
         }
@@ -17272,11 +17369,28 @@ impl Render for Root {
         if self.update_image_scale(window) && cfg!(target_os = "macos") {
             self.request_images();
         }
+        self.composer_voids_frame(cx);
+        self.ui_scale.set(window.scale_factor());
         self.account_form_focus(window, cx);
         self.focus_new_dialog(window, cx);
         // The base layer of the layer stack fades while a full-window layer is open (module 596339).
-        let base_opacity = motion::layers::base_opacity(
-            self.server_settings.is_some() || self.channel_settings.is_some(),
+        let base_hidden = self.server_settings.is_some() || self.channel_settings.is_some();
+        let base_opacity = motion::layers::base_opacity(base_hidden);
+        // Once the base layer rests faded out, nothing of the app under the layer shows: the call view's tiles count as
+        // not drawn (User Settings adds its own cover while it is built).
+        self.video_cover_frame(
+            (base_hidden
+                && base_opacity <= 0.
+                && motion::settled(&[motion::key("base-layer-opacity")]))
+            .then(|| video_tiles::Cover {
+                rect: (
+                    0.,
+                    0.,
+                    f32::from(window.viewport_size().width),
+                    f32::from(window.viewport_size().height),
+                ),
+                radius: 0.,
+            }),
         );
         let focused = window.focused(cx);
         let top = self.list.logical_scroll_top();
@@ -20559,6 +20673,23 @@ pub(super) fn unwrap_rest_response(envelope: &serde_json::Value) -> (bool, &serd
     (!failed, inner)
 }
 
+/// Returns the primary emoji image if cached, or the static `custom:{id}` fallback while an animated
+/// `custom-animated:{id}` asset is absent — always queueing a `want` request when the primary key is missing.
+fn resolve_inline_emoji(
+    images: &image_retry::Images,
+    key: String,
+    url: String,
+) -> Option<std::sync::Arc<gpui::Image>> {
+    if let Some(primary) = images.get(&key).cloned() {
+        return Some(primary);
+    }
+    let fallback = key
+        .strip_prefix("custom-animated:")
+        .and_then(|id| images.get(&format!("custom:{id}")).cloned());
+    images.want(key, url);
+    fallback
+}
+
 #[cfg(test)]
 mod tests {
     use super::{block_gaps, relative_time};
@@ -20958,5 +21089,45 @@ mod tests {
         assert_eq!(far.progress, 1.0);
         assert_eq!(far.visible_height, 0.0);
         assert_eq!(far.header_bg_alpha, 1.0);
+    }
+
+    #[test]
+    fn inline_animated_emoji_fallback_still_requests_primary() {
+        let mut images = super::image_retry::Images::default();
+        let still = std::sync::Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Webp,
+            vec![1, 2, 3, 4],
+        ));
+        let animated = std::sync::Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Webp,
+            vec![5, 6, 7, 8],
+        ));
+        images.insert("custom:42".to_owned(), still.clone());
+        let url = "https://cdn.discordapp.com/emojis/42.webp?size=96&animated=true".to_owned();
+
+        // When `custom-animated:42` was evicted while `custom:42` stays cached, display the still fallback
+        // AND still queue `want` for the animated primary so it recovers instead of stalling statically.
+        let shown = super::resolve_inline_emoji(&images, "custom-animated:42".to_owned(), url.clone())
+            .expect("still fallback should render");
+        assert!(std::sync::Arc::ptr_eq(&shown, &still));
+        assert_eq!(
+            images.take_wants(),
+            vec![("custom-animated:42".to_owned(), url.clone())]
+        );
+
+        // Once the animated primary arrives, return it directly without queueing another want.
+        images.insert("custom-animated:42".to_owned(), animated.clone());
+        let shown = super::resolve_inline_emoji(&images, "custom-animated:42".to_owned(), url)
+            .expect("animated primary should render");
+        assert!(std::sync::Arc::ptr_eq(&shown, &animated));
+        assert!(images.take_wants().is_empty());
+
+        // Missing non-animated emoji queues a want and returns None.
+        let missing_url = "https://cdn.discordapp.com/emojis/99.webp?size=96&quality=lossless".to_owned();
+        assert!(super::resolve_inline_emoji(&images, "custom:99".to_owned(), missing_url.clone()).is_none());
+        assert_eq!(
+            images.take_wants(),
+            vec![("custom:99".to_owned(), missing_url)]
+        );
     }
 }

@@ -1099,4 +1099,58 @@ mod tests {
             DecodeError::Invalid
         );
     }
+
+    /// Decoding paused for a while (no access unit fed) and resumed at a keyframe gives the very pictures an
+    /// uninterrupted decoder gives from that keyframe on: nothing of what came before the gap leaks into them. Run on
+    /// the decoder calls use (`Decoder::new`, Media Foundation where present) and on openh264.
+    #[test]
+    fn a_decoder_resumed_at_a_keyframe_after_a_gap_matches_one_that_never_paused() {
+        let (width, height) = (128usize, 96usize);
+        let mut encoder = encoder(width as u32, height as u32);
+        // A square moving across a gradient, so every picture predicts from the one before; keyframes at 0 and 24.
+        let mut units = Vec::new();
+        for index in 0..40usize {
+            let mut bgra = test_card(width, height);
+            for (at, pixel) in bgra.chunks_exact_mut(4).enumerate() {
+                let (x, y) = (at % width, at / width);
+                if !(16..48).contains(&y) || !(16..48).contains(&x) {
+                    pixel[1] = ((x + y + index * 3) % 200) as u8;
+                }
+            }
+            let shift = index * 2 % (width - 40);
+            for y in 60..80 {
+                for x in shift..shift + 20 {
+                    bgra[(y * width + x) * 4..][..4].copy_from_slice(&[255, 255, 0, 255]);
+                }
+            }
+            let planes = yuv(&bgra, width, height);
+            let out = encoder
+                .encode(&planes, Chroma::Planar, index == 0 || index == 24)
+                .unwrap()
+                .expect("one access unit a picture");
+            assert_eq!(out.keyframe, index == 0 || index == 24, "picture {index}");
+            units.push(out.data);
+        }
+        for make in [Decoder::new as fn() -> Result<Decoder>, Decoder::software] {
+            let (mut whole, mut resumed) = (make().unwrap(), make().unwrap());
+            let mut expected = Vec::new();
+            let mut got = Vec::new();
+            for (index, unit) in units.iter().enumerate() {
+                let picture = whole.decode(unit).unwrap();
+                if index >= 26 {
+                    expected.push(picture.map(|p| p.data));
+                }
+                // The gap: pictures 6 to 23 never reach the second decoder.
+                if (6..24).contains(&index) {
+                    continue;
+                }
+                let picture = resumed.decode(unit).unwrap();
+                if index >= 26 {
+                    got.push(picture.map(|p| p.data));
+                }
+            }
+            assert!(expected.iter().all(Option::is_some), "{:?}", whole.backend());
+            assert!(got == expected, "{:?}: pictures after the resume differ", whole.backend());
+        }
+    }
 }

@@ -249,7 +249,7 @@ impl Root {
             });
             let msg_editor = cx.new(|cx| {
                 let mut style = editor_style();
-                style.text = super::super::hsla("--text-strong");
+                style.text = "--text-strong".into();
                 let mut editor = Editor::new(style, cx);
                 editor.set_max_utf16(GIFT_MESSAGE_LIMIT);
                 editor.set_reports_all_edits(true);

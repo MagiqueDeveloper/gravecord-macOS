@@ -24,8 +24,8 @@ struct Slot<T> {
     image: Option<T>,
     /// The picture sequence number `image` was made from.
     shown: u64,
-    /// A conversion of a newer picture is running, since then.
-    pending: Option<std::time::Instant>,
+    /// A conversion of a newer picture (`seq`) is running, since then.
+    pending: Option<(u64, std::time::Instant)>,
 }
 
 /// A conversion that has not come back after this long is given up, so one lost conversion cannot hold a tile on its
@@ -58,7 +58,7 @@ impl<T> Slots<T> {
             shown: 0,
             pending: None,
         });
-        if let Some(since) = slot.pending {
+        if let Some((_, since)) = slot.pending {
             if now.saturating_duration_since(since) < CONVERSION_LOST {
                 return false;
             }
@@ -72,14 +72,20 @@ impl<T> Slots<T> {
             slot.pending = None;
             return false;
         }
-        slot.pending = Some(now);
+        slot.pending = Some((latest, now));
         true
     }
 
     /// How long the conversion of `key` has been running, if one is.
     pub fn pending_for(&self, key: &Key, now: std::time::Instant) -> Option<std::time::Duration> {
-        let since = self.slots.get(key)?.pending?;
+        let (_, since) = self.slots.get(key)?.pending?;
         Some(now.saturating_duration_since(since))
+    }
+
+    /// Whether a finished conversion of `seq` will be accepted into `key`'s slot (the slot still exists and no newer
+    /// picture is already shown). Must be checked before updating a shared atlas tile in place.
+    pub fn accepts(&self, key: &Key, seq: u64) -> bool {
+        self.slots.get(key).is_some_and(|slot| seq >= slot.shown)
     }
 
     /// The conversion of picture `seq` is done (`None` when the picture was invalid). The image it replaces comes
@@ -89,7 +95,12 @@ impl<T> Slots<T> {
         let Some(slot) = self.slots.get_mut(&key) else {
             return image;
         };
-        slot.pending = None;
+        if slot
+            .pending
+            .is_some_and(|(pending_seq, _)| pending_seq == seq)
+        {
+            slot.pending = None;
+        }
         let image = image?;
         if seq < slot.shown {
             return Some(image);
@@ -103,6 +114,11 @@ impl<T> Slots<T> {
         if let Some(slot) = self.slots.get_mut(key) {
             slot.shown = 0;
         }
+    }
+
+    /// Whether `key`'s image is older than its picture `latest`.
+    pub fn behind(&self, key: &Key, latest: u64) -> bool {
+        self.slots.get(key).is_none_or(|slot| slot.shown < latest)
     }
 
     pub fn image(&self, key: &Key) -> Option<&T> {
@@ -148,7 +164,9 @@ pub(super) fn render_image(picture: &dc_media::Picture) -> Option<Arc<RenderImag
 /// fit by an area average (`dc_media::shrink_packed`) before it reaches the atlas, where the renderer would draw it
 /// smaller with one bilinear tap per screen pixel. Measured on a 2560x1440 stream against the area average of the
 /// original (`dc-media` `quality_of_a_source_stream_drawn_into_smaller_tiles`): drawn at 1920x1080 30.4 dB before,
-/// 37.1 dB shrunk; 1600x900 23.6 and 38.5; 960x540 17.9 and 42.6; at exactly half size both are 41.5.
+/// 37.1 dB shrunk; 1600x900 23.6 and 38.5; 960x540 17.9 and 42.6; at exactly half size both are 41.5. The call view
+/// makes the same pixels with [`bgra_fitted`], which reuses its buffers.
+#[cfg(test)]
 pub(super) fn render_image_fitted(
     picture: &dc_media::Picture,
     fit: Option<(u32, u32)>,
@@ -177,6 +195,75 @@ pub(super) fn render_image_fitted(
     Some(Arc::new(
         RenderImage::new(vec![image::Frame::new(buffer)]).transient(),
     ))
+}
+
+/// Buffers one source's conversions use again: the whole-size BGRA picture a shrunk one is made from, and the pixels of
+/// an image no view draws any more.
+#[derive(Default)]
+pub(super) struct Spare {
+    pub whole: Vec<u8>,
+    pub out: Vec<u8>,
+}
+
+/// [`render_image_fitted`]'s pixels, written into `spare`'s buffers rather than new ones (a 1080p picture is 8 MB, which
+/// the heap maps and unmaps on every allocation). The buffers come back for the next picture.
+pub(super) fn bgra_fitted(
+    picture: &dc_media::Picture,
+    fit: Option<(u32, u32)>,
+    colour: dc_media::Colour,
+    mut spare: Spare,
+) -> (Option<image::RgbaImage>, Spare) {
+    let whole_len = dc_media::Layout::Rgba.len(picture.width, picture.height);
+    let shrunk = match fit {
+        Some((w, h)) if w < picture.width && h < picture.height => {
+            Some(dc_media::fit_size(picture.width, picture.height, w, h))
+        }
+        _ => None,
+    };
+    let Some(whole_len) = whole_len else {
+        return (None, spare);
+    };
+    let sized = |mut buffer: Vec<u8>, len: usize| {
+        buffer.resize(len, 0);
+        buffer
+    };
+    match shrunk {
+        None => {
+            let mut out = sized(std::mem::take(&mut spare.out), whole_len);
+            if picture.write_bgra_in(&mut out, colour).is_none() {
+                spare.out = out;
+                return (None, spare);
+            }
+            (
+                image::RgbaImage::from_raw(picture.width, picture.height, out),
+                spare,
+            )
+        }
+        Some((width, height)) => {
+            spare.whole = sized(std::mem::take(&mut spare.whole), whole_len);
+            if picture.write_bgra_in(&mut spare.whole, colour).is_none() {
+                return (None, spare);
+            }
+            let mut out = sized(
+                std::mem::take(&mut spare.out),
+                width as usize * height as usize * 4,
+            );
+            if dc_media::shrink_packed_into(
+                &spare.whole,
+                picture.width as usize,
+                picture.height as usize,
+                width as usize,
+                height as usize,
+                &mut out,
+            )
+            .is_none()
+            {
+                spare.out = out;
+                return (None, spare);
+            }
+            (image::RgbaImage::from_raw(width, height, out), spare)
+        }
+    }
 }
 
 /// How a view draws a source's picture, in device pixels.
@@ -215,6 +302,15 @@ impl ShownSizes {
         }
     }
 
+    /// Whether a view drew `key` within the last [`SHOWN_FRESH`].
+    pub fn fresh(&self, key: &Key, now: std::time::Instant) -> bool {
+        self.notes.get(key).is_some_and(|notes| {
+            notes
+                .iter()
+                .any(|(_, at)| now.saturating_duration_since(*at) < SHOWN_FRESH)
+        })
+    }
+
     /// The size a `width` x `height` picture of `key` is uploaded at, or `None` to keep it whole.
     pub fn fit(
         &self,
@@ -242,6 +338,90 @@ impl ShownSizes {
             ((ph * scale).ceil() as u32).clamp(1, height),
         );
         (out.0 < width && out.1 < height).then_some(out)
+    }
+}
+
+// ---- covered tiles ----
+
+/// The part of the main window an opaque layer hides while it rests (User Settings, or a full-window layer that faded
+/// the app out), in logical pixels: `rect` with corners rounded by `radius`. A tile entirely under it is not drawn as
+/// far as its source is concerned, so its pictures are neither converted nor repainted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Cover {
+    /// Left, top, right, bottom.
+    pub rect: (f32, f32, f32, f32),
+    pub radius: f32,
+}
+
+impl Cover {
+    /// Whether a tile at `tile` (left, top, right, bottom) is hidden entirely. A tile that reaches into a rounded
+    /// corner's square counts as visible, which is never wrong.
+    pub fn hides(&self, tile: (f32, f32, f32, f32)) -> bool {
+        let (left, top, right, bottom) = self.rect;
+        let (l, t, r, b) = tile;
+        if l < left || t < top || r > right || b > bottom || l >= r || t >= b {
+            return false;
+        }
+        let radius = self.radius.max(0.);
+        if radius == 0. {
+            return true;
+        }
+        // A rectangle that reaches into a column band and a row band reaches into the corner square they share.
+        let in_corner_columns = l < left + radius || r > right - radius;
+        let in_corner_rows = t < top + radius || b > bottom - radius;
+        !(in_corner_columns && in_corner_rows)
+    }
+}
+
+/// Main-window call-view tile rectangles tagged by render generation, double-buffered across frames so unmounted call
+/// tiles never linger and mask PiP or secondary windows when an opaque cover (such as Settings) is present.
+#[derive(Default)]
+pub(super) struct TileBounds {
+    generation: u64,
+    current: HashMap<Key, (f32, f32, f32, f32)>,
+    previous: HashMap<Key, (f32, f32, f32, f32)>,
+}
+
+impl TileBounds {
+    /// Advances to a new main-window frame: the completed frame's layout moves to `previous` (checked while the new
+    /// frame is built), and `current` is cleared for the new frame's probes.
+    pub fn begin_frame(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        std::mem::swap(&mut self.previous, &mut self.current);
+        self.current.clear();
+        self.generation
+    }
+
+    /// The generation of the active main-window frame.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Records `key`'s laid-out rectangle for `generation`, ignoring probes from older frames.
+    pub fn record(&mut self, generation: u64, key: Key, rect: (f32, f32, f32, f32)) {
+        if generation == self.generation {
+            self.current.insert(key, rect);
+        }
+    }
+
+    /// Rectangle of `key` laid out in the frame before the one currently being built (`render` time).
+    pub fn previous_of(&self, key: &Key) -> Option<(f32, f32, f32, f32)> {
+        self.previous.get(key).copied()
+    }
+
+    /// Rectangle of `key` laid out in the most recent frame (outside `render`).
+    pub fn current_of(&self, key: &Key) -> Option<(f32, f32, f32, f32)> {
+        self.current.get(key).copied()
+    }
+
+    pub fn retain(&mut self, keep: impl Fn(&Key) -> bool) {
+        self.current.retain(|key, _| keep(key));
+        self.previous.retain(|key, _| keep(key));
+    }
+
+    pub fn clear(&mut self) {
+        self.current.clear();
+        self.previous.clear();
     }
 }
 
@@ -471,6 +651,19 @@ mod tests {
     }
 
     #[test]
+    fn an_image_is_behind_until_it_shows_the_latest_picture() {
+        let mut slots: Slots<u8> = Slots::default();
+        let key = (1, VideoSource::Camera);
+        assert!(slots.behind(&key, 1), "no image yet");
+        assert!(slots.wanted(key, 1, now()));
+        slots.finish(key, 1, Some(1));
+        assert!(!slots.behind(&key, 1));
+        assert!(slots.behind(&key, 2), "a newer picture came");
+        slots.redo(&key);
+        assert!(slots.behind(&key, 1), "a view grew: converted again");
+    }
+
+    #[test]
     fn memory_stays_flat_over_many_pictures() {
         let mut slots: Slots<u32> = Slots::default();
         let key = (1, VideoSource::Stream(1));
@@ -618,6 +811,81 @@ mod tests {
     }
 
     #[test]
+    fn a_source_counts_as_drawn_only_for_a_while_after_a_view_drew_it() {
+        let now = std::time::Instant::now();
+        let key = (1, VideoSource::Stream(1));
+        let mut sizes = ShownSizes::default();
+        assert!(!sizes.fresh(&key, now));
+        sizes.note(key, Shown::Whole, now);
+        assert!(sizes.fresh(&key, now + SHOWN_FRESH / 2));
+        assert!(!sizes.fresh(&key, now + SHOWN_FRESH));
+        assert!(!sizes.fresh(&(2, VideoSource::Camera), now));
+    }
+
+    #[test]
+    fn a_cover_hides_only_tiles_entirely_under_its_opaque_part() {
+        let modal = Cover {
+            rect: (40., 40., 1240., 680.),
+            radius: 12.,
+        };
+        assert!(modal.hides((300., 100., 900., 500.)));
+        assert!(
+            modal.hides((40., 100., 1240., 500.)),
+            "edge to edge, away from the corners"
+        );
+        assert!(
+            !modal.hides((300., 100., 1260., 500.)),
+            "a strip shows beside the dialog"
+        );
+        assert!(!modal.hides((300., 20., 900., 500.)));
+        assert!(
+            !modal.hides((40., 40., 400., 400.)),
+            "a rounded corner shows the scrim"
+        );
+        assert!(!modal.hides((1230., 670., 1240., 680.)));
+        assert!(modal.hides((52., 52., 400., 400.)));
+        assert!(
+            !modal.hides((500., 500., 500., 600.)),
+            "an empty tile is not hidden"
+        );
+        let window = Cover {
+            rect: (0., 0., 1000., 700.),
+            radius: 0.,
+        };
+        assert!(window.hides((0., 0., 1000., 700.)));
+        assert!(!window.hides((0., 0., 1001., 700.)));
+    }
+
+    #[test]
+    fn reused_buffers_give_the_pixels_new_ones_give() {
+        let mut data = vec![0u8; 64 * 36 * 4];
+        for (at, byte) in data.iter_mut().enumerate() {
+            *byte = (at * 7 % 251) as u8;
+        }
+        let picture = dc_media::Picture::rgba(64, 36, data).unwrap();
+        let colour = dc_media::Colour::default();
+        for fit in [None, Some((32, 18)), Some((20, 12))] {
+            let fresh = render_image_fitted(&picture, fit, colour).unwrap();
+            // Spare buffers of other sizes and contents, as a source that changed size leaves.
+            let spare = Spare {
+                whole: vec![9; 17],
+                out: vec![3; 64 * 36 * 4 + 100],
+            };
+            let (pixels, spare) = bgra_fitted(&picture, fit, colour, spare);
+            let pixels = pixels.unwrap();
+            assert_eq!(pixels.dimensions(), {
+                let size = fresh.size(0);
+                (size.width.0 as u32, size.height.0 as u32)
+            });
+            assert_eq!(pixels.as_raw().as_slice(), fresh.as_bytes(0).unwrap());
+            assert!(
+                spare.out.is_empty(),
+                "the output buffer went into the image"
+            );
+        }
+    }
+
+    #[test]
     fn a_fitted_image_has_the_size_asked_for() {
         let picture = dc_media::Picture::rgba(64, 36, vec![200; 64 * 36 * 4]).unwrap();
         let image =
@@ -638,5 +906,69 @@ mod tests {
                 .size(0),
             whole.size(0)
         );
+    }
+
+    #[test]
+    fn late_bgra_conversion_is_rejected_before_in_place_atlas_replace() {
+        let start = std::time::Instant::now();
+        let mut slots: Slots<&'static str> = Slots::default();
+        let key = (42, VideoSource::Stream(42));
+        assert!(!slots.accepts(&key, 1), "missing slot rejects completion");
+        assert!(slots.wanted(key, 1, start));
+        assert!(slots.accepts(&key, 1));
+        assert_eq!(slots.finish(key, 1, Some("v1")), None);
+
+        // seq 2 stalls past CONVERSION_LOST and seq 9 finishes first.
+        assert!(slots.wanted(key, 2, start));
+        let lost = start + CONVERSION_LOST + std::time::Duration::from_millis(1);
+        assert!(slots.wanted(key, 9, lost));
+        assert!(slots.accepts(&key, 9));
+        assert_eq!(slots.finish(key, 9, Some("v9")), Some("v1"));
+
+        // A third conversion (seq 12) starts; late seq 2 returns.
+        assert!(slots.wanted(key, 12, lost));
+        assert!(
+            !slots.accepts(&key, 2),
+            "older seq must fail accepts before replace_image touches the GPU atlas"
+        );
+        // Completing late seq 2 with None must not wipe seq 12's in-flight pending state or slot image.
+        assert_eq!(slots.finish(key, 2, None), None);
+        assert_eq!(slots.image(&key), Some(&"v9"));
+        assert!(
+            slots.pending_for(&key, lost).is_some(),
+            "newer in-flight conversion stays pending"
+        );
+        assert!(slots.accepts(&key, 12));
+        assert_eq!(slots.finish(key, 12, Some("v12")), Some("v9"));
+        assert_eq!(slots.pending_for(&key, lost), None);
+    }
+
+    #[test]
+    fn stale_tile_bounds_from_unmounted_call_view_never_cover_pip_or_overlay() {
+        let modal = Cover {
+            rect: (0., 0., 1280., 720.),
+            radius: 0.,
+        };
+        let key = (7, VideoSource::Stream(7));
+        let mut bounds = TileBounds::default();
+
+        // Frame 1: call view tile lays out under the modal cover.
+        let gen1 = bounds.begin_frame();
+        bounds.record(gen1, key, (100., 100., 800., 500.));
+        assert!(bounds.current_of(&key).is_some_and(|r| modal.hides(r)));
+
+        // Frame 2: user leaves the call channel (e.g. switches to text channel with PiP); no probe runs.
+        let _gen2 = bounds.begin_frame();
+        // Ignoring a late probe carrying Frame 1's generation.
+        bounds.record(gen1, key, (100., 100., 800., 500.));
+        assert_eq!(
+            bounds.current_of(&key),
+            None,
+            "unmounted call tile must not stay covered between frames"
+        );
+        // Frame 3: previous frame also has no call tile bounds left.
+        let _gen3 = bounds.begin_frame();
+        assert_eq!(bounds.previous_of(&key), None);
+        assert_eq!(bounds.current_of(&key), None);
     }
 }

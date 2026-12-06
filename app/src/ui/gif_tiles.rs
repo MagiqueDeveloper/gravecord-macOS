@@ -547,6 +547,7 @@ impl Cache {
         self.entries.values().map(Tile::bytes).sum()
     }
 
+    /// Registers or refreshes `key`, returning `true` when an existing entry was reset due to size, fit, or image change.
     fn register(
         &mut self,
         key: &str,
@@ -555,7 +556,7 @@ impl Cache {
         cover: bool,
         post: Option<Post>,
         wanted: bool,
-    ) {
+    ) -> bool {
         let epoch = self.epoch;
         let view = super::motion::current_view();
         let tile = self.entries.entry(key.to_owned()).or_insert_with(|| Tile {
@@ -596,7 +597,44 @@ impl Cache {
             self.retired.extend(tile.poster.take());
             tile.decoding = false;
             tile.failed = false;
+            return true;
         }
+        false
+    }
+
+    /// Drops every tile's cached replay loop and returns `(retired_frames, views_to_wake)`:
+    /// `Some(vec![])` when only off-screen/inactive loops were dropped, `Some(views)` for the owning views of active
+    /// loops that must restart on the next frame, or `None` when an active loop had no recorded view.
+    fn take_kept_loops(&mut self) -> (Vec<Arc<RenderImage>>, Option<Vec<EntityId>>) {
+        let mut images = Vec::new();
+        let mut views = Some(Vec::new());
+        for (key, tile) in &mut self.entries {
+            if tile.cached_loop.is_some() {
+                lost!(RELEASED_LOOPS);
+                let active = tile.playing_now
+                    || (tile.wanted
+                        && !tile.ended
+                        && self.visible.get(key).copied().unwrap_or(false));
+                if active {
+                    match (&mut views, tile.view) {
+                        (Some(list), Some(view)) => {
+                            if !list.contains(&view) {
+                                list.push(view);
+                            }
+                        }
+                        (_, None) => views = None,
+                        (None, _) => {}
+                    }
+                }
+                Self::stop(tile, &mut images);
+                tile.clock = Playback::default();
+            }
+        }
+        if !matches!(&views, Some(list) if list.is_empty()) {
+            self.deadline = None;
+            self.generation = self.generation.wrapping_add(1);
+        }
+        (images, views)
     }
 
     /// Ends a tile's playing: the decoder thread stops at its next frame (its channel is gone) and the poster shows.
@@ -1089,9 +1127,26 @@ impl Cache {
         self.frame(key).is_some()
     }
 
+    /// Whether the tile already has a decoded picture matching `image`, `size`, and `cover`.
+    pub(super) fn has_frame_for(
+        &self,
+        key: &str,
+        image: &Arc<gpui::Image>,
+        size: (u32, u32),
+        cover: bool,
+    ) -> bool {
+        let Some(tile) = self.entries.get(key) else {
+            return false;
+        };
+        tile.size == size
+            && tile.cover == cover
+            && Arc::ptr_eq(&tile.image, image)
+            && (tile.frame.is_some() || tile.poster.is_some())
+    }
+
     /// Starts decoding the tile `key` without drawing it: it counts as on screen for the next frame's decodes, so its
-    /// first frame is ready before it replaces what is drawn in its place. True the first time, when the decode only
-    /// starts on another render.
+    /// first frame is ready before it replaces what is drawn in its place. Returns `true` when another render is needed
+    /// to kick off the decode (fresh entry, image/size/fit reset, or returning on screen without a poster/in-flight decode).
     pub(super) fn warm(
         &mut self,
         key: &str,
@@ -1100,9 +1155,15 @@ impl Cache {
         cover: bool,
     ) -> bool {
         let new = !self.entries.contains_key(key);
-        self.register(key, image, size, cover, None, true);
+        let newly_seen =
+            self.visible.get(key) != Some(&true) && self.seen.get(key) != Some(&true);
+        let reset = self.register(key, image, size, cover, None, true);
         self.seen.insert(key.to_owned(), true);
-        new
+        let needs_decode = self
+            .entries
+            .get(key)
+            .is_some_and(|tile| !tile.decoding && !tile.failed && tile.poster.is_none());
+        new || reset || (newly_seen && needs_decode)
     }
 }
 
@@ -1313,6 +1374,18 @@ fn held_still() -> bool {
     HELD_STILL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+fn needs_main_wake(views: &[EntityId], is_region: impl Fn(EntityId) -> bool) -> bool {
+    views.iter().any(|view| !is_region(*view))
+}
+
+fn wake_tile_views(views: &[EntityId], cx: &mut gpui::App) {
+    let wake_main = needs_main_wake(views, super::regions::is_region_view);
+    super::regions::wake_views(cx, views);
+    if wake_main {
+        super::regions::wake_main(cx);
+    }
+}
+
 impl super::Root {
     /// Starts the decodes the tiles drawn last frame call for and releases what left the screen. Called once per
     /// render, before the tiles are built.
@@ -1351,7 +1424,7 @@ impl super::Root {
                         .borrow_mut()
                         .poster_decoded(&key, generation, decoded);
                     match view {
-                        Some(Some(view)) => super::regions::wake_views(cx, &[view]),
+                        Some(Some(view)) => wake_tile_views(&[view], cx),
                         Some(None) => cx.notify(),
                         None => {}
                     }
@@ -1398,9 +1471,7 @@ impl super::Root {
                         let views = cache.playing_views();
                         drop(cache);
                         match views {
-                            Some(views) if !views.is_empty() => {
-                                super::regions::wake_views(cx, &views)
-                            }
+                            Some(views) if !views.is_empty() => wake_tile_views(&views, cx),
                             Some(_) => {}
                             None => cx.notify(),
                         }
@@ -1502,9 +1573,11 @@ impl super::Root {
                 .when(cover_fit, |this| this.object_fit(gpui::ObjectFit::Cover))
                 .into_any_element();
         }
-        self.gif_tiles
+        let reset = self
+            .gif_tiles
             .borrow_mut()
             .register(key, &image, pixels, cover_fit, post, wanted);
+        let needs_reset_notify = std::cell::Cell::new(reset);
         let cache = self.gif_tiles.clone();
         let key = key.to_owned();
         let root = self.weak.clone();
@@ -1533,7 +1606,7 @@ impl super::Root {
                             }
                             cache.visible.get(&key).copied().unwrap_or(false) != on_screen
                         };
-                        if changed {
+                        if changed || (on_screen && needs_reset_notify.replace(false)) {
                             let root = root.clone();
                             cx.defer(move |cx| {
                                 let _ = root.update(cx, |_, cx| cx.notify());
@@ -1582,26 +1655,22 @@ impl super::Root {
     }
 
     /// Lets go of the decoded frames kept to replay looping animations (`memory_release.rs`): such a tile shows its
-    /// poster and starts again, decoding as it plays.
+    /// poster and starts again, decoding as it plays. Active looping tiles wake their owning views so `Moderate`
+    /// releases (which do not redraw every window) never freeze visible animations.
     pub(super) fn release_kept_loops(&mut self, cx: &mut gpui::App) {
-        let images: Vec<_> = {
-            let mut cache = self.gif_tiles.borrow_mut();
-            let mut images = Vec::new();
-            for tile in cache.entries.values_mut() {
-                if tile.cached_loop.is_some() {
-                    lost!(RELEASED_LOOPS);
-                    Cache::stop(tile, &mut images);
-                    tile.clock = Playback::default();
-                }
-            }
-            images
-        };
-        if images.is_empty() {
+        let (images, views) = self.gif_tiles.borrow_mut().take_kept_loops();
+        let wake_needed = !matches!(&views, Some(list) if list.is_empty());
+        if images.is_empty() && !wake_needed {
             return;
         }
         cx.defer(move |cx| {
             for image in images {
                 cx.drop_image(image, None);
+            }
+            match views {
+                Some(views) if !views.is_empty() => wake_tile_views(&views, cx),
+                Some(_) => {}
+                None => super::regions::notify_root(cx),
             }
         });
     }
@@ -2203,5 +2272,143 @@ mod tests {
             coalesce_deadline(Some(near_b), Some(near_a), now),
             Some(near_b)
         );
+    }
+
+    #[test]
+    fn releasing_kept_loops_wakes_only_active_tiles_and_clears_deadline() {
+        let image = Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Gif,
+            gif(2, 10, Some(0)),
+        ));
+        let frame = || render_image(RgbaImage::new(2, 2));
+        let mut cache = Cache::default();
+        cache.register("idle", &image, (2, 2), true, None, true);
+        cache.entries.get_mut("idle").unwrap().cached_loop = Some(CachedLoop {
+            frames: vec![(Duration::from_millis(50), frame())],
+            bytes: 16,
+            index: 0,
+            due: None,
+            shortest: Duration::from_millis(50),
+            shown: 1,
+        });
+        let (images, views) = cache.take_kept_loops();
+        assert_eq!(images.len(), 1);
+        assert_eq!(views, Some(vec![]), "off-screen loop needs no redraw");
+
+        cache.register("playing", &image, (2, 2), true, None, true);
+        let tile = cache.entries.get_mut("playing").unwrap();
+        tile.cached_loop = Some(CachedLoop {
+            frames: vec![(Duration::from_millis(50), frame())],
+            bytes: 16,
+            index: 0,
+            due: None,
+            shortest: Duration::from_millis(50),
+            shown: 1,
+        });
+        tile.playing_now = true;
+        tile.view = None;
+        cache.deadline = Some(Instant::now() + Duration::from_millis(50));
+        let before_gen = cache.generation;
+        let (images, views) = cache.take_kept_loops();
+        assert_eq!(images.len(), 1);
+        assert_eq!(views, None, "active loop without recorded view wakes root");
+        assert!(cache.deadline.is_none());
+        assert_ne!(cache.generation, before_gen);
+        assert!(!cache.entries["playing"].playing_now);
+
+        // Visible + wanted tile (e.g. AlwaysAnimate) with a known view wakes that specific view.
+        cache.register("visible", &image, (2, 2), true, None, true);
+        cache.visible.insert("visible".to_owned(), true);
+        let view_id = EntityId::from(42u64);
+        let tile = cache.entries.get_mut("visible").unwrap();
+        tile.cached_loop = Some(CachedLoop {
+            frames: vec![(Duration::from_millis(50), frame())],
+            bytes: 16,
+            index: 0,
+            due: None,
+            shortest: Duration::from_millis(50),
+            shown: 1,
+        });
+        tile.view = Some(view_id);
+        let (_, views) = cache.take_kept_loops();
+        assert_eq!(views, Some(vec![view_id]));
+    }
+
+    #[test]
+    fn warm_notifies_on_image_ptr_replacement_size_change_and_reentry_without_spinning() {
+        let bytes = gif(2, 10, Some(0));
+        let img1 = Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Gif,
+            bytes.clone(),
+        ));
+        let img2 = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Gif, bytes));
+        let mut cache = Cache::default();
+
+        // Initial warm triggers notify; duplicate warm in the same frame does not.
+        assert!(cache.warm("avatar", &img1, (40, 40), true));
+        assert!(!cache.warm("avatar", &img1, (40, 40), true));
+        let work = step(&mut cache, true, Instant::now());
+        assert_eq!(work.posters.len(), 1);
+        cache.poster_decoded(
+            "avatar",
+            work.posters[0].5,
+            poster(img1.bytes(), (40, 40), true, None),
+        );
+        assert!(cache.has_frame_for("avatar", &img1, (40, 40), true));
+
+        // Eviction + refetch produces a new Arc<gpui::Image> pointer: `has_frame_for` is false and `warm` returns true.
+        assert!(!cache.has_frame_for("avatar", &img2, (40, 40), true));
+        assert!(cache.warm("avatar", &img2, (40, 40), true));
+        assert!(!cache.has_frame("avatar"));
+        let work = step(&mut cache, true, Instant::now());
+        assert_eq!(work.posters.len(), 1);
+        cache.poster_decoded(
+            "avatar",
+            work.posters[0].5,
+            poster(img2.bytes(), (40, 40), true, None),
+        );
+        assert!(cache.has_frame_for("avatar", &img2, (40, 40), true));
+
+        // Size / scale change resets the poster and returns true so the new size decodes.
+        assert!(!cache.has_frame_for("avatar", &img2, (80, 80), true));
+        assert!(cache.warm("avatar", &img2, (80, 80), true));
+        let work = step(&mut cache, true, Instant::now());
+        assert_eq!(work.posters.len(), 1);
+        // Simulate decode failure: staying visible with the same pointer does not spin `cx.notify()`.
+        cache.poster_decoded("avatar", work.posters[0].5, None);
+        assert!(!cache.warm("avatar", &img2, (80, 80), true));
+
+        // Leaving the screen for one frame clears the poster while keeping the entry; returning requests notify once.
+        let img3 = Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Gif,
+            gif(2, 10, Some(0)),
+        ));
+        assert!(cache.warm("avatar", &img3, (40, 40), true));
+        let work = step(&mut cache, true, Instant::now());
+        cache.poster_decoded(
+            "avatar",
+            work.posters[0].5,
+            poster(img3.bytes(), (40, 40), true, None),
+        );
+        // Registered while clipped out (not painted into `seen`) drops its poster while keeping the entry;
+        // returning on screen via `warm` requests a notify once without spinning.
+        assert!(!cache.register("avatar", &img3, (40, 40), true, None, true));
+        let _ = step(&mut cache, true, Instant::now());
+        assert!(cache.entries.contains_key("avatar"));
+        assert!(!cache.has_frame("avatar"));
+        assert!(cache.warm("avatar", &img3, (40, 40), true));
+        assert!(!cache.warm("avatar", &img3, (40, 40), true));
+    }
+
+    #[test]
+    fn external_popout_views_request_main_wake_while_region_views_do_not() {
+        let region_a = EntityId::from(1u64);
+        let region_b = EntityId::from(2u64);
+        let popout = EntityId::from(99u64);
+        let is_region = |id| id == region_a || id == region_b;
+        assert!(!needs_main_wake(&[region_a], is_region));
+        assert!(!needs_main_wake(&[region_a, region_b], is_region));
+        assert!(needs_main_wake(&[popout], is_region));
+        assert!(needs_main_wake(&[region_a, popout], is_region));
     }
 }

@@ -83,16 +83,77 @@ thread_local! {
     static IME_SPOT: std::cell::Cell<Option<(Point<Pixels>, usize)>> = const { std::cell::Cell::new(None) };
 }
 
+/// A colour in [`EditorStyle`]: either a design-system token resolved against the active theme at paint time, a
+/// fixed colour for surfaces with their own palette (such as themed user profiles), or a Light-theme token override
+/// that keeps dark themes on an exact measured colour.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StyleColor {
+    Token(&'static str),
+    Fixed(Hsla),
+    LightToken { light: &'static str, dark: Hsla },
+}
+
+impl StyleColor {
+    pub fn resolve(self) -> Hsla {
+        match self {
+            Self::Token(name) => crate::ui::color(name).into(),
+            Self::Fixed(colour) => colour,
+            Self::LightToken { light, dark } => {
+                if crate::ui::theme() == dc_tokens::Theme::Light {
+                    crate::ui::color(light).into()
+                } else {
+                    dark
+                }
+            }
+        }
+    }
+}
+
+/// Resolves `style.selection` for the active theme. Dark, Darker and Midnight keep the measured `#093da7` highlight
+/// unchanged (~8.5:1 against `#f3f3f4`). Because editors paint glyphs in their own run colours rather than swapping
+/// to white `HighlightText` as Chromium on Windows does, Light uses `--blue-230` (`#b8d7ff`, ~9.1:1 on `#2e2e34`) for
+/// dark text while preserving the dark highlight for light-on-dark surfaces (e.g. white text or dark themed profiles).
+fn resolve_selection(style: &EditorStyle) -> Hsla {
+    match style.selection {
+        StyleColor::LightToken { light, dark } => {
+            if crate::ui::theme() == dc_tokens::Theme::Light && style.text.resolve().l < 0.5 {
+                crate::ui::color(light).into()
+            } else {
+                dark
+            }
+        }
+        other => other.resolve(),
+    }
+}
+
+impl From<Hsla> for StyleColor {
+    fn from(colour: Hsla) -> Self {
+        Self::Fixed(colour)
+    }
+}
+
+impl From<gpui::Rgba> for StyleColor {
+    fn from(colour: gpui::Rgba) -> Self {
+        Self::Fixed(colour.into())
+    }
+}
+
+impl From<&'static str> for StyleColor {
+    fn from(token: &'static str) -> Self {
+        Self::Token(token)
+    }
+}
+
 pub struct EditorStyle {
     pub font: Font,
     pub size: f32,
     pub line_height: f32,
-    pub text: Hsla,
-    pub placeholder: Hsla,
+    pub text: StyleColor,
+    pub placeholder: StyleColor,
     /// The placeholder in italics (the profile note's "Click to add a note").
     pub placeholder_italic: bool,
-    pub selection: Hsla,
-    pub caret: Hsla,
+    pub selection: StyleColor,
+    pub caret: StyleColor,
 }
 
 /// Blink's caret rhythm (`LayoutTheme::CaretBlinkInterval`, which on Windows is the system's `GetCaretBlinkTime`, 530 ms
@@ -849,12 +910,12 @@ impl Editor {
                 Some(message) => SharedString::from(dc_intl::tr(message)),
                 None => self.placeholder.clone(),
             };
-            (hint, font, self.style.placeholder)
+            (hint, font, self.style.placeholder.resolve())
         } else {
             (
                 SharedString::from(self.buffer.text().replace('\n', " ")),
                 self.style.font.clone(),
-                self.style.text,
+                self.style.text.resolve(),
             )
         };
         if shown.is_empty() {
@@ -1426,22 +1487,37 @@ fn run(text_length: usize, font: &Font, color: Hsla, underline: bool) -> TextRun
 }
 
 /// One run per marked or unmarked stretch of a paragraph, so the composition is underlined as the OS expects.
+fn code_line_runs(
+    offset: usize,
+    length: usize,
+    marked: Option<&Range<usize>>,
+    code_family: &SharedString,
+    style: &EditorStyle,
+) -> Vec<TextRun> {
+    let text = style.text.resolve();
+    edit_runs(runs_for(offset, length, marked, style), 0..length, |run| {
+        run.font.family = code_family.clone();
+        run.color = text;
+    })
+}
+
 fn runs_for(
     start: usize,
     length: usize,
     marked: Option<&Range<usize>>,
     style: &EditorStyle,
 ) -> Vec<TextRun> {
+    let text = style.text.resolve();
     let end = start + length;
     let Some(marked) = marked.filter(|marked| marked.start < end && marked.end > start) else {
-        return vec![run(length, &style.font, style.text, false)];
+        return vec![run(length, &style.font, text, false)];
     };
     let (from, to) = (marked.start.max(start), marked.end.min(end));
     let parts = [(start, from, false), (from, to, true), (to, end, false)];
     parts
         .iter()
         .filter(|(left, right, _)| right > left)
-        .map(|(left, right, underline)| run(right - left, &style.font, style.text, *underline))
+        .map(|(left, right, underline)| run(right - left, &style.font, text, *underline))
         .collect()
 }
 
@@ -1473,11 +1549,12 @@ fn styled_runs(
             _ => parts.push((1, *flag, under)),
         }
     }
+    let base_text = style.text.resolve();
     parts
         .into_iter()
         .map(|(length, flag, under)| {
             let mut font = style.font.clone();
-            let mut tint = style.text;
+            let mut tint = base_text;
             let mut strike = false;
             let mut underline = under;
             if flag & mp::BOLD != 0 {
@@ -1638,13 +1715,12 @@ fn shape(editor: &Editor, width: Option<Pixels>, window: &Window) -> Vec<(Line, 
                 // `.codeLine_nsjAhz`: the whole line in the code font at 85%, `--text-default`.
                 LineKind::Code => {
                     size = code_size;
-                    edit_runs(
-                        runs_for(offset, paragraph.len(), marked.as_ref(), style),
-                        0..paragraph.len(),
-                        |run| {
-                            run.font.family = code_family.clone();
-                            run.color = style.text;
-                        },
+                    code_line_runs(
+                        offset,
+                        paragraph.len(),
+                        marked.as_ref(),
+                        &code_family,
+                        style,
                     )
                 }
                 // `.before_subtext_nsjAhz` (weight 700) and `.subtext_nsjAhz`: `--text-muted` at 13px, a link
@@ -1917,10 +1993,11 @@ impl Element for EditorElement {
             }
         };
         let laid = laid.borrow();
+        let selection_bg = resolve_selection(&style);
         for selected in laid.selection_bounds(selection.clone()) {
             window.paint_quad(fill(
                 Bounds::new(bounds.origin + selected.origin, selected.size),
-                style.selection,
+                selection_bg,
             ));
         }
 
@@ -1932,7 +2009,7 @@ impl Element for EditorElement {
             let runs = [run(
                 placeholder.len(),
                 &placeholder_font,
-                style.placeholder,
+                style.placeholder.resolve(),
                 false,
             )];
             // A text area's hint wraps; fields such as header search truncate only their hint. The composer's
@@ -2007,7 +2084,7 @@ impl Element for EditorElement {
                     bounds.origin + position,
                     size(px(1.), px(style.line_height)),
                 ),
-                style.caret,
+                style.caret.resolve(),
             ));
         }
     }
@@ -2195,6 +2272,105 @@ mod blink_tests {
         assert_eq!(caret_next_toggle_ms(530, 530), 530);
         assert_eq!(caret_next_toggle_ms(1000, 530), 60);
     }
+
+    fn contrast_ratio(a: Hsla, b: Hsla) -> f32 {
+        fn luminance(colour: Hsla) -> f32 {
+            let rgb: gpui::Rgba = colour.into();
+            let linear = |channel: f32| {
+                if channel <= 0.04045 {
+                    channel / 12.92
+                } else {
+                    ((channel + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(rgb.r) + 0.7152 * linear(rgb.g) + 0.0722 * linear(rgb.b)
+        }
+        let (hi, lo) = {
+            let (la, lb) = (luminance(a), luminance(b));
+            if la >= lb { (la, lb) } else { (lb, la) }
+        };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn token_backed_editor_style_follows_theme_changes() {
+        struct RestoreTheme(dc_tokens::Theme);
+        impl Drop for RestoreTheme {
+            fn drop(&mut self) {
+                crate::ui::set_theme(self.0);
+            }
+        }
+        let _restore = RestoreTheme(crate::ui::theme());
+        let dark_selection: Hsla = gpui::rgba(0x093d_a7ff).into();
+        let code_family = SharedString::from("Consolas");
+
+        crate::ui::set_theme(dc_tokens::Theme::Darker);
+        let style = EditorStyle {
+            font: gpui::font("Arial"),
+            size: FONT_SIZE,
+            line_height: LINE_HEIGHT,
+            text: StyleColor::Token("--text-default"),
+            placeholder: StyleColor::Token("--channel-text-area-placeholder"),
+            placeholder_italic: false,
+            selection: StyleColor::LightToken {
+                light: "--blue-230",
+                dark: dark_selection,
+            },
+            caret: StyleColor::Token("--text-default"),
+        };
+        let dark_runs = runs_for(0, 5, None, &style);
+        let dark_styled = styled_runs(0, "hello", None, &style);
+        let dark_code = code_line_runs(0, 5, None, &code_family, &style);
+        let dark_text: Hsla = crate::ui::color("--text-default").into();
+        let dark_bg: Hsla = crate::ui::color("--channeltextarea-background").into();
+        assert_eq!(dark_runs[0].color, dark_text);
+        assert_eq!(dark_styled[0].color, dark_text);
+        assert_eq!(dark_code[0].color, dark_text);
+        assert_eq!(dark_code[0].font.family, code_family);
+        assert_eq!(style.caret.resolve(), dark_text);
+        assert!(contrast_ratio(dark_text, dark_bg) >= 4.5);
+
+        for dark_theme in [
+            dc_tokens::Theme::Dark,
+            dc_tokens::Theme::Darker,
+            dc_tokens::Theme::Midnight,
+        ] {
+            crate::ui::set_theme(dark_theme);
+            assert_eq!(resolve_selection(&style), dark_selection);
+        }
+
+        crate::ui::set_theme(dc_tokens::Theme::Light);
+        let light_runs = runs_for(0, 5, None, &style);
+        let light_styled = styled_runs(0, "hello", None, &style);
+        let light_code = code_line_runs(0, 5, None, &code_family, &style);
+        let light_text: Hsla = crate::ui::color("--text-default").into();
+        let light_bg: Hsla = crate::ui::color("--channeltextarea-background").into();
+        let light_placeholder: Hsla = crate::ui::color("--channel-text-area-placeholder").into();
+        let light_selection: Hsla = crate::ui::color("--blue-230").into();
+        let resolved_selection = resolve_selection(&style);
+        let white_on_dark = EditorStyle {
+            font: gpui::font("Arial"),
+            size: FONT_SIZE,
+            line_height: LINE_HEIGHT,
+            text: StyleColor::Token("--white"),
+            placeholder: style.placeholder,
+            placeholder_italic: false,
+            selection: style.selection,
+            caret: style.caret,
+        };
+        let white_selection = resolve_selection(&white_on_dark);
+
+        assert_ne!(dark_text, light_text);
+        assert_eq!(light_runs[0].color, light_text);
+        assert_eq!(light_styled[0].color, light_text);
+        assert_eq!(light_code[0].color, light_text);
+        assert_eq!(style.placeholder.resolve(), light_placeholder);
+        assert_eq!(style.caret.resolve(), light_text);
+        assert!(contrast_ratio(light_text, light_bg) >= 4.5);
+        assert_eq!(resolved_selection, light_selection);
+        assert!(contrast_ratio(light_text, resolved_selection) >= 4.5);
+        assert_eq!(white_selection, dark_selection);
+    }
 }
 
 #[cfg(all(test, feature = "capture"))]
@@ -2206,11 +2382,11 @@ mod navigation_tests {
             font: gpui::font("Arial"),
             size: 16.,
             line_height: 22.,
-            text: gpui::white(),
-            placeholder: gpui::white(),
+            text: gpui::white().into(),
+            placeholder: gpui::white().into(),
             placeholder_italic: false,
-            selection: gpui::black(),
-            caret: gpui::white(),
+            selection: gpui::black().into(),
+            caret: gpui::white().into(),
         }
     }
 

@@ -3343,10 +3343,10 @@ mod tests {
         hub.prepare(t0);
         render(&mut hub, ROOT, 1, None);
         render(&mut hub, MESSAGES, 1, Some(src));
-        // After the build: building a player reads the stored volume.
-        hub.muted = true;
         assert!(!hub.media_playing(true), "not started");
         hub.play_or_toggle("att:1", t0);
+        // Set the test state after play has read the shared volume preferences.
+        hub.muted = true;
         assert!(hub.media_playing(true));
         assert!(!hub.media_playing(false), "muted in a hidden window");
 
@@ -3379,8 +3379,8 @@ mod tests {
         let t0 = Instant::now();
         hub.prepare(t0);
         hub.ensure_entry("att:1", src, (64, 64), false);
-        hub.muted = true;
         hub.play_or_toggle("att:1", t0);
+        hub.muted = true;
         // The next render: the signal is read first, then the players are ticked and built again.
         assert!(hub.media_playing(true));
         assert!(!hub.media_playing(false), "muted in a hidden window");

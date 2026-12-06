@@ -19,6 +19,11 @@ pub(super) fn should_animate(
     focused && (hovered || (!reduced_motion && !animate_on_hover && auto_play))
 }
 
+/// Server rail icon gate: requires window focus, even when `AlwaysAnimate::Icons` is enabled.
+fn should_animate_guild_icon(focused: bool, hovered: bool, always_animate: bool) -> bool {
+    focused && (hovered || always_animate)
+}
+
 pub(super) fn is_animated(hash: &str) -> bool {
     hash.starts_with("a_")
 }
@@ -150,7 +155,8 @@ impl super::Root {
         // tile would show nothing for a moment on every hover (its frames are let go once the pointer leaves).
         let pending = {
             let mut tiles = self.gif_tiles.borrow_mut();
-            (!tiles.has_frame(&key)).then(|| tiles.warm(&key, &image, (side, side), true))
+            (!tiles.has_frame_for(&key, &image, (side, side), true))
+                .then(|| tiles.warm(&key, &image, (side, side), true))
         };
         if let Some(waiting) = pending {
             if waiting {
@@ -181,7 +187,7 @@ impl super::Root {
         let hash = guild.icon.as_deref().filter(|hash| is_animated(hash))?;
         // Not in the pinned client: AlwaysAnimate's `icons` plays it all the time (`plugin_hooks/always_animate.rs`).
         let always = super::plugin_hooks::always_animate(super::plugin_hooks::AnimatePart::Icons);
-        if !always && (!hovered || !super::motion::window_active()) {
+        if !should_animate_guild_icon(super::motion::window_active(), hovered, always) {
             return None;
         }
         let scale = self.ui_scale.get();
@@ -404,5 +410,15 @@ mod tests {
             animated_url("https://cdn.discordapp.com/avatars/1/a_f", 64),
             "https://cdn.discordapp.com/avatars/1/a_f.webp?size=64&animated=true"
         );
+    }
+
+    #[test]
+    fn guild_icon_stops_animating_while_unfocused_even_with_always_animate() {
+        assert!(!should_animate_guild_icon(false, false, true));
+        assert!(!should_animate_guild_icon(false, true, true));
+        assert!(!should_animate_guild_icon(false, true, false));
+        assert!(should_animate_guild_icon(true, false, true));
+        assert!(should_animate_guild_icon(true, true, false));
+        assert!(!should_animate_guild_icon(true, false, false));
     }
 }

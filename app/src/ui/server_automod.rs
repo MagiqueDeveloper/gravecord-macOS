@@ -875,7 +875,7 @@ fn field_style(size: f32, line_height: f32) -> EditorStyle {
     let mut style = super::editor_style();
     style.size = size;
     style.line_height = line_height;
-    style.placeholder = super::hsla("--input-placeholder-text-default");
+    style.placeholder = "--input-placeholder-text-default".into();
     style
 }
 

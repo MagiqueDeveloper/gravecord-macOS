@@ -1464,7 +1464,7 @@ impl Root {
             let editor = cx.new(|cx| {
                 let mut style = super::editor_style();
                 // The slate editor's text is pure white (computed colour of the span in the capture).
-                style.text = super::hsla("--white");
+                style.text = "--white".into();
                 let mut editor = Editor::new(style, cx);
                 editor.set_max_utf16(GIFT_MESSAGE_LIMIT);
                 editor.set_reports_all_edits(true);

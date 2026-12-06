@@ -301,8 +301,9 @@ impl AudioPriority {
         #[cfg(windows)]
         {
             use windows::Win32::System::Threading::{
-                AvSetMmThreadCharacteristicsW, GetCurrentThread, GetThreadPriority,
-                SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                AVRT_PRIORITY_CRITICAL, AvSetMmThreadCharacteristicsW, AvSetMmThreadPriority,
+                GetCurrentThread, GetThreadPriority, SetThreadPriority,
+                THREAD_PRIORITY_ABOVE_NORMAL,
             };
             use windows::core::PCWSTR;
 
@@ -313,6 +314,10 @@ impl AudioPriority {
                 AvSetMmThreadCharacteristicsW(PCWSTR(PRO_AUDIO_TASK.as_ptr()), &raw mut task_index)
             }
             .ok();
+            if let Some(handle) = mmcss {
+                // SAFETY: `handle` came from `AvSetMmThreadCharacteristicsW` on this thread and has not been reverted.
+                let _ = unsafe { AvSetMmThreadPriority(handle, AVRT_PRIORITY_CRITICAL) };
+            }
             let previous_priority = if mmcss.is_none() {
                 // SAFETY: `GetCurrentThread` is a valid pseudo-handle for immediate calls on the calling thread.
                 let current = unsafe { GetCurrentThread() };

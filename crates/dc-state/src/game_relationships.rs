@@ -42,6 +42,10 @@ impl GameRelationshipStore {
         self.pending_incoming
     }
 
+    pub(crate) fn user_ids(&self) -> impl Iterator<Item = Id> + '_ {
+        self.entries.keys().map(|(user, _)| *user)
+    }
+
     /// `getPendingOutgoingCount`.
     pub fn pending_outgoing_count(&self) -> u64 {
         self.pending_outgoing

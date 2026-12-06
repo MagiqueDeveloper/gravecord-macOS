@@ -37,7 +37,7 @@ struct RrSourceState {
     cumulative_lost_u64: u64,
     last_percent: f32,
     last_at: Instant,
-    last_rtt_ms: Option<u64>,
+    last_rtt: Option<(Duration, Instant)>,
 }
 
 /// Tracks outbound packet delivery outcomes per session and per SSRC.
@@ -130,7 +130,7 @@ impl OutboundLossTracker {
         self.ever_measured = true;
         let fraction_pct = f32::from(block.fraction_lost) * 100.0 / 256.0;
         let cum_u64 = u64::try_from(block.cumulative_lost).unwrap_or(0);
-        let rtt_ms = (block.last_sender_report != 0)
+        let rtt = (block.last_sender_report != 0)
             .then(|| {
                 self.sent_sr_times
                     .iter()
@@ -139,29 +139,29 @@ impl OutboundLossTracker {
                     .map(|(_, _, sent_at)| {
                         let elapsed = now.saturating_duration_since(*sent_at);
                         let delay = Duration::from_secs_f64(f64::from(block.delay) / 65_536.0);
-                        elapsed.saturating_sub(delay).as_millis() as u64
+                        elapsed.saturating_sub(delay)
                     })
             })
-            .flatten();
+            .flatten()
+            .filter(|rtt| !rtt.is_zero());
 
-        let (prev_cum, prev_rtt, delta_pct) =
-            if let Some(prev) = self.rr_by_ssrc.get(&block.ssrc) {
-                let expected_delta = block.highest_seq.wrapping_sub(prev.last_highest_seq);
-                let delta_pct = if expected_delta > 0 && expected_delta < 0x8000_0000 {
-                    let lost_delta =
-                        i64::from(block.cumulative_lost) - i64::from(prev.last_cumulative_lost);
-                    if lost_delta > 0 {
-                        ((lost_delta as f32) / (expected_delta as f32)).clamp(0.0, 1.0) * 100.0
-                    } else {
-                        0.0
-                    }
+        let (prev_cum, prev_rtt, delta_pct) = if let Some(prev) = self.rr_by_ssrc.get(&block.ssrc) {
+            let expected_delta = block.highest_seq.wrapping_sub(prev.last_highest_seq);
+            let delta_pct = if expected_delta > 0 && expected_delta < 0x8000_0000 {
+                let lost_delta =
+                    i64::from(block.cumulative_lost) - i64::from(prev.last_cumulative_lost);
+                if lost_delta > 0 {
+                    ((lost_delta as f32) / (expected_delta as f32)).clamp(0.0, 1.0) * 100.0
                 } else {
                     0.0
-                };
-                (prev.cumulative_lost_u64, prev.last_rtt_ms, delta_pct)
+                }
             } else {
-                (0, None, 0.0)
+                0.0
             };
+            (prev.cumulative_lost_u64, prev.last_rtt, delta_pct)
+        } else {
+            (0, None, 0.0)
+        };
 
         let percent = fraction_pct.max(delta_pct).clamp(0.0, 100.0);
         self.rr_by_ssrc.insert(
@@ -172,9 +172,15 @@ impl OutboundLossTracker {
                 cumulative_lost_u64: prev_cum.max(cum_u64),
                 last_percent: percent,
                 last_at: now,
-                last_rtt_ms: rtt_ms.or(prev_rtt),
+                last_rtt: rtt.map(|sample| (sample, now)).or(prev_rtt),
             },
         );
+    }
+
+    /// A fresh RTT measured from an echo of our sender report for this media source.
+    pub fn receiver_rtt(&self, ssrc: u32, now: Instant) -> Option<Duration> {
+        let (rtt, at) = self.rr_by_ssrc.get(&ssrc)?.last_rtt?;
+        (now.saturating_duration_since(at) <= RR_FRESHNESS).then_some(rtt)
     }
 
     fn settle_and_prune(&mut self, now: Instant) {
@@ -294,7 +300,7 @@ impl OutboundLossTracker {
                 ssrc,
                 bitrate_bps,
                 fraction_lost: (rr.last_percent / 100.0).clamp(0.0, 1.0),
-                rtt_ms: rr.last_rtt_ms,
+                rtt_ms: rr.last_rtt.map(|(rtt, _)| rtt.as_millis() as u64),
             })
             .collect();
         out.sort_by_key(|r| r.ssrc);
@@ -517,7 +523,18 @@ mod tests {
         assert_eq!(reports[0].ssrc, ssrc);
         assert_eq!(reports[0].bitrate_bps, 64_000);
         assert!((reports[0].fraction_lost - (26.0 / 256.0)).abs() < 0.001);
-        let rtt = reports[0].rtt_ms.expect("RTT must be computed from SR echo");
+        let rtt = reports[0]
+            .rtt_ms
+            .expect("RTT must be computed from SR echo");
         assert!((98..=101).contains(&rtt), "expected ~100ms RTT, got {rtt}");
+        assert_eq!(
+            tracker.receiver_rtt(ssrc, recv_at).unwrap().as_millis(),
+            u128::from(rtt)
+        );
+        assert_eq!(tracker.receiver_rtt(ssrc + 1, recv_at), None);
+        assert_eq!(
+            tracker.receiver_rtt(ssrc, recv_at + RR_FRESHNESS + Duration::from_millis(1)),
+            None
+        );
     }
 }

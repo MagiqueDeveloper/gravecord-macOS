@@ -1,6 +1,9 @@
 //! H.264 RTP sending: packetizer, pacer, retransmission history and the loss-based rate control, shared by the camera
 //! and Go Live. Adapted from Serein `crates/discord-voice/src/video.rs` (MIT OR Apache-2.0).
-use std::{collections::VecDeque, time::Duration};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    time::Duration,
+};
 use tokio::time::Instant;
 
 const MTU: usize = 1200;
@@ -452,6 +455,8 @@ impl Rate {
 const HISTORY_PACKETS: usize = 2048;
 const HISTORY_BYTES: usize = 2 * 1024 * 1024;
 const HISTORY_AGE: Duration = Duration::from_secs(1);
+/// Upper bound for RTT-scaled packet history retention so bufferbloated links still prune promptly.
+const MAX_HISTORY_AGE: Duration = Duration::from_secs(10);
 /// Resends of one packet; a request past this costs a keyframe instead. The receiver asks at most ten times
 /// (libwebrtc's `kMaxNackRetries`), and libwebrtc's sender sets no lower bound of its own.
 const MAX_RESENDS: u8 = 10;
@@ -474,8 +479,15 @@ impl Sent {
 #[derive(Default)]
 pub(crate) struct History {
     packets: VecDeque<Sent>,
+    /// Monotonic slot id corresponding to `packets[0]`.
+    head: u64,
+    /// O(1) lookup from RTP sequence number to monotonic slot id inside `packets`.
+    index: HashMap<u16, u64>,
     bytes: usize,
     pending: VecDeque<u16>,
+    pending_set: HashSet<u16>,
+    /// A second request for the same packet can cross the first repair in flight.
+    repair_rtt: Option<Duration>,
     /// The packet padding resends (`PaddingMode::kRecentLargePacket`, which libwebrtc's RTP module uses): the newest one
     /// about as large as the largest seen, kept after it left the history.
     large: Option<Packet>,
@@ -495,10 +507,55 @@ const RTX_HEADER: usize = 2;
 /// `kMaxPaddingLength` of `rtp_sender.h`: the padding of one padding-only packet (`PaddingBytesInPacket` always uses
 /// all of it for video).
 const MAX_PADDING_LENGTH: usize = 255;
+fn packet_sequence(packet: &Packet) -> u16 {
+    u16::from_be_bytes([packet.header[2], packet.header[3]])
+}
+
 impl History {
+    pub fn set_round_trip(&mut self, rtt: Option<Duration>) {
+        self.repair_rtt = rtt;
+    }
+
+    fn retry_spacing(&self) -> Duration {
+        RESEND_SPACING.saturating_add(self.repair_rtt.unwrap_or(Duration::ZERO))
+    }
+
+    fn max_age(&self) -> Duration {
+        self.retry_spacing()
+            .saturating_mul(3)
+            .clamp(HISTORY_AGE, MAX_HISTORY_AGE)
+    }
+
+    fn pop_oldest(&mut self) {
+        if let Some(evicted) = self.packets.pop_front() {
+            let slot = self.head;
+            self.head = self.head.wrapping_add(1);
+            self.bytes -= evicted.bytes();
+            let seq = packet_sequence(&evicted.packet);
+            if self.index.get(&seq) == Some(&slot) {
+                self.index.remove(&seq);
+            }
+        }
+    }
+
+    fn get(&self, seq: u16) -> Option<&Sent> {
+        let &slot = self.index.get(&seq)?;
+        let offset = usize::try_from(slot.checked_sub(self.head)?).ok()?;
+        self.packets.get(offset)
+    }
+
+    fn get_mut(&mut self, seq: u16) -> Option<&mut Sent> {
+        let &slot = self.index.get(&seq)?;
+        let offset = usize::try_from(slot.checked_sub(self.head)?).ok()?;
+        self.packets.get_mut(offset)
+    }
+
     pub fn clear(&mut self) {
         self.packets.clear();
+        self.head = 0;
+        self.index.clear();
         self.pending.clear();
+        self.pending_set.clear();
         self.bytes = 0;
         self.large = None;
     }
@@ -546,15 +603,17 @@ impl History {
         out
     }
     pub fn expire(&mut self, now: Instant) {
+        let max_age = self.max_age();
         while self
             .packets
             .front()
-            .is_some_and(|sent| now.duration_since(sent.at) >= HISTORY_AGE)
+            .is_some_and(|sent| now.saturating_duration_since(sent.at) >= max_age)
         {
-            self.bytes -= self.packets.pop_front().unwrap().bytes();
+            self.pop_oldest();
         }
         if self.packets.is_empty() {
             self.pending.clear();
+            self.pending_set.clear();
         }
     }
     pub fn remember(&mut self, packet: Packet, now: Instant) {
@@ -565,11 +624,10 @@ impl History {
             packet.header[6],
             packet.header[7],
         ]));
+        let seq = packet_sequence(&packet);
         let replace = self.large.as_ref().is_none_or(|large| {
-            let newer = u16::from_be_bytes([packet.header[2], packet.header[3]]).wrapping_sub(
-                u16::from_be_bytes([large.header[2], large.header[3]])
-                    .wrapping_add(MAX_OLD_PADDING_SEQUENCE),
-            );
+            let newer =
+                seq.wrapping_sub(packet_sequence(large).wrapping_add(MAX_OLD_PADDING_SEQUENCE));
             packet.payload.len() + PADDING_SIZE_HYSTERESIS > large.payload.len()
                 || (newer != 0 && newer < 0x8000)
         });
@@ -590,21 +648,20 @@ impl History {
             return;
         }
         while self.packets.len() >= HISTORY_PACKETS || self.bytes + bytes > HISTORY_BYTES {
-            self.bytes -= self.packets.pop_front().unwrap().bytes();
+            self.pop_oldest();
         }
+        let slot = self.head + self.packets.len() as u64;
         self.bytes += bytes;
         self.packets.push_back(sent);
+        self.index.insert(seq, slot);
     }
     /// A cache miss needs an IDR instead of resending media outside the repair window.
     pub fn request(&mut self, sequences: &[u16], now: Instant) -> bool {
         self.expire(now);
+        let retry_spacing = self.retry_spacing();
         let mut missing = false;
         for &seq in sequences.iter().take(128) {
-            let Some(sent) = self
-                .packets
-                .iter()
-                .find(|sent| sent.packet.header[2..4] == seq.to_be_bytes())
-            else {
+            let Some(sent) = self.get(seq) else {
                 missing = true;
                 continue;
             };
@@ -613,12 +670,13 @@ impl History {
                 continue;
             }
             if self.pending.len() < 128
-                && !self.pending.contains(&seq)
+                && !self.pending_set.contains(&seq)
                 && sent
                     .last_retry
-                    .is_none_or(|at| now.duration_since(at) >= RESEND_SPACING)
+                    .is_none_or(|at| now.saturating_duration_since(at) >= retry_spacing)
             {
                 self.pending.push_back(seq);
+                self.pending_set.insert(seq);
             }
         }
         missing
@@ -634,11 +692,8 @@ impl History {
         // Drain stale requests in this bounded pass, rather than charging an MTU
         // of repair budget for each one and blocking newer useful retransmissions.
         while let Some(seq) = self.pending.pop_front() {
-            let Some(sent) = self
-                .packets
-                .iter_mut()
-                .find(|sent| sent.packet.header[2..4] == seq.to_be_bytes())
-            else {
+            self.pending_set.remove(&seq);
+            let Some(sent) = self.get_mut(seq) else {
                 continue;
             };
             if sent.retries >= MAX_RESENDS {
@@ -829,6 +884,97 @@ mod tests {
         // Half a second after the first, the window has room again.
         let later = start + Duration::from_millis(900);
         assert!(pacer.allow_repair(later, 1_000_000));
+    }
+
+    #[test]
+    fn repeating_a_nack_does_not_retry_before_the_prior_repair_can_arrive() {
+        let start = Instant::now();
+        let mut history = History::default();
+        let mut repair_sequence = 100;
+        let rtt = Duration::from_millis(70);
+        history.set_round_trip(Some(rtt));
+        history.remember(
+            Packet {
+                header: crate::rtp::video_header(crate::rtp::H264_PAYLOAD_TYPE, true, 42, 5, 9),
+                payload: vec![1, 2, 3],
+            },
+            start,
+        );
+        assert!(!history.request(&[42], start));
+        assert!(history.repair(11, &mut repair_sequence, start).is_some());
+
+        let before_rtt = start + Duration::from_millis(30);
+        assert!(!history.request(&[42], before_rtt));
+        assert!(
+            history
+                .repair(11, &mut repair_sequence, before_rtt)
+                .is_none()
+        );
+
+        let at_rtt = start + rtt;
+        assert!(!history.request(&[42], at_rtt));
+        assert!(
+            history.repair(11, &mut repair_sequence, at_rtt).is_none(),
+            "cooldown is base + rtt so a retry at rtt alone is still suppressed"
+        );
+
+        let at_cooldown = start + RESEND_SPACING + rtt;
+        assert!(!history.request(&[42], at_cooldown));
+        assert!(
+            history
+                .repair(11, &mut repair_sequence, at_cooldown)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn history_prune_age_scales_with_rtt_and_index_stays_consistent() {
+        let start = Instant::now();
+        let make = |seq: u16, byte: u8| Packet {
+            header: crate::rtp::video_header(crate::rtp::H264_PAYLOAD_TYPE, true, seq, 5, 9),
+            payload: vec![byte; 4],
+        };
+        let mut history = History::default();
+        // RTT 500 ms -> cooldown 520 ms -> retention 3 * 520 ms = 1560 ms (> 1 s base).
+        history.set_round_trip(Some(Duration::from_millis(500)));
+        history.remember(make(10, 1), start);
+        assert!(!history.request(&[10], start + Duration::from_millis(1_559)));
+        assert!(history.request(&[10], start + Duration::from_millis(1_560)));
+        assert!(history.index.is_empty());
+        assert!(history.pending_set.is_empty());
+
+        // Extreme RTT is clamped to MAX_HISTORY_AGE (10 s).
+        history.set_round_trip(Some(Duration::from_secs(5)));
+        history.remember(make(11, 2), start);
+        assert!(!history.request(&[11], start + Duration::from_millis(9_999)));
+        assert!(history.request(&[11], start + MAX_HISTORY_AGE));
+
+        // Capacity eviction stays bounded at HISTORY_PACKETS and keeps O(1) lookup exact across wraparound.
+        history.set_round_trip(None);
+        let base = 65_000u16;
+        for i in 0..(HISTORY_PACKETS as u16 + 5) {
+            history.remember(make(base.wrapping_add(i), (i & 0xff) as u8), start);
+        }
+        assert_eq!(history.packets.len(), HISTORY_PACKETS);
+        assert_eq!(history.index.len(), HISTORY_PACKETS);
+        assert!(history.request(&[base, base.wrapping_add(4)], start));
+        let mut rtx_seq = 1u16;
+        let oldest_kept = base.wrapping_add(5);
+        assert!(!history.request(&[oldest_kept, oldest_kept], start));
+        assert_eq!(history.pending.len(), 1);
+        let repaired = history.repair(11, &mut rtx_seq, start).unwrap();
+        assert_eq!(&repaired.payload[..2], &oldest_kept.to_be_bytes());
+        assert!(history.pending_set.is_empty());
+
+        // Duplicate sequence insertion does not drop the newer entry when the older entry evicts.
+        let mut dup = History::default();
+        dup.remember(make(7, 0xaa), start);
+        dup.remember(make(7, 0xbb), start + Duration::from_millis(500));
+        dup.expire(start + HISTORY_AGE);
+        assert_eq!(dup.packets.len(), 1);
+        assert!(!dup.request(&[7], start + HISTORY_AGE));
+        let repaired = dup.repair(11, &mut rtx_seq, start + HISTORY_AGE).unwrap();
+        assert_eq!(&repaired.payload[2..], &[0xbb; 4]);
     }
 
     #[test]

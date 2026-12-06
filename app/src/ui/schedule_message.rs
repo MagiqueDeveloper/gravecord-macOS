@@ -10,7 +10,7 @@
 use super::guild_events::{field_label, pickers, schedule as times};
 use super::modal::{self, Tone};
 use super::saved::ToastIcon;
-use super::{Root, color, editor_style, hsla, icon};
+use super::{Root, color, editor_style, icon};
 use crate::editor::{Editor, EditorEvent};
 use crate::net::{Request, Upload};
 use crate::parity::Parity;
@@ -247,7 +247,7 @@ impl Root {
         let time = cx.new(|cx| {
             let mut style = editor_style();
             style.line_height = 20.;
-            style.placeholder = hsla("--input-placeholder-text-default");
+            style.placeholder = "--input-placeholder-text-default".into();
             let mut editor = Editor::new(style, cx);
             editor.set_single_line(true);
             // Enter applies the typed time and keeps the field's text.
@@ -312,7 +312,7 @@ impl Root {
         let time = cx.new(|cx| {
             let mut style = editor_style();
             style.line_height = 20.;
-            style.placeholder = hsla("--input-placeholder-text-default");
+            style.placeholder = "--input-placeholder-text-default".into();
             let mut editor = Editor::new(style, cx);
             editor.set_single_line(true);
             editor.set_keeps_text(true);

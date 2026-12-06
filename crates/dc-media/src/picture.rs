@@ -116,8 +116,10 @@ impl Picture {
             }
             .map(f32::from)
         };
-        let columns = chroma_taps(width, chroma_width);
-        let lines = chroma_taps(height, chroma_height);
+        // The default siting (`Colour::chroma_centred` false): columns co-sited with the even luma columns, rows half
+        // way between luma rows.
+        let columns = chroma_taps(width, chroma_width, 0.0);
+        let lines = chroma_taps(height, chroma_height, 0.25);
         let mut rgba = vec![0; width * height * 4];
         for (y, row) in rgba.chunks_exact_mut(width * 4).enumerate() {
             let (top, bottom, down) = lines[y];
@@ -162,6 +164,10 @@ pub struct Colour {
     pub bt709: bool,
     /// `video_full_range_flag`: luma and chroma use 0 to 255 instead of 16 to 235 and 16 to 240.
     pub full_range: bool,
+    /// The chroma samples sit horizontally half way between two luma columns (`chroma_sample_loc_type` 1, 3 or 5)
+    /// rather than on the even ones (0, 2 or 4; 0 when the stream says nothing). Vertically they are taken as half
+    /// way between two luma rows either way.
+    pub chroma_centred: bool,
 }
 
 impl Colour {
@@ -170,6 +176,7 @@ impl Colour {
         signal.map_or_else(Self::default, |signal| Self {
             bt709: signal.matrix == Some(1),
             full_range: signal.full_range,
+            chroma_centred: matches!(signal.chroma_location, Some(1 | 3 | 5)),
         })
     }
 
@@ -188,6 +195,7 @@ impl Colour {
         };
         let fixed = |value: f64| (value * 16384.0).round() as i32;
         Fixed {
+            centred: self.chroma_centred,
             black: if self.full_range { 0 } else { 16 },
             luma: fixed(luma_scale),
             cr_r: fixed(2.0 * (1.0 - kr) * chroma_scale),
@@ -202,6 +210,8 @@ impl Colour {
 /// green.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Fixed {
+    /// Chroma samples half way between luma columns ([`Colour::chroma_centred`]).
+    centred: bool,
     black: i32,
     luma: i32,
     cr_r: i32,
@@ -223,7 +233,22 @@ pub fn shrink_packed(
     out_width: usize,
     out_height: usize,
 ) -> Option<Vec<u8>> {
-    shrink::<4>(pixels, width, height, out_width, out_height)
+    let mut out = vec![0u8; out_width.checked_mul(out_height)?.checked_mul(4)?];
+    shrink::<4>(pixels, width, height, out_width, out_height, &mut out)?;
+    Some(out)
+}
+
+/// [`shrink_packed`] into `out`, which must be exactly `out_width * out_height * 4` bytes: a caller that shrinks a
+/// picture of the same size again and again (video) reuses one buffer.
+pub fn shrink_packed_into(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    out_width: usize,
+    out_height: usize,
+    out: &mut [u8],
+) -> Option<()> {
+    shrink::<4>(pixels, width, height, out_width, out_height, out)
 }
 
 /// [`shrink_packed`] for samples of `C` interleaved channels.
@@ -233,16 +258,18 @@ fn shrink<const C: usize>(
     height: usize,
     out_width: usize,
     out_height: usize,
-) -> Option<Vec<u8>> {
+    out: &mut [u8],
+) -> Option<()> {
     if out_width == 0 || out_height == 0 || out_width > width || out_height > height {
         return None;
     }
-    if pixels.len() != width.checked_mul(height)?.checked_mul(C)? {
+    if pixels.len() != width.checked_mul(height)?.checked_mul(C)?
+        || out.len() != out_width.checked_mul(out_height)?.checked_mul(C)?
+    {
         return None;
     }
     let columns = area_taps(width, out_width);
     let rows = area_taps(height, out_height);
-    let mut out = vec![0u8; out_width * out_height * C];
     // Per destination row: the covered source rows summed by weight over the full width (contiguous, so it
     // vectorizes), then that one row shrunk across. 8 fractional bits are kept between the passes.
     let mut down = vec![0u32; width * C];
@@ -272,7 +299,7 @@ fn shrink<const C: usize>(
             }
         }
     }
-    Some(out)
+    Some(())
 }
 
 /// For each of `out` destination samples over `source` ones: the first source sample it covers and the 12-bit weights
@@ -501,14 +528,19 @@ impl Planes<'_> {
                 .enumerate()
             {
                 let j = x / 2;
-                let other = if x.is_multiple_of(2) {
-                    j.saturating_sub(1)
-                } else {
-                    (j + 1).min(chroma_width - 1)
+                // Centred samples: pixel x is at chroma position x / 2 - 1/4, between columns (j - 1, j) at 1:3 for
+                // even x and (j, j + 1) at 3:1 for odd x. Co-sited samples: an even pixel is on column j, an odd one
+                // half way between j and j + 1. Clamped at the edges.
+                let next = (j + 1).min(chroma_width - 1);
+                let (near, far) = match (self.fixed.centred, x.is_multiple_of(2)) {
+                    (true, true) => ((j, 3), (j.saturating_sub(1), 1)),
+                    (true, false) => ((j, 3), (next, 1)),
+                    (false, true) => ((j, 4), (j, 0)),
+                    (false, false) => ((j, 2), (next, 2)),
                 };
                 // Chroma times 16, centred.
-                let cb = 3 * line[j].0 + line[other].0 - 128 * 16;
-                let cr = 3 * line[j].1 + line[other].1 - 128 * 16;
+                let cb = near.1 * line[near.0].0 + far.1 * line[far.0].0 - 128 * 16;
+                let cr = near.1 * line[near.0].1 + far.1 * line[far.0].1 - 128 * 16;
                 let fixed = &self.fixed;
                 let luma = (i32::from(value) - fixed.black) * fixed.luma + (1 << 13);
                 let channel = |sum: i32| (sum >> 14).clamp(0, 255) as u8;
@@ -523,12 +555,13 @@ impl Planes<'_> {
     }
 }
 
-/// Bilinear taps (low, high, weight of high) mapping each of `output` pixel centres onto a `source`-texel plane,
-/// clamped to its edges like a GPU sampler.
-fn chroma_taps(output: usize, source: usize) -> Vec<(usize, usize, f32)> {
+/// Bilinear taps (low, high, weight of high) on a plane of `source` chroma samples for each of `output` pixels, the
+/// plane subsampled 2:1: pixel `i` is at chroma position `i / 2 - offset` (0 for samples co-sited with the even
+/// pixels, a quarter for samples half way between two), clamped to the edges like a GPU sampler.
+fn chroma_taps(output: usize, source: usize, offset: f32) -> Vec<(usize, usize, f32)> {
     (0..output)
         .map(|index| {
-            let position = (index as f32 + 0.5) * source as f32 / output as f32 - 0.5;
+            let position = index as f32 / 2.0 - offset;
             let base = position.floor();
             let clamp = |value: f32| (value.max(0.0) as usize).min(source - 1);
             (clamp(base), clamp(base + 1.0), position - base)
@@ -659,11 +692,16 @@ mod tests {
 
     #[test]
     fn chroma_is_interpolated_like_a_gpu_sampler() {
-        // 4x1 mid-grey luma over two chroma columns, Cb 64 then 192: pixel centres map to chroma positions -0.25, 0.25,
-        // 0.75 and 1.25, so the edges clamp and the middle pixels blend 3:1 and 1:3.
+        // 4x1 mid-grey luma over two chroma columns, Cb 64 then 192. Centred samples: pixel centres map to chroma
+        // positions -0.25, 0.25, 0.75 and 1.25, so the edges clamp and the middle pixels blend 3:1 and 1:3. Co-sited
+        // with the even pixels (the default): 0, 0.5, 1 and 1.5.
         assert_eq!(
-            chroma_taps(4, 2),
+            chroma_taps(4, 2, 0.25),
             vec![(0, 0, 0.75), (0, 1, 0.25), (0, 1, 0.75), (1, 1, 0.25)]
+        );
+        assert_eq!(
+            chroma_taps(4, 2, 0.0),
+            vec![(0, 1, 0.0), (0, 1, 0.5), (1, 1, 0.0), (1, 1, 0.5)]
         );
         let picture = Picture {
             width: 4,
@@ -678,7 +716,7 @@ mod tests {
             .map(|pixel| pixel[2])
             .collect();
         assert!(
-            blue[0] < blue[1] && blue[1] < blue[2] && blue[2] < blue[3],
+            blue[0] < blue[1] && blue[1] < blue[2] && blue[2] == blue[3],
             "{blue:?}"
         );
     }
@@ -789,6 +827,7 @@ mod tests {
         let bt709 = Colour {
             bt709: true,
             full_range: false,
+            chroma_centred: false,
         };
         let shown = bgra(&red, bt709);
         assert!(
@@ -804,6 +843,7 @@ mod tests {
         let full = Colour {
             bt709: false,
             full_range: true,
+            chroma_centred: false,
         };
         assert_eq!(
             bgra(&flat(4, 2, Layout::Nv12, 0, 128, 128), full),
@@ -827,6 +867,7 @@ mod tests {
             primaries: Some(1),
             transfer: Some(1),
             matrix,
+            chroma_location: None,
         };
         assert_eq!(Colour::from_signal(None), Colour::default());
         assert_eq!(Colour::from_signal(Some(signal(Some(1), false))), bt709);
@@ -835,6 +876,84 @@ mod tests {
             Colour::from_signal(Some(signal(None, false))),
             Colour::default()
         );
+    }
+
+    /// The integer path against the conversion written out in floating point: the matrix and range signalled, chroma
+    /// interpolated linearly at the position its siting gives each pixel (co-sited with the even columns, or half way
+    /// between columns; half way between rows), clamped at the edges.
+    #[test]
+    fn the_integer_conversion_matches_the_exact_one_for_both_sitings() {
+        let (width, height) = (16usize, 8usize);
+        let mut data = Vec::with_capacity(width * height * 3 / 2);
+        data.extend((0..width * height).map(|i| (16 + (i * 37) % 220) as u8));
+        data.extend((0..width * height / 2).map(|i| (16 + (i * 53 + i / 7 * 29) % 225) as u8));
+        let picture = Picture {
+            width: width as u32,
+            height: height as u32,
+            layout: Layout::Nv12,
+            data: data.clone(),
+        };
+        for (bt709, full_range, chroma_centred) in [
+            (false, false, false),
+            (false, false, true),
+            (true, false, false),
+            (true, true, true),
+        ] {
+            let colour = Colour {
+                bt709,
+                full_range,
+                chroma_centred,
+            };
+            let mut out = vec![0; width * height * 4];
+            picture.write_bgra_in(&mut out, colour).unwrap();
+            let (cw, ch) = (width / 2, height / 2);
+            let chroma = |x: usize, y: usize, k: usize| {
+                f64::from(data[width * height + (y * cw + x) * 2 + k])
+            };
+            let lerp = |position: f64, size: usize| {
+                let base = position.floor();
+                let clamp = |v: f64| (v.max(0.0) as usize).min(size - 1);
+                (clamp(base), clamp(base + 1.0), position - base)
+            };
+            let (kr, kb) = if bt709 {
+                (0.2126, 0.0722)
+            } else {
+                (0.299, 0.114)
+            };
+            let kg = 1.0 - kr - kb;
+            let mut worst = 0.0f64;
+            for y in 0..height {
+                for x in 0..width {
+                    let (x0, x1, tx) =
+                        lerp(x as f64 / 2.0 - if chroma_centred { 0.25 } else { 0.0 }, cw);
+                    let (y0, y1, ty) = lerp(y as f64 / 2.0 - 0.25, ch);
+                    let c = |k| {
+                        let row = |yy| chroma(x0, yy, k) * (1.0 - tx) + chroma(x1, yy, k) * tx;
+                        row(y0) * (1.0 - ty) + row(y1) * ty - 128.0
+                    };
+                    let luma = f64::from(data[y * width + x]);
+                    let (l, cb, cr) = if full_range {
+                        (luma, c(0), c(1))
+                    } else {
+                        (
+                            (luma - 16.0) * 255.0 / 219.0,
+                            c(0) * 255.0 / 224.0,
+                            c(1) * 255.0 / 224.0,
+                        )
+                    };
+                    let rgb = [
+                        l + 2.0 * (1.0 - kr) * cr,
+                        l - (2.0 * kb * (1.0 - kb) * cb + 2.0 * kr * (1.0 - kr) * cr) / kg,
+                        l + 2.0 * (1.0 - kb) * cb,
+                    ];
+                    let pixel = &out[(y * width + x) * 4..][..4];
+                    for (got, want) in [pixel[2], pixel[1], pixel[0]].into_iter().zip(rgb) {
+                        worst = worst.max((f64::from(got) - want.clamp(0.0, 255.0)).abs());
+                    }
+                }
+            }
+            assert!(worst <= 0.51, "{colour:?}: off by {worst}");
+        }
     }
 
     #[test]

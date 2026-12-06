@@ -303,6 +303,16 @@ fn is_persistent_chrome_key(key: &str) -> bool {
     key.starts_with("avatar:") || key.starts_with("userpfp:")
 }
 
+thread_local! {
+    static DRAW_MISSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times a view drew a picture that had been here (evicted or kept without bytes) and found none:
+/// each is a frame that showed its placeholder.
+pub(super) fn draw_misses() -> u64 {
+    DRAW_MISSES.with(std::cell::Cell::get)
+}
+
 /// The downloaded pictures by key, with their retry state, LRU touch timestamps, and re-fetch URLs.
 /// `get` refreshes a picture's recency and notes a draw that misses a resting or evicted picture, so
 /// `Root::image_demands` asks for it again without every draw site tracking its own URL.
@@ -316,6 +326,18 @@ pub(super) struct Images {
     urls: HashMap<String, String>,
     evicted: HashSet<String>,
     wake: Wake,
+    /// Pictures kept without their encoded bytes (`thin_drawn`) that a view drew after the decoded cache let them go:
+    /// they are fetched again like an evicted picture.
+    lost: RefCell<Vec<String>>,
+    /// The keys `thin_drawn` left without their bytes.
+    thinned: HashSet<String>,
+    /// Image ids of pictures the timer let go (evicted, idle cells, lost thin ones), for [`Self::take_gone_ids`].
+    gone: Vec<u64>,
+    /// Untracked image ids still in `map` whose unpainted decoded asset was already cleared until next access.
+    forgotten_unpainted: RefCell<HashSet<u64>>,
+    /// High-water length of `map` since the last shrink: `hashbrown::HashMap::capacity` subtracts deleted
+    /// tombstones, so comparing `peak_map_len` against `map.len()` reliably detects oversized bucket tables.
+    peak_map_len: usize,
 }
 
 pub(crate) fn tracks_thumbnail(key: &str) -> bool {
@@ -407,6 +429,7 @@ impl Images {
     /// Drops cached bytes, remembered URL, and retry state for `key` so an updated asset fetches immediately.
     pub(super) fn invalidate(&mut self, key: &str) {
         self.map.remove(key);
+        self.thinned.remove(key);
         self.urls.remove(key);
         self.evicted.remove(key);
         self.touched.borrow_mut().remove(key);
@@ -420,8 +443,12 @@ impl Images {
 
     fn insert_at(&mut self, key: String, image: Arc<Image>, at_ms: u64) -> Option<Arc<Image>> {
         self.evicted.remove(&key);
+        self.thinned.remove(&key);
+        self.forgotten_unpainted.borrow_mut().remove(&image.id);
         self.touched.borrow_mut().insert(key.clone(), at_ms);
-        self.map.insert(key, image)
+        let prev = self.map.insert(key, image);
+        self.peak_map_len = self.peak_map_len.max(self.map.len());
+        prev
     }
 
     fn touch_at(&self, key: &str, at_ms: u64) {
@@ -464,16 +491,121 @@ impl Images {
         Q: Hash + Eq + ?Sized + AsRef<str>,
     {
         let found = self.map.get(key);
-        if found.is_some() {
+        if let Some(image) = found {
+            // Without its bytes the picture only draws while the decoded cache keeps it (its atlas tiles).
+            if image.bytes().is_empty()
+                && self.thinned.contains(key)
+                && !super::image_cache::tracks(image.id)
+            {
+                self.lost.borrow_mut().push(key.as_ref().to_owned());
+                self.misses.borrow_mut().push(key.as_ref().to_owned());
+                DRAW_MISSES.with(|count| count.set(count.get() + 1));
+                return None;
+            }
             self.touch_at(key.as_ref(), at_ms);
-        }
-        if (self.retries.is_resting(key)
-            && (found.is_none() || self.has_thumbnail_source(key.as_ref())))
-            || self.evicted.contains(key)
-        {
+            let mut forgotten = self.forgotten_unpainted.borrow_mut();
+            if !forgotten.is_empty() {
+                forgotten.remove(&image.id);
+            }
+            if self.retries.is_resting(key) && self.has_thumbnail_source(key.as_ref()) {
+                self.misses.borrow_mut().push(key.as_ref().to_owned());
+            }
+        } else if self.evicted.contains(key) {
+            self.misses.borrow_mut().push(key.as_ref().to_owned());
+            DRAW_MISSES.with(|count| count.set(count.get() + 1));
+        } else if self.retries.is_resting(key) {
+            // A picture that failed to load and waits for its next try: not one that was shown and went away.
             self.misses.borrow_mut().push(key.as_ref().to_owned());
         }
         found
+    }
+
+    /// Lets the encoded bytes of drawn pictures go once the sprite atlas holds them (`hollow`, by image id): each
+    /// `key` that `allowed` names keeps the same image (id and format) without its bytes, provided every key holding
+    /// that same `image.id` has a remembered URL and satisfies `allowed` (so a shared non-thinnable key never loses
+    /// its bytes in the decoded cache). Returns one thin image per thinned id, for the decoded cache to hold.
+    pub(super) fn thin_drawn(
+        &mut self,
+        hollow: &HashSet<u64>,
+        allowed: impl Fn(&str, &str) -> bool,
+    ) -> Vec<Arc<Image>> {
+        let mut blocked: HashSet<u64> = HashSet::new();
+        for (key, image) in &self.map {
+            if !hollow.contains(&image.id) || blocked.contains(&image.id) {
+                continue;
+            }
+            let ok = self.urls.get(key).is_some_and(|url| allowed(key, url));
+            if !ok {
+                blocked.insert(image.id);
+            }
+        }
+        let mut shared: HashMap<u64, Arc<Image>> = HashMap::new();
+        let mut thinned = Vec::new();
+        for (key, image) in &mut self.map {
+            if image.bytes().is_empty()
+                || !hollow.contains(&image.id)
+                || blocked.contains(&image.id)
+            {
+                continue;
+            }
+            let id = image.id;
+            let thin = shared
+                .entry(id)
+                .or_insert_with(|| {
+                    let thin = Arc::new(Image {
+                        format: image.format,
+                        bytes: Vec::new(),
+                        id,
+                    });
+                    thinned.push(thin.clone());
+                    thin
+                })
+                .clone();
+            *image = thin;
+            self.thinned.insert(key.clone());
+        }
+        thinned
+    }
+
+    /// Whether `key` holds non-empty encoded bytes (false when absent or thinned by [`Self::thin_drawn`]).
+    pub(super) fn has_bytes(&self, key: &str) -> bool {
+        self.map
+            .get(key)
+            .is_some_and(|image| !image.bytes().is_empty())
+    }
+
+    /// The image id of `key` when it is currently held without its encoded bytes (thinned).
+    pub(super) fn peek_thin_id(&self, key: &str) -> Option<u64> {
+        let image = self.map.get(key)?;
+        (image.bytes().is_empty() && self.thinned.contains(key)).then_some(image.id)
+    }
+
+    /// The keys holding the picture with this image id, with their addresses: where its bytes are fetched again from.
+    pub(super) fn keys_of(&self, id: u64) -> Vec<(String, String)> {
+        self.map
+            .iter()
+            .filter(|(_, image)| image.id == id)
+            .filter_map(|(key, _)| Some((key.clone(), self.urls.get(key)?.clone())))
+            .collect()
+    }
+
+    /// Thin pictures a view missed since the last call leave the map as evicted ones, so the miss fetches them.
+    pub(super) fn forget_lost(&mut self) {
+        let lost = std::mem::take(&mut *self.lost.borrow_mut());
+        for key in lost {
+            let gone = self.map.get(&key).is_some_and(|image| {
+                image.bytes().is_empty() && !super::image_cache::tracks(image.id)
+            });
+            if gone && self.thinned.remove(&key) {
+                if let Some(image) = self.map.remove(&key) {
+                    self.gone.push(image.id);
+                }
+                self.touched.borrow_mut().remove(&key);
+                if self.urls.contains_key(&key) {
+                    self.evicted.insert(key);
+                }
+            }
+        }
     }
 
     /// Queues an on-demand request for a missing picture from a `&self` draw path.
@@ -603,7 +735,8 @@ impl Images {
             if !shop_expired && !stale && total_bytes <= budget {
                 break;
             }
-            if self.map.remove(&key).is_some() {
+            if let Some(image) = self.map.remove(&key) {
+                self.gone.push(image.id);
                 self.touched.borrow_mut().remove(&key);
                 self.evicted.insert(key.clone());
                 total_bytes = total_bytes.saturating_sub(bytes);
@@ -611,6 +744,165 @@ impl Images {
             }
         }
         dropped
+    }
+
+    /// Whether any emoji sheet cell is held and none was drawn within `idle_ms`.
+    pub(super) fn has_idle_cells(&self, at_ms: u64, idle_ms: u64) -> bool {
+        let is_cell = |key: &str| key.starts_with("sprite:") || key.starts_with("dsprite:");
+        let touched = self.touched.borrow();
+        let newest = self
+            .map
+            .keys()
+            .filter(|key| is_cell(key))
+            .filter_map(|key| touched.get(key).copied())
+            .max();
+        newest.is_some_and(|newest| at_ms.saturating_sub(newest) >= idle_ms)
+    }
+
+    /// Lets go of the emoji sheet's cells once none was drawn for `idle_ms`: every surface that draws them (the picker,
+    /// the autocomplete, the inventory's hotrail) is closed. Cells in `keep` (the sprite atlas still holds them) stay,
+    /// so the cells last seen draw at once when a picker opens again; the rest come back from the cells' disk pack
+    /// when one asks for the sheet again. Whether any went.
+    pub(super) fn drop_idle_cells(&mut self, at_ms: u64, idle_ms: u64, keep: &HashSet<u64>) -> bool {
+        if !self.has_idle_cells(at_ms, idle_ms) {
+            return false;
+        }
+        let is_cell = |key: &str| key.starts_with("sprite:") || key.starts_with("dsprite:");
+        let before = self.map.len();
+        let mut touched = self.touched.borrow_mut();
+        let ids = &mut self.gone;
+        self.map.retain(|key, image| {
+            let gone = is_cell(key) && !keep.contains(&image.id);
+            if gone {
+                touched.remove(key);
+                ids.push(image.id);
+            }
+            !gone
+        });
+        self.map.len() != before
+    }
+
+    /// Evicts non-pinned pictures with a remembered URL that match `predicate`, are untouched for at least `idle_ms`,
+    /// and whose image id is not in `skip_ids` (used for closed-surface untracked disk-backed stills).
+    pub(super) fn evict_matching_idle(
+        &mut self,
+        at_ms: u64,
+        idle_ms: u64,
+        skip_ids: &HashSet<u64>,
+        predicate: impl Fn(&str, &str) -> bool,
+    ) -> Vec<String> {
+        let touched = self.touched.borrow();
+        let candidates: Vec<String> = self
+            .map
+            .iter()
+            .filter_map(|(key, image)| {
+                if image.bytes().is_empty()
+                    || skip_ids.contains(&image.id)
+                    || is_pinned_chrome_key(key)
+                    || is_persistent_chrome_key(key)
+                {
+                    return None;
+                }
+                let url = self.urls.get(key)?;
+                if !predicate(key, url) {
+                    return None;
+                }
+                let last = touched.get(key).copied().unwrap_or(0);
+                (at_ms.saturating_sub(last) >= idle_ms).then(|| key.clone())
+            })
+            .collect();
+        drop(touched);
+        let mut dropped = Vec::with_capacity(candidates.len());
+        let mut touched = self.touched.borrow_mut();
+        for key in candidates {
+            if let Some(image) = self.map.remove(&key) {
+                self.thinned.remove(&key);
+                self.gone.push(image.id);
+                touched.remove(&key);
+                self.evicted.insert(key.clone());
+                dropped.push(key);
+            }
+        }
+        dropped
+    }
+
+    /// Image ids still held with full encoded bytes that are neither tracked in `image_cache` nor in `protected`, and
+    /// whose every referencing key has been untouched for at least `idle_ms`. Returned once per idle spell so any
+    /// unpainted decoded `RenderImage` sitting in GPUI's asset cache (e.g. off-screen list cards) can be released.
+    pub(super) fn take_stale_unpainted_ids(
+        &self,
+        at_ms: u64,
+        idle_ms: u64,
+        tracked: &HashSet<u64>,
+        protected: &HashSet<u64>,
+    ) -> Vec<u64> {
+        let touched = self.touched.borrow();
+        let mut newest_by_id: HashMap<u64, u64> = HashMap::new();
+        let mut blocked: HashSet<u64> = HashSet::new();
+        for (key, image) in &self.map {
+            let id = image.id;
+            if blocked.contains(&id) {
+                continue;
+            }
+            if image.bytes().is_empty() || tracked.contains(&id) || protected.contains(&id) {
+                blocked.insert(id);
+                newest_by_id.remove(&id);
+                continue;
+            }
+            let last = touched.get(key).copied().unwrap_or(0);
+            newest_by_id
+                .entry(id)
+                .and_modify(|cur| *cur = (*cur).max(last))
+                .or_insert(last);
+        }
+        drop(touched);
+        let mut forgotten = self.forgotten_unpainted.borrow_mut();
+        let mut stale = Vec::new();
+        for (id, newest) in newest_by_id {
+            if at_ms.saturating_sub(newest) >= idle_ms && forgotten.insert(id) {
+                stale.push(id);
+            }
+        }
+        stale.sort_unstable();
+        stale
+    }
+
+    /// Reclaims excess hash-table capacity after bulk evictions (e.g. dropping ~1,900 idle emoji sheet cells) without
+    /// thrashing small tables. Uses `peak_map_len` as well as `capacity()` because `hashbrown` counts deleted
+    /// tombstones against `capacity()`.
+    pub(super) fn shrink_sparse(&mut self) {
+        let held: HashSet<u64> = self.map.values().map(|image| image.id).collect();
+        let mut forgotten = self.forgotten_unpainted.borrow_mut();
+        forgotten.retain(|id| held.contains(id));
+        shrink_set_if_sparse(&mut forgotten);
+        drop(forgotten);
+        let peak_sparse =
+            self.peak_map_len > self.map.len().saturating_mul(4) && self.peak_map_len > 256;
+        if peak_sparse {
+            self.map.shrink_to_fit();
+            self.touched.borrow_mut().shrink_to_fit();
+            self.peak_map_len = self.map.len();
+        } else {
+            shrink_map_if_sparse(&mut self.map);
+            shrink_map_if_sparse(&mut self.touched.borrow_mut());
+        }
+        shrink_set_if_sparse(&mut self.evicted);
+        shrink_set_if_sparse(&mut self.thinned);
+        shrink_map_if_sparse(&mut self.retries.entries);
+        shrink_set_if_sparse(&mut self.retries.resting);
+    }
+
+    /// The image ids of the pictures let go since the last call that no key holds any more.
+    pub(super) fn take_gone_ids(&mut self) -> Vec<u64> {
+        let mut gone = std::mem::take(&mut self.gone);
+        if gone.is_empty() {
+            return gone;
+        }
+        let held: HashSet<u64> = self.map.values().map(|image| image.id).collect();
+        gone.retain(|id| !held.contains(id));
+        gone.sort_unstable();
+        gone.dedup();
+        gone
     }
 
     /// The resting or evicted pictures the views missed since the last call, each once.
@@ -645,6 +937,20 @@ impl Images {
         if self.wake.scheduled == Some(due) {
             self.wake.scheduled = None;
         }
+    }
+}
+
+/// Shrinks `map` only when its capacity is both > 4x its length and > 256 slots, avoiding resize thrash.
+pub(super) fn shrink_map_if_sparse<K: Eq + Hash, V>(map: &mut HashMap<K, V>) {
+    if map.capacity() > map.len().saturating_mul(4) && map.capacity() > 256 {
+        map.shrink_to_fit();
+    }
+}
+
+/// Shrinks `set` only when its capacity is both > 4x its length and > 256 slots, avoiding resize thrash.
+pub(super) fn shrink_set_if_sparse<T: Eq + Hash>(set: &mut HashSet<T>) {
+    if set.capacity() > set.len().saturating_mul(4) && set.capacity() > 256 {
+        set.shrink_to_fit();
     }
 }
 
@@ -1031,6 +1337,187 @@ mod tests {
         assert!(images.contains_key("sprite:0"), "non-URL picture stays");
         assert!(!images.contains_key("b"));
         assert!(images.contains_key("c"));
+    }
+
+    #[test]
+    fn gone_ids_name_the_pictures_let_go_that_no_other_key_holds() {
+        let mut images = Images::default();
+        let (shared, alone) = (dummy_image(1, 60), dummy_image(2, 60));
+        for key in ["a", "b", "c"] {
+            images.remember_url(key, "https://cdn/x.png");
+        }
+        images.insert_at("a".into(), shared.clone(), 1_000);
+        images.insert_at("b".into(), shared.clone(), 9_500);
+        images.insert_at("c".into(), alone.clone(), 1_000);
+        let dropped = images.evict_with(10_000, &HashSet::new(), 0, 0, 1_000, 1_000);
+        assert_eq!(dropped, vec!["a".to_owned(), "c".to_owned()]);
+        // `b` still holds the picture `a` held.
+        assert_eq!(images.take_gone_ids(), vec![alone.id]);
+        assert!(images.take_gone_ids().is_empty());
+    }
+
+    #[test]
+    fn thin_pictures_keep_their_id_and_come_back_as_evicted_once_the_decoded_cache_lets_them_go() {
+        let mut images = Images::default();
+        let (art, other, page) = (dummy_image(1, 60), dummy_image(2, 60), dummy_image(3, 60));
+        images.remember_url("nitro-art:a", "https://cdn/a.png");
+        images.remember_url("other", "https://cdn/o.png");
+        images.remember_url("nitro-art:b", "https://cdn/b.png");
+        images.insert_at("nitro-art:a".into(), art.clone(), 1_000);
+        images.insert_at("other".into(), other.clone(), 1_000);
+        images.insert_at("nitro-art:b".into(), page, 1_000);
+        // `nitro-art:b` is not hollow (it still holds its pixels), `other` is not allowed.
+        let hollow = HashSet::from([art.id, other.id]);
+        let thin = images.thin_drawn(&hollow, |key, _| key.starts_with("nitro-art:"));
+        assert_eq!(thin.len(), 1);
+        assert_eq!(thin[0].id, art.id);
+        assert!(thin[0].bytes().is_empty());
+        assert_eq!(images.encoded_bytes(), 120);
+        assert_eq!(
+            images.keys_of(art.id),
+            vec![("nitro-art:a".to_owned(), "https://cdn/a.png".to_owned())]
+        );
+        // Nothing tracks the picture here (no decoded cache): a draw finds none and asks for it again.
+        let misses = draw_misses();
+        assert!(images.get_at("nitro-art:a", 2_000).is_none());
+        assert_eq!(draw_misses(), misses + 1);
+        images.forget_lost();
+        assert!(!images.contains_key("nitro-art:a"));
+        assert_eq!(images.take_misses(), vec!["nitro-art:a".to_owned()]);
+        assert_eq!(
+            images.take_evicted_url("nitro-art:a").as_deref(),
+            Some("https://cdn/a.png")
+        );
+        // Its bytes arriving again make it whole.
+        images.insert_at("nitro-art:a".into(), art.clone(), 3_000);
+        assert_eq!(images.get_at("nitro-art:a", 3_000).map(|image| image.id), Some(art.id));
+    }
+
+    #[test]
+    fn thin_drawn_skips_id_shared_with_non_thinnable_key_and_exposes_has_bytes() {
+        let mut images = Images::default();
+        let shared = dummy_image(1, 60);
+        let solo = dummy_image(2, 60);
+        images.remember_url("nitro-art:shared", "https://cdn/shared.png");
+        images.remember_url("attachment:shared", "https://cdn/shared.png");
+        images.remember_url("nitro-art:solo-a", "https://cdn/solo.png");
+        images.remember_url("nitro-art:solo-b", "https://cdn/solo.png");
+        images.insert_at("nitro-art:shared".into(), shared.clone(), 1_000);
+        images.insert_at("attachment:shared".into(), shared.clone(), 1_000);
+        images.insert_at("nitro-art:solo-a".into(), solo.clone(), 1_000);
+        images.insert_at("nitro-art:solo-b".into(), solo.clone(), 1_000);
+
+        let hollow = HashSet::from([shared.id, solo.id]);
+        let thin = images.thin_drawn(&hollow, |key, _| key.starts_with("nitro-art:"));
+        assert_eq!(thin.len(), 1, "one deduplicated thin Arc for solo id");
+        assert_eq!(thin[0].id, solo.id);
+        assert!(images.has_bytes("nitro-art:shared"));
+        assert!(images.has_bytes("attachment:shared"));
+        assert_eq!(images.peek_thin_id("nitro-art:shared"), None);
+        // Thinned key reports `has_bytes == false` so failure retry does not early-return.
+        assert!(images.contains_key("nitro-art:solo-a"));
+        assert!(!images.has_bytes("nitro-art:solo-a"));
+        assert!(!images.has_bytes("nitro-art:solo-b"));
+        assert_eq!(images.peek_thin_id("nitro-art:solo-a"), Some(solo.id));
+        // Retry tracking works on the thinned key after a transient failure.
+        images.retries.sent("nitro-art:solo-a", "https://cdn/solo.png");
+        assert!(
+            images
+                .retries
+                .failed("nitro-art:solo-a", Failure::Transient, 2_000, 0.0)
+                .is_some()
+        );
+        assert_eq!(
+            images.retries.resend("nitro-art:solo-a").as_deref(),
+            Some("https://cdn/solo.png")
+        );
+    }
+
+    #[test]
+    fn stale_unpainted_ids_wait_for_idle_report_once_and_reset_on_touch() {
+        let mut images = Images::default();
+        let (stale, shared, tracked_img) = (dummy_image(1, 32), dummy_image(2, 32), dummy_image(3, 32));
+        images.insert_at("stale".into(), stale.clone(), 1_000);
+        images.insert_at("shared-old".into(), shared.clone(), 1_000);
+        images.insert_at("shared-new".into(), shared.clone(), 18_000);
+        images.insert_at("tracked".into(), tracked_img.clone(), 1_000);
+        let tracked = HashSet::from([tracked_img.id]);
+        let protected = HashSet::new();
+
+        // Only `stale` is untracked and has every referencing key idle >= 15s at t=20_000.
+        assert_eq!(
+            images.take_stale_unpainted_ids(20_000, 15_000, &tracked, &protected),
+            vec![stale.id]
+        );
+        // Reported once until re-accessed.
+        assert!(
+            images
+                .take_stale_unpainted_ids(25_000, 15_000, &tracked, &protected)
+                .is_empty()
+        );
+        // Accessing `stale` at 26_000 clears its forgotten mark and resets its idle timer, while `shared` (last
+        // touched at 18_000) crosses 15s idle by 35_000.
+        assert!(images.get_at("stale", 26_000).is_some());
+        assert_eq!(
+            images.take_stale_unpainted_ids(35_000, 15_000, &tracked, &protected),
+            vec![shared.id]
+        );
+        assert_eq!(
+            images.take_stale_unpainted_ids(42_000, 15_000, &tracked, &protected),
+            vec![stale.id]
+        );
+    }
+
+    #[test]
+    fn evict_matching_idle_and_shrink_sparse_reclaim_untracked_closed_surface_entries() {
+        let mut images = Images::default();
+        let make =
+            |n: u64| Arc::new(Image::from_bytes(gpui::ImageFormat::Png, n.to_le_bytes().to_vec()));
+        let tracked_img = make(0);
+        let tracked_id = tracked_img.id;
+        images.remember_url("sticker:0", "https://discord.com/stickers/0.json");
+        images.insert_at("sticker:0".into(), tracked_img, 1_000);
+        for i in 1..400u64 {
+            let key = format!("sticker:{i}");
+            images.remember_url(&key, &format!("https://discord.com/stickers/{i}.json"));
+            images.insert_at(key, make(i), 1_000);
+        }
+        assert_eq!(images.peak_map_len, 400);
+        let cap_at_peak = images.map.capacity();
+        assert!(cap_at_peak >= 400);
+        let skip = HashSet::from([tracked_id]);
+        let dropped = images.evict_matching_idle(35_000, 30_000, &skip, |k, _| {
+            k.starts_with("sticker:")
+        });
+        assert_eq!(dropped.len(), 399);
+        assert!(images.contains_key("sticker:0"), "tracked sticker stays");
+        images.shrink_sparse();
+        assert_eq!(images.peak_map_len, 1);
+        assert!(images.map.capacity() <= 16, "capacity={}", images.map.capacity());
+    }
+
+    #[test]
+    fn sheet_cells_go_once_none_was_drawn_for_a_while_except_those_the_atlas_holds() {
+        let mut images = Images::default();
+        let drawn = dummy_image(1, 60);
+        let keep = HashSet::from([drawn.id]);
+        images.insert_at("sprite:0".into(), drawn, 1_000);
+        images.insert_at("sprite:1".into(), dummy_image(2, 60), 1_000);
+        images.insert_at("dsprite:0".into(), dummy_image(3, 60), 1_000);
+        images.insert_at("avatar:1".into(), dummy_image(4, 60), 1_000);
+        // One cell drawn recently keeps them all.
+        images.touch_at("sprite:1", 20_000);
+        assert!(!images.drop_idle_cells(40_000, 30_000, &keep));
+        assert_eq!(images.values().count(), 4);
+        assert!(images.drop_idle_cells(50_001, 30_000, &keep));
+        assert!(images.contains_key("sprite:0"), "the atlas still holds it");
+        assert!(!images.contains_key("sprite:1"));
+        assert!(!images.contains_key("dsprite:0"));
+        assert!(images.contains_key("avatar:1"), "not a cell");
+        // Once the atlas let it go, the last cell goes too.
+        assert!(images.drop_idle_cells(60_000, 30_000, &HashSet::new()));
+        assert!(!images.contains_key("sprite:0"));
+        assert!(!images.drop_idle_cells(70_000, 30_000, &HashSet::new()));
     }
 
     #[test]

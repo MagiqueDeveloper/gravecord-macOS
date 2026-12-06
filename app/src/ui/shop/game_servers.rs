@@ -127,6 +127,16 @@ pub(in crate::ui) struct GameServersState {
     pub waking: HashSet<String>,
 }
 
+impl GameServersState {
+    pub(in crate::ui) fn prune_plans_modal(&mut self) {
+        if let Some(game_id) = self.plans_modal_game_id.as_deref()
+            && !self.catalog.iter().any(|game| game.id == game_id)
+        {
+            self.plans_modal_game_id = None;
+        }
+    }
+}
+
 fn non_empty_str(value: &Value) -> Option<&str> {
     value.as_str().map(str::trim).filter(|s| !s.is_empty())
 }

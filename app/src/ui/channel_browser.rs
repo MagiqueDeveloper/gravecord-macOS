@@ -526,9 +526,9 @@ impl Root {
                 style.size = 16.;
                 style.line_height = 20.;
                 style.font.weight = FontWeight(400.);
-                style.text = super::hsla("--input-text-default");
-                style.caret = super::hsla("--input-text-default");
-                style.placeholder = super::hsla("--input-placeholder-text-default");
+                style.text = "--input-text-default".into();
+                style.caret = "--input-text-default".into();
+                style.placeholder = "--input-placeholder-text-default".into();
                 let mut editor = Editor::new(style, cx);
                 editor.set_placeholder(dc_intl::tr("Search Channels").into());
                 editor.set_reports_all_edits(true);

@@ -198,7 +198,7 @@ impl Root {
         let editor = cx.new(|cx| {
             // Module 95477's input: no inline padding, the placeholder in `--input-placeholder-text-default`.
             let mut style = super::editor_style();
-            style.placeholder = super::hsla("--input-placeholder-text-default");
+            style.placeholder = "--input-placeholder-text-default".into();
             let mut editor = Editor::new(style, cx);
             editor.set_placeholder_message("Type your answer");
             editor

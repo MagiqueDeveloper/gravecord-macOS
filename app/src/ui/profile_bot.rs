@@ -673,10 +673,10 @@ impl Root {
             editor.set_style(crate::editor::EditorStyle {
                 size: 14.,
                 line_height: 18.,
-                text: default,
-                placeholder,
+                text: default.into(),
+                placeholder: placeholder.into(),
                 placeholder_italic: true,
-                caret: default,
+                caret: default.into(),
                 ..super::editor_style()
             });
         });

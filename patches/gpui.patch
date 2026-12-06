@@ -1,5 +1,5 @@
 diff --git a/crates/gpui/src/app.rs b/crates/gpui/src/app.rs
-index 75da2eb..a2a5765 100644
+index 75da2eb..7d4179c 100644
 --- a/crates/gpui/src/app.rs
 +++ b/crates/gpui/src/app.rs
 @@ -983,6 +983,8 @@ pub struct App {
@@ -44,7 +44,37 @@ index 75da2eb..a2a5765 100644
      /// Switches the platform between headless and windowed modes.
      ///
      /// On Linux, headless means no display server: windows opened afterwards lay out and handle
-@@ -1866,6 +1884,9 @@ impl App {
+@@ -1421,6 +1439,29 @@ impl App {
+         self.pending_effects.push_back(Effect::RefreshWindows);
+     }
+ 
++    /// Timestamp of the most recent completed draw across all currently open windows.
++    pub fn last_draw_at(&self) -> Option<std::time::Instant> {
++        self.windows
++            .values()
++            .flatten()
++            .filter_map(|window| window.last_draw_at())
++            .max()
++    }
++
++    /// Releases high-water backing capacity in idle arenas, per-window spare frame and layout
++    /// buffers, and cached glyph raster bounds. Safely no-ops for any arena or window currently
++    /// mid-draw or holding live allocations.
++    pub fn trim_frame_buffers(&mut self) {
++        if let Ok(mut arena) = self.element_arena.try_borrow_mut() {
++            arena.trim();
++        }
++        self.event_arena.trim();
++        for window in self.windows.values_mut().flatten() {
++            window.trim_frame_buffers();
++        }
++        self.text_system.trim_raster_bounds();
++    }
++
+     #[inline(always)]
+     pub(crate) fn update<R>(&mut self, update: impl FnOnce(&mut Self) -> R) -> R {
+         self.start_update();
+@@ -1866,6 +1907,9 @@ impl App {
  
      /// Writes data to the platform clipboard.
      pub fn write_to_clipboard(&self, item: ClipboardItem) {
@@ -54,7 +84,7 @@ index 75da2eb..a2a5765 100644
          self.platform.write_to_clipboard(item)
      }
  
-@@ -1942,7 +1963,11 @@ impl App {
+@@ -1942,7 +1986,11 @@ impl App {
      }
  
      /// Directs the platform's default browser to open the given URL.
@@ -67,7 +97,7 @@ index 75da2eb..a2a5765 100644
          self.platform.open_url(url);
      }
  
-@@ -2033,6 +2058,11 @@ impl App {
+@@ -2033,6 +2081,11 @@ impl App {
          &self,
          options: PathPromptOptions,
      ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
@@ -79,7 +109,7 @@ index 75da2eb..a2a5765 100644
          self.platform.prompt_for_paths(options)
      }
  
-@@ -2047,16 +2077,27 @@ impl App {
+@@ -2047,16 +2100,27 @@ impl App {
          directory: &Path,
          suggested_name: Option<&str>,
      ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
@@ -107,7 +137,7 @@ index 75da2eb..a2a5765 100644
          self.platform.open_with_system(path)
      }
  
-@@ -3126,6 +3167,20 @@ impl App {
+@@ -3126,6 +3190,20 @@ impl App {
          self.loading_assets.remove(&asset_id);
      }
  
@@ -128,7 +158,26 @@ index 75da2eb..a2a5765 100644
      /// Check whether an asset is present in GPUI's cache (loading or loaded),
      /// without fetching it.
      #[cfg(any(test, feature = "test-support"))]
-@@ -3888,3 +3943,50 @@ mod test {
+@@ -3210,6 +3288,18 @@ impl App {
+         self.platform.can_select_mixed_files_and_dirs()
+     }
+ 
++    /// Puts the pixels of `image` (a [`RenderImage::succeed`] of the image a window drew) where the windows hold that
++    /// image: in place in the atlas tile it has, or, where the size changed, by dropping the tile so the next paint
++    /// uploads the new picture. A single-frame image without scaled copies, such as a transient video frame.
++    pub fn replace_image(&mut self, image: &RenderImage, current_window: Option<&mut Window>) {
++        for window in self.windows.values_mut().flatten() {
++            window.replace_image(image);
++        }
++        if let Some(window) = current_window {
++            window.replace_image(image);
++        }
++    }
++
+     /// Removes an image from the sprite atlas on all windows.
+     ///
+     /// If the current window is being updated, it will be removed from `App.windows`, you can use `current_window` to specify the current window.
+@@ -3888,3 +3978,50 @@ mod test {
          MissingGlyph::new(grapheme.into(), FallbackFontClass::Proportional)
      }
  }
@@ -179,6 +228,148 @@ index 75da2eb..a2a5765 100644
 +    }
 +    true
 +}
+diff --git a/crates/gpui/src/arena.rs b/crates/gpui/src/arena.rs
+index ea5968f..6df544d 100644
+--- a/crates/gpui/src/arena.rs
++++ b/crates/gpui/src/arena.rs
+@@ -147,12 +147,29 @@ impl Arena {
+         }
+     }
+ 
++    /// Releases all allocated chunks and excess element bookkeeping when no
++    /// scope is active and no allocations remain live. Subsequent allocations
++    /// lazily allocate a fresh initial chunk.
++    pub fn trim(&mut self) {
++        if self.scope_depth != 0 || !self.elements.is_empty() {
++            return;
++        }
++        self.chunks.clear();
++        self.chunks.shrink_to_fit();
++        self.current_chunk_index = 0;
++        if self.elements.capacity() > 1024 {
++            self.elements.shrink_to_fit();
++        }
++    }
++
+     fn force_clear(&mut self) {
+         self.valid.set(false);
+         self.valid = Rc::new(Cell::new(true));
+         self.elements.clear();
+-        for chunk_index in 0..=self.current_chunk_index {
+-            self.chunks[chunk_index].reset();
++        if !self.chunks.is_empty() {
++            for chunk_index in 0..=self.current_chunk_index {
++                self.chunks[chunk_index].reset();
++            }
+         }
+         self.current_chunk_index = 0;
+     }
+@@ -172,8 +189,9 @@ impl Arena {
+         }
+ 
+         let layout = alloc::Layout::new::<T>();
+-        let current_chunk = &mut self.chunks[self.current_chunk_index];
+-        let ptr = if let Some(ptr) = current_chunk.allocate(layout) {
++        let ptr = if let Some(current_chunk) = self.chunks.get_mut(self.current_chunk_index)
++            && let Some(ptr) = current_chunk.allocate(layout)
++        {
+             ptr.as_ptr()
+         } else {
+             self.allocate_next_chunk(layout)
+@@ -193,14 +211,19 @@ impl Arena {
+ 
+     #[inline(never)]
+     fn allocate_next_chunk(&mut self, layout: alloc::Layout) -> *mut u8 {
+-        self.current_chunk_index += 1;
+-        if self.current_chunk_index >= self.chunks.len() {
++        if self.chunks.is_empty() {
++            self.current_chunk_index = 0;
+             self.chunks.push(Chunk::new(self.chunk_size));
+-            assert_eq!(self.current_chunk_index, self.chunks.len() - 1);
+-            log::trace!(
+-                "increased element arena capacity to {}kb",
+-                self.capacity() / 1024,
+-            );
++        } else {
++            self.current_chunk_index += 1;
++            if self.current_chunk_index >= self.chunks.len() {
++                self.chunks.push(Chunk::new(self.chunk_size));
++                assert_eq!(self.current_chunk_index, self.chunks.len() - 1);
++                log::trace!(
++                    "increased element arena capacity to {}kb",
++                    self.capacity() / 1024,
++                );
++            }
+         }
+         let current_chunk = &mut self.chunks[self.current_chunk_index];
+         if let Some(pointer) = current_chunk.allocate(layout) {
+@@ -398,4 +421,66 @@ mod tests {
+         arena.end_scope();
+         arena.end_scope();
+     }
++
++    #[test]
++    fn test_arena_trim_idle_releases_and_reallocates() {
++        let mut arena = Arena::new(1024);
++        for i in 0..1500u64 {
++            arena.alloc(|| i);
++        }
++        assert!(arena.capacity() > 1024);
++        assert!(arena.elements.capacity() > 1024);
++
++        arena.clear();
++        arena.trim();
++        assert_eq!(arena.capacity(), 0);
++        assert_eq!(arena.elements.capacity(), 0);
++
++        // Clearing an already-trimmed empty arena is safe.
++        arena.clear();
++        assert_eq!(arena.capacity(), 0);
++
++        // Reallocating after trim lazily creates chunk 0 and runs drops normally.
++        let dropped = Rc::new(Cell::new(false));
++        struct DropGuard(Rc<Cell<bool>>);
++        impl Drop for DropGuard {
++            fn drop(&mut self) {
++                self.0.set(true);
++            }
++        }
++        let val = arena.alloc(|| 99u64);
++        arena.alloc(|| DropGuard(dropped.clone()));
++        assert_eq!(*val, 99);
++        assert_eq!(arena.capacity(), 1024);
++
++        arena.clear();
++        assert!(dropped.get());
++
++        // Dropping a trimmed empty arena is safe.
++        arena.trim();
++        assert_eq!(arena.capacity(), 0);
++    }
++
++    #[test]
++    fn test_arena_trim_noop_while_scope_active_or_non_empty() {
++        let mut arena = Arena::new(64);
++        arena.begin_scope();
++        arena.trim();
++        assert_eq!(arena.capacity(), 64);
++
++        let scoped = arena.alloc(|| 123u64);
++        arena.trim();
++        assert_eq!(arena.capacity(), 64);
++        assert_eq!(*scoped, 123);
++
++        arena.end_scope();
++        // Still non-empty: trim must not drop live allocations.
++        arena.trim();
++        assert_eq!(arena.capacity(), 64);
++        assert_eq!(*scoped, 123);
++
++        arena.clear();
++        arena.trim();
++        assert_eq!(arena.capacity(), 0);
++    }
+ }
 diff --git a/crates/gpui/src/asset_cache.rs b/crates/gpui/src/asset_cache.rs
 index 4c7bee1..aa3d3ef 100644
 --- a/crates/gpui/src/asset_cache.rs
@@ -203,7 +394,7 @@ index 4c7bee1..aa3d3ef 100644
          match &mut *self.state.borrow_mut() {
              CachedLoadState::Loading(views) => {
 diff --git a/crates/gpui/src/assets.rs b/crates/gpui/src/assets.rs
-index cb8b47e..f53b8ba 100644
+index cb8b47e..0c67b25 100644
 --- a/crates/gpui/src/assets.rs
 +++ b/crates/gpui/src/assets.rs
 @@ -37,6 +37,8 @@ pub struct ImageId(pub usize);
@@ -228,7 +419,7 @@ index cb8b47e..f53b8ba 100644
  }
  
  impl PartialEq for RenderImage {
-@@ -64,10 +71,63 @@ impl RenderImage {
+@@ -64,10 +71,80 @@ impl RenderImage {
          Self {
              id: ImageId(NEXT_ID.fetch_add(1, SeqCst)),
              scale_factor: 1.0,
@@ -289,10 +480,27 @@ index cb8b47e..f53b8ba 100644
 +        self
 +    }
 +
++    /// The next picture of this image (a video's next frame): it keeps the image's id, so where its size is unchanged
++    /// [`crate::App::replace_image`] writes it over the old picture's pixels in place, with no new texture.
++    pub fn succeed(&self, data: impl Into<SmallVec<[Frame; 1]>>) -> Self {
++        Self {
++            id: self.id,
++            scale_factor: self.scale_factor,
++            transient: self.transient,
++            data: data.into(),
++            released: None,
++        }
++    }
++
++    /// The frames, for their buffers to be used again.
++    pub fn into_frames(self) -> SmallVec<[Frame; 1]> {
++        self.data
++    }
++
      /// Convert this image into a byte slice.
      pub fn as_bytes(&self, frame_index: usize) -> Option<&[u8]> {
          self.data
-@@ -77,6 +137,12 @@ impl RenderImage {
+@@ -77,6 +154,12 @@ impl RenderImage {
  
      /// Get the size of this image, in pixels.
      pub fn size(&self, frame_index: usize) -> Size<DevicePixels> {
@@ -305,7 +513,7 @@ index cb8b47e..f53b8ba 100644
          self.data
              .get(frame_index)
              .map(|frame| {
-@@ -94,6 +160,12 @@ impl RenderImage {
+@@ -94,6 +177,12 @@ impl RenderImage {
  
      /// Get the delay of this frame from the previous
      pub fn delay(&self, frame_index: usize) -> Delay {
@@ -318,7 +526,7 @@ index cb8b47e..f53b8ba 100644
          self.data
              .get(frame_index)
              .map(|frame| frame.delay())
-@@ -102,7 +174,10 @@ impl RenderImage {
+@@ -102,7 +191,10 @@ impl RenderImage {
  
      /// Get the number of frames for this image.
      pub fn frame_count(&self) -> usize {
@@ -330,7 +538,7 @@ index cb8b47e..f53b8ba 100644
      }
  }
  
-@@ -130,4 +205,37 @@ mod tests {
+@@ -130,4 +222,37 @@ mod tests {
          assert_eq!(image.delay(0), Delay::from_numer_denom_ms(100, 1));
          let _ = format!("{image:?}");
      }
@@ -368,6 +576,30 @@ index cb8b47e..f53b8ba 100644
 +        assert!(hollow.with_pixels_from(other).is_none());
 +    }
  }
+diff --git a/crates/gpui/src/bounds_tree.rs b/crates/gpui/src/bounds_tree.rs
+index e95e324..271738f 100644
+--- a/crates/gpui/src/bounds_tree.rs
++++ b/crates/gpui/src/bounds_tree.rs
+@@ -113,6 +113,19 @@ where
+         self.search_stack.clear();
+     }
+ 
++    /// Shrinks empty internal storage when it has grown past a steady-state threshold.
++    pub fn trim(&mut self) {
++        if self.nodes.is_empty() && self.nodes.capacity() > 256 {
++            self.nodes.shrink_to_fit();
++        }
++        if self.insert_path.is_empty() && self.insert_path.capacity() > 256 {
++            self.insert_path.shrink_to_fit();
++        }
++        if self.search_stack.is_empty() && self.search_stack.capacity() > 256 {
++            self.search_stack.shrink_to_fit();
++        }
++    }
++
+     /// Inserts bounds into the tree and returns its assigned ordering.
+     ///
+     /// The ordering is one greater than the maximum ordering of any
 diff --git a/crates/gpui/src/element.rs b/crates/gpui/src/element.rs
 index 8f980bd..f6040e9 100644
 --- a/crates/gpui/src/element.rs
@@ -1119,8 +1351,165 @@ index 176072f..caf1731 100644
                      window
                          .paint_svg(bounds, path.clone(), None, transformation, color, cx)
                          .log_err();
+diff --git a/crates/gpui/src/gpui.rs b/crates/gpui/src/gpui.rs
+index 5b31a35..3526102 100644
+--- a/crates/gpui/src/gpui.rs
++++ b/crates/gpui/src/gpui.rs
+@@ -43,6 +43,7 @@ mod inspector;
+ mod interactive;
+ mod key_dispatch;
+ mod keymap;
++mod nv12;
+ mod path_builder;
+ mod platform;
+ mod platform_scheduler;
+@@ -117,6 +118,7 @@ pub use anyhow::Result;
+ pub use app::*;
+ pub use asset_cache::*;
+ pub use assets::*;
++pub use nv12::*;
+ pub use color::*;
+ pub use element::*;
+ pub use elements::*;
+diff --git a/crates/gpui/src/key_dispatch.rs b/crates/gpui/src/key_dispatch.rs
+index e4bce61..9a7256e 100644
+--- a/crates/gpui/src/key_dispatch.rs
++++ b/crates/gpui/src/key_dispatch.rs
+@@ -159,6 +159,27 @@ impl DispatchTree {
+         self.view_node_ids.clear();
+     }
+ 
++    pub fn trim(&mut self) {
++        if self.node_stack.is_empty() && self.node_stack.capacity() > 256 {
++            self.node_stack.shrink_to_fit();
++        }
++        if self.context_stack.is_empty() && self.context_stack.capacity() > 256 {
++            self.context_stack.shrink_to_fit();
++        }
++        if self.view_stack.is_empty() && self.view_stack.capacity() > 256 {
++            self.view_stack.shrink_to_fit();
++        }
++        if self.nodes.is_empty() && self.nodes.capacity() > 256 {
++            self.nodes.shrink_to_fit();
++        }
++        if self.focusable_node_ids.is_empty() && self.focusable_node_ids.capacity() > 256 {
++            self.focusable_node_ids.shrink_to_fit();
++        }
++        if self.view_node_ids.is_empty() && self.view_node_ids.capacity() > 256 {
++            self.view_node_ids.shrink_to_fit();
++        }
++    }
++
+     pub fn len(&self) -> usize {
+         self.nodes.len()
+     }
+diff --git a/crates/gpui/src/nv12.rs b/crates/gpui/src/nv12.rs
+new file mode 100644
+index 0000000..ee490b5
+--- /dev/null
++++ b/crates/gpui/src/nv12.rs
+@@ -0,0 +1,99 @@
++use std::sync::{
++    Arc,
++    atomic::{AtomicU64, Ordering},
++};
++
++/// What the samples of an [`Nv12Frame`] mean: the matrix and the range.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct Nv12Colour {
++    /// BT.709 coefficients; BT.601 otherwise.
++    pub bt709: bool,
++    /// Luma and chroma use 0 to 255 instead of 16 to 235 and 16 to 240.
++    pub full_range: bool,
++    /// The chroma samples sit horizontally half way between two luma columns (H.264 `chroma_sample_loc_type` 1, 3
++    /// or 5) rather than on the even ones (0, 2 or 4; 0 is the default when a stream says nothing). Vertically they
++    /// are taken as half way between two luma rows either way.
++    pub chroma_centred: bool,
++}
++
++impl Nv12Colour {
++    /// Black level (0..1), luma scale, then Cr into red, Cb into blue, Cb and Cr out of green, all on samples in 0..1
++    /// with chroma centred on 0.
++    pub fn coefficients(self) -> [f32; 6] {
++        let (kr, kb) = if self.bt709 {
++            (0.2126f64, 0.0722f64)
++        } else {
++            (0.299, 0.114)
++        };
++        let kg = 1.0 - kr - kb;
++        let (luma_scale, chroma_scale) = if self.full_range {
++            (1.0, 1.0)
++        } else {
++            (255.0 / 219.0, 255.0 / 224.0)
++        };
++        [
++            if self.full_range { 0.0 } else { 16.0 / 255.0 },
++            luma_scale as f32,
++            (2.0 * (1.0 - kr) * chroma_scale) as f32,
++            (2.0 * (1.0 - kb) * chroma_scale) as f32,
++            (2.0 * kb * (1.0 - kb) / kg * chroma_scale) as f32,
++            (2.0 * kr * (1.0 - kr) / kg * chroma_scale) as f32,
++        ]
++    }
++}
++
++/// A decoded video picture in NV12 (full-size luma, then half-size interleaved Cb/Cr, tightly packed) that the GPU
++/// converts and scales as it draws it, with no CPU colour conversion. A window keeps one pair of textures per
++/// `surface` and uploads only when `generation` changes, so a video source drawn every frame costs one upload per
++/// picture and no texture of its own per picture.
++#[derive(Clone)]
++pub struct Nv12Frame {
++    /// The source the pictures belong to ([`Nv12Frame::new_surface`]): its textures are reused from picture to
++    /// picture.
++    pub surface: u64,
++    /// Changes with every new picture of the surface.
++    pub generation: u64,
++    /// The width in pixels, even.
++    pub width: u32,
++    /// The height in pixels, even.
++    pub height: u32,
++    /// `width * height` luma bytes, then `width * height / 2` chroma bytes.
++    pub data: Arc<dyn AsRef<[u8]> + Send + Sync>,
++    /// What the samples mean.
++    pub colour: Nv12Colour,
++}
++
++impl Nv12Frame {
++    /// A surface id no other source has.
++    pub fn new_surface() -> u64 {
++        static NEXT: AtomicU64 = AtomicU64::new(1);
++        NEXT.fetch_add(1, Ordering::Relaxed)
++    }
++
++    /// The exact byte length of a `width` x `height` NV12 picture.
++    pub fn len(width: u32, height: u32) -> usize {
++        let (width, height) = (width as usize, height as usize);
++        width * height + width.div_ceil(2) * height.div_ceil(2) * 2
++    }
++
++    /// Whether the sizes are even and the data holds exactly the picture.
++    pub fn is_valid(&self) -> bool {
++        self.width > 0
++            && self.height > 0
++            && self.width.is_multiple_of(2)
++            && self.height.is_multiple_of(2)
++            && (*self.data).as_ref().len() == Self::len(self.width, self.height)
++    }
++}
++
++impl std::fmt::Debug for Nv12Frame {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("Nv12Frame")
++            .field("surface", &self.surface)
++            .field("generation", &self.generation)
++            .field("width", &self.width)
++            .field("height", &self.height)
++            .field("colour", &self.colour)
++            .finish()
++    }
++}
 diff --git a/crates/gpui/src/platform.rs b/crates/gpui/src/platform.rs
-index b84bcc5..c4ba046 100644
+index b84bcc5..438fbfd 100644
 --- a/crates/gpui/src/platform.rs
 +++ b/crates/gpui/src/platform.rs
 @@ -1290,6 +1290,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
@@ -1136,7 +1525,22 @@ index b84bcc5..c4ba046 100644
      /// Requests that the operating system draw attention to this window.
      fn request_attention(&self) {}
      fn is_active(&self) -> bool;
-@@ -1688,6 +1694,7 @@ impl PlatformTextSystem for NoopTextSystem {
+@@ -1327,6 +1333,14 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
+     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
+     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
+     fn draw(&self, scene: &Scene);
++    #[cfg(target_os = "windows")]
++    fn drop_nv12_surface(&self, _surface: u64) {}
++    #[cfg(target_os = "windows")]
++    fn detach_hidden_swap_chain(&self) {}
++    #[cfg(target_os = "windows")]
++    fn is_swap_chain_detached(&self) -> bool {
++        false
++    }
+     fn schedule_frame(&self) {}
+     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
+     fn is_subpixel_rendering_supported(&self) -> bool;
+@@ -1688,6 +1702,7 @@ impl PlatformTextSystem for NoopTextSystem {
              runs.push(ShapedRun {
                  font_id: FontId(0),
                  glyphs,
@@ -1144,7 +1548,68 @@ index b84bcc5..c4ba046 100644
              });
          } else {
              position = px(0.);
-@@ -3095,6 +3102,42 @@ pub enum CursorStyle {
+@@ -1803,6 +1818,13 @@ pub trait PlatformAtlas {
+     ) -> Result<Option<AtlasTile>>;
+     fn remove(&self, key: &AtlasKey);
+ 
++    /// New pixels for the tile of `key`: written over the old ones in place when the tile has `size`, which is what
++    /// `true` says. Otherwise the tile is removed, so the next paint inserts the new pixels.
++    fn replace(&self, key: &AtlasKey, _size: Size<DevicePixels>, _bytes: &[u8]) -> bool {
++        self.remove(key);
++        false
++    }
++
+     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+     fn contains(&self, _key: &AtlasKey) -> bool {
+         false
+@@ -1819,6 +1841,11 @@ pub trait AtlasBackend {
+     ) -> Result<AtlasTile>;
+ 
+     fn remove(&mut self, tile: AtlasTile);
++
++    /// Writes `bytes` over the pixels of `tile`; `false` where the backend cannot.
++    fn upload(&mut self, _tile: AtlasTile, _bytes: &[u8]) -> bool {
++        false
++    }
+ }
+ 
+ #[doc(hidden)]
+@@ -1841,6 +1868,9 @@ impl<Backend> AtlasState<Backend> {
+ 
+     pub fn clear(&mut self, reset_backend: impl FnOnce(&mut Backend)) {
+         self.tiles_by_key.clear();
++        if self.tiles_by_key.capacity() > 256 {
++            self.tiles_by_key.shrink_to_fit();
++        }
+         reset_backend(&mut self.backend);
+     }
+ }
+@@ -1876,7 +1906,24 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
+     pub fn remove(&mut self, key: &AtlasKey) {
+         if let Some(tile) = self.tiles_by_key.remove(key) {
+             self.backend.remove(tile);
++            if self.tiles_by_key.capacity() > self.tiles_by_key.len().saturating_mul(4)
++                && self.tiles_by_key.capacity() > 256
++            {
++                self.tiles_by_key.shrink_to_fit();
++            }
++        }
++    }
++
++    /// See [`PlatformAtlas::replace`].
++    pub fn replace(&mut self, key: &AtlasKey, size: Size<DevicePixels>, bytes: &[u8]) -> bool {
++        if let Some(tile) = self.tiles_by_key.get(key).copied()
++            && tile.bounds.size == size
++            && self.backend.upload(tile, bytes)
++        {
++            return true;
+         }
++        self.remove(key);
++        false
+     }
+ }
+ 
+@@ -3095,6 +3142,42 @@ pub enum CursorStyle {
      /// A cursor indicating that the operation will result in a context menu
      /// corresponds to the CSS cursor value `context-menu`
      ContextualMenu,
@@ -1187,7 +1652,7 @@ index b84bcc5..c4ba046 100644
  }
  
  /// A clipboard item that should be copied to the clipboard
-@@ -3703,6 +3746,7 @@ mod atlas_tests {
+@@ -3703,6 +3786,7 @@ mod atlas_tests {
          AtlasKey::Image(RenderImageParams {
              image_id: crate::ImageId(image_id),
              frame_index: 0,
@@ -1196,7 +1661,7 @@ index b84bcc5..c4ba046 100644
      }
  
 diff --git a/crates/gpui/src/scene.rs b/crates/gpui/src/scene.rs
-index a4116aa..363393f 100644
+index a4116aa..cba8170 100644
 --- a/crates/gpui/src/scene.rs
 +++ b/crates/gpui/src/scene.rs
 @@ -43,6 +43,7 @@ pub struct Scene {
@@ -1215,7 +1680,35 @@ index a4116aa..363393f 100644
          self.quads.clear();
          self.underlines.clear();
          self.monochrome_sprites.clear();
-@@ -104,6 +106,10 @@ impl Scene {
+@@ -68,6 +70,27 @@ impl Scene {
+         self.surfaces.clear();
+     }
+ 
++    pub fn trim(&mut self) {
++        fn shrink_if_bloated<T>(vec: &mut Vec<T>) {
++            if vec.is_empty() && vec.capacity() > 256 {
++                vec.shrink_to_fit();
++            }
++        }
++
++        shrink_if_bloated(&mut self.paint_operations);
++        self.primitive_bounds.trim();
++        shrink_if_bloated(&mut self.layer_stack);
++        shrink_if_bloated(&mut self.paths);
++        shrink_if_bloated(&mut self.shadows);
++        shrink_if_bloated(&mut self.backdrop_blurs);
++        shrink_if_bloated(&mut self.quads);
++        shrink_if_bloated(&mut self.underlines);
++        shrink_if_bloated(&mut self.monochrome_sprites);
++        shrink_if_bloated(&mut self.subpixel_sprites);
++        shrink_if_bloated(&mut self.polychrome_sprites);
++        shrink_if_bloated(&mut self.surfaces);
++    }
++
+     pub fn len(&self) -> usize {
+         self.paint_operations.len()
+     }
+@@ -104,6 +127,10 @@ impl Scene {
                  shadow.order = order;
                  self.shadows.push(*shadow);
              }
@@ -1226,7 +1719,7 @@ index a4116aa..363393f 100644
              Primitive::Quad(quad) => {
                  quad.order = order;
                  self.quads.push(*quad);
-@@ -138,6 +144,11 @@ impl Scene {
+@@ -138,6 +165,11 @@ impl Scene {
              .push(PaintOperation::Primitive(primitive));
      }
  
@@ -1238,7 +1731,7 @@ index a4116aa..363393f 100644
      pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
          for operation in &prev_scene.paint_operations[range] {
              match operation {
-@@ -150,6 +161,7 @@ impl Scene {
+@@ -150,6 +182,7 @@ impl Scene {
  
      pub fn finish(&mut self) {
          self.shadows.sort_by_key(|shadow| shadow.order);
@@ -1246,7 +1739,7 @@ index a4116aa..363393f 100644
          self.quads.sort_by_key(|quad| quad.order);
          self.paths.sort_by_key(|path| path.order);
          self.underlines.sort_by_key(|underline| underline.order);
-@@ -173,6 +185,8 @@ impl Scene {
+@@ -173,6 +206,8 @@ impl Scene {
          BatchIterator {
              shadows_start: 0,
              shadows_iter: self.shadows.iter().peekable(),
@@ -1255,7 +1748,7 @@ index a4116aa..363393f 100644
              quads_start: 0,
              quads_iter: self.quads.iter().peekable(),
              paths_start: 0,
-@@ -201,6 +215,7 @@ impl Scene {
+@@ -201,6 +236,7 @@ impl Scene {
  )]
  pub(crate) enum PrimitiveKind {
      Shadow,
@@ -1263,7 +1756,7 @@ index a4116aa..363393f 100644
      #[default]
      Quad,
      Path,
-@@ -211,16 +226,129 @@ pub(crate) enum PrimitiveKind {
+@@ -211,16 +247,129 @@ pub(crate) enum PrimitiveKind {
      Surface,
  }
  
@@ -1393,7 +1886,7 @@ index a4116aa..363393f 100644
      Quad(Quad),
      Path(Path<ScaledPixels>),
      Underline(Underline),
-@@ -235,6 +363,7 @@ impl Primitive {
+@@ -235,6 +384,7 @@ impl Primitive {
      pub fn bounds(&self) -> &Bounds<ScaledPixels> {
          match self {
              Primitive::Shadow(shadow) => &shadow.bounds,
@@ -1401,7 +1894,7 @@ index a4116aa..363393f 100644
              Primitive::Quad(quad) => &quad.bounds,
              Primitive::Path(path) => &path.bounds,
              Primitive::Underline(underline) => &underline.bounds,
-@@ -248,6 +377,7 @@ impl Primitive {
+@@ -248,6 +398,7 @@ impl Primitive {
      pub fn content_mask(&self) -> &ContentMask<ScaledPixels> {
          match self {
              Primitive::Shadow(shadow) => &shadow.content_mask,
@@ -1409,7 +1902,7 @@ index a4116aa..363393f 100644
              Primitive::Quad(quad) => &quad.content_mask,
              Primitive::Path(path) => &path.content_mask,
              Primitive::Underline(underline) => &underline.content_mask,
-@@ -269,6 +399,8 @@ impl Primitive {
+@@ -269,6 +420,8 @@ impl Primitive {
  struct BatchIterator<'a> {
      shadows_start: usize,
      shadows_iter: Peekable<slice::Iter<'a, Shadow>>,
@@ -1418,7 +1911,7 @@ index a4116aa..363393f 100644
      quads_start: usize,
      quads_iter: Peekable<slice::Iter<'a, Quad>>,
      paths_start: usize,
-@@ -294,6 +426,10 @@ impl<'a> Iterator for BatchIterator<'a> {
+@@ -294,6 +447,10 @@ impl<'a> Iterator for BatchIterator<'a> {
                  self.shadows_iter.peek().map(|s| s.order),
                  PrimitiveKind::Shadow,
              ),
@@ -1429,7 +1922,7 @@ index a4116aa..363393f 100644
              (self.quads_iter.peek().map(|q| q.order), PrimitiveKind::Quad),
              (self.paths_iter.peek().map(|q| q.order), PrimitiveKind::Path),
              (
-@@ -342,6 +478,20 @@ impl<'a> Iterator for BatchIterator<'a> {
+@@ -342,6 +499,20 @@ impl<'a> Iterator for BatchIterator<'a> {
                  self.shadows_start = shadows_end;
                  Some(PrimitiveBatch::Shadows(shadows_start..shadows_end))
              }
@@ -1450,7 +1943,7 @@ index a4116aa..363393f 100644
              PrimitiveKind::Quad => {
                  let quads_start = self.quads_start;
                  let mut quads_end = quads_start + 1;
-@@ -476,6 +626,7 @@ impl<'a> Iterator for BatchIterator<'a> {
+@@ -476,6 +647,7 @@ impl<'a> Iterator for BatchIterator<'a> {
  #[allow(missing_docs)]
  pub enum PrimitiveBatch {
      Shadows(Range<usize>),
@@ -1458,7 +1951,7 @@ index a4116aa..363393f 100644
      Quads(Range<usize>),
      Paths(Range<usize>),
      Underlines(Range<usize>),
-@@ -500,6 +651,7 @@ impl PrimitiveBatch {
+@@ -500,6 +672,7 @@ impl PrimitiveBatch {
      pub fn label(&self) -> String {
          match self {
              Self::Shadows(range) => format!("shadows ({})", range.len()),
@@ -1466,7 +1959,7 @@ index a4116aa..363393f 100644
              Self::Quads(range) => format!("quads ({})", range.len()),
              Self::Paths(range) => format!("paths ({})", range.len()),
              Self::Underlines(range) => format!("underlines ({})", range.len()),
-@@ -591,6 +743,25 @@ impl From<Shadow> for Primitive {
+@@ -591,6 +764,25 @@ impl From<Shadow> for Primitive {
      }
  }
  
@@ -1492,7 +1985,23 @@ index a4116aa..363393f 100644
  /// The style of a border.
  #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
  #[repr(C)]
-@@ -817,6 +988,19 @@ impl Path<Pixels> {
+@@ -771,6 +963,15 @@ pub struct PaintSurface {
+     pub content_mask: ContentMask<ScaledPixels>,
+     #[cfg(any(target_os = "macos", target_os = "ios"))]
+     pub image_buffer: objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>,
++    /// The picture the surface shows, drawn into `bounds` (see [`crate::Window::paint_nv12`]).
++    #[cfg(target_os = "windows")]
++    pub nv12: std::sync::Arc<crate::Nv12Frame>,
++    /// The element opacity it was painted at.
++    #[cfg(target_os = "windows")]
++    pub opacity: f32,
++    /// The radius of its corners.
++    #[cfg(target_os = "windows")]
++    pub corner_radius: ScaledPixels,
+ }
+ 
+ impl From<PaintSurface> for Primitive {
+@@ -817,6 +1018,19 @@ impl Path<Pixels> {
          }
      }
  
@@ -1566,10 +2075,15 @@ index aa77a20..e19089e 100644
      #[cfg(debug_assertions)]
      fn debug(mut self) -> Self {
 diff --git a/crates/gpui/src/taffy.rs b/crates/gpui/src/taffy.rs
-index 7c12b5c..937cfe0 100644
+index 7c12b5c..0d25d5b 100644
 --- a/crates/gpui/src/taffy.rs
 +++ b/crates/gpui/src/taffy.rs
-@@ -34,6 +34,12 @@ pub struct TaffyLayoutEngine {
+@@ -30,10 +30,17 @@ struct NodeContext {
+ }
+ pub struct TaffyLayoutEngine {
+     taffy: TaffyTree<NodeContext>,
++    high_water_nodes: usize,
+     absolute_layout_bounds: FxHashMap<LayoutId, Bounds<Pixels>>,
      /// Unrounded absolute border-box top-left per-node coordinate in device pixels.
      absolute_outer_origins: FxHashMap<LayoutId, Point<f32>>,
      computed_layouts: FxHashSet<LayoutId>,
@@ -1582,7 +2096,11 @@ index 7c12b5c..937cfe0 100644
      layout_bounds_scratch_space: Vec<LayoutId>,
  }
  
-@@ -48,6 +54,9 @@ impl TaffyLayoutEngine {
+@@ -45,18 +52,64 @@ impl TaffyLayoutEngine {
+         taffy.disable_rounding();
+         TaffyLayoutEngine {
+             taffy,
++            high_water_nodes: 0,
              absolute_layout_bounds: FxHashMap::default(),
              absolute_outer_origins: FxHashMap::default(),
              computed_layouts: FxHashSet::default(),
@@ -1592,17 +2110,58 @@ index 7c12b5c..937cfe0 100644
              layout_bounds_scratch_space: Vec::new(),
          }
      }
-@@ -57,6 +66,9 @@ impl TaffyLayoutEngine {
+ 
+     pub fn clear(&mut self) {
++        self.high_water_nodes = self.high_water_nodes.max(self.taffy.total_node_count());
+         self.taffy.clear();
          self.absolute_layout_bounds.clear();
          self.absolute_outer_origins.clear();
          self.computed_layouts.clear();
 +        self.root_origins.clear();
 +        self.snap_bases.clear();
 +        self.pending_root_origin = None;
++    }
++
++    /// Releases high-water backing storage once the tree is empty.
++    ///
++    /// Invariant: `Window::draw` clears `layout_engine` at the end of every frame and all callers
++    /// (`request_layout`, `request_measured_layout`, `compute_layout`, `layout_bounds`,
++    /// `align_next_layout_root`) run only during `DrawPhase::Prepaint`, so `total_node_count() == 0`
++    /// between frames.
++    pub fn trim(&mut self) {
++        if self.taffy.total_node_count() != 0 {
++            return;
++        }
++        if self.high_water_nodes > 512 {
++            let mut taffy = TaffyTree::new();
++            taffy.disable_rounding();
++            self.taffy = taffy;
++            self.high_water_nodes = 0;
++        }
++        if self.absolute_layout_bounds.is_empty() && self.absolute_layout_bounds.capacity() > 256 {
++            self.absolute_layout_bounds.shrink_to_fit();
++        }
++        if self.absolute_outer_origins.is_empty() && self.absolute_outer_origins.capacity() > 256 {
++            self.absolute_outer_origins.shrink_to_fit();
++        }
++        if self.computed_layouts.is_empty() && self.computed_layouts.capacity() > 256 {
++            self.computed_layouts.shrink_to_fit();
++        }
++        if self.root_origins.is_empty() && self.root_origins.capacity() > 256 {
++            self.root_origins.shrink_to_fit();
++        }
++        if self.snap_bases.is_empty() && self.snap_bases.capacity() > 256 {
++            self.snap_bases.shrink_to_fit();
++        }
++        if self.layout_bounds_scratch_space.is_empty()
++            && self.layout_bounds_scratch_space.capacity() > 256
++        {
++            self.layout_bounds_scratch_space.shrink_to_fit();
++        }
      }
  
      pub fn request_layout(
-@@ -202,12 +214,18 @@ impl TaffyLayoutEngine {
+@@ -202,12 +255,18 @@ impl TaffyLayoutEngine {
          // }
          //
  
@@ -1621,7 +2180,7 @@ index 7c12b5c..937cfe0 100644
                  stack.extend(
                      self.taffy
                          .children(id.into())
-@@ -373,15 +391,31 @@ impl TaffyLayoutEngine {
+@@ -373,15 +432,31 @@ impl TaffyLayoutEngine {
                      .expect("parent absolute outer origin should be cached");
                  parent_origin + Point::from(layout_location)
              }
@@ -1630,7 +2189,7 @@ index 7c12b5c..937cfe0 100644
 +                Point::from(layout_location)
 +                    + self.root_origins.get(&id).copied().unwrap_or_default()
 +            }
-+        };
+         };
 +        let base = match parent {
 +            Some(parent_id) => self
 +                .snap_bases
@@ -1642,7 +2201,7 @@ index 7c12b5c..937cfe0 100644
 +                .get(&id)
 +                .map(|origin| origin.map(round_half_toward_zero))
 +                .unwrap_or_default(),
-         };
++        };
 +        self.snap_bases.insert(id, base);
          self.absolute_outer_origins
              .insert(id, absolute_outer_origin);
@@ -1656,7 +2215,7 @@ index 7c12b5c..937cfe0 100644
          );
  
          let bounds = (snapped_bounds / scale_factor).map(Pixels);
-@@ -785,3 +819,24 @@ mod tests {
+@@ -785,3 +860,24 @@ mod tests {
          );
      }
  }
@@ -1681,6 +2240,27 @@ index 7c12b5c..937cfe0 100644
 +        Size::from(size)
 +    }
 +}
+diff --git a/crates/gpui/src/text_system.rs b/crates/gpui/src/text_system.rs
+index 1eea420..57db4c8 100644
+--- a/crates/gpui/src/text_system.rs
++++ b/crates/gpui/src/text_system.rs
+@@ -541,6 +541,16 @@ impl TextSystem {
+         }
+     }
+ 
++    /// Clears and shrinks the cached glyph raster bounds map when it has grown
++    /// past a steady-state threshold. Entries are recomputed lazily on demand.
++    pub fn trim_raster_bounds(&self) {
++        let mut raster_bounds = self.raster_bounds.write();
++        if raster_bounds.len() > 2048 || raster_bounds.capacity() > 4096 {
++            raster_bounds.clear();
++            raster_bounds.shrink_to_fit();
++        }
++    }
++
+     pub(crate) fn rasterize_glyph(
+         &self,
+         params: &RenderGlyphParams,
 diff --git a/crates/gpui/src/text_system/line.rs b/crates/gpui/src/text_system/line.rs
 index 5691782..1ba268f 100644
 --- a/crates/gpui/src/text_system/line.rs
@@ -2269,7 +2849,7 @@ index 3741851..0f6d669 100644
                      },
                  )
 diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
-index 4e2e1a7..088f09a 100644
+index 4e2e1a7..847c262 100644
 --- a/crates/gpui/src/window.rs
 +++ b/crates/gpui/src/window.rs
 @@ -8,8 +8,8 @@ use crate::subscription::SingleSubscriberSet;
@@ -2347,7 +2927,57 @@ index 4e2e1a7..088f09a 100644
          self.tab_stops.clear();
          self.focus = None;
  
-@@ -1216,17 +1231,113 @@ enum InputModality {
+@@ -1151,6 +1166,49 @@ impl Frame {
+         }
+     }
+ 
++    pub(crate) fn trim(&mut self) {
++        fn shrink_vec<T>(vec: &mut Vec<T>) {
++            if vec.is_empty() && vec.capacity() > 256 {
++                vec.shrink_to_fit();
++            }
++        }
++
++        if self.element_states.is_empty() && self.element_states.capacity() > 256 {
++            self.element_states.shrink_to_fit();
++        }
++        shrink_vec(&mut self.accessed_element_states);
++        shrink_vec(&mut self.mouse_listeners);
++        self.dispatch_tree.trim();
++        self.scene.trim();
++        shrink_vec(&mut self.input_handlers);
++        shrink_vec(&mut self.tooltip_requests);
++        shrink_vec(&mut self.cursor_styles);
++        shrink_vec(&mut self.hitboxes);
++        shrink_vec(&mut self.window_control_hitboxes);
++        shrink_vec(&mut self.deferred_draws);
++        shrink_vec(&mut self.layer_records);
++
++        #[cfg(any(test, feature = "test-support"))]
++        {
++            if self.debug_bounds.is_empty() && self.debug_bounds.capacity() > 256 {
++                self.debug_bounds.shrink_to_fit();
++            }
++            shrink_vec(&mut self.debug_bounds_records);
++        }
++
++        #[cfg(any(feature = "inspector", debug_assertions))]
++        {
++            if self.next_inspector_instance_ids.is_empty()
++                && self.next_inspector_instance_ids.capacity() > 256
++            {
++                self.next_inspector_instance_ids.shrink_to_fit();
++            }
++            if self.inspector_hitboxes.is_empty() && self.inspector_hitboxes.capacity() > 256 {
++                self.inspector_hitboxes.shrink_to_fit();
++            }
++        }
++    }
++
+     pub(crate) fn cursor_style(&self, window: &Window) -> Option<CursorStyle> {
+         self.cursor_styles
+             .iter()
+@@ -1216,17 +1274,113 @@ enum InputModality {
      Touch,
  }
  
@@ -2461,7 +3091,7 @@ index 4e2e1a7..088f09a 100644
      text_system: Rc<WindowTextSystem>,
      text_rendering_mode: Rc<Cell<TextRenderingMode>>,
      rem_size: Pixels,
-@@ -1242,6 +1353,9 @@ pub struct Window {
+@@ -1242,6 +1396,9 @@ pub struct Window {
      pub(crate) text_style_stack: Vec<TextStyleRefinement>,
      pub(crate) rendered_entity_stack: Vec<EntityId>,
      pub(crate) element_offset_stack: Vec<Point<Pixels>>,
@@ -2471,7 +3101,15 @@ index 4e2e1a7..088f09a 100644
      pub(crate) element_opacity: f32,
      pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
      pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
-@@ -1267,6 +1381,9 @@ pub struct Window {
+@@ -1253,6 +1410,7 @@ pub struct Window {
+     pub(crate) image_cache_stack: Vec<AnyImageCache>,
+     pub(crate) rendered_frame: Frame,
+     pub(crate) next_frame: Frame,
++    last_draw_at: Option<std::time::Instant>,
+     next_hitbox_id: HitboxId,
+     pub(crate) next_tooltip_id: TooltipId,
+     pub(crate) tooltip_bounds: Option<TooltipBounds>,
+@@ -1267,6 +1425,9 @@ pub struct Window {
      modifiers: Modifiers,
      capslock: Capslock,
      scale_factor: f32,
@@ -2481,7 +3119,7 @@ index 4e2e1a7..088f09a 100644
      pub(crate) bounds_observers: SingleSubscriberSet<AnyObserver>,
      appearance: WindowAppearance,
      pub(crate) appearance_observers: SingleSubscriberSet<AnyObserver>,
-@@ -1288,6 +1405,7 @@ pub struct Window {
+@@ -1288,6 +1449,7 @@ pub struct Window {
      long_press_timer: Option<Task<()>>,
      long_press_capture: Option<EntityId>,
      pub(crate) refreshing: bool,
@@ -2489,7 +3127,7 @@ index 4e2e1a7..088f09a 100644
      pub(crate) activation_observers: SingleSubscriberSet<AnyObserver>,
      pub(crate) focus: Option<FocusId>,
      focus_enabled: bool,
-@@ -1926,6 +2044,7 @@ impl Window {
+@@ -1926,6 +2088,7 @@ impl Window {
                  // Take the deferred flag first: `||` short-circuits, and leaving
                  // the flag set when this request already forces a render would
                  // force a second, redundant render on the next frame.
@@ -2497,7 +3135,7 @@ index 4e2e1a7..088f09a 100644
                  let force_render =
                      mem::take(&mut deferred_force_render) || request_frame_options.force_render;
  
-@@ -2007,6 +2126,7 @@ impl Window {
+@@ -2007,6 +2170,7 @@ impl Window {
  
                  let pending_next_frame_callbacks = next_frame_callbacks.take();
                  if !pending_next_frame_callbacks.is_empty() {
@@ -2505,7 +3143,7 @@ index 4e2e1a7..088f09a 100644
                      handle
                          .update(&mut cx, |_, window, cx| {
                              for callback in pending_next_frame_callbacks {
-@@ -2039,9 +2159,12 @@ impl Window {
+@@ -2039,9 +2203,12 @@ impl Window {
                                      // atlas tile references after a GPU device recovery.
                                      window.refresh();
                                  }
@@ -2518,7 +3156,7 @@ index 4e2e1a7..088f09a 100644
                              })
                              .with_context(|| {
                                  format!(
-@@ -2133,7 +2256,7 @@ impl Window {
+@@ -2133,7 +2300,7 @@ impl Window {
              let mut cx = cx.to_async();
              move || {
                  handle
@@ -2527,7 +3165,7 @@ index 4e2e1a7..088f09a 100644
                      .with_context(|| format!("handling move for window {:?}", handle.window_id()))
                      .log_err();
              }
-@@ -2353,11 +2476,16 @@ impl Window {
+@@ -2353,11 +2520,16 @@ impl Window {
              invalidator,
              removed: false,
              platform_window,
@@ -2544,7 +3182,7 @@ index 4e2e1a7..088f09a 100644
              text_system,
              text_rendering_mode: cx.text_rendering_mode.clone(),
              rem_size: px(16.),
-@@ -2369,6 +2497,8 @@ impl Window {
+@@ -2369,6 +2541,8 @@ impl Window {
              text_style_stack: Vec::new(),
              rendered_entity_stack: Vec::new(),
              element_offset_stack: Vec::new(),
@@ -2553,7 +3191,15 @@ index 4e2e1a7..088f09a 100644
              content_mask_stack: Vec::new(),
              element_opacity: 1.0,
              requested_autoscroll: None,
-@@ -2390,6 +2520,7 @@ impl Window {
+@@ -2376,6 +2550,7 @@ impl Window {
+             focused_text_input: None,
+             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
+             next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
++            last_draw_at: None,
+             next_frame_callbacks,
+             next_hitbox_id: HitboxId(0),
+             next_tooltip_id: TooltipId::default(),
+@@ -2390,6 +2565,7 @@ impl Window {
              modifiers,
              capslock,
              scale_factor,
@@ -2561,7 +3207,7 @@ index 4e2e1a7..088f09a 100644
              bounds_observers: SingleSubscriberSet::new(),
              appearance,
              appearance_observers: SingleSubscriberSet::new(),
-@@ -2412,6 +2543,7 @@ impl Window {
+@@ -2412,6 +2588,7 @@ impl Window {
              long_press_timer: None,
              long_press_capture: None,
              refreshing: false,
@@ -2569,7 +3215,7 @@ index 4e2e1a7..088f09a 100644
              activation_observers: SingleSubscriberSet::new(),
              focus: None,
              focus_enabled: true,
-@@ -2475,6 +2607,110 @@ impl ContentMask<Pixels> {
+@@ -2475,6 +2652,110 @@ impl ContentMask<Pixels> {
      }
  }
  
@@ -2680,7 +3326,7 @@ index 4e2e1a7..088f09a 100644
  impl Window {
      fn mark_view_dirty(&mut self, view_id: EntityId) {
          // Mark ancestor views as dirty. If already in the `dirty_views` set, then all its ancestors
-@@ -2595,11 +2831,155 @@ impl Window {
+@@ -2595,11 +2876,155 @@ impl Window {
          }
      }
  
@@ -2836,7 +3482,7 @@ index 4e2e1a7..088f09a 100644
      /// Obtain the currently focused [`FocusHandle`]. If no elements are focused, returns `None`.
      pub fn focused(&self, cx: &App) -> Option<FocusHandle> {
          self.focus
-@@ -2995,15 +3375,37 @@ impl Window {
+@@ -2995,15 +3420,37 @@ impl Window {
          })
      }
  
@@ -2877,7 +3523,7 @@ index 4e2e1a7..088f09a 100644
  
          self.refresh();
  
-@@ -3205,6 +3607,13 @@ impl Window {
+@@ -3205,6 +3652,13 @@ impl Window {
          self.active.get()
      }
  
@@ -2891,7 +3537,7 @@ index 4e2e1a7..088f09a 100644
      /// Returns whether this window is considered to be the window
      /// that currently owns the mouse cursor.
      /// On mac, this is equivalent to `is_window_active`.
-@@ -3222,6 +3631,9 @@ impl Window {
+@@ -3222,6 +3676,9 @@ impl Window {
  
      /// Toggle zoom on the window.
      pub fn zoom_window(&self) {
@@ -2901,7 +3547,7 @@ index 4e2e1a7..088f09a 100644
          self.platform_window.zoom();
      }
  
-@@ -3321,6 +3733,70 @@ impl Window {
+@@ -3321,6 +3778,70 @@ impl Window {
          self.platform_window.show_character_palette();
      }
  
@@ -2972,7 +3618,7 @@ index 4e2e1a7..088f09a 100644
      /// The scale factor of the display associated with the window. For example, it could
      /// return 2.0 for a "retina" display, indicating that each logical pixel should actually
      /// be rendered as two pixels on screen.
-@@ -3507,6 +3983,12 @@ impl Window {
+@@ -3507,6 +4028,12 @@ impl Window {
      }
  
      fn underline(&self, origin: Point<Pixels>, width: Pixels, style: &UnderlineStyle) -> Underline {
@@ -2985,7 +3631,7 @@ index 4e2e1a7..088f09a 100644
          Underline {
              order: 0,
              pad: 0,
-@@ -3683,18 +4165,28 @@ impl Window {
+@@ -3683,18 +4210,28 @@ impl Window {
          // cached paint_range indices in reuse_paint find the handler at the
          // expected position.
          if let Some(input_handler) = self.platform_window.take_input_handler() {
@@ -3021,7 +3667,7 @@ index 4e2e1a7..088f09a 100644
          if !cx.mode.skip_drawing() {
              self.draw_roots(cx);
              #[cfg(feature = "profiler")]
-@@ -3716,19 +4208,21 @@ impl Window {
+@@ -3716,19 +4253,21 @@ impl Window {
          // paint_range indices remain valid for reuse_paint on the next frame.
          // Search backwards to find the last Some entry, since reuse_paint may
          // have copied None slots from the previous frame. (Fixes #50456)
@@ -3051,7 +3697,7 @@ index 4e2e1a7..088f09a 100644
          self.apply_text_input_configuration(cx);
          let previous = mem::replace(&mut self.focused_text_input, focused_text_input);
          if previous.is_some() != focused_text_input.is_some() {
-@@ -3795,7 +4289,7 @@ impl Window {
+@@ -3795,10 +4334,11 @@ impl Window {
          // panel). `Window::focus` suppresses `refresh` while a draw is in progress, so
          // schedule another frame here to render the new focus state and dispatch the
          // resulting focus events.
@@ -3060,7 +3706,45 @@ index 4e2e1a7..088f09a 100644
              self.refresh();
          }
          self.needs_present.set(true);
-@@ -3910,6 +4404,16 @@ impl Window {
++        self.last_draw_at = Some(std::time::Instant::now());
+ 
+         #[cfg(feature = "profiler")]
+         {
+@@ -3815,6 +4355,33 @@ impl Window {
+         arena_scope.exit(&cx.element_arena)
+     }
+ 
++    /// Timestamp of the most recent completed [`Self::draw`], if any.
++    pub fn last_draw_at(&self) -> Option<std::time::Instant> {
++        self.last_draw_at
++    }
++
++    /// Releases high-water backing capacity in idle scratch frame buffers (`next_frame` and
++    /// `layout_engine`). Leaves `rendered_frame` untouched and is a no-op while drawing.
++    pub fn trim_frame_buffers(&mut self) {
++        if !self.invalidator.not_drawing() {
++            return;
++        }
++        self.next_frame.trim();
++        if let Some(layout_engine) = self.layout_engine.as_mut() {
++            layout_engine.trim();
++        }
++    }
++
++    /// Releases the platform swap chain while the window is hidden so its backbuffers can be
++    /// reclaimed. The swap chain is recreated lazily on the next draw. No-op when the window is
++    /// visible, mid-draw, or on platforms without swap-chain detachment.
++    pub fn release_hidden_swap_chain(&mut self) {
++        #[cfg(target_os = "windows")]
++        if self.invalidator.not_drawing() {
++            self.platform_window.detach_hidden_swap_chain();
++        }
++    }
++
+     fn record_entities_accessed(&mut self, cx: &mut App) {
+         let entities = cx.entities.take_accessed();
+         let handle = self.handle;
+@@ -3910,6 +4477,16 @@ impl Window {
              self.a11y.begin_frame();
          }
  
@@ -3077,7 +3761,7 @@ index 4e2e1a7..088f09a 100644
          let _inspector_width: Pixels = rems(30.0).to_pixels(self.rem_size());
          let root_size = {
              #[cfg(any(feature = "inspector", debug_assertions))]
-@@ -3928,14 +4432,8 @@ impl Window {
+@@ -3928,14 +4505,8 @@ impl Window {
              }
          };
  
@@ -3093,7 +3777,7 @@ index 4e2e1a7..088f09a 100644
          #[cfg(feature = "profiler")]
          let prepaint_start = Instant::now();
          self.layout_engine
-@@ -3974,6 +4472,7 @@ impl Window {
+@@ -3974,6 +4545,7 @@ impl Window {
  
          self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
  
@@ -3101,7 +3785,7 @@ index 4e2e1a7..088f09a 100644
          // Now actually paint the elements.
          #[cfg(feature = "profiler")]
          let paint_start = Instant::now();
-@@ -3996,6 +4495,13 @@ impl Window {
+@@ -3996,6 +4568,13 @@ impl Window {
          #[cfg(any(feature = "inspector", debug_assertions))]
          self.paint_inspector_hitbox(cx);
  
@@ -3115,7 +3799,7 @@ index 4e2e1a7..088f09a 100644
          #[cfg(feature = "profiler")]
          self.window_profiler
              .record_draw_phases(profiler::DrawPhases {
-@@ -4202,6 +4708,10 @@ impl Window {
+@@ -4202,6 +4781,10 @@ impl Window {
  
              let paint_start = self.paint_index();
              let content_mask = deferred_draw.content_mask;
@@ -3126,7 +3810,7 @@ index 4e2e1a7..088f09a 100644
              if let Some(element) = deferred_draw.element.as_mut() {
                  let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
                      self.with_rendered_view(deferred_draw.current_view, |window| {
-@@ -4217,6 +4727,19 @@ impl Window {
+@@ -4217,6 +4800,19 @@ impl Window {
                  self.reuse_paint(deferred_draw.paint_range.clone());
              }
              let paint_end = self.paint_index();
@@ -3146,7 +3830,7 @@ index 4e2e1a7..088f09a 100644
              deferred_draw.paint_range = paint_start..paint_end;
          }
          self.next_frame.deferred_draws = deferred_draws;
-@@ -4289,6 +4812,7 @@ impl Window {
+@@ -4289,6 +4885,7 @@ impl Window {
                      prepaint_range: deferred_draw.prepaint_range.clone(),
                      paint_range: deferred_draw.paint_range.clone(),
                      accessed_entities: deferred_draw.accessed_entities.clone(),
@@ -3154,7 +3838,7 @@ index 4e2e1a7..088f09a 100644
                  }),
          );
      }
-@@ -4301,6 +4825,7 @@ impl Window {
+@@ -4301,6 +4898,7 @@ impl Window {
              mouse_listeners_index: self.next_frame.mouse_listeners.len(),
              input_handlers_index: self.next_frame.input_handlers.len(),
              cursor_styles_index: self.next_frame.cursor_styles.len(),
@@ -3162,7 +3846,7 @@ index 4e2e1a7..088f09a 100644
              accessed_element_states_index: self.next_frame.accessed_element_states.len(),
              tab_handle_index: self.next_frame.tab_stops.paint_index(),
              line_layout_index: self.text_system.layout_index(),
-@@ -4328,6 +4853,14 @@ impl Window {
+@@ -4328,6 +4926,14 @@ impl Window {
                  .iter_mut()
                  .map(|handler| handler.take()),
          );
@@ -3177,7 +3861,7 @@ index 4e2e1a7..088f09a 100644
          self.next_frame.mouse_listeners.extend(
              self.rendered_frame.mouse_listeners
                  [range.start.mouse_listeners_index..range.end.mouse_listeners_index]
-@@ -4416,6 +4949,9 @@ impl Window {
+@@ -4416,6 +5022,9 @@ impl Window {
      ) -> R {
          self.invalidator.debug_assert_paint_or_prepaint();
          if let Some(mask) = mask {
@@ -3187,7 +3871,7 @@ index 4e2e1a7..088f09a 100644
              let mask = mask.intersect(&self.content_mask());
              self.content_mask_stack.push(mask);
              let result = f(self);
-@@ -4458,7 +4994,9 @@ impl Window {
+@@ -4458,7 +5067,9 @@ impl Window {
          result
      }
  
@@ -3198,7 +3882,7 @@ index 4e2e1a7..088f09a 100644
          &mut self,
          opacity: Option<f32>,
          f: impl FnOnce(&mut Self) -> R,
-@@ -4772,6 +5310,7 @@ impl Window {
+@@ -4772,6 +5383,7 @@ impl Window {
              prepaint_range: PrepaintStateIndex::default()..PrepaintStateIndex::default(),
              paint_range: PaintIndex::default()..PaintIndex::default(),
              accessed_entities: FxHashSet::default(),
@@ -3206,7 +3890,7 @@ index 4e2e1a7..088f09a 100644
          });
      }
  
-@@ -4780,10 +5319,201 @@ impl Window {
+@@ -4780,10 +5392,201 @@ impl Window {
      /// for performance reasons.
      ///
      /// This method should only be called as part of the paint phase of element drawing.
@@ -3408,7 +4092,7 @@ index 4e2e1a7..088f09a 100644
          let clipped_bounds = bounds.intersect(&content_mask.bounds);
          if !clipped_bounds.is_empty() {
              self.next_frame
-@@ -4816,9 +5546,12 @@ impl Window {
+@@ -4816,9 +5619,12 @@ impl Window {
          let scale_factor = self.scale_factor();
          let content_mask = self.snapped_content_mask();
          let opacity = self.element_opacity();
@@ -3421,7 +4105,7 @@ index 4e2e1a7..088f09a 100644
              if shadow.inset {
                  continue;
              }
-@@ -4838,6 +5571,55 @@ impl Window {
+@@ -4838,6 +5644,55 @@ impl Window {
          }
      }
  
@@ -3477,7 +4161,7 @@ index 4e2e1a7..088f09a 100644
      /// Paint the inset shadows from `shadows` into the scene at the current z-index. Should
      /// be called after the element's background so the shadow layers on top of the fill.
      /// Drop shadows are skipped; paint those with [`Self::paint_drop_shadows`] before the background.
-@@ -4852,9 +5634,12 @@ impl Window {
+@@ -4852,9 +5707,12 @@ impl Window {
          let scale_factor = self.scale_factor();
          let content_mask = self.snapped_content_mask();
          let opacity = self.element_opacity();
@@ -3490,7 +4174,7 @@ index 4e2e1a7..088f09a 100644
              if !shadow.inset {
                  continue;
              }
-@@ -4935,6 +5720,12 @@ impl Window {
+@@ -4935,6 +5793,12 @@ impl Window {
          self.invalidator.debug_assert_paint();
  
          let opacity = self.element_opacity();
@@ -3503,7 +4187,7 @@ index 4e2e1a7..088f09a 100644
          let snapped_bounds = self.snap_bounds(quad.bounds);
          let snapped_border_widths = self.snap_border_widths(quad.border_widths);
          let quad = Quad {
-@@ -5009,6 +5800,11 @@ impl Window {
+@@ -5009,6 +5873,11 @@ impl Window {
          let content_mask = self.content_mask();
          let opacity = self.element_opacity();
          path.content_mask = content_mask;
@@ -3515,7 +4199,7 @@ index 4e2e1a7..088f09a 100644
          let color: Background = color.into();
          path.color = color.opacity(opacity);
          self.next_frame
-@@ -5042,7 +5838,10 @@ impl Window {
+@@ -5042,7 +5911,10 @@ impl Window {
          self.invalidator.debug_assert_paint();
  
          let scale_factor = self.scale_factor();
@@ -3527,7 +4211,7 @@ index 4e2e1a7..088f09a 100644
          let bounds = Bounds {
              origin: origin.map(|c| ScaledPixels(round_to_device_pixel(c.0, scale_factor))),
              size: size(self.snap_stroke(width), self.snap_stroke(height)),
-@@ -5054,7 +5853,7 @@ impl Window {
+@@ -5054,7 +5926,7 @@ impl Window {
              pad: 0,
              bounds,
              content_mask: self.snapped_content_mask(),
@@ -3536,7 +4220,7 @@ index 4e2e1a7..088f09a 100644
              color: style.color.unwrap_or_default().opacity(opacity),
              wavy: false.into(),
          });
-@@ -5080,6 +5879,9 @@ impl Window {
+@@ -5080,6 +5952,9 @@ impl Window {
  
          let element_opacity = self.element_opacity();
          let scale_factor = self.scale_factor();
@@ -3546,7 +4230,7 @@ index 4e2e1a7..088f09a 100644
          let glyph_origin = origin.scale(scale_factor);
  
          let quantized_origin = Point::new(
-@@ -5100,7 +5902,7 @@ impl Window {
+@@ -5100,7 +5975,7 @@ impl Window {
              glyph_id,
              font_size,
              subpixel_variant,
@@ -3555,7 +4239,7 @@ index 4e2e1a7..088f09a 100644
              is_emoji: false,
              subpixel_rendering,
              dilation,
-@@ -5183,6 +5985,8 @@ impl Window {
+@@ -5183,6 +6058,8 @@ impl Window {
          self.invalidator.debug_assert_paint();
  
          let scale_factor = self.scale_factor();
@@ -3564,7 +4248,7 @@ index 4e2e1a7..088f09a 100644
          let glyph_origin = origin.scale(scale_factor);
          let integer_origin = glyph_origin.map(|c| ScaledPixels(round_half_toward_zero(c.0)));
          let params = RenderGlyphParams {
-@@ -5190,7 +5994,7 @@ impl Window {
+@@ -5190,7 +6067,7 @@ impl Window {
              glyph_id,
              font_size,
              subpixel_variant: Default::default(),
@@ -3573,7 +4257,7 @@ index 4e2e1a7..088f09a 100644
              is_emoji: true,
              subpixel_rendering: false,
              dilation: 0,
-@@ -5242,7 +6046,7 @@ impl Window {
+@@ -5242,7 +6119,7 @@ impl Window {
          self.invalidator.debug_assert_paint();
  
          let element_opacity = self.element_opacity();
@@ -3582,7 +4266,7 @@ index 4e2e1a7..088f09a 100644
  
          let params = RenderSvgParams {
              path,
-@@ -5311,6 +6115,9 @@ impl Window {
+@@ -5311,6 +6188,9 @@ impl Window {
      ) -> Result<()> {
          self.invalidator.debug_assert_paint();
  
@@ -3592,7 +4276,7 @@ index 4e2e1a7..088f09a 100644
          let visible_bounds = bounds.intersect(&image_bounds);
          if visible_bounds.size.width <= Pixels::ZERO || visible_bounds.size.height <= Pixels::ZERO {
              return Ok(());
-@@ -5319,23 +6126,78 @@ impl Window {
+@@ -5319,23 +6199,78 @@ impl Window {
              return Ok(());
          }
  
@@ -3680,7 +4364,7 @@ index 4e2e1a7..088f09a 100644
  
          let visible_bounds_snapped = self.snap_bounds(visible_bounds);
  
-@@ -5411,7 +6273,7 @@ impl Window {
+@@ -5411,7 +6346,7 @@ impl Window {
  
          self.invalidator.debug_assert_paint();
  
@@ -3689,10 +4373,89 @@ index 4e2e1a7..088f09a 100644
          let content_mask = self.snapped_content_mask();
          self.next_frame.scene.insert_primitive(PaintSurface {
              order: 0,
-@@ -5421,15 +6283,93 @@ impl Window {
+@@ -5421,15 +6356,187 @@ impl Window {
          });
      }
  
++    /// Paints an NV12 video picture stretched over `bounds` (the caller fits it), converted to RGB and scaled down
++    /// with an area average by the GPU. Only the Windows renderer draws these.
++    ///
++    /// This method should only be called as part of the paint phase of element drawing.
++    #[cfg(target_os = "windows")]
++    pub fn paint_nv12(&mut self, bounds: Bounds<Pixels>, frame: Arc<crate::Nv12Frame>) {
++        self.paint_nv12_rounded(bounds, Pixels::ZERO, frame);
++    }
++
++    /// [`Self::paint_nv12`] with rounded corners of `corner_radius`.
++    #[cfg(target_os = "windows")]
++    pub fn paint_nv12_rounded(
++        &mut self,
++        bounds: Bounds<Pixels>,
++        corner_radius: Pixels,
++        frame: Arc<crate::Nv12Frame>,
++    ) {
++        use crate::PaintSurface;
++
++        self.invalidator.debug_assert_paint();
++        if !frame.is_valid() {
++            return;
++        }
++        let bounds = self.snap_bounds(self.paint_scale_bounds(bounds));
++        if bounds.size.width <= ScaledPixels(0.) || bounds.size.height <= ScaledPixels(0.) {
++            return;
++        }
++        let content_mask = self.snapped_content_mask();
++        let opacity = self.element_opacity();
++        self.next_frame.scene.insert_primitive(PaintSurface {
++            order: 0,
++            bounds,
++            content_mask,
++            nv12: frame,
++            opacity,
++            corner_radius: corner_radius.scale(self.scale_factor()),
++        });
++    }
++
++    /// Puts `frame` in place of the picture its surface showed in the last drawn frame and presents that frame again at
++    /// the next frame tick without drawing the window: a new video picture costs an upload and a present, with no
++    /// render, layout or paint. `false` when the last drawn frame has no surface of that id at that size (nothing is
++    /// changed; the caller redraws to show it).
++    #[cfg(target_os = "windows")]
++    pub fn present_nv12(&mut self, frame: Arc<crate::Nv12Frame>) -> bool {
++        if !frame.is_valid() || self.platform_window.is_swap_chain_detached() {
++            return false;
++        }
++        let surfaces = &mut self.rendered_frame.scene.surfaces;
++        let same = |surface: &crate::PaintSurface| surface.nv12.surface == frame.surface;
++        if !surfaces.iter().any(same)
++            || surfaces
++                .iter()
++                .filter(|surface| same(surface))
++                .any(|surface| {
++                    surface.nv12.width != frame.width || surface.nv12.height != frame.height
++                })
++        {
++            return false;
++        }
++        for surface in surfaces.iter_mut().filter(|surface| same(surface)) {
++            surface.nv12 = frame.clone();
++        }
++        self.needs_present.set(true);
++        self.invalidator.wake_platform();
++        true
++    }
++
++    /// Releases the cached GPU textures for one NV12 video surface id and drops it from the last drawn scene so a
++    /// subsequent re-present cannot recreate them.
++    #[cfg(target_os = "windows")]
++    pub fn drop_nv12_surface(&mut self, surface: u64) {
++        self.rendered_frame
++            .scene
++            .surfaces
++            .retain(|item| item.nv12.surface != surface);
++        self.platform_window.drop_nv12_surface(surface);
++    }
++
 +    /// The largest side of an animation whose frames are scaled to the size they show at.
 +    const MAX_FITTED_ANIMATION: f32 = 512.;
 +    /// How many scaled copies one picture may have.
@@ -3761,6 +4524,21 @@ index 4e2e1a7..088f09a 100644
 +            })
 +    }
 +
++    /// Writes the first frame of `data` over the pixels of the atlas tile its image id has, where the size is the same;
++    /// elsewhere that tile is removed, so the next paint uploads `data`. Whether it was written in place.
++    pub fn replace_image(&mut self, data: &RenderImage) -> bool {
++        let Some(bytes) = data.as_bytes(0) else {
++            return false;
++        };
++        let params = RenderImageParams {
++            image_id: data.id,
++            frame_index: 0,
++            fit: None,
++        };
++        self.sprite_atlas
++            .replace(&params.into(), data.size(0), bytes)
++    }
++
      /// Removes an image from the sprite atlas.
      pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
 +        let fits = self.image_fits.remove(&data.id).unwrap_or_default();
@@ -3783,7 +4561,7 @@ index 4e2e1a7..088f09a 100644
          }
  
          Ok(())
-@@ -5444,6 +6384,7 @@ impl Window {
+@@ -5444,6 +6551,7 @@ impl Window {
                      &RenderImageParams {
                          image_id: data.id,
                          frame_index,
@@ -3791,7 +4569,7 @@ index 4e2e1a7..088f09a 100644
                      }
                      .into(),
                  )
-@@ -5525,6 +6466,7 @@ impl Window {
+@@ -5525,6 +6633,7 @@ impl Window {
      pub fn layout_bounds(&mut self, layout_id: LayoutId) -> Bounds<Pixels> {
          self.invalidator.debug_assert_prepaint();
  
@@ -3799,7 +4577,7 @@ index 4e2e1a7..088f09a 100644
          let scale_factor = self.scale_factor();
          let mut bounds = self
              .layout_engine
-@@ -5665,6 +6607,11 @@ impl Window {
+@@ -5665,6 +6774,11 @@ impl Window {
          }
      }
  
@@ -3811,7 +4589,7 @@ index 4e2e1a7..088f09a 100644
      /// Notifies native text services that the focused component's selection changed.
      ///
      /// Text components should call this after application-driven selection changes,
-@@ -5864,6 +6811,7 @@ impl Window {
+@@ -5864,6 +6978,7 @@ impl Window {
      /// Dispatch a mouse, keyboard, or touch event on the window.
      #[profiling::function]
      pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
@@ -3819,7 +4597,7 @@ index 4e2e1a7..088f09a 100644
          #[cfg(feature = "profiler")]
          self.window_profiler.begin_input(event.kind_name());
          let update_count_before = self.invalidator.update_count();
-@@ -6918,6 +7866,13 @@ impl Window {
+@@ -6918,6 +8033,13 @@ impl Window {
          self.platform_window.activate();
      }
  
@@ -3833,7 +4611,7 @@ index 4e2e1a7..088f09a 100644
      /// Requests that the operating system draw attention to this window.
      pub fn request_attention(&self) {
          self.platform_window.request_attention();
-@@ -6925,14 +7880,31 @@ impl Window {
+@@ -6925,14 +8047,31 @@ impl Window {
  
      /// Minimize the current window at the platform level.
      pub fn minimize_window(&self) {
@@ -3865,7 +4643,7 @@ index 4e2e1a7..088f09a 100644
      /// Toggle simple (borderless) fullscreen, where the window covers the entire
      /// screen including the menu bar and, on notched displays, the area around the
      /// notch. Unlike [`Window::toggle_fullscreen`], this does not move the window
-@@ -7157,6 +8129,21 @@ impl Window {
+@@ -7157,6 +8296,21 @@ impl Window {
          }
      }
  
@@ -3887,7 +4665,7 @@ index 4e2e1a7..088f09a 100644
      /// Register a callback that can interrupt the closing of the current window based the returned boolean.
      /// If the callback returns false, the window won't be closed.
      pub fn on_window_should_close(
-@@ -8163,6 +9150,37 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
+@@ -8163,6 +9317,37 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
      }
  }
  
@@ -3925,7 +4703,7 @@ index 4e2e1a7..088f09a 100644
  #[cfg(test)]
  mod tests {
      use std::{
-@@ -8184,6 +9202,20 @@ mod tests {
+@@ -8184,6 +9369,20 @@ mod tests {
          size,
      };
  
@@ -3946,7 +4724,7 @@ index 4e2e1a7..088f09a 100644
      #[gpui::test]
      async fn test_focus_handle_release(cx: &mut TestAppContext) {
          let (handle, survivor) = cx.update(|cx| (cx.focus_handle(), cx.focus_handle()));
-@@ -10517,6 +11549,69 @@ mod tests {
+@@ -10517,6 +11716,69 @@ mod tests {
      }
  }
  
@@ -4016,7 +4794,7 @@ index 4e2e1a7..088f09a 100644
  #[cfg(all(test, any(feature = "inspector", debug_assertions)))]
  mod inspector_tests {
      use super::*;
-@@ -10677,4 +11772,121 @@ mod inspector_tests {
+@@ -10677,4 +11939,121 @@ mod inspector_tests {
          })
          .expect("closed inspector has no bookkeeping and no style overrides");
      }
@@ -4442,7 +5220,7 @@ index 37e4a2f..3549115 100644
      "Win32_System_SystemInformation",
      "Win32_System_SystemServices",
 diff --git a/crates/gpui_windows/build.rs b/crates/gpui_windows/build.rs
-index a544f6c..6d85a45 100644
+index a544f6c..6ee7ff6 100644
 --- a/crates/gpui_windows/build.rs
 +++ b/crates/gpui_windows/build.rs
 @@ -26,6 +26,12 @@ mod shader_compilation {
@@ -4458,7 +5236,7 @@ index a544f6c..6d85a45 100644
  
          // Check if fxc.exe is available
          let fxc_path = find_fxc_compiler();
-@@ -34,6 +40,7 @@ mod shader_compilation {
+@@ -34,12 +40,14 @@ mod shader_compilation {
          let modules = [
              "quad",
              "shadow",
@@ -4466,6 +5244,13 @@ index a544f6c..6d85a45 100644
              "path_rasterization",
              "path_sprite",
              "underline",
+             "monochrome_sprite",
+             "subpixel_sprite",
+             "polychrome_sprite",
++            "nv12_surface",
+         ];
+ 
+         let rust_binding_path = format!("{}/shaders_bytes.rs", out_dir);
 diff --git a/crates/gpui_windows/src/clipboard.rs b/crates/gpui_windows/src/clipboard.rs
 index 11eb2a8..07bcaf3 100644
 --- a/crates/gpui_windows/src/clipboard.rs
@@ -4685,10 +5470,36 @@ index 4ad4cc7..1546543 100644
          // A new gesture interrupted inertia, so end the old sequence.
          if current == DIRECTMANIPULATION_RUNNING && previous == DIRECTMANIPULATION_INERTIA {
 diff --git a/crates/gpui_windows/src/direct_write.rs b/crates/gpui_windows/src/direct_write.rs
-index 82ff963..ece0e35 100644
+index 82ff963..24633ed 100644
 --- a/crates/gpui_windows/src/direct_write.rs
 +++ b/crates/gpui_windows/src/direct_write.rs
-@@ -515,11 +515,18 @@ impl DirectWriteState {
+@@ -245,6 +245,25 @@ impl DirectWriteState {
+         Some(font_id)
+     }
+ 
++    fn register_font_face(
++        &mut self,
++        components: &DirectWriteComponents,
++        font: &Font,
++        font_face: &IDWriteFontFace3,
++    ) -> Option<FontId> {
++        let features =
++            unsafe { Self::generate_font_features(&components.factory, &font.features).log_err()? };
++        let font_id = FontId(self.fonts.len());
++        self.fonts.push(FontInfo {
++            font_family_h: HSTRING::from(font.family.as_str()),
++            font_face: font_face.clone(),
++            features,
++            fallbacks: None,
++            font_collection: self.system_font_collection.clone(),
++        });
++        Some(font_id)
++    }
++
+     fn add_fonts(
+         &mut self,
+         components: &DirectWriteComponents,
+@@ -515,11 +534,18 @@ impl DirectWriteState {
                  if let Some(ref fallbacks) = font_info.fallbacks {
                      format.SetFontFallback(fallbacks)?;
                  }
@@ -4708,7 +5519,7 @@ index 82ff963..ece0e35 100644
                      f32::INFINITY,
                  )?;
                  let current_text = &text[utf8_offset..(utf8_offset + first_run.len)];
-@@ -572,14 +579,13 @@ impl DirectWriteState {
+@@ -572,14 +598,13 @@ impl DirectWriteState {
                  break_ligatures = !break_ligatures;
              }
  
@@ -4725,7 +5536,7 @@ index 82ff963..ece0e35 100644
              };
              text_layout.Draw(
                  Some((&raw mut renderer_context).cast::<c_void>().cast_const()),
-@@ -587,7 +593,27 @@ impl DirectWriteState {
+@@ -587,7 +612,27 @@ impl DirectWriteState {
                  0.0,
                  0.0,
              )?;
@@ -4754,7 +5565,7 @@ index 82ff963..ece0e35 100644
  
              Ok(LineLayout {
                  font_size,
-@@ -684,19 +710,27 @@ impl DirectWriteState {
+@@ -684,19 +729,27 @@ impl DirectWriteState {
          Ok((rendering_mode, grid_fit_mode))
      }
  
@@ -4789,7 +5600,7 @@ index 82ff963..ece0e35 100644
                  glyph_run,
                  None,
                  rendering_mode,
-@@ -706,7 +740,8 @@ impl DirectWriteState {
+@@ -706,7 +759,8 @@ impl DirectWriteState {
                  origin.X,
                  origin.Y,
              )?)
@@ -4799,7 +5610,7 @@ index 82ff963..ece0e35 100644
      }
  
      fn color_layers(
-@@ -780,19 +815,20 @@ impl DirectWriteState {
+@@ -780,19 +834,20 @@ impl DirectWriteState {
          } else {
              Vec::new()
          };
@@ -4833,7 +5644,7 @@ index 82ff963..ece0e35 100644
  
          let mut union: Option<Bounds<DevicePixels>> = None;
          for analysis in analyses {
-@@ -854,19 +890,34 @@ impl DirectWriteState {
+@@ -854,19 +909,34 @@ impl DirectWriteState {
          params: &RenderGlyphParams,
          glyph_bounds: Bounds<DevicePixels>,
      ) -> Result<Vec<u8>> {
@@ -4877,7 +5688,7 @@ index 82ff963..ece0e35 100644
                      &mut bitmap_data,
                  )?;
              }
-@@ -874,21 +925,12 @@ impl DirectWriteState {
+@@ -874,21 +944,12 @@ impl DirectWriteState {
              return Ok(bitmap_data);
          }
  
@@ -4900,7 +5711,7 @@ index 82ff963..ece0e35 100644
                  &mut bitmap_data[..pixel_count * 3],
              )?;
          }
-@@ -1146,6 +1188,19 @@ fn to_unorm8(value: f32) -> u8 {
+@@ -1146,6 +1207,19 @@ fn to_unorm8(value: f32) -> u8 {
  
  // These mirror the functions of the same names in `alpha_correction.hlsl`.
  
@@ -4920,7 +5731,7 @@ index 82ff963..ece0e35 100644
  fn color_brightness([red, green, blue]: [f32; 3]) -> f32 {
      red * 0.30 + green * 0.59 + blue * 0.11
  }
-@@ -1185,13 +1240,18 @@ impl TextRenderer {
+@@ -1185,13 +1259,18 @@ impl TextRenderer {
      }
  }
  
@@ -4941,7 +5752,7 @@ index 82ff963..ece0e35 100644
  }
  
  #[derive(Debug)]
-@@ -1250,6 +1310,17 @@ impl Iterator for ClusterAnalyzer<'_> {
+@@ -1250,6 +1329,17 @@ impl Iterator for ClusterAnalyzer<'_> {
      }
  }
  
@@ -4959,7 +5770,7 @@ index 82ff963..ece0e35 100644
  #[allow(non_snake_case)]
  impl IDWritePixelSnapping_Impl for TextRenderer_Impl {
      fn IsPixelSnappingDisabled(
-@@ -1290,7 +1361,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
+@@ -1290,7 +1380,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
      fn DrawGlyphRun(
          &self,
          clientdrawingcontext: *const ::core::ffi::c_void,
@@ -4968,7 +5779,53 @@ index 82ff963..ece0e35 100644
          _baselineoriginy: f32,
          _measuringmode: DWRITE_MEASURING_MODE,
          glyphrun: *const DWRITE_GLYPH_RUN,
-@@ -1354,7 +1425,6 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
+@@ -1323,23 +1413,39 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
+             ));
+         };
+ 
+-        let font_face_key = font_face.cast::<IUnknown>().unwrap().as_raw().addr();
++        let font_face_key = font_face.cast::<IUnknown>()?.as_raw().addr();
+         let font_id = context
+             .text_system
+             .font_info_cache
+             .get(&font_face_key)
+             .copied()
+-            // in some circumstances, we might be getting served a FontFace that we did not create ourselves
+-            // so create a new font from it and cache it accordingly. The usual culprit here seems to be Segoe UI Symbol
++            // In some circumstances, DirectWrite serves a FontFace that we did not create ourselves
++            // (fallback or variable font face sharing family/weight/style). Verify canonical COM
++            // identity before reusing a cached FontId so glyph indices rasterize from the exact face.
+             .map_or_else(
+                 || {
+                     let font = font_face_to_font(font_face, &self.locale)
+                         .ok_or_else(|| Error::new(DWRITE_E_NOFONT, "Failed to create font"))?;
+-                    let font_id = match context.text_system.font_to_font_id.get(&font) {
+-                        Some(&font_id) => font_id,
++                    let candidate = match context.text_system.font_to_font_id.get(&font) {
++                        Some(&font_id) => Some(font_id),
+                         None => context
+                             .text_system
+-                            .select_and_cache_font(context.components, &font)
++                            .select_and_cache_font(context.components, &font),
++                    };
++                    let font_id = match candidate {
++                        Some(font_id)
++                            if context.text_system.fonts[font_id.0]
++                                .font_face
++                                .cast::<IUnknown>()?
++                                .as_raw()
++                                .addr()
++                                == font_face_key =>
++                        {
++                            font_id
++                        }
++                        _ => context
++                            .text_system
++                            .register_font_face(context.components, &font, font_face)
+                             .ok_or_else(|| Error::new(DWRITE_E_NOFONT, "Failed to create font"))?,
+                     };
+                     context
+@@ -1354,7 +1460,6 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
          if let Some(text) = text {
              // Tabs have layout advances but no glyph advances. Keep invisible
              // glyphs so LineLayout can map their byte indices to caret positions.
@@ -4976,7 +5833,7 @@ index 82ff963..ece0e35 100644
              for (offset, &character) in text.iter().enumerate() {
                  if character != u16::from(b'\t') {
                      continue;
-@@ -1377,16 +1447,20 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
+@@ -1377,16 +1482,20 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                  context
                      .index_converter
                      .advance_to_utf16_ix(position as usize);
@@ -5006,7 +5863,7 @@ index 82ff963..ece0e35 100644
              }
          } else {
              let color_font = unsafe { font_face.IsColorFont().as_bool() };
-@@ -1423,6 +1497,55 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
+@@ -1423,6 +1532,55 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
              let cluster_analyzer = ClusterAnalyzer::new(cluster_map, glyph_count);
              let mut utf16_idx = desc.textPosition as usize;
              let mut glyph_idx = 0;
@@ -5062,7 +5919,7 @@ index 82ff963..ece0e35 100644
              let mut glyphs = Vec::with_capacity(glyph_count);
              for (cluster_utf16_len, cluster_glyph_count) in cluster_analyzer {
                  context.index_converter.advance_to_utf16_ix(utf16_idx);
-@@ -1439,17 +1562,25 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
+@@ -1439,17 +1597,25 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                      glyphs.push(ShapedGlyph {
                          id,
                          position: point(
@@ -5091,7 +5948,7 @@ index 82ff963..ece0e35 100644
          }
          Ok(())
      }
-@@ -1550,6 +1681,11 @@ impl<'a> StringIndexConverter<'a> {
+@@ -1550,6 +1716,11 @@ impl<'a> StringIndexConverter<'a> {
      }
  
      fn advance_to_utf16_ix(&mut self, utf16_target: usize) {
@@ -5103,7 +5960,7 @@ index 82ff963..ece0e35 100644
          for (ix, c) in self.text[self.utf8_ix..].char_indices() {
              if self.utf16_ix >= utf16_target {
                  self.utf8_ix += ix;
-@@ -1631,23 +1767,28 @@ fn apply_font_features(
+@@ -1631,23 +1802,28 @@ fn apply_font_features(
  ) -> Result<()> {
      let tag_values = features.tag_value_list();
  
@@ -5120,51 +5977,34 @@ index 82ff963..ece0e35 100644
 -            feature_liga.parameter = 0;
 +        if tag.as_str() == "liga" {
 +            feature_liga.parameter = *value;
-+            continue;
-+        }
-+        if tag.as_str() == "clig" {
-+            feature_clig.parameter = *value;
              continue;
          }
 -        if tag.as_str() == "clig" && *value == 0 {
 -            feature_clig.parameter = 0;
-+        if tag.as_str() == "calt" {
-+            feature_calt.parameter = *value;
++        if tag.as_str() == "clig" {
++            feature_clig.parameter = *value;
              continue;
          }
 -        if tag.as_str() == "calt" && *value == 0 {
 -            feature_calt.parameter = 0;
++        if tag.as_str() == "calt" {
++            feature_calt.parameter = *value;
++            continue;
++        }
 +        if tag.as_str() == "kern" {
 +            feature_kern.parameter = *value;
              continue;
          }
  
-@@ -1659,6 +1800,24 @@ fn apply_font_features(
+@@ -1659,6 +1835,7 @@ fn apply_font_features(
          direct_write_features.AddFontFeature(feature_liga)?;
          direct_write_features.AddFontFeature(feature_clig)?;
          direct_write_features.AddFontFeature(feature_calt)?;
 +        direct_write_features.AddFontFeature(feature_kern)?;
-+    }
-+
-+    // A typography replaces the features a script applies on its own, so the ones cursive scripts need to join their
-+    // letters into connected forms are listed as well (a user setting for one of them still wins above).
-+    for tag in [
-+        "ccmp", "locl", "isol", "fina", "medi", "init", "rlig", "mark", "mkmk", "curs",
-+    ] {
-+        if features
-+            .tag_value_list()
-+            .iter()
-+            .any(|(set, _)| set.as_str() == tag)
-+        {
-+            continue;
-+        }
-+        unsafe {
-+            direct_write_features.AddFontFeature(make_direct_write_feature(tag, 1))?;
-+        }
      }
  
      Ok(())
-@@ -1875,6 +2034,23 @@ mod tests {
+@@ -1875,6 +2052,23 @@ mod tests {
                              }]
                          };
                          let shaped = text_system.shape_line(text.into(), font_size, &runs, None);
@@ -5188,7 +6028,7 @@ index 82ff963..ece0e35 100644
                          let mut cursor = shaped.cursor();
                          let mut expected_x = px(0.0);
                          for (index, character) in text.char_indices() {
-@@ -2037,6 +2213,152 @@ mod tests {
+@@ -2037,6 +2231,259 @@ mod tests {
          Ok(())
      }
  
@@ -5329,6 +6169,113 @@ index 82ff963..ece0e35 100644
 +    }
 +
 +    #[test]
++    fn arabic_shaping_matches_native_directwrite_samples() -> Result<()> {
++        use windows::Win32::Graphics::DirectWrite::{
++            DWRITE_READING_DIRECTION_RIGHT_TO_LEFT, DWRITE_WORD_WRAPPING_NO_WRAP,
++            IDWriteTextFormat1,
++        };
++        use windows::core::Interface;
++
++        let platform_text_system = Arc::new(DirectWriteTextSystem::new()?);
++        let text_system =
++            WindowTextSystem::new(Arc::new(TextSystem::new(platform_text_system.clone())));
++        let font_size = px(16.0);
++        let samples = ["ا", "ب", "السلام", "داد", "الله", "hi ا"];
++        let families = ["Segoe UI", "Arial"];
++        let mut tested_fonts = 0usize;
++
++        for family in families {
++            let font = Font {
++                family: family.into(),
++                ..Default::default()
++            };
++            let Ok(font_id) = platform_text_system.font_id(&font) else {
++                continue;
++            };
++            tested_fonts += 1;
++
++            for sample in samples {
++                let run = TextRun {
++                    len: sample.len(),
++                    font: font.clone(),
++                    ..Default::default()
++                };
++                let shaped = text_system.shape_line(sample.into(), font_size, &[run], None);
++                let actual_ids: Vec<gpui::GlyphId> = shaped
++                    .runs
++                    .iter()
++                    .flat_map(|r| r.glyphs.iter().map(|g| g.id))
++                    .collect();
++
++                let native_ids: Vec<gpui::GlyphId> = unsafe {
++                    let mut positioned_runs = Vec::new();
++                    let mut state = platform_text_system.state.write();
++                    let rtl = super::starts_right_to_left(sample);
++                    let layout = {
++                        let font_info = &state.fonts[font_id.0];
++                        let format: IDWriteTextFormat1 = platform_text_system
++                            .components
++                            .factory
++                            .CreateTextFormat(
++                                &font_info.font_family_h,
++                                &font_info.font_collection,
++                                font_info.font_face.GetWeight(),
++                                font_info.font_face.GetStyle(),
++                                DWRITE_FONT_STRETCH_NORMAL,
++                                font_size.as_f32(),
++                                &platform_text_system.components.locale,
++                            )?
++                            .cast()?;
++                        if rtl {
++                            format.SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT)?;
++                            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
++                        }
++                        platform_text_system.components.factory.CreateTextLayout(
++                            &sample.encode_utf16().collect::<Vec<_>>(),
++                            &format,
++                            if rtl { 0.0 } else { f32::INFINITY },
++                            f32::INFINITY,
++                        )?
++                    };
++                    let mut renderer_context = super::RendererContext {
++                        text_system: &mut state,
++                        components: &platform_text_system.components,
++                        index_converter: super::StringIndexConverter::new(sample),
++                        runs: &mut positioned_runs,
++                        layout: &layout,
++                    };
++                    layout.Draw(
++                        Some(
++                            (&raw mut renderer_context)
++                                .cast::<core::ffi::c_void>()
++                                .cast_const(),
++                        ),
++                        &platform_text_system.components.text_renderer.0,
++                        0.0,
++                        0.0,
++                    )?;
++                    positioned_runs.sort_by(|a, b| a.left.total_cmp(&b.left));
++                    positioned_runs
++                        .iter()
++                        .flat_map(|p| p.run.glyphs.iter().map(|g| g.id))
++                        .collect()
++                };
++
++                assert_eq!(
++                    actual_ids, native_ids,
++                    "Arabic sample {sample:?} in {family:?} shaped differently from native DirectWrite: {actual_ids:?} != {native_ids:?}"
++                );
++            }
++        }
++
++        assert!(
++            tested_fonts > 0,
++            "expected at least one of {families:?} to be installed on the host"
++        );
++        Ok(())
++    }
++
++    #[test]
 +    fn test_starts_right_to_left() {
 +        use crate::direct_write::starts_right_to_left;
 +        assert!(starts_right_to_left("مرحبا"));
@@ -5341,7 +6288,7 @@ index 82ff963..ece0e35 100644
      #[test]
      fn test_cluster_map() {
          let cluster_map = [0];
-@@ -2073,4 +2395,66 @@ mod tests {
+@@ -2073,4 +2520,66 @@ mod tests {
          let next = analyzer.next();
          assert_eq!(next, None);
      }
@@ -5409,10 +6356,61 @@ index 82ff963..ece0e35 100644
 +    }
  }
 diff --git a/crates/gpui_windows/src/directx_atlas.rs b/crates/gpui_windows/src/directx_atlas.rs
-index 622c1cb..8ae6180 100644
+index 622c1cb..0de7f25 100644
 --- a/crates/gpui_windows/src/directx_atlas.rs
 +++ b/crates/gpui_windows/src/directx_atlas.rs
-@@ -376,6 +376,7 @@ mod tests {
+@@ -86,6 +86,10 @@ impl PlatformAtlas for DirectXAtlas {
+     fn remove(&self, key: &AtlasKey) {
+         self.0.lock().remove(key);
+     }
++
++    fn replace(&self, key: &AtlasKey, size: Size<DevicePixels>, bytes: &[u8]) -> bool {
++        self.0.lock().replace(key, size, bytes)
++    }
+ }
+ 
+ impl AtlasBackend for DirectXAtlasTextures {
+@@ -105,6 +109,13 @@ impl AtlasBackend for DirectXAtlasTextures {
+         Ok(tile)
+     }
+ 
++    fn upload(&mut self, tile: AtlasTile, bytes: &[u8]) -> bool {
++        let Some(texture) = self.texture(tile.texture_id) else {
++            return false;
++        };
++        texture.upload(&self.device_context, tile.bounds, bytes)
++    }
++
+     fn remove(&mut self, tile: AtlasTile) {
+         let id = tile.texture_id;
+ 
+@@ -281,7 +292,7 @@ impl DirectXAtlasTexture {
+         device_context: &ID3D11DeviceContext,
+         bounds: Bounds<DevicePixels>,
+         bytes: &[u8],
+-    ) {
++    ) -> bool {
+         // `UpdateSubresource` reads `row_pitch * height` bytes from `bytes` based on the
+         // `D3D11_BOX` below. If the caller hands us a slice shorter than that, the driver would
+         // over-read past the end of the source buffer (potentially by multiple megabytes), so bail
+@@ -298,7 +309,7 @@ impl DirectXAtlasTexture {
+                 bounds.size.height.0,
+                 expected,
+             );
+-            return;
++            return false;
+         }
+         unsafe {
+             device_context.UpdateSubresource(
+@@ -317,6 +328,7 @@ impl DirectXAtlasTexture {
+                 0,
+             );
+         }
++        true
+     }
+ 
+     fn decrement_ref_count(&mut self) {
+@@ -376,6 +388,7 @@ mod tests {
          AtlasKey::Image(RenderImageParams {
              image_id: ImageId(image_id),
              frame_index: 0,
@@ -5421,9 +6419,18 @@ index 622c1cb..8ae6180 100644
      }
  
 diff --git a/crates/gpui_windows/src/directx_renderer.rs b/crates/gpui_windows/src/directx_renderer.rs
-index 4cce3e0..b88dad5 100644
+index 4cce3e0..842dd58 100644
 --- a/crates/gpui_windows/src/directx_renderer.rs
 +++ b/crates/gpui_windows/src/directx_renderer.rs
+@@ -16,7 +16,7 @@ use windows::{
+             Dxgi::{Common::*, *},
+         },
+     },
+-    core::{HSTRING, Interface},
++    core::{HSTRING, IUnknown, Interface},
+ };
+ 
+ use crate::directx_renderer::shader_resources::{RawShaderBytes, ShaderModule, ShaderTarget};
 @@ -29,6 +29,14 @@ const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
  const PATH_MULTISAMPLE_COUNT: u32 = 4;
  const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
@@ -5439,18 +6446,30 @@ index 4cce3e0..b88dad5 100644
  pub(crate) struct FontInfo {
      pub gamma_ratios: [f32; 4],
      pub grayscale_enhanced_contrast: f32,
-@@ -49,6 +57,10 @@ pub(crate) struct DirectXRenderer {
+@@ -49,11 +57,22 @@ pub(crate) struct DirectXRenderer {
      width: u32,
      height: u32,
  
 +    /// Whether this window draws through DirectComposition. Fixed at creation: a device recovery that failed half way
 +    /// leaves `direct_composition` empty, and the next attempt must still make the same kind of swap chain.
 +    disable_direct_composition: bool,
++    /// The textures of the NV12 surfaces drawn lately, by surface id.
++    nv12_textures: std::collections::HashMap<u64, Nv12Textures>,
++    /// Frames rendered so far, for dropping the textures of surfaces no longer drawn.
++    rendered_frames: u64,
 +
      /// Whether we want to skip drwaing due to device lost events.
      ///
      /// In that case we want to discard the first frame that we draw as we got reset in the middle of a frame
-@@ -67,17 +79,31 @@ pub(crate) struct DirectXRendererDevices {
+     /// meaning we lost all the allocated gpu textures and scene resources.
+     skip_draws: bool,
++    /// Whether the DirectComposition swap chain and viewport targets were intentionally detached
++    /// while the window is hidden. They are recreated lazily on the next render.
++    swap_chain_detached: bool,
+ }
+ 
+ /// Direct3D objects
+@@ -67,24 +86,134 @@ pub(crate) struct DirectXRendererDevices {
      annotation: Option<ID3DUserDefinedAnnotation>,
  }
  
@@ -5481,21 +6500,123 @@ index 4cce3e0..b88dad5 100644
 +
 +    // Lazy scratch texture for 2-pass separable backdrop blur
 +    blur: Option<BlurResources>,
-+
-+    // Lazy scratch texture for 2-pass separable backdrop blur
-+    blur: Option<BlurResources>,
  
      // Cached viewport
      viewport: D3D11_VIEWPORT,
-@@ -85,6 +111,7 @@ struct DirectXResources {
+ }
  
++/// One NV12 surface as the shader reads it (`Nv12Surface` in `shaders.hlsl`).
++#[derive(Clone, Copy, Debug)]
++#[repr(C)]
++struct Nv12SurfaceInstance {
++    bounds: Bounds<ScaledPixels>,
++    content_mask: Bounds<ScaledPixels>,
++    black: f32,
++    luma: f32,
++    cr_r: f32,
++    cb_b: f32,
++    cb_g: f32,
++    cr_g: f32,
++    opacity: f32,
++    chroma_centred: f32,
++    corner_radius: f32,
++    pad: [f32; 3],
++}
++
++/// The two planes of one NV12 surface.
++struct Nv12Textures {
++    width: u32,
++    height: u32,
++    generation: Option<u64>,
++    last_frame: u64,
++    luma: ID3D11Texture2D,
++    chroma: ID3D11Texture2D,
++    luma_view: Option<ID3D11ShaderResourceView>,
++    chroma_view: Option<ID3D11ShaderResourceView>,
++}
++
++impl Nv12Textures {
++    fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Self> {
++        let plane = |width: u32,
++                     height: u32,
++                     format: DXGI_FORMAT|
++         -> Result<(ID3D11Texture2D, Option<ID3D11ShaderResourceView>)> {
++            let desc = D3D11_TEXTURE2D_DESC {
++                Width: width,
++                Height: height,
++                MipLevels: 1,
++                ArraySize: 1,
++                Format: format,
++                SampleDesc: DXGI_SAMPLE_DESC {
++                    Count: 1,
++                    Quality: 0,
++                },
++                Usage: D3D11_USAGE_DEFAULT,
++                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
++                CPUAccessFlags: 0,
++                MiscFlags: 0,
++            };
++            let mut texture = None;
++            unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }?;
++            let texture = texture.context("NV12 plane texture missing")?;
++            let mut view = None;
++            unsafe { device.CreateShaderResourceView(&texture, None, Some(&mut view)) }?;
++            Ok((texture, view))
++        };
++        let (luma, luma_view) = plane(width, height, DXGI_FORMAT_R8_UNORM)?;
++        let (chroma, chroma_view) = plane(width / 2, height / 2, DXGI_FORMAT_R8G8_UNORM)?;
++        Ok(Self {
++            width,
++            height,
++            generation: None,
++            last_frame: 0,
++            luma,
++            chroma,
++            luma_view,
++            chroma_view,
++        })
++    }
++
++    fn upload(&self, device_context: &ID3D11DeviceContext, data: &[u8]) {
++        let luma_len = self.width as usize * self.height as usize;
++        if data.len() < luma_len + luma_len / 2 {
++            return;
++        }
++        unsafe {
++            device_context.UpdateSubresource(
++                &self.luma,
++                0,
++                None,
++                data.as_ptr() as _,
++                self.width,
++                0,
++            );
++            device_context.UpdateSubresource(
++                &self.chroma,
++                0,
++                None,
++                data[luma_len..].as_ptr() as _,
++                self.width,
++                0,
++            );
++        }
++    }
++}
++
  struct DirectXRenderPipelines {
      shadow_pipeline: PipelineState<Shadow>,
 +    backdrop_blur_pipeline: PipelineState<BackdropBlurInstance>,
      quad_pipeline: PipelineState<Quad>,
      path_rasterization_pipeline: PipelineState<PathRasterizationSprite>,
      path_sprite_pipeline: PipelineState<PathSprite>,
-@@ -98,6 +125,7 @@ struct DirectXGlobalElements {
+@@ -92,12 +221,14 @@ struct DirectXRenderPipelines {
+     mono_sprites: PipelineState<MonochromeSprite>,
+     subpixel_sprites: PipelineState<SubpixelSprite>,
+     poly_sprites: PipelineState<PolychromeSprite>,
++    nv12_surfaces: PipelineState<Nv12SurfaceInstance>,
+ }
+ 
+ struct DirectXGlobalElements {
      global_params_buffer: Option<ID3D11Buffer>,
      batch_params_buffer: Option<ID3D11Buffer>,
      sampler: Option<ID3D11SamplerState>,
@@ -5503,15 +6624,19 @@ index 4cce3e0..b88dad5 100644
  }
  
  struct Annotation<'a>(&'a ID3DUserDefinedAnnotation);
-@@ -193,6 +221,7 @@ impl DirectXRenderer {
+@@ -193,7 +324,11 @@ impl DirectXRenderer {
              font_info: Self::get_font_info(),
              width: 1,
              height: 1,
 +            disable_direct_composition,
++            nv12_textures: Default::default(),
++            rendered_frames: 0,
              skip_draws: false,
++            swap_chain_detached: false,
          })
      }
-@@ -202,11 +231,11 @@ impl DirectXRenderer {
+ 
+@@ -202,11 +337,11 @@ impl DirectXRenderer {
      }
  
      fn pre_draw(&self, clear_color: &[f32; 4]) -> Result<()> {
@@ -5525,7 +6650,7 @@ index 4cce3e0..b88dad5 100644
              .device_context;
          update_buffer(
              device_context,
-@@ -246,13 +275,27 @@ impl DirectXRenderer {
+@@ -246,13 +381,92 @@ impl DirectXRenderer {
          let result = unsafe {
              self.resources
                  .as_ref()
@@ -5551,10 +6676,75 @@ index 4cce3e0..b88dad5 100644
 +        self.skip_draws
 +    }
 +
++    /// Whether the DirectComposition swap chain is currently detached for a hidden window.
++    pub(crate) fn is_swap_chain_detached(&self) -> bool {
++        self.swap_chain_detached
++    }
++
++    /// Detaches and drops the DirectComposition swap chain and viewport-sized render target
++    /// resources while the window is hidden. Recreated lazily on the next draw.
++    pub(crate) fn detach_swap_chain(&mut self) -> Result<bool> {
++        if self.disable_direct_composition || self.swap_chain_detached || self.skip_draws {
++            return Ok(false);
++        }
++        let (Some(composition), Some(devices)) =
++            (self.direct_composition.as_ref(), self.devices.as_ref())
++        else {
++            return Ok(false);
++        };
++        if self.resources.is_none() {
++            return Ok(false);
++        }
++        composition
++            .clear_swap_chain()
++            .context("Clearing swap chain from DirectComposition visual")?;
++        unsafe {
++            devices.device_context.OMSetRenderTargets(None, None);
++        }
++        if let Some(mut resources) = self.resources.take() {
++            resources.render_target_view.take();
++            resources.render_target.take();
++            drop(resources);
++        }
++        unsafe {
++            devices.device_context.Flush();
++        }
++        self.swap_chain_detached = true;
++        Ok(true)
++    }
++
++    fn ensure_swap_chain(&mut self) -> Result<()> {
++        if !self.swap_chain_detached {
++            return Ok(());
++        }
++        let devices = self.devices.as_ref().context("devices missing")?;
++        let resources = DirectXResources::new(
++            devices,
++            self.width,
++            self.height,
++            self.hwnd,
++            self.disable_direct_composition,
++        )
++        .context("Recreating detached DirectX resources")?;
++        if let Some(composition) = &self.direct_composition {
++            composition
++                .set_swap_chain(&resources.swap_chain)
++                .context("Reattaching swap chain for DirectComposition")?;
++        }
++        unsafe {
++            devices
++                .device_context
++                .OMSetRenderTargets(Some(slice::from_ref(&resources.render_target_view)), None);
++        }
++        self.resources = Some(resources);
++        self.swap_chain_detached = false;
++        Ok(())
++    }
++
      pub(crate) fn handle_device_lost(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
          try_to_recover_from_device_lost(|| {
              self.handle_device_lost_impl(directx_devices)
-@@ -261,7 +304,10 @@ impl DirectXRenderer {
+@@ -261,7 +475,14 @@ impl DirectXRenderer {
      }
  
      fn handle_device_lost_impl(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
@@ -5563,10 +6753,14 @@ index 4cce3e0..b88dad5 100644
 +        // Draws stay skipped until the recovery below has succeeded and a forced render clears this: should any step
 +        // fail, the renderer is left without devices, and a draw must not reach for them.
 +        self.skip_draws = true;
++        self.swap_chain_detached = false;
++        // Release lost-device NV12 texture and SRV COM refs before reporting live objects or tearing down the device,
++        // so they do not stay pinned if recovery fails mid-way.
++        self.nv12_textures.clear();
  
          unsafe {
              #[cfg(debug_assertions)]
-@@ -286,6 +332,10 @@ impl DirectXRenderer {
+@@ -286,6 +507,10 @@ impl DirectXRenderer {
              self.devices.take();
          }
  
@@ -5577,7 +6771,7 @@ index 4cce3e0..b88dad5 100644
          let devices = DirectXRendererDevices::new(directx_devices, disable_direct_composition)
              .context("Recreating DirectX devices")?;
          let resources = DirectXResources::new(
-@@ -335,8 +385,13 @@ impl DirectXRenderer {
+@@ -335,8 +560,13 @@ impl DirectXRenderer {
          if self.skip_draws {
              // skip drawing this frame, we just recovered from a device lost event
              // and so likely do not have the textures anymore that are required for drawing
@@ -5591,7 +6785,24 @@ index 4cce3e0..b88dad5 100644
          self.render(scene, background_appearance)?;
          self.present()
      }
-@@ -368,6 +423,9 @@ impl DirectXRenderer {
+@@ -351,11 +581,16 @@ impl DirectXRenderer {
+         scene: &Scene,
+         background_appearance: WindowBackgroundAppearance,
+     ) -> Result<()> {
++        self.ensure_swap_chain()?;
+         self.pre_draw(&match background_appearance {
+             WindowBackgroundAppearance::Opaque => [1.0f32; 4],
+             _ => [0.0f32; 4],
+         })?;
+         self.upload_scene_buffers(scene)?;
++        self.rendered_frames += 1;
++        if !self.nv12_textures.is_empty() {
++            self.sweep_nv12_textures();
++        }
+ 
+         let annotation = self
+             .devices
+@@ -368,6 +603,9 @@ impl DirectXRenderer {
                  .map(|annotation| Annotation::new(annotation, HSTRING::from(batch.label())));
              match batch {
                  PrimitiveBatch::Shadows(range) => self.draw_shadows(range.start, range.len()),
@@ -5601,7 +6812,7 @@ index 4cce3e0..b88dad5 100644
                  PrimitiveBatch::Quads(range) => self.draw_quads(range.start, range.len()),
                  PrimitiveBatch::Paths(range) => {
                      let paths = &scene.paths[range];
-@@ -389,9 +447,10 @@ impl DirectXRenderer {
+@@ -389,9 +627,10 @@ impl DirectXRenderer {
              .with_context(|| {
                  format!(
                      "scene too large:\
@@ -5613,7 +6824,17 @@ index 4cce3e0..b88dad5 100644
                      scene.quads.len(),
                      scene.underlines.len(),
                      scene.monochrome_sprites.len(),
-@@ -596,6 +655,224 @@ impl DirectXRenderer {
+@@ -490,6 +729,9 @@ impl DirectXRenderer {
+         }
+         self.width = width;
+         self.height = height;
++        if self.swap_chain_detached {
++            return Ok(());
++        }
+ 
+         // Clear the render target before resizing
+         let devices = self.devices.as_ref().context("devices missing")?;
+@@ -596,6 +838,224 @@ impl DirectXRenderer {
          )
      }
  
@@ -5838,7 +7059,7 @@ index 4cce3e0..b88dad5 100644
      fn draw_quads(&mut self, start: usize, len: usize) -> Result<()> {
          if len == 0 {
              return Ok(());
-@@ -618,18 +895,26 @@ impl DirectXRenderer {
+@@ -618,18 +1078,26 @@ impl DirectXRenderer {
          }
  
          let devices = self.devices.as_ref().context("devices missing")?;
@@ -5874,7 +7095,7 @@ index 4cce3e0..b88dad5 100644
          }
  
          // Collect all vertices and sprites for a single draw call
-@@ -660,9 +945,9 @@ impl DirectXRenderer {
+@@ -660,9 +1128,9 @@ impl DirectXRenderer {
          // Resolve MSAA to non-MSAA intermediate texture
          unsafe {
              devices.device_context.ResolveSubresource(
@@ -5886,7 +7107,7 @@ index 4cce3e0..b88dad5 100644
                  0,
                  RENDER_TARGET_FORMAT,
              );
-@@ -704,6 +989,10 @@ impl DirectXRenderer {
+@@ -704,6 +1172,10 @@ impl DirectXRenderer {
  
          let devices = self.devices.as_ref().context("devices missing")?;
          let resources = self.resources.as_ref().context("resources missing")?;
@@ -5897,7 +7118,7 @@ index 4cce3e0..b88dad5 100644
          self.pipelines.path_sprite_pipeline.update_buffer(
              &devices.device,
              &devices.device_context,
-@@ -713,7 +1002,7 @@ impl DirectXRenderer {
+@@ -713,7 +1185,7 @@ impl DirectXRenderer {
          // Draw the sprites with the path texture
          self.pipelines.path_sprite_pipeline.draw_with_texture(
              &devices.device_context,
@@ -5906,7 +7127,120 @@ index 4cce3e0..b88dad5 100644
              slice::from_ref(&self.globals.sampler),
              sprites.len() as u32,
          )
-@@ -857,8 +1146,14 @@ impl DirectXRenderer {
+@@ -813,13 +1285,112 @@ impl DirectXRenderer {
+         )
+     }
+ 
++    /// NV12 surfaces: each surface id keeps an R8 luma and an R8G8 chroma texture, written when its picture's
++    /// generation changes; the shader converts to RGB and averages the texels each output pixel covers.
+     fn draw_surfaces(&mut self, surfaces: &[PaintSurface]) -> Result<()> {
+         if surfaces.is_empty() {
+             return Ok(());
+         }
++        let devices = self.devices.as_ref().context("devices missing")?.clone();
++        let frame = self.rendered_frames;
++        let mut instances = Vec::with_capacity(surfaces.len());
++        let mut views = Vec::with_capacity(surfaces.len());
++        for surface in surfaces {
++            let picture = &surface.nv12;
++            let textures = match self.nv12_textures.entry(picture.surface) {
++                std::collections::hash_map::Entry::Occupied(entry)
++                    if entry.get().width == picture.width
++                        && entry.get().height == picture.height =>
++                {
++                    entry.into_mut()
++                }
++                entry => {
++                    let made = Nv12Textures::new(&devices.device, picture.width, picture.height)?;
++                    match entry {
++                        std::collections::hash_map::Entry::Occupied(mut entry) => {
++                            entry.insert(made);
++                            entry.into_mut()
++                        }
++                        std::collections::hash_map::Entry::Vacant(entry) => entry.insert(made),
++                    }
++                }
++            };
++            textures.last_frame = frame;
++            if textures.generation != Some(picture.generation) {
++                textures.upload(&devices.device_context, (*picture.data).as_ref());
++                textures.generation = Some(picture.generation);
++            }
++            let [black, luma, cr_r, cb_b, cb_g, cr_g] = picture.colour.coefficients();
++            instances.push(Nv12SurfaceInstance {
++                bounds: surface.bounds,
++                content_mask: surface.content_mask.bounds,
++                black,
++                luma,
++                cr_r,
++                cb_b,
++                cb_g,
++                cr_g,
++                opacity: surface.opacity,
++                chroma_centred: if picture.colour.chroma_centred {
++                    1.
++                } else {
++                    0.
++                },
++                corner_radius: surface.corner_radius.0,
++                pad: [0.; 3],
++            });
++            views.push((textures.luma_view.clone(), textures.chroma_view.clone()));
++        }
++        self.pipelines.nv12_surfaces.update_buffer(
++            &devices.device,
++            &devices.device_context,
++            &instances,
++        )?;
++        let batch_params = self
++            .globals
++            .batch_params_buffer
++            .as_ref()
++            .context("batch params buffer missing")?;
++        struct UnbindChroma<'a>(&'a ID3D11DeviceContext);
++        impl Drop for UnbindChroma<'_> {
++            fn drop(&mut self) {
++                unsafe {
++                    self.0.PSSetShaderResources(2, Some(&[None]));
++                }
++            }
++        }
++        let _unbind_chroma = UnbindChroma(&devices.device_context);
++        for (index, (luma, chroma)) in views.into_iter().enumerate() {
++            unsafe {
++                devices
++                    .device_context
++                    .PSSetShaderResources(2, Some(&[chroma]));
++            }
++            self.pipelines.nv12_surfaces.draw_range_with_texture(
++                &devices.device_context,
++                &[luma],
++                batch_params,
++                slice::from_ref(&self.globals.clamp_sampler),
++                index as u32,
++                1,
++            )?;
++        }
+         Ok(())
+     }
+ 
++    /// Releases the cached luma and chroma textures for one NV12 surface id.
++    pub(crate) fn drop_nv12_surface(&mut self, surface: u64) {
++        self.nv12_textures.remove(&surface);
++    }
++
++    /// Lets go of the textures of surfaces not drawn for a while (their source ended or is off screen).
++    fn sweep_nv12_textures(&mut self) {
++        const KEEP_FRAMES: u64 = 120;
++        let frame = self.rendered_frames;
++        self.nv12_textures
++            .retain(|_, textures| frame.saturating_sub(textures.last_frame) <= KEEP_FRAMES);
++    }
++
+     pub(crate) fn gpu_specs(&self) -> Result<GpuSpecs> {
+         let devices = self.devices.as_ref().context("devices missing")?;
+         let desc = unsafe { devices.adapter.GetDesc1() }?;
+@@ -857,8 +1428,14 @@ impl DirectXRenderer {
              let render_params: IDWriteRenderingParams1 =
                  factory.CreateRenderingParams().unwrap().cast().unwrap();
              FontInfo {
@@ -5923,19 +7257,19 @@ index 4cce3e0..b88dad5 100644
                  subpixel_enhanced_contrast: render_params.GetEnhancedContrast(),
                  is_bgr: render_params.GetPixelGeometry() == DWRITE_PIXEL_GEOMETRY_BGR,
              }
-@@ -866,7 +1161,10 @@ impl DirectXRenderer {
+@@ -866,7 +1443,10 @@ impl DirectXRenderer {
      }
  
      pub(crate) fn mark_drawable(&mut self) {
 -        self.skip_draws = false;
 +        // A recovery that failed leaves no devices: keep skipping until one succeeds.
-+        if self.devices.is_some() && self.resources.is_some() {
++        if self.devices.is_some() && (self.resources.is_some() || self.swap_chain_detached) {
 +            self.skip_draws = false;
 +        }
      }
  }
  
-@@ -889,29 +1187,53 @@ impl DirectXResources {
+@@ -889,29 +1469,53 @@ impl DirectXResources {
              )?
          };
  
@@ -6002,7 +7336,7 @@ index 4cce3e0..b88dad5 100644
      #[inline]
      fn recreate_resources(
          &mut self,
-@@ -919,21 +1241,13 @@ impl DirectXResources {
+@@ -919,21 +1523,13 @@ impl DirectXResources {
          width: u32,
          height: u32,
      ) -> Result<()> {
@@ -6029,7 +7363,7 @@ index 4cce3e0..b88dad5 100644
          self.viewport = viewport;
          Ok(())
      }
-@@ -948,6 +1262,13 @@ impl DirectXRenderPipelines {
+@@ -948,6 +1544,13 @@ impl DirectXRenderPipelines {
              4,
              create_blend_state(device)?,
          )?;
@@ -6043,15 +7377,41 @@ index 4cce3e0..b88dad5 100644
          let quad_pipeline = PipelineState::new(
              device,
              "quad_pipeline",
-@@ -1000,6 +1321,7 @@ impl DirectXRenderPipelines {
+@@ -998,8 +1601,18 @@ impl DirectXRenderPipelines {
+             create_blend_state(device)?,
+         )?;
  
++        let nv12_surfaces = PipelineState::new(
++            device,
++            "nv12_surface_pipeline",
++            ShaderModule::Nv12Surface,
++            4,
++            create_blend_state(device)?,
++        )?;
++
          Ok(Self {
++            nv12_surfaces,
              shadow_pipeline,
 +            backdrop_blur_pipeline,
              quad_pipeline,
              path_rasterization_pipeline,
              path_sprite_pipeline,
-@@ -1057,10 +1379,29 @@ impl DirectXGlobalElements {
+@@ -1032,6 +1645,14 @@ impl DirectComposition {
+         }
+         Ok(())
+     }
++
++    pub fn clear_swap_chain(&self) -> Result<()> {
++        unsafe {
++            self.comp_visual.SetContent(None::<&IUnknown>)?;
++            self.comp_device.Commit()?;
++        }
++        Ok(())
++    }
+ }
+ 
+ impl DirectXGlobalElements {
+@@ -1057,10 +1678,29 @@ impl DirectXGlobalElements {
              output
          };
  
@@ -6081,7 +7441,7 @@ index 4cce3e0..b88dad5 100644
          })
      }
  }
-@@ -1281,6 +1622,23 @@ struct PathSprite {
+@@ -1281,6 +1921,23 @@ struct PathSprite {
      bounds: Bounds<ScaledPixels>,
  }
  
@@ -6105,7 +7465,7 @@ index 4cce3e0..b88dad5 100644
  impl Drop for DirectXRenderer {
      fn drop(&mut self) {
          #[cfg(debug_assertions)]
-@@ -1359,20 +1717,12 @@ fn create_resources(
+@@ -1359,20 +2016,12 @@ fn create_resources(
      width: u32,
      height: u32,
  ) -> Result<(
@@ -6126,7 +7486,7 @@ index 4cce3e0..b88dad5 100644
      let viewport = D3D11_VIEWPORT {
          TopLeftX: 0.0,
          TopLeftY: 0.0,
-@@ -1381,15 +1731,7 @@ fn create_resources(
+@@ -1381,15 +2030,7 @@ fn create_resources(
          MinDepth: 0.0,
          MaxDepth: 1.0,
      };
@@ -6143,7 +7503,7 @@ index 4cce3e0..b88dad5 100644
  }
  
  #[inline]
-@@ -1403,6 +1745,16 @@ fn create_render_target_and_its_view(
+@@ -1403,6 +2044,16 @@ fn create_render_target_and_its_view(
      Ok((render_target, render_target_view))
  }
  
@@ -6160,7 +7520,7 @@ index 4cce3e0..b88dad5 100644
  #[inline]
  fn create_path_intermediate_texture(
      device: &ID3D11Device,
-@@ -1436,6 +1788,20 @@ fn create_path_intermediate_texture(
+@@ -1436,6 +2087,20 @@ fn create_path_intermediate_texture(
      Ok((texture, Some(shader_resource_view.unwrap())))
  }
  
@@ -6181,7 +7541,7 @@ index 4cce3e0..b88dad5 100644
  #[inline]
  fn create_path_intermediate_msaa_texture_and_view(
      device: &ID3D11Device,
-@@ -1490,6 +1856,18 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
+@@ -1490,6 +2155,18 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
      Ok(())
  }
  
@@ -6200,7 +7560,16 @@ index 4cce3e0..b88dad5 100644
  // https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ns-d3d11-d3d11_blend_desc
  #[inline]
  fn create_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
-@@ -1710,6 +2088,7 @@ pub(crate) mod shader_resources {
+@@ -1692,7 +2369,7 @@ fn report_live_objects(device: &ID3D11Device) -> Result<()> {
+     Ok(())
+ }
+ 
+-const BUFFER_COUNT: usize = 3;
++const BUFFER_COUNT: usize = 2;
+ 
+ pub(crate) mod shader_resources {
+     use anyhow::Result;
+@@ -1710,12 +2387,14 @@ pub(crate) mod shader_resources {
      pub(crate) enum ShaderModule {
          Quad,
          Shadow,
@@ -6208,7 +7577,14 @@ index 4cce3e0..b88dad5 100644
          Underline,
          PathRasterization,
          PathSprite,
-@@ -1765,6 +2144,10 @@ pub(crate) mod shader_resources {
+         MonochromeSprite,
+         SubpixelSprite,
+         PolychromeSprite,
++        Nv12Surface,
+     }
+ 
+     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+@@ -1765,6 +2444,10 @@ pub(crate) mod shader_resources {
                      ShaderTarget::Vertex => SHADOW_VERTEX_BYTES,
                      ShaderTarget::Fragment => SHADOW_FRAGMENT_BYTES,
                  },
@@ -6219,7 +7595,18 @@ index 4cce3e0..b88dad5 100644
                  ShaderModule::Underline => match target {
                      ShaderTarget::Vertex => UNDERLINE_VERTEX_BYTES,
                      ShaderTarget::Fragment => UNDERLINE_FRAGMENT_BYTES,
-@@ -1863,6 +2246,7 @@ pub(crate) mod shader_resources {
+@@ -1789,6 +2472,10 @@ pub(crate) mod shader_resources {
+                     ShaderTarget::Vertex => POLYCHROME_SPRITE_VERTEX_BYTES,
+                     ShaderTarget::Fragment => POLYCHROME_SPRITE_FRAGMENT_BYTES,
+                 },
++                ShaderModule::Nv12Surface => match target {
++                    ShaderTarget::Vertex => NV12_SURFACE_VERTEX_BYTES,
++                    ShaderTarget::Fragment => NV12_SURFACE_FRAGMENT_BYTES,
++                },
+             };
+             Self { inner: bytes }
+         }
+@@ -1863,12 +2550,14 @@ pub(crate) mod shader_resources {
              match self {
                  ShaderModule::Quad => "quad",
                  ShaderModule::Shadow => "shadow",
@@ -6227,7 +7614,14 @@ index 4cce3e0..b88dad5 100644
                  ShaderModule::Underline => "underline",
                  ShaderModule::PathRasterization => "path_rasterization",
                  ShaderModule::PathSprite => "path_sprite",
-@@ -2056,3 +2440,251 @@ mod dxgi {
+                 ShaderModule::MonochromeSprite => "monochrome_sprite",
+                 ShaderModule::SubpixelSprite => "subpixel_sprite",
+                 ShaderModule::PolychromeSprite => "polychrome_sprite",
++                ShaderModule::Nv12Surface => "nv12_surface",
+             }
+         }
+     }
+@@ -2056,3 +2745,251 @@ mod dxgi {
          ))
      }
  }
@@ -6492,7 +7886,7 @@ index 55f18b5..9fe3928 100644
          gpui::profiler::save_task_timing();
      }
 diff --git a/crates/gpui_windows/src/events.rs b/crates/gpui_windows/src/events.rs
-index 4dd0c38..8139e6a 100644
+index 4dd0c38..1cab158 100644
 --- a/crates/gpui_windows/src/events.rs
 +++ b/crates/gpui_windows/src/events.rs
 @@ -226,9 +226,12 @@ impl WindowsWindowInner {
@@ -6702,7 +8096,18 @@ index 4dd0c38..8139e6a 100644
          if force_render {
              // Re-enable drawing after a device loss recovery. The forced render
              // will rebuild the scene with fresh atlas textures.
-@@ -1397,6 +1465,7 @@ impl WindowsWindowInner {
+@@ -1389,14 +1457,17 @@ impl WindowsWindowInner {
+             (None, FrameRequestSource::NativeCallback),
+             |(at, source)| (Some(at), source),
+         );
++        let require_presentation =
++            !iconic && self.state.renderer.borrow().is_swap_chain_detached();
+         request_frame(RequestFrameOptions {
+-            require_presentation: false,
++            require_presentation,
+             force_render,
+             signal_at,
+             signal_source,
          });
  
          self.state.callbacks.request_frame.set(Some(request_frame));
@@ -7856,7 +9261,7 @@ index 4cf4b6b..76bb1f3 100644
          CRED_PERSIST_SESSION, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
          CredWriteW,
 diff --git a/crates/gpui_windows/src/shaders.hlsl b/crates/gpui_windows/src/shaders.hlsl
-index 2f9a00c..64a3438 100644
+index 2f9a00c..646c26b 100644
 --- a/crates/gpui_windows/src/shaders.hlsl
 +++ b/crates/gpui_windows/src/shaders.hlsl
 @@ -1255,7 +1255,12 @@ PolychromeSpriteVertexOutput polychrome_sprite_vertex(uint vertex_id: SV_VertexI
@@ -7873,7 +9278,7 @@ index 2f9a00c..64a3438 100644
      float distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
  
      float4 color = sample;
-@@ -1266,3 +1271,96 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
+@@ -1266,3 +1271,276 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
      color.a *= sprite.opacity * saturate(0.5 - distance);
      return color;
  }
@@ -7969,6 +9374,186 @@ index 2f9a00c..64a3438 100644
 +    }
 +    float4 unblurred = t_backdrop_orig.Load(int3(int2(input.position.xy), 0));
 +    return lerp(unblurred, color, alpha);
++}
++
++/*
++**
++**              NV12 surfaces (video)
++**
++*/
++
++// A YUV 4:2:0 picture with interleaved chroma: full-size luma in `t_luma` (R8), half-size Cb/Cr in `t_chroma` (R8G8).
++// Each output pixel is the average of the picture's pixels its footprint covers, weighted by how much of each it
++// covers (an exact area average; drawn larger than it is, the two nearest pixels weighted linearly instead). A
++// picture pixel's chroma is the linear interpolation of the chroma samples at the position its siting gives it:
++// horizontally co-sited with the even luma columns (H.264 chroma_sample_loc_type 0, the default) or half way
++// between them (`chroma_centred`), vertically half way between the two luma rows. Each picture pixel is converted and
++// clamped before it is averaged, as a conversion of the whole picture followed by a downscale would.
++struct Nv12Surface {
++    Bounds bounds;
++    Bounds content_mask;
++    // Y offset (black level, 0..1), luma scale, then Cr->R, Cb->B, Cb->G, Cr->G.
++    float black;
++    float luma;
++    float cr_r;
++    float cb_b;
++    float cb_g;
++    float cr_g;
++    float opacity;
++    // 1 when the chroma samples sit half way between luma columns, 0 when co-sited with the even ones.
++    float chroma_centred;
++    // The radius of the corners, in device pixels.
++    float corner_radius;
++    float pad0;
++    float pad1;
++    float pad2;
++};
++
++Texture2D<float> t_luma: register(t0);
++Texture2D<float2> t_chroma: register(t2);
++
++struct Nv12SurfaceVertexOutput {
++    nointerpolation uint surface_id: TEXCOORD0;
++    float4 position: SV_Position;
++    float2 uv: TEXCOORD1;
++    float4 clip_distance: SV_ClipDistance;
++};
++
++struct Nv12SurfaceFragmentInput {
++    nointerpolation uint surface_id: TEXCOORD0;
++    float4 position: SV_Position;
++    float2 uv: TEXCOORD1;
++};
++
++StructuredBuffer<Nv12Surface> nv12_surfaces: register(t1);
++
++Nv12SurfaceVertexOutput nv12_surface_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
++    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
++    uint surface_id = batch_start_index + instance_id;
++    Nv12Surface surface = nv12_surfaces[surface_id];
++    Nv12SurfaceVertexOutput output;
++    output.position = to_device_position(unit_vertex, surface.bounds);
++    output.clip_distance = distance_from_clip_rect(unit_vertex, surface.bounds, surface.content_mask);
++    output.uv = unit_vertex;
++    output.surface_id = surface_id;
++    return output;
++}
++
++// The most picture pixels one output pixel averages along an axis; a smaller drawing takes a grid of bilinear taps.
++#define NV12_MAX_TAPS 12
++
++// The picture pixels along one axis that the footprint [low, high) (in pixels, `size` of them) covers, and their
++// weights; when the footprint is under a pixel, the two pixels around its centre, weighted linearly. Returns how many.
++int nv12_taps(float low, float high, float size, out int index[NV12_MAX_TAPS], out float weight[NV12_MAX_TAPS]) {
++    [unroll] for (int k = 0; k < NV12_MAX_TAPS; k++) {
++        index[k] = 0;
++        weight[k] = 0.0;
++    }
++    if (high - low < 1.0) {
++        float centre = (low + high) * 0.5 - 0.5;
++        float base = floor(centre);
++        float t = centre - base;
++        index[0] = (int)clamp(base, 0.0, size - 1.0);
++        index[1] = (int)clamp(base + 1.0, 0.0, size - 1.0);
++        weight[0] = 1.0 - t;
++        weight[1] = t;
++        return 2;
++    }
++    int first = (int)floor(low);
++    int count = min((int)ceil(high) - first, NV12_MAX_TAPS);
++    float total = 0.0;
++    for (int i = 0; i < count; i++) {
++        float from = max(low, float(first + i));
++        float to = min(high, float(first + i + 1));
++        index[i] = (int)clamp(float(first + i), 0.0, size - 1.0);
++        weight[i] = max(to - from, 0.0);
++        total += weight[i];
++    }
++    for (int j = 0; j < count; j++) {
++        weight[j] /= total;
++    }
++    return count;
++}
++
++// The chroma of picture pixel `pixel`: the chroma samples interpolated at its sited position (clamped at the edges by
++// the sampler).
++float2 nv12_chroma_at(int2 pixel, float2 chroma_size, float centred) {
++    float2 position = float2(pixel) * 0.5 - float2(0.25 * centred, 0.25);
++    return t_chroma.SampleLevel(s_sprite, (position + 0.5) / chroma_size, 0.0);
++}
++
++// One picture pixel's R'G'B', clamped.
++float3 nv12_rgb(Nv12Surface surface, float luma, float2 chroma) {
++    float2 c = chroma - 128.0 / 255.0;
++    float l = (luma - surface.black) * surface.luma;
++    return saturate(float3(
++        l + surface.cr_r * c.y,
++        l - surface.cb_g * c.x - surface.cr_g * c.y,
++        l + surface.cb_b * c.x));
++}
++
++// A footprint wider than `NV12_MAX_TAPS` pixels: a grid of up to 4x4 bilinear taps (each averaging 2x2 pixels).
++float3 nv12_box(Nv12Surface surface, float2 uv, float2 luma_size, float2 chroma_size, float2 footprint, float centred) {
++    int2 taps = clamp((int2)ceil(footprint / 2.0), 1, 4);
++    float3 total = 0.0;
++    for (int y = 0; y < taps.y; y++) {
++        for (int x = 0; x < taps.x; x++) {
++            float2 offset = ((float2(x, y) + 0.5) / float2(taps) - 0.5) * footprint / luma_size;
++            float2 at = uv + offset;
++            float luma = t_luma.SampleLevel(s_sprite, at, 0.0);
++            float2 chroma_at = (at * luma_size - 0.5) * 0.5 - float2(0.25 * centred, 0.25);
++            float2 chroma = t_chroma.SampleLevel(s_sprite, (chroma_at + 0.5) / chroma_size, 0.0);
++            total += nv12_rgb(surface, luma, chroma);
++        }
++    }
++    return total / float(taps.x * taps.y);
++}
++
++float4 nv12_surface_fragment(Nv12SurfaceFragmentInput input): SV_Target {
++    Nv12Surface surface = nv12_surfaces[input.surface_id];
++    float2 luma_size;
++    t_luma.GetDimensions(luma_size.x, luma_size.y);
++    float2 chroma_size;
++    t_chroma.GetDimensions(chroma_size.x, chroma_size.y);
++    // Picture pixels per output pixel, and the footprint of this output pixel in picture pixels (from the exact pixel
++    // centre rather than the interpolated texture coordinate).
++    float2 per_pixel = luma_size / surface.bounds.size;
++    float2 uv = (input.position.xy - surface.bounds.origin) / surface.bounds.size;
++    float2 centre = uv * luma_size;
++    float2 low = centre - per_pixel * 0.5;
++    float2 high = centre + per_pixel * 0.5;
++    float3 rgb;
++    if (any(high - low > float(NV12_MAX_TAPS - 1))) {
++        rgb = nv12_box(surface, uv, luma_size, chroma_size, per_pixel, surface.chroma_centred);
++    } else {
++        int xs[NV12_MAX_TAPS];
++        float xw[NV12_MAX_TAPS];
++        int ys[NV12_MAX_TAPS];
++        float yw[NV12_MAX_TAPS];
++        int columns = nv12_taps(low.x, high.x, luma_size.x, xs, xw);
++        int rows = nv12_taps(low.y, high.y, luma_size.y, ys, yw);
++        rgb = 0.0;
++        for (int y = 0; y < rows; y++) {
++            for (int x = 0; x < columns; x++) {
++                int2 pixel = int2(xs[x], ys[y]);
++                float luma = t_luma.Load(int3(pixel, 0));
++                float2 chroma = nv12_chroma_at(pixel, chroma_size, surface.chroma_centred);
++                rgb += xw[x] * yw[y] * nv12_rgb(surface, luma, chroma);
++            }
++        }
++    }
++    float alpha = surface.opacity;
++    if (surface.corner_radius > 0.0) {
++        Corners corners;
++        corners.top_left = surface.corner_radius;
++        corners.top_right = surface.corner_radius;
++        corners.bottom_right = surface.corner_radius;
++        corners.bottom_left = surface.corner_radius;
++        alpha *= saturate(0.5 - quad_sdf(input.position.xy, surface.bounds, corners));
++    }
++    // Rounded here to the nearest 8-bit level: the render target's own conversion may be off by more than half a
++    // level, which shows on flat colours that fall near a half level.
++    return float4(round(saturate(rgb) * 255.0) / 255.0, alpha);
 +}
 diff --git a/crates/gpui_windows/src/util.rs b/crates/gpui_windows/src/util.rs
 index b3badd8..f3f9621 100644
@@ -8680,7 +10265,7 @@ index 5121c41..8eb2964 100644
      }
  }
 diff --git a/crates/gpui_windows/src/window.rs b/crates/gpui_windows/src/window.rs
-index 5d8415a..c37fab7 100644
+index 5d8415a..3970da3 100644
 --- a/crates/gpui_windows/src/window.rs
 +++ b/crates/gpui_windows/src/window.rs
 @@ -55,6 +55,8 @@ pub struct WindowsWindowState {
@@ -8799,15 +10384,10 @@ index 5d8415a..c37fab7 100644
      fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {
          self.state.callbacks.input.set(Some(callback));
      }
-@@ -1036,11 +1110,26 @@ impl PlatformWindow for WindowsWindow {
+@@ -1036,13 +1110,47 @@ impl PlatformWindow for WindowsWindow {
      }
  
      fn draw(&self, scene: &Scene) {
--        self.state
--            .renderer
--            .borrow_mut()
--            .draw(scene, self.state.background_appearance.get())
--            .log_err();
 +        self.state.frame_demand.drew();
 +        crate::health::draw_started();
 +        let mut renderer = self.state.renderer.borrow_mut();
@@ -8828,6 +10408,28 @@ index 5d8415a..c37fab7 100644
 +                self.state.draw_failed(&error, reason);
 +            }
 +        }
++    }
++
++    fn drop_nv12_surface(&self, surface: u64) {
++        self.state.renderer.borrow_mut().drop_nv12_surface(surface);
++    }
++
++    fn detach_hidden_swap_chain(&self) {
++        if self.0.visibility() != WindowVisibility::Hidden {
++            return;
++        }
+         self.state
+             .renderer
+             .borrow_mut()
+-            .draw(scene, self.state.background_appearance.get())
++            .detach_swap_chain()
+             .log_err();
      }
  
++    fn is_swap_chain_detached(&self) -> bool {
++        self.state.renderer.borrow().is_swap_chain_detached()
++    }
++
      #[cfg(feature = "test-support")]
+     fn render_to_image(&self, scene: &Scene) -> anyhow::Result<image::RgbaImage> {
+         self.state

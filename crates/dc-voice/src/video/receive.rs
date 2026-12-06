@@ -51,6 +51,8 @@ const RESYNC_AFTER: Duration = Duration::from_secs(3);
 const RECENT_PACKETS: Duration = Duration::from_secs(1);
 /// A decoder thread fed for this long without giving a picture is replaced by a fresh decoder.
 const DECODER_STALL: Duration = Duration::from_secs(3);
+/// Maximum time a DAVE undecryptable-frame PLI hold stays armed without another failed decrypt.
+const DECRYPT_HOLD_STALE: Duration = Duration::from_secs(5);
 
 /// One complete access unit, still DAVE ciphertext.
 #[derive(Debug, PartialEq, Eq)]
@@ -69,6 +71,9 @@ struct Source {
     window: Window,
     /// The decoder or the depacketizer lost the reference chain; only a keyframe restarts the picture.
     awaiting: bool,
+    /// Keyframe requests and freeze resyncs are held while frames cannot be decrypted by DAVE.
+    decrypt_held: bool,
+    last_undecryptable: Option<Instant>,
     last_pli: Option<Instant>,
     stats: Stats,
     bytes_received: u64,
@@ -98,6 +103,8 @@ impl Source {
             window: Window::default(),
             // A decoder cannot start from a delta picture.
             awaiting: true,
+            decrypt_held: false,
+            last_undecryptable: None,
             last_pli: None,
             stats: Stats::new(VIDEO_CLOCK),
             bytes_received: 0,
@@ -337,6 +344,19 @@ impl Stats {
                 if delta != 0 && delta < 0x8000 {
                     self.highest = Some(highest.wrapping_add(u32::from(delta)));
                     true
+                } else if delta >= 0x8000
+                    && (highest as u16).wrapping_sub(sequence)
+                        > super::reorder::BACKWARD_RESTART_THRESHOLD
+                {
+                    // Stream sequence restart: re-baseline counters so RTCP RR loss does not spike.
+                    self.base = u32::from(sequence);
+                    self.highest = Some(u32::from(sequence));
+                    self.received = 1;
+                    self.expected_prior = 0;
+                    self.received_prior = 0;
+                    self.transit = None;
+                    self.last_timestamp = None;
+                    true
                 } else {
                     false
                 }
@@ -422,6 +442,10 @@ pub(crate) struct Receivers {
     receiver_reports: u64,
     /// What `hand_over` did with complete pictures; see `ReceiveTally`.
     handed: ReceiveTally,
+    /// Decoding is paused (`VideoHub::set_decode_paused`): complete pictures are dropped and no keyframe is asked for.
+    paused: bool,
+    /// Last observed DAVE `(epochs, protocol)` so epoch transitions release held keyframe requests once.
+    dave_key_state: Option<(u16, u16)>,
     /// Transport-wide feedback as it was before the back window (`TransportFeedback::drop_late`).
     #[cfg(test)]
     pub drop_late_feedback: bool,
@@ -486,8 +510,11 @@ impl Receivers {
             .window
             .push(sequence, rtp.timestamp, rtp.marker, &rtp.payload, now)
         {
-            // A bound forced the window to give up on the chain.
-            source.awaiting = true;
+            // A bound or sequence restart forced the window to give up on the chain.
+            source.assembler = Assembler::default();
+            if !std::mem::replace(&mut source.awaiting, true) {
+                source.last_pli = None;
+            }
             source.resets += 1;
         }
     }
@@ -580,10 +607,57 @@ impl Receivers {
         }
     }
 
+    /// Pauses or resumes decoding. While paused every source waits for a keyframe without asking for one, so the sender
+    /// is not made to send keyframes nobody decodes; on resume each asks at once (no 200 ms wait), and pictures that
+    /// predict from what was skipped are refused until the keyframe comes, so the decoder never sees a broken chain.
+    pub fn set_paused(&mut self, paused: bool) {
+        if paused == self.paused {
+            return;
+        }
+        self.paused = paused;
+        for source in &mut self.sources {
+            source.awaiting = true;
+            source.last_pli = None;
+        }
+    }
+
     /// A dropped or undecodable picture invalidates every later prediction until an IDR.
     pub fn require_keyframe(&mut self, user: u64) {
         for source in self.sources.iter_mut().filter(|s| s.user == user) {
             source.awaiting = true;
+        }
+    }
+
+    /// An undecryptable picture breaks the reference chain, but PLIs and freeze resyncs are held
+    /// until decryption recovers (or DAVE rotates epoch / the hold goes stale), avoiding a 200 ms
+    /// PLI storm for keyframes that could not be decrypted yet.
+    pub fn hold_keyframe_undecryptable(&mut self, user: u64, now: Instant) {
+        for source in self.sources.iter_mut().filter(|s| s.user == user) {
+            source.awaiting = true;
+            source.last_undecryptable = Some(now);
+            source.awaiting_since = None;
+            source.freeze_warned = false;
+            if !source.decrypt_held {
+                source.decrypt_held = true;
+                tracing::debug!(
+                    user = source.user,
+                    ssrc = source.ssrc,
+                    "frames not decryptable: keyframe requests held until a frame decrypts"
+                );
+            }
+        }
+    }
+
+    /// Releases held keyframe requests after a DAVE epoch/protocol transition so waiting sources
+    /// can ask once immediately if no frame is arriving (or re-hold if the next frame still fails).
+    fn release_decrypt_hold(&mut self) {
+        for source in &mut self.sources {
+            if std::mem::take(&mut source.decrypt_held) {
+                source.last_undecryptable = None;
+                if source.awaiting {
+                    source.last_pli = None;
+                }
+            }
         }
     }
 
@@ -593,6 +667,18 @@ impl Receivers {
         let Some(source) = self.sources.iter_mut().find(|s| s.user == user) else {
             return false;
         };
+        if std::mem::take(&mut source.decrypt_held) {
+            source.last_undecryptable = None;
+            if !keyframe {
+                source.last_pli = None;
+            }
+            tracing::debug!(
+                user = source.user,
+                ssrc = source.ssrc,
+                keyframe,
+                "frames decryptable again: releasing keyframe request hold"
+            );
+        }
         if keyframe {
             source.awaiting = false;
             source.keyframes_accepted += 1;
@@ -608,12 +694,33 @@ impl Receivers {
     pub fn feedback(&mut self, own_ssrc: u32, now: Instant) -> Vec<([u8; 8], Vec<u8>)> {
         let mut out = Vec::new();
         for source in &mut self.sources {
-            source.watch_freeze(now);
-            if let Some(nack) = source.window.nack(own_ssrc, source.ssrc, now) {
+            if source.decrypt_held
+                && source
+                    .last_undecryptable
+                    .is_some_and(|at| now.saturating_duration_since(at) >= DECRYPT_HOLD_STALE)
+            {
+                source.decrypt_held = false;
+                source.last_undecryptable = None;
+                source.last_pli = None;
+            }
+            // A paused source or one awaiting DAVE keys waits on purpose: that is not a freeze,
+            // and its reorder window stays intact until decoding/decryption resumes.
+            if self.paused || source.decrypt_held {
+                source.awaiting_since = None;
+                source.freeze_warned = false;
+            } else {
+                source.watch_freeze(now);
+            }
+            // Repairs of pictures that are dropped anyway are not asked for either.
+            if !self.paused
+                && let Some(nack) = source.window.nack(own_ssrc, source.ssrc, now)
+            {
                 source.nacks += 1;
                 out.push(nack);
             }
             if source.awaiting
+                && !self.paused
+                && !source.decrypt_held
                 && source
                     .last_pli
                     .is_none_or(|at| now.saturating_duration_since(at) >= PLI_INTERVAL)
@@ -719,19 +826,32 @@ pub(crate) fn hand_over(
     dave: &mut crate::dave::Dave,
     now: Instant,
 ) -> u32 {
+    let key_state = (dave.epochs(), dave.protocol());
+    if receivers
+        .dave_key_state
+        .replace(key_state)
+        .is_some_and(|prev| prev != key_state)
+    {
+        receivers.release_decrypt_hold();
+    }
     let mut ready = Vec::new();
     receivers.drain(now, &mut ready);
+    receivers.set_paused(decoders.hub.decode_paused());
+    if receivers.paused {
+        receivers.handed.refused += ready.len() as u64;
+        return 0;
+    }
     let mut offered = 0;
     for unit in ready {
         if !dave.contains(unit.user) {
-            // The chain is broken for this user whatever comes next: only a keyframe may restart it.
+            // The chain is broken for this user whatever comes next, but hold PLIs until DAVE knows them.
             receivers.handed.dave_unknown += 1;
-            receivers.require_keyframe(unit.user);
+            receivers.hold_keyframe_undecryptable(unit.user, now);
             continue;
         }
         let Ok(plain) = dave.decrypt(unit.user, davey::MediaType::VIDEO, &unit.data) else {
             receivers.handed.dave_failures += 1;
-            receivers.require_keyframe(unit.user);
+            receivers.hold_keyframe_undecryptable(unit.user, now);
             continue;
         };
         let keyframe = dc_media::h264::is_keyframe(&plain);
@@ -1123,6 +1243,34 @@ mod tests {
     }
 
     #[test]
+    fn a_paused_receiver_asks_for_no_keyframe_and_asks_at_once_on_resume() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let is_pli = |(header, _): &([u8; 8], Vec<u8>)| header[1] == 206 && header[0] & 31 == 1;
+        let mut receivers = Receivers::default();
+        receivers.announce(5, 100, 101).unwrap();
+        assert!(receivers.feedback(7, at(0)).iter().any(is_pli));
+        assert!(receivers.accept(5, true));
+        receivers.set_paused(true);
+        for ms in [50, 300, 900] {
+            assert!(
+                !receivers.feedback(7, at(ms)).iter().any(is_pli),
+                "no keyframe is asked for while paused"
+            );
+        }
+        // A delta picture right after the pause predicts from skipped ones.
+        assert!(!receivers.accept(5, false));
+        receivers.set_paused(false);
+        assert!(
+            receivers.feedback(7, at(950)).iter().any(is_pli),
+            "resuming asks at once"
+        );
+        assert!(!receivers.accept(5, false), "deltas wait for the keyframe");
+        assert!(receivers.accept(5, true));
+        assert!(receivers.accept(5, false));
+    }
+
+    #[test]
     fn reports_carry_loss_of_originals_jitter_sender_report_echo_and_transport_feedback() {
         let start = Instant::now();
         let at = |ms: u64| start + Duration::from_millis(ms);
@@ -1306,6 +1454,66 @@ mod tests {
     }
 
     #[test]
+    fn a_paused_source_is_not_frozen_and_resumes_with_a_fresh_keyframe_and_watch() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let is_pli = |(header, _): &([u8; 8], Vec<u8>)| header[1] == 206 && header[0] & 31 == 1;
+        let mut receivers = Receivers::default();
+        receivers.announce(5, 100, 101).unwrap();
+        let mut out = Vec::new();
+        receivers.push(rtp(101, 100, 1, true, &[0x65, 1]), at(0));
+        receivers.drain(at(0), &mut out);
+        assert!(receivers.accept(5, true));
+        let mut sequence = 1u16;
+        // Ten seconds paused while the sender keeps sending delta pictures: no freeze, no restart, no request.
+        receivers.set_paused(true);
+        for step in 1..=100u64 {
+            let now = at(step * 100);
+            sequence += 1;
+            receivers.push(rtp(101, 100, sequence, true, &[0x41, 1]), now);
+            receivers.drain(now, &mut out);
+            assert!(!receivers.feedback(7, now).iter().any(is_pli));
+        }
+        let tally = receivers.tally();
+        assert_eq!(
+            (tally.freezes, tally.resyncs),
+            (0, 0),
+            "a pause is not a freeze"
+        );
+        // Resumed with a decoder state that is stale: a keyframe is asked for at once, deltas wait for it.
+        receivers.set_paused(false);
+        let resumed = at(10_050);
+        assert!(
+            receivers.feedback(7, resumed).iter().any(is_pli),
+            "asked at once"
+        );
+        assert!(!receivers.accept(5, false));
+        // The freeze watch starts from the resume: no keyframe for 2 s after it is a freeze, not before.
+        for step in 1..=25u64 {
+            let now = resumed + Duration::from_millis(step * 100);
+            sequence += 1;
+            receivers.push(rtp(101, 100, sequence, true, &[0x41, 1]), now);
+            receivers.drain(now, &mut out);
+            let _ = receivers.feedback(7, now);
+            let warned = receivers.tally().freezes;
+            if step < 20 {
+                assert_eq!(warned, 0, "not frozen {} ms after the resume", step * 100);
+            }
+        }
+        assert_eq!(receivers.tally().freezes, 1, "frozen 2 s after the resume");
+        // The keyframe ends it; only the time since the resume counts as frozen.
+        assert!(receivers.accept(5, true));
+        let _ = receivers.feedback(7, resumed + Duration::from_millis(2_600));
+        let tally = receivers.tally();
+        assert!(
+            (2_000..=2_600).contains(&tally.frozen_ms),
+            "frozen from the resume: {}",
+            tally.frozen_ms
+        );
+        assert!(receivers.accept(5, false));
+    }
+
+    #[test]
     fn plis_are_capped_and_rtx_of_strangers_is_ignored() {
         let now = Instant::now();
         let mut receivers = Receivers::default();
@@ -1369,5 +1577,157 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         panic!("the decoder never asked for a keyframe");
+    }
+
+    #[test]
+    fn backward_sequence_restart_resets_stats_and_recovers_without_freeze() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let is_pli = |(header, _): &([u8; 8], Vec<u8>)| header[1] == 206 && header[0] & 31 == 1;
+        let mut receivers = Receivers::default();
+        receivers.announce(5, 100, 101).unwrap();
+        let mut out = Vec::new();
+        // Establish healthy stream at sequence 25_000..=25_005.
+        for offset in 0..=5u16 {
+            let nal = if offset == 0 { 0x65 } else { 0x41 };
+            let mut pkt = rtp(101, 100, 25_000 + offset, true, &[nal, 1]);
+            pkt.timestamp = 90_000 + u32::from(offset) * 3000;
+            receivers.push(pkt, at(u64::from(offset) * 33));
+        }
+        receivers.drain(at(200), &mut out);
+        assert_eq!(out.len(), 6);
+        assert!(receivers.accept(5, true));
+        // Consume the initial receiver report at t = 200 ms.
+        let _ = receivers.feedback(7, at(200));
+        // Stream restarts backward by 24_905 packets (> 10_000) with a delta packet first.
+        out.clear();
+        let mut restarted_delta = rtp(101, 100, 100, true, &[0x41, 2]);
+        restarted_delta.timestamp = 3000;
+        receivers.push(restarted_delta, at(233));
+        receivers.drain(at(233), &mut out);
+        assert_eq!(
+            out.len(),
+            1,
+            "assembler reset allows restarted packet immediately"
+        );
+        assert!(!receivers.accept(5, false), "delta refused until keyframe");
+        let fb = receivers.feedback(7, at(233));
+        assert!(
+            fb.iter().any(is_pli),
+            "PLI requested immediately on restart"
+        );
+        // Follow with a fresh keyframe and a couple of deltas.
+        out.clear();
+        for offset in 1..=3u16 {
+            let nal = if offset == 1 { 0x65 } else { 0x41 };
+            let mut pkt = rtp(101, 100, 100 + offset, true, &[nal, 3]);
+            pkt.timestamp = 3000 + u32::from(offset) * 3000;
+            receivers.push(pkt, at(233 + u64::from(offset) * 33));
+        }
+        receivers.drain(at(400), &mut out);
+        assert_eq!(out.len(), 3);
+        assert!(receivers.accept(5, true));
+        assert!(receivers.accept(5, false));
+        // Receiver report past the 1 s interval must show 0 loss and highest = 103.
+        let report_fb = receivers.feedback(7, at(1_300));
+        let rr = report_fb
+            .iter()
+            .find(|(header, _)| header[1] == 201)
+            .expect("receiver report");
+        let video = &rr.1[..24];
+        assert_eq!(video[4], 0, "no bogus fraction_lost after seq restart");
+        assert_eq!(&video[5..8], &[0, 0, 0], "no bogus cumulative_lost");
+        assert_eq!(&video[8..12], &103u32.to_be_bytes());
+        let tally = receivers.tally();
+        assert_eq!(
+            (tally.window_resets, tally.resyncs, tally.freezes),
+            (1, 0, 0)
+        );
+    }
+
+    #[test]
+    fn undecryptable_dave_frames_hold_pli_and_freeze_resync_until_ready() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let is_pli = |(header, _): &([u8; 8], Vec<u8>)| header[1] == 206 && header[0] & 31 == 1;
+        let hub = VideoHub::new();
+        let mut decoders = Decoders::new(hub, |_| VideoSource::Camera);
+        let mut receivers = Receivers::default();
+        receivers.announce(5, 100, 101).unwrap();
+        let mut dave = crate::dave::Dave::new(1, 3).unwrap();
+
+        // Phase 1: user 5 unknown to DAVE for 3 s, then known but failing decryption for another 3 s.
+        let mut seq = 1u16;
+        let mut plis = 0usize;
+        for step in 0..60u64 {
+            let now = at(step * 100);
+            if step == 30 {
+                dave.connect(&[5]).unwrap();
+            }
+            let mut pkt = rtp(101, 100, seq, true, &[0x41, 0xde, 0xad]);
+            pkt.timestamp = u32::from(seq) * 3000;
+            seq += 1;
+            receivers.push(pkt, now);
+            assert_eq!(hand_over(&mut receivers, &mut decoders, &mut dave, now), 0);
+            plis += receivers
+                .feedback(7, now)
+                .iter()
+                .filter(|f| is_pli(f))
+                .count();
+        }
+        let tally = receivers.tally();
+        assert_eq!(plis, 0, "no 200 ms PLI storm while frames cannot decrypt");
+        assert_eq!(tally.dave_unknown, 30);
+        assert_eq!(tally.dave_failures, 30);
+        assert_eq!(
+            (tally.freezes, tally.resyncs),
+            (0, 0),
+            "reorder window must not be wiped while DAVE keys are missing"
+        );
+
+        // Phase 2: DAVE becomes able to pass/decrypt frames; a delta frame decrypts and arms immediate PLI.
+        dave.start_unencrypted();
+        let mut delta = rtp(101, 100, seq, true, &[0x41, 1, 2]);
+        delta.timestamp = u32::from(seq) * 3000;
+        seq += 1;
+        receivers.push(delta, at(6_050));
+        assert_eq!(
+            hand_over(&mut receivers, &mut decoders, &mut dave, at(6_050)),
+            0,
+            "delta still refused until keyframe"
+        );
+        assert!(
+            receivers.feedback(7, at(6_050)).iter().any(is_pli),
+            "immediate PLI once DAVE becomes ready"
+        );
+
+        // Phase 2b: same-epoch recovery (no protocol/epoch change) releases hold on first decrypted
+        // delta and requests a keyframe immediately even within PLI_INTERVAL.
+        receivers.hold_keyframe_undecryptable(5, at(6_060));
+        assert!(!receivers.feedback(7, at(6_080)).iter().any(is_pli));
+        let mut delta2 = rtp(101, 100, seq, true, &[0x41, 3, 4]);
+        delta2.timestamp = u32::from(seq) * 3000;
+        seq += 1;
+        receivers.push(delta2, at(6_090));
+        assert_eq!(
+            hand_over(&mut receivers, &mut decoders, &mut dave, at(6_090)),
+            0
+        );
+        assert!(
+            receivers.feedback(7, at(6_090)).iter().any(is_pli),
+            "immediate PLI when a delta frame decrypts after hold"
+        );
+
+        // Phase 3: a fresh undecryptable frame followed by 5 s of silence expires the stale hold.
+        receivers.hold_keyframe_undecryptable(5, at(6_100));
+        assert!(
+            !receivers.feedback(7, at(11_099)).iter().any(is_pli),
+            "still held just under 5 s staleness"
+        );
+        assert!(
+            receivers.feedback(7, at(11_100)).iter().any(is_pli),
+            "stale hold releases at 5 s"
+        );
+        let _ = seq;
     }
 }

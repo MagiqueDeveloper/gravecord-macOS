@@ -137,6 +137,23 @@ fn read_in(folder: &str, url: &str, box_: Option<(f32, f32, f32)>) -> Option<Cac
     read_from(&dir, url, box_)
 }
 
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static WRITTEN_BYTES: AtomicU64 = AtomicU64::new(0);
+static IMG_CACHE_PRUNED: std::sync::Once = std::sync::Once::new();
+
+fn finish_write(dir: &std::path::Path, prune: &'static std::sync::Once, written: u64) {
+    if WRITTEN_BYTES.fetch_add(written, Ordering::Relaxed) >= PERIODIC_PRUNE_BYTES {
+        WRITTEN_BYTES.store(0, Ordering::Relaxed);
+        prune_dir(dir, SystemTime::now(), MAX_CACHE_BYTES);
+    }
+    prune_once(dir, prune);
+}
+
+fn temp_path(dir: &std::path::Path, name: &str) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!("{name}.{}.{seq}.part", std::process::id()))
+}
+
 fn write_in(
     folder: &str,
     prune: &'static std::sync::Once,
@@ -144,26 +161,20 @@ fn write_in(
     box_: Option<(f32, f32, f32)>,
     bytes: &[u8],
 ) {
-    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    static WRITTEN_BYTES: AtomicU64 = AtomicU64::new(0);
-
     let Some(dir) = dir_for(folder) else { return };
     let name = file_name(url, box_);
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let temporary = dir.join(format!("{name}.{}.{seq}.part", std::process::id()));
+    let temporary = temp_path(&dir, &name);
     if std::fs::write(&temporary, bytes).is_ok() {
         if std::fs::rename(&temporary, dir.join(name)).is_err() {
             let _ = std::fs::remove_file(&temporary);
-        } else if WRITTEN_BYTES.fetch_add(bytes.len() as u64, Ordering::Relaxed)
-            >= PERIODIC_PRUNE_BYTES
-        {
-            WRITTEN_BYTES.store(0, Ordering::Relaxed);
-            prune_dir(&dir, SystemTime::now(), MAX_CACHE_BYTES);
+            prune_once(&dir, prune);
+        } else {
+            finish_write(&dir, prune, bytes.len() as u64);
         }
     } else {
         let _ = std::fs::remove_file(&temporary);
+        prune_once(&dir, prune);
     }
-    prune_once(&dir, prune);
 }
 
 pub(crate) fn read(url: &str, box_: Option<(f32, f32, f32)>) -> Option<Cached> {
@@ -175,6 +186,29 @@ pub(crate) fn read_raw(url: &str) -> Option<Cached> {
     read_in("img-cache", url, None)
 }
 
+/// Path of an unresized entry in `img-cache` without creating directories.
+pub(crate) fn raw_path(url: &str) -> Option<PathBuf> {
+    Some(
+        crate::storage::cache_dir()?
+            .join("img-cache")
+            .join(file_name(url, None)),
+    )
+}
+
+/// Removes an entry from `img-cache` when present.
+pub(crate) fn remove_raw(url: &str) {
+    if let Some(path) = raw_path(url) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Whether `img-cache` holds a non-empty copy of `url` (fresh or not).
+pub(crate) fn has_raw(url: &str) -> bool {
+    raw_path(url).is_some_and(|path| {
+        std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+    })
+}
+
 /// Writes the copy through a temporary file, so a failed write never leaves half a picture.
 pub(crate) fn write(url: &str, box_: Option<(f32, f32, f32)>, bytes: &[u8]) {
     static PRUNED: std::sync::Once = std::sync::Once::new();
@@ -183,8 +217,37 @@ pub(crate) fn write(url: &str, box_: Option<(f32, f32, f32)>, bytes: &[u8]) {
 
 /// Writes an unresized CDN asset through a temporary file under `img-cache`.
 pub(crate) fn write_raw(url: &str, bytes: &[u8]) {
-    static PRUNED: std::sync::Once = std::sync::Once::new();
-    write_in("img-cache", &PRUNED, url, None, bytes);
+    write_in("img-cache", &IMG_CACHE_PRUNED, url, None, bytes);
+}
+
+/// Streams a raw entry into `img-cache` through a `.part` file and renames it into place atomically.
+pub(crate) fn write_raw_stream<T, E>(
+    url: &str,
+    write: impl FnOnce(&mut std::fs::File) -> Result<(u64, T), E>,
+) -> std::io::Result<Result<(PathBuf, T), E>> {
+    let dir = dir_for("img-cache")
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no cache directory"))?;
+    let name = file_name(url, None);
+    let temporary = temp_path(&dir, &name);
+    let final_path = dir.join(name);
+    let outcome = {
+        let mut file = std::fs::File::create(&temporary)?;
+        write(&mut file)
+    };
+    match outcome {
+        Ok((written, value)) => {
+            if let Err(err) = std::fs::rename(&temporary, &final_path) {
+                let _ = std::fs::remove_file(&temporary);
+                return Err(err);
+            }
+            finish_write(&dir, &IMG_CACHE_PRUNED, written);
+            Ok(Ok((final_path, value)))
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(&temporary);
+            Ok(Err(err))
+        }
+    }
 }
 
 /// Removes stale temp files, entries untouched for `KEEP_DAYS`, and oldest entries over `max_bytes`.

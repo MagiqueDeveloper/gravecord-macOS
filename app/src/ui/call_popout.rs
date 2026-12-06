@@ -49,6 +49,7 @@ impl Render for Popout {
             .root
             .upgrade()
             .map(|root| {
+                super::image_cache::start(cx);
                 root.update(cx, |root, cx| {
                     let body = root.call_popout_body(width, height, cx);
                     let modal = root.popout_voice_alert_modal(cx);

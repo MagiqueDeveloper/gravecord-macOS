@@ -119,7 +119,7 @@ impl Root {
         let editor = cx.new(|cx| {
             let mut style = super::super::editor_style();
             style.line_height = 20.;
-            style.placeholder = super::super::hsla("--input-placeholder-text-default");
+            style.placeholder = "--input-placeholder-text-default".into();
             let mut editor = Editor::new(style, cx);
             editor.set_single_line(true);
             editor.set_placeholder_message("Type a message to test rules on");

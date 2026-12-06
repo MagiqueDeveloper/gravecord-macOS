@@ -1117,9 +1117,9 @@ impl Root {
             let mut style = editor_style();
             style.size = 14.;
             style.line_height = 18.;
-            style.text = super::hsla("--input-text-default");
-            style.caret = super::hsla("--input-text-default");
-            style.placeholder = super::hsla("--input-placeholder-text-default");
+            style.text = "--input-text-default".into();
+            style.caret = "--input-text-default".into();
+            style.placeholder = "--input-placeholder-text-default".into();
             let mut editor = Editor::new(style, cx);
             editor.set_placeholder(dc_intl::tr("Search the Shop").into());
             editor.set_reports_all_edits(true);

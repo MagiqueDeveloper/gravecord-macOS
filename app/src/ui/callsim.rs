@@ -220,6 +220,11 @@ impl Root {
                 self.leave_voice(cx);
                 "left".to_owned()
             }
+            // The latest decoded picture of a stream we watch, raw, for colour comparisons made outside the app.
+            ["picture", name, path] => match user_of(name) {
+                Some(owner) => self.video_write_picture(owner, std::path::Path::new(path)),
+                None => format!("no participant {name}"),
+            },
             ["watch", name] => match user_of(name) {
                 Some(owner) => {
                     sim.my_board().arm(owner, "stream");
@@ -365,7 +370,7 @@ impl Root {
                     (Some((width, height, fps)), Some(content)) => {
                         sim.peer_stream_start(name, width, height, fps, content)
                     }
-                    _ => "usage: callsim peer <name> stream start 1440p60 motion|static|text".to_owned(),
+                    _ => "usage: callsim peer <name> stream start 1440p60 motion|static|text|bars".to_owned(),
                 }
             }
             ["peer", name, "stream", "stop"] => sim.peer_stream_stop(name),

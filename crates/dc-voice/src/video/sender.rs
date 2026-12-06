@@ -17,7 +17,7 @@ use crate::{
     rtp::{Feedback, Transport},
 };
 use dc_media::EncodedFrame;
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 use tokio::time::Instant;
 
 /// A viewer's keyframe request is honoured at most this often (libwebrtc's `EncoderRtcpFeedback`,
@@ -112,9 +112,9 @@ pub(crate) struct VideoSender {
     pub padding: u64,
     receiver_reports: u64,
     rembs: u64,
-    /// Packets transport-wide feedback reported, and how many of them lost, since the last loss update.
-    expected: u64,
-    lost: u64,
+    /// Unique arrivals and outstanding holes since the last loss update. A late arrival can close a hole.
+    acked: u64,
+    missing: HashSet<u64>,
     next_loss_update: Instant,
     packets_sent: u64,
     bytes_sent: u64,
@@ -269,8 +269,8 @@ impl VideoSender {
             padding: 0,
             receiver_reports: 0,
             rembs: 0,
-            expected: 0,
-            lost: 0,
+            acked: 0,
+            missing: HashSet::new(),
             next_loss_update: now + LOSS_UPDATE,
             packets_sent: 0,
             bytes_sent: 0,
@@ -410,6 +410,11 @@ impl VideoSender {
     /// Bytes the connection sent that no transport-wide feedback described yet (`UpdateOutstandingData`).
     pub fn set_in_flight(&mut self, bytes: usize) {
         self.cwnd.set_outstanding(bytes);
+    }
+
+    pub fn set_round_trip(&mut self, rtt: Option<Duration>) {
+        self.delay.set_round_trip(rtt.unwrap_or(DEFAULT_RTT));
+        self.history.set_round_trip(rtt);
     }
 
     /// One picture in this many is dropped for the congestion window, when it drops any.
@@ -788,11 +793,14 @@ impl VideoSender {
             {
                 self.flight = Some(now.saturating_duration_since(newest));
             }
-            self.expected += packets.len() as u64;
-            self.lost += packets
-                .iter()
-                .filter(|packet| packet.received.is_none())
-                .count() as u64;
+            for packet in packets {
+                if packet.received.is_some() {
+                    self.acked += 1;
+                    self.missing.remove(&packet.seq_id);
+                } else {
+                    self.missing.insert(packet.seq_id);
+                }
+            }
             if !self.feedback_seen && !self.fallback {
                 tracing::debug!("transport-wide feedback received; send-side estimation runs");
             }
@@ -826,12 +834,14 @@ impl VideoSender {
                 self.add_probes(&clusters, now);
             }
         }
-        if now >= self.next_loss_update && self.expected > 0 {
+        let missing = self.missing.len() as u64;
+        let expected = self.acked + missing;
+        if now >= self.next_loss_update && expected > 0 {
             // Q8 like a report block's fraction lost (`UpdatePacketsLost`).
-            let fraction = (self.lost * 256 / self.expected).min(255) as u8;
+            let fraction = (missing * 256 / expected).min(255) as u8;
             self.rate.observe(Some(fraction), None);
-            self.expected = 0;
-            self.lost = 0;
+            self.acked = 0;
+            self.missing.clear();
             self.next_loss_update = now + LOSS_UPDATE;
         }
         let missing = self.history.request(&feedback.nacks, now);
@@ -925,6 +935,34 @@ impl VideoSender {
 mod tests {
     use super::*;
     use crate::rtp::{H264_PAYLOAD_TYPE, H264_RTX_PAYLOAD_TYPE, Mode};
+
+    #[test]
+    fn a_late_transport_ack_clears_the_loss_before_the_rate_update() {
+        let now = Instant::now();
+        let mut sender = VideoSender::new(10, 11, 500_000, CALL_START_BITRATE, 9_000_000);
+        let mut wire = Transport::new(Mode::Aes256GcmRtpSize, &[3; 32]);
+        wire.sent.sent(1200, now);
+        wire.sent.sent(1200, now);
+        let mut feedback = Feedback {
+            transport: vec![crate::bwe::TransportCc {
+                base: 0,
+                reference: 1,
+                count: 0,
+                arrivals: vec![None, Some(250)],
+            }],
+            ..Feedback::default()
+        };
+        sender.feedback(&feedback, &mut wire, now + Duration::from_millis(100));
+        assert_eq!(sender.missing.len(), 1);
+        feedback.transport[0].count = 1;
+        feedback.transport[0].arrivals = vec![Some(500), Some(250)];
+        sender.feedback(
+            &feedback,
+            &mut wire,
+            now + LOSS_UPDATE + Duration::from_millis(10),
+        );
+        assert_eq!(sender.rate.last_loss, Some(0));
+    }
 
     /// At a pacing factor of 1 a keyframe takes many frame intervals to leave; a repair still goes ahead of it within
     /// about one packet's time, and the pictures behind it queue instead of being dropped.

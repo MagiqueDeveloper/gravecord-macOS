@@ -178,6 +178,10 @@ impl State {
         }
     }
 
+    pub fn owner(&self) -> Option<u64> {
+        self.owner
+    }
+
     pub fn of(&self, owner: u64) -> Zoom {
         if self.owner == Some(owner) {
             self.zoom
@@ -352,13 +356,10 @@ fn mid(name: &str) -> Rgba {
     rgba(Theme::Midnight.color(name))
 }
 
-/// The minimap's width for the stream's picture; `videoAspectRatio` is 16:9 until a picture is known (40056).
-fn picture_width(image: Option<&Arc<RenderImage>>) -> f32 {
-    let aspect = image.map_or(16. / 9., |image| {
-        let shape = image.size(0);
-        shape.width.0 as f32 / (shape.height.0 as f32).max(1.)
-    });
-    minimap_width(aspect)
+/// The minimap's width for the stream's picture of `aspect` (width over height); `videoAspectRatio` is 16:9 until a
+/// picture is known (40056).
+fn picture_width(aspect: Option<f32>) -> f32 {
+    minimap_width(aspect.unwrap_or(16. / 9.))
 }
 
 /// The key of the slider grabber's tooltip.
@@ -414,9 +415,11 @@ impl Root {
         );
     }
 
-    /// The focused stream's zoom controls, in the tile's action row (module 117029). `image` is the stream's picture.
+    /// The focused stream's zoom controls, in the tile's action row (module 117029). `aspect` is the shape of the
+    /// stream's picture, `image` the picture for the minimap.
     pub(super) fn stream_zoom_controls(
         &self,
+        aspect: Option<f32>,
         image: Option<Arc<RenderImage>>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -475,7 +478,7 @@ impl Root {
         )
         .absolute()
         .size_0();
-        let row_width = picture_width(image.as_ref());
+        let row_width = picture_width(aspect);
         let minimap = more.then(|| self.zoom_minimap(image, row_width, zoom, now, cx));
         let row = div()
             .flex()

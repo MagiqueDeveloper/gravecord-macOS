@@ -16,7 +16,10 @@ use gpui::{
     rgba,
 };
 use sha2::{Digest, Sha256};
-use std::sync::RwLock;
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 /// The key the list comes back under.
 pub(super) const BAD_DOMAINS_KEY: &str = "bad-domains";
@@ -24,10 +27,19 @@ pub(super) const BAD_DOMAINS_URL: &str =
     "https://cdn.discordapp.com/bad-domains/updated_hashes.json";
 /// Module 117816, the modal's graphic (288 by 162, at most 15vh: 192 by 108 in a 720 tall window).
 const GRAPHIC: &str = "https://cdn.discordapp.com/assets/content/971d3a140aa11a3830346a83266ea28b2f4e586e9b4f02eed4315538f6a9ebbe.svg";
+/// On-disk sorted 128-bit digest table header (`GVBDOM01` + little-endian `u32` entry count).
+const DISK_MAGIC: &[u8; 8] = b"GVBDOM01";
+const DISK_HEADER_LEN: usize = 12;
 
-static HASHES: RwLock<Option<Hashes>> = RwLock::new(None);
+enum HashStore {
+    Memory(Arc<Hashes>),
+    Disk { path: PathBuf, count: usize },
+}
+
+static HASHES: RwLock<Option<(u64, HashStore)>> = RwLock::new(None);
+static GENERATION: AtomicU64 = AtomicU64::new(0);
 /// The list was asked for this session.
-static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ASKED: AtomicBool = AtomicBool::new(false);
 
 /// Truncated 128-bit prefixes of listed SHA-256 digests, sorted for binary search (halves memory while keeping
 /// false-positive probability below 10^-33 for ~44k domains).
@@ -42,10 +54,95 @@ impl Hashes {
         self.0.is_empty()
     }
 
-    #[cfg(test)]
     fn len(&self) -> usize {
         self.0.len()
     }
+}
+
+fn write_hashes_file(path: &Path, hashes: &Hashes, seq: u64) -> std::io::Result<usize> {
+    let count = u32::try_from(hashes.len()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "too many domain hashes")
+    })?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let temp = path.with_extension(format!("bin.{}.{seq}.part", std::process::id()));
+    let write_result = (|| -> std::io::Result<()> {
+        let file = std::fs::File::create(&temp)?;
+        let mut writer = BufWriter::new(file);
+        writer.write_all(DISK_MAGIC)?;
+        writer.write_all(&count.to_le_bytes())?;
+        for digest in hashes.0.iter() {
+            writer.write_all(digest)?;
+        }
+        writer.flush()?;
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&temp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&temp, path) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(err);
+    }
+    Ok(hashes.len())
+}
+
+fn file_contains(file: &mut std::fs::File, count: usize, needle: &[u8; 16]) -> std::io::Result<bool> {
+    let mut lo = 0usize;
+    let mut hi = count;
+    let mut slot = [0u8; 16];
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        file.seek(SeekFrom::Start((DISK_HEADER_LEN + mid * 16) as u64))?;
+        file.read_exact(&mut slot)?;
+        match slot.cmp(needle) {
+            std::cmp::Ordering::Equal => return Ok(true),
+            std::cmp::Ordering::Less => lo = mid + 1,
+            std::cmp::Ordering::Greater => hi = mid,
+        }
+    }
+    Ok(false)
+}
+
+fn blocked_domain_in_file(path: &Path, count: usize, url: &str) -> std::io::Result<Option<String>> {
+    let Some(host) = checked_host(url) else {
+        return Ok(None);
+    };
+    if host.is_empty() || count == 0 {
+        return Ok(None);
+    }
+    let mut file = std::fs::File::open(path)?;
+    let expected_len = (DISK_HEADER_LEN as u64)
+        .checked_add((count as u64).saturating_mul(16))
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "length overflow"))?;
+    if file.metadata()?.len() != expected_len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "unexpected bad-domains file length",
+        ));
+    }
+    let mut header = [0u8; DISK_HEADER_LEN];
+    file.read_exact(&mut header)?;
+    let stored_count = u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize;
+    if &header[..8] != DISK_MAGIC || stored_count != count {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "corrupt bad-domains file header",
+        ));
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    for start in 0..labels.len() {
+        let domain = labels[start..].join(".");
+        let digest = Sha256::digest(domain.as_bytes());
+        let mut prefix = [0u8; 16];
+        prefix.copy_from_slice(&digest[..16]);
+        if file_contains(&mut file, count, &prefix)? {
+            return Ok(Some(domain));
+        }
+    }
+    Ok(None)
 }
 
 /// The list as the CDN serves it: an array of hex digests.
@@ -105,14 +202,27 @@ pub(super) fn blocked_domain_in(hashes: &Hashes, url: &str) -> Option<String> {
 
 /// The check against the list this session read; nothing is blocked before it arrived.
 pub(super) fn blocked_domain(url: &str) -> Option<String> {
-    let hashes = HASHES.read().ok()?;
-    blocked_domain_in(hashes.as_ref()?, url)
+    let snapshot = {
+        let guard = HASHES.read().ok()?;
+        let (_, store) = guard.as_ref()?;
+        match store {
+            HashStore::Memory(hashes) => return blocked_domain_in(hashes, url),
+            HashStore::Disk { path, count } => (path.clone(), *count),
+        }
+    };
+    match blocked_domain_in_file(&snapshot.0, snapshot.1, url) {
+        Ok(found) => found,
+        Err(_) => {
+            ASKED.store(false, Ordering::Relaxed);
+            None
+        }
+    }
 }
 
 impl Root {
     /// `startFetchingBlockedDomains`: the list is asked for once.
     pub(super) fn request_blocked_domains(&mut self) {
-        if ASKED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        if ASKED.swap(true, Ordering::Relaxed) {
             return;
         }
         let _ = self.requests.send(crate::net::Request::FetchPublicJson {
@@ -121,16 +231,36 @@ impl Root {
         });
     }
 
-    /// The list arrived.
-    pub(super) fn blocked_domains_fetched(&mut self, body: &serde_json::Value) {
+    /// The list arrived: installed in memory immediately and spilled to `cache_dir()/bad-domains.bin` off the UI
+    /// thread so the ~700 KiB sorted prefix table does not stay resident between link clicks.
+    pub(super) fn blocked_domains_fetched(
+        &mut self,
+        body: &serde_json::Value,
+        cx: &mut Context<Self>,
+    ) {
         let hashes = parse_hashes(body);
         if hashes.is_empty() {
             // A failed read is asked again at the next session start.
-            ASKED.store(false, std::sync::atomic::Ordering::Relaxed);
+            ASKED.store(false, Ordering::Relaxed);
             return;
         }
+        let seq = GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
+        let shared = Arc::new(hashes);
         if let Ok(mut slot) = HASHES.write() {
-            *slot = Some(hashes);
+            *slot = Some((seq, HashStore::Memory(Arc::clone(&shared))));
+        }
+        if let Some(cache_dir) = crate::storage::cache_dir() {
+            let path = cache_dir.join("bad-domains.bin");
+            cx.background_executor()
+                .spawn(async move {
+                    if let Ok(count) = write_hashes_file(&path, &shared, seq)
+                        && let Ok(mut slot) = HASHES.write()
+                        && slot.as_ref().is_some_and(|(cur, _)| *cur == seq)
+                    {
+                        *slot = Some((seq, HashStore::Disk { path, count }));
+                    }
+                })
+                .detach();
         }
     }
 
@@ -404,5 +534,43 @@ mod tests {
             12,
         ]);
         assert_eq!(parse_hashes(&body).len(), 1);
+    }
+
+    #[test]
+    fn disk_table_binary_search_matches_in_memory_lookup() {
+        let domains = [
+            "alpha-phish.example",
+            "discord-gift.com",
+            "discordgift.site",
+            "zeta-scam.test",
+        ];
+        let hashes = list(&domains);
+        let dir = std::env::temp_dir().join(format!(
+            "gravecord-bad-domains-test-{}",
+            std::process::id()
+        ));
+        let path = dir.join("bad-domains.bin");
+        let count = write_hashes_file(&path, &hashes, 1).expect("writes disk table");
+        assert_eq!(count, domains.len());
+        for url in [
+            "https://alpha-phish.example/login",
+            "https://free.discordgift.site/nitro",
+            "https://www.discord-gift.com:8443/claim",
+            "http://sub.zeta-scam.test?x=1",
+            "https://example.com/",
+            "https://discordgift.site.example.com",
+            "https://discordgift.site./x",
+            "ftp://discordgift.site/",
+        ] {
+            assert_eq!(
+                blocked_domain_in_file(&path, count, url).expect("reads disk table"),
+                blocked_domain_in(&hashes, url),
+                "{url}"
+            );
+        }
+        // Corrupt header is rejected as an I/O error rather than returning false positives.
+        std::fs::write(&path, b"BADMAGIC\x01\x00\x00\x00").unwrap();
+        assert!(blocked_domain_in_file(&path, count, "https://discordgift.site").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

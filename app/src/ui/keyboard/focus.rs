@@ -281,6 +281,45 @@ pub(super) fn composer_blocked_by_fullscreen(
     (call_fullscreen && in_call) || video_fullscreen
 }
 
+/// Whether `self.composer` is drawn inside a non-chat page route: the docked voice/Stage chat panel
+/// (`voice_view.rs` / `stage.rs`) or the Browse Channels preview sidebar (`channel_browser/preview.rs`).
+/// `occluded` covers the earlier full-page branches in `Root::render` plus fullscreen overlays.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn side_composer_drawn(
+    occluded: bool,
+    guild: Option<Id>,
+    channel: Option<Id>,
+    guild_guide_open: bool,
+    channel_browser_open: bool,
+    screening_pending: bool,
+    voice_view: bool,
+    stage_view: bool,
+    voice_chat_docked: bool,
+    onboarding_blocked: bool,
+) -> bool {
+    if occluded || guild.is_none() || channel.is_none_or(|id| id == 0) {
+        return false;
+    }
+    if voice_view || stage_view {
+        return !onboarding_blocked && voice_chat_docked;
+    }
+    if guild_guide_open {
+        return false;
+    }
+    channel_browser_open && !screening_pending
+}
+
+/// Whether a one-shot `pending_composer_focus` request (channel switch or closing emoji insert) may move focus to
+/// the composer on the current frame. Modals and active inline edits still block it.
+pub(super) fn pending_composer_takes_focus(
+    pending: bool,
+    modals: usize,
+    editing: bool,
+    composer_drawn: bool,
+) -> bool {
+    pending && modals == 0 && !editing && composer_drawn
+}
+
 /// Where a field that just took focus gives it back: what had focus before it (the focus lock of module 315710
 /// keeps `document.activeElement` from when it mounted). `None` when nothing new is to be kept: the field is not a
 /// newcomer, or focus came from the field itself.
@@ -526,7 +565,7 @@ impl Root {
             self.screening_pending(),
             self.is_lurking_current_guild(),
             member_view_active,
-            self.voice_view_open(),
+            self.voice_view_open() || self.stage_view_open(),
             self.guild,
             self.channel,
         ) {
@@ -545,10 +584,65 @@ impl Root {
         !blocked_dm && channel != 0
     }
 
+    /// Whether `self.composer` is actually painted on the active route, either in the main chat column or in a
+    /// side-panel route (docked voice/Stage chat or Browse Channels preview).
+    pub(in crate::ui) fn composer_drawn(&self) -> bool {
+        if self.composer_reachable() {
+            return true;
+        }
+        let member_view_active = self
+            .member_view
+            .as_ref()
+            .is_some_and(|view| Some(view.guild) == self.guild);
+        let occluded = composer_blocked_by_fullscreen(
+            self.vv.fullscreen,
+            self.call.is_some(),
+            self.video_hub.borrow().fullscreen.is_some(),
+        ) || self.discover_active()
+            || self.quests_active()
+            || self.shop_active()
+            || self.message_requests_active()
+            || self.library_active()
+            || member_view_active
+            || self.onboarding_flow_active();
+        let onboarding_blocked = !self.guild_guide_open
+            && !self.channel_browser_open
+            && self.onboarding_blocked();
+        side_composer_drawn(
+            occluded,
+            self.guild,
+            self.current_channel().map(|channel| channel.id),
+            self.guild_guide_open,
+            self.channel_browser_open,
+            self.screening_pending(),
+            self.voice_view_open(),
+            self.stage_view_open(),
+            self.voice_chat_docked(),
+            onboarding_blocked,
+        )
+    }
+
+    /// Whether any host that renders `live_activity_cards_picked` (and thus `distributor_menu`) is currently open.
+    fn distributor_menu_can_render(&self) -> bool {
+        self.profile.is_some()
+            || self.full_profile.is_some()
+            || self.status_popout.is_some()
+            || self.settings.is_some()
+            || self.dm_profile_width(self.viewport.0) > 0.
+            || self.overlay.shown.is_some()
+            || self.hover_popout.any_shown()
+    }
+
     /// Drops orphaned modal or popout state that cannot paint on the active route so `modal_open` never blurs the
     /// composer invisibly.
     fn prune_unrenderable_modals(&mut self) {
         self.drop_unseen_call_popups();
+        if self.vv.invite_suggestions_open
+            && self.call.is_none()
+            && self.guild.zip(self.channel).is_none()
+        {
+            self.vv.invite_suggestions_open = false;
+        }
         if self.thread_modal && self.current_guild().is_none() {
             self.thread_modal = false;
         }
@@ -557,8 +651,59 @@ impl Root {
         }
         self.prune_poll_voters();
         self.prune_game_shop_popover();
+        self.shop.game_servers.prune_plans_modal();
         if self.profile_menu.is_some() && !self.profile_menu_can_render() {
             self.profile_menu = None;
+        }
+        if self.distributor_menu.is_some() && !self.distributor_menu_can_render() {
+            self.distributor_menu = None;
+        }
+        if let Some(state) = self.guild_space_nux
+            && self.guild.is_some()
+            && self.guild != Some(state.guild_id)
+        {
+            self.guild_space_nux = None;
+        }
+        if self.library.launch_menu.as_ref().is_some_and(|menu| {
+            !super::super::library::has_multiple_launch_options(&menu.options)
+        }) {
+            self.library.launch_menu = None;
+        }
+        let has_quest = |id: &str| self.quests.store.quests.iter().any(|quest| quest.id == id);
+        if self
+            .quests
+            .menus
+            .menu
+            .as_ref()
+            .is_some_and(|open| !has_quest(&open.quest_id))
+        {
+            self.quests.menus.menu = None;
+        }
+        if self
+            .quests
+            .menus
+            .disclosure
+            .as_ref()
+            .is_some_and(|disc| !has_quest(&disc.quest_id))
+        {
+            self.quests.menus.disclosure = None;
+        }
+        if self
+            .quests
+            .split_modal
+            .as_ref()
+            .is_some_and(|state| !has_quest(&state.quest_id))
+        {
+            self.quests.split_modal = None;
+        }
+        if let Some(open) = self.follow.as_ref()
+            && !self
+                .stores
+                .guilds
+                .iter()
+                .any(|guild| guild.channels.iter().any(|ch| ch.id == open.channel))
+        {
+            self.follow = None;
         }
     }
 
@@ -588,7 +733,7 @@ impl Root {
     }
 
     fn restore_anchor(&mut self, anchor: &Anchor, window: &mut Window, cx: &mut Context<Self>) {
-        match restore_target(anchor, self.composer_reachable(), self.editing.is_some()) {
+        match restore_target(anchor, self.composer_drawn(), self.editing.is_some()) {
             Restore::Composer => self.focus_composer(window, cx),
             Restore::Edit => {
                 if let Some((_, editor)) = self.editing.as_ref() {
@@ -619,7 +764,8 @@ impl Root {
             window.focus(&self.focus, cx);
         }
         let layers = self.layer_count();
-        let composer_tab = layers == 0 && self.composer_reachable_or_voice();
+        let composer_drawn = self.composer_drawn();
+        let composer_tab = layers == 0 && composer_drawn;
         self.composer
             .update(cx, |editor, cx| editor.set_tab_stop(composer_tab, cx));
         if let Some((_, editor)) = self.editing.as_ref() {
@@ -638,7 +784,14 @@ impl Root {
         let anchor_before = self.keys.anchor.clone();
         let restore = self.keys.stack.observe(layers, &anchor_before);
         let mut target = restore;
-        if (composer_returns(before, now) || pending_composer) && self.composer_reachable() {
+        if (composer_returns(before, now) && self.composer_reachable())
+            || pending_composer_takes_focus(
+                pending_composer,
+                now.modals,
+                now.editing,
+                composer_drawn,
+            )
+        {
             target = Some(Anchor::Composer);
         } else if layers == 0 && edit_starts(before, now) {
             target = Some(Anchor::Edit);
@@ -657,7 +810,7 @@ impl Root {
         } else if blurs_composer(
             &self.anchor_now(window, cx),
             now.modals > 0,
-            self.composer_reachable(),
+            composer_drawn,
         ) {
             // The text area is blurred while a dialog, menu or settings layer is open (699344 `componentDidUpdate`
             // `hasModalOpen`); otherwise it would keep its caret and take what is typed under the layer. A text area
@@ -750,7 +903,7 @@ impl Root {
                 still,
                 drawn,
                 focused == this.composer.read(cx).focus_handle(cx),
-                this.composer_reachable(),
+                this.composer_drawn(),
                 this.layer_count(),
             ) {
                 window.refresh();
@@ -1484,6 +1637,157 @@ mod tests {
             false,
             None,
             Some(99),
+        ));
+    }
+
+    #[test]
+    fn docked_voice_and_stage_chat_keep_composer_focus_unless_blocked() {
+        let docked_voice = side_composer_drawn(
+            false,
+            Some(1),
+            Some(10),
+            false,
+            false,
+            false,
+            true,
+            false,
+            true,
+            false,
+        );
+        assert!(docked_voice);
+        assert!(!blurs_composer(&Anchor::Composer, false, docked_voice));
+        // A modal still blurs the composer in docked voice chat.
+        assert!(blurs_composer(&Anchor::Composer, true, docked_voice));
+        // Closing a layer restores focus back to the docked composer.
+        assert_eq!(
+            restore_target(&Anchor::Composer, docked_voice, false),
+            Restore::Composer
+        );
+
+        let docked_stage = side_composer_drawn(
+            false,
+            Some(1),
+            Some(11),
+            false,
+            false,
+            false,
+            false,
+            true,
+            true,
+            false,
+        );
+        assert!(docked_stage);
+
+        // Undocked, fullscreen/occluded, or onboarding-blocked voice view hides the composer.
+        assert!(!side_composer_drawn(
+            false,
+            Some(1),
+            Some(10),
+            false,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+        ));
+        assert!(!side_composer_drawn(
+            true,
+            Some(1),
+            Some(10),
+            false,
+            false,
+            false,
+            true,
+            false,
+            true,
+            false,
+        ));
+        assert!(!side_composer_drawn(
+            false,
+            Some(1),
+            Some(10),
+            false,
+            false,
+            false,
+            true,
+            false,
+            true,
+            true,
+        ));
+    }
+
+    #[test]
+    fn channel_browser_preview_keeps_composer_focus_only_when_drawn_and_unblocked() {
+        let preview_drawn = side_composer_drawn(
+            false,
+            Some(1),
+            Some(20),
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(preview_drawn);
+        assert!(!blurs_composer(&Anchor::Composer, false, preview_drawn));
+        // Modals still blur the preview composer.
+        assert!(blurs_composer(&Anchor::Composer, true, preview_drawn));
+        assert!(pending_composer_takes_focus(true, 0, false, preview_drawn));
+        assert!(!pending_composer_takes_focus(true, 1, false, preview_drawn));
+        assert!(!pending_composer_takes_focus(true, 0, true, preview_drawn));
+        assert!(!pending_composer_takes_focus(false, 0, false, preview_drawn));
+
+        // No preview channel selected, screening pending, guild guide on top, or occluded -> not drawn.
+        assert!(!side_composer_drawn(
+            false,
+            Some(1),
+            None,
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+        ));
+        assert!(!side_composer_drawn(
+            false,
+            Some(1),
+            Some(20),
+            false,
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+        ));
+        assert!(!side_composer_drawn(
+            false,
+            Some(1),
+            Some(20),
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+        ));
+        assert!(!side_composer_drawn(
+            true,
+            Some(1),
+            Some(20),
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
         ));
     }
 }

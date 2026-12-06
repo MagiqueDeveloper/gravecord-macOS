@@ -19,6 +19,12 @@ use std::time::Duration;
 
 thread_local! {
     static PIP_WINDOW: RefCell<Option<WindowHandle<PiPWindow>>> = const { RefCell::new(None) };
+    static PIP_PLAYING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the floating PictureInPicture window is currently playing video.
+pub(in crate::ui) fn is_playing() -> bool {
+    PIP_PLAYING.get()
 }
 
 pub(in crate::ui) fn on() -> bool {
@@ -47,6 +53,7 @@ pub(in crate::ui) struct PiPWindow {
 impl Drop for PiPWindow {
     fn drop(&mut self) {
         self.player.pause();
+        PIP_PLAYING.set(false);
         PIP_WINDOW.with(|slot| *slot.borrow_mut() = None);
     }
 }
@@ -55,10 +62,12 @@ impl PiPWindow {
     fn close_and_restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let pos = self.last_pos;
         self.player.pause();
+        PIP_PLAYING.set(false);
         let src_key = self.source_key.clone();
         if let Some(root) = self.root.upgrade() {
             root.update(cx, |this, cx| {
                 this.resume_from_video_pip(&src_key, pos, cx);
+                this.update_power_mode(cx);
             });
         }
         PIP_WINDOW.with(|slot| *slot.borrow_mut() = None);
@@ -85,6 +94,12 @@ impl PiPWindow {
                         if tick.ended && loop_enabled() {
                             win.player.seek(0.0);
                             win.player.play(win.volume, win.muted);
+                        }
+                        let playing_now = tick.playing || (tick.ended && loop_enabled());
+                        if PIP_PLAYING.replace(playing_now) != playing_now
+                            && let Some(root) = win.root.upgrade()
+                        {
+                            root.read(cx).update_power_mode(cx);
                         }
                         if tick.playing
                             || matches!(tick.status, LoadStatus::Loading | LoadStatus::Idle)
@@ -120,7 +135,8 @@ impl Render for PiPWindow {
             self.player.seek(0.0);
             self.player.play(self.volume, self.muted);
         }
-        let playing = tick.playing;
+        let playing = tick.playing || (tick.ended && loop_enabled());
+        PIP_PLAYING.set(playing);
         let muted = self.muted;
         let looping = loop_enabled();
 
@@ -380,6 +396,8 @@ impl Root {
         );
         if let Ok(h) = handle {
             PIP_WINDOW.with(|slot| *slot.borrow_mut() = Some(h));
+            PIP_PLAYING.set(true);
+            self.update_power_mode(cx);
         }
         cx.notify();
     }

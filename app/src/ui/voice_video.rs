@@ -6,7 +6,7 @@
 //! stream can be shown, as soon as it is decoded.
 
 use super::Root;
-use super::video_tiles::{Key, ShownSizes, Slots, render_image_fitted};
+use super::video_tiles::{Cover, Key, ShownSizes, Slots, Spare, TileBounds, bgra_fitted};
 use crate::net::Request;
 use dc_proto::op::Op;
 use dc_voice::{
@@ -298,12 +298,106 @@ pub(super) struct Video {
     /// Native main window handle (HWND as usize on Windows), cached for occlusion/minimize checks so video only pauses
     /// when minimized, hidden, or substantially covered by an opaque foreground window on the same monitor.
     main_hwnd: usize,
+    /// The main window, which a new NV12 picture is presented in without a redraw (`Window::present_nv12`).
+    main_window: Option<gpui::AnyWindowHandle>,
     /// Video conversion was skipped on the last check because the window was minimized/occluded or preview paused.
     was_paused: bool,
     /// Previous `window.is_window_active()` value so returning focus immediately paints the latest decoded picture.
     last_window_active: bool,
     /// Pictures of each tile from arrival to screen, for the log.
     pub(super) health: std::cell::RefCell<super::video_health::Health>,
+    /// What a resting opaque layer hides of the main window: set while the frame is built (`video_cover_frame`, User
+    /// Settings), read when it is laid out.
+    pub(super) cover: std::rc::Rc<std::cell::Cell<Option<Cover>>>,
+    /// The cover of the frame before, which the tiles of this frame are judged by while it is built.
+    last_cover: std::cell::Cell<Option<Cover>>,
+    /// Where each source's call view tile was laid out in the main window, tagged by frame generation.
+    tile_bounds: std::rc::Rc<std::cell::RefCell<TileBounds>>,
+    /// The video source shown by the separate RTC debug window in its last frame, if any.
+    pub(super) debug_preview: std::cell::Cell<Option<Key>>,
+    /// Remote video is not decoded (`Controls::set_video_decode_paused`).
+    decode_paused: bool,
+    /// Each source's conversion buffers between conversions.
+    spares: HashMap<Key, Spare>,
+    /// The latest NV12 picture of each source the call view draws on the GPU (`Window::paint_nv12`), and the sequence
+    /// number it is.
+    pub(super) nv12: HashMap<Key, (u64, Arc<gpui::Nv12Frame>)>,
+    /// The GPU surface of each source: its textures are reused from picture to picture.
+    nv12_surfaces: HashMap<Key, u64>,
+    /// When the call view last drew each source's NV12 picture.
+    nv12_drawn: std::cell::RefCell<HashMap<Key, std::time::Instant>>,
+    /// NV12 pictures presented without a redraw, shown by a redraw, and held back as unseen, since `nv12_tally_at`.
+    nv12_tally: [u64; 3],
+    nv12_tally_at: Option<std::time::Instant>,
+    /// Sources whose new pictures wait on purpose, as of the last conversion pass: their tile is covered or no view
+    /// drew them lately. The tile health log counts them as paused, not frozen.
+    held: Vec<Key>,
+    /// When a redraw was last asked for to learn whether a held source is still drawn somewhere (`PROBE_EVERY`).
+    probed: HashMap<Key, std::time::Instant>,
+}
+
+/// An NV12 picture's bytes, shared with the decoded picture rather than copied.
+struct PictureBytes(Arc<dc_media::Picture>);
+
+impl AsRef<[u8]> for PictureBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0.data
+    }
+}
+
+/// Whether the call view draws decoded NV12 pictures on the GPU, which converts and scales them as it draws, rather
+/// than converting each to BGRA on the CPU first. `GRAVECORD_VIDEO_RGB` keeps the CPU path (for comparisons).
+fn gpu_video() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cfg!(windows) && std::env::var_os("GRAVECORD_VIDEO_RGB").is_none())
+}
+
+/// A picture the GPU path takes: NV12 of even sizes, which every hardware decode is.
+fn gpu_picture(picture: &dc_media::Picture) -> bool {
+    picture.layout == dc_media::Layout::Nv12
+        && picture.width.is_multiple_of(2)
+        && picture.height.is_multiple_of(2)
+        && picture.is_valid()
+}
+
+/// How long a draw of the call view keeps a source's NV12 pictures coming, as `SHOWN_FRESH` does for the others.
+const NV12_FRESH: Duration = Duration::from_secs(2);
+
+/// How often a source whose pictures wait because no view drew it lately asks for a redraw when a new picture comes.
+/// A view that still shows it draws it then and its pictures flow again, so a tile never stays stale because the
+/// views around it had nothing else to draw; one that shows it nowhere costs a redraw this often.
+const PROBE_EVERY: Duration = Duration::from_secs(2);
+
+/// Whether a held source may ask for a redraw now (`PROBE_EVERY`); if so, the time is noted in `probed`.
+fn probe_due(
+    probed: &mut HashMap<Key, std::time::Instant>,
+    key: &Key,
+    now: std::time::Instant,
+) -> bool {
+    let due = probed
+        .get(key)
+        .is_none_or(|at| now.saturating_duration_since(*at) >= PROBE_EVERY);
+    if due {
+        probed.insert(*key, now);
+    }
+    due
+}
+
+fn frame_size(frame: &image::Frame) -> gpui::Size<gpui::DevicePixels> {
+    let (width, height) = frame.buffer().dimensions();
+    gpui::size(
+        gpui::DevicePixels(width as i32),
+        gpui::DevicePixels(height as i32),
+    )
+}
+
+fn edges(bounds: gpui::Bounds<gpui::Pixels>) -> (f32, f32, f32, f32) {
+    (
+        f32::from(bounds.left()),
+        f32::from(bounds.top()),
+        f32::from(bounds.right()),
+        f32::from(bounds.bottom()),
+    )
 }
 
 impl Video {
@@ -333,6 +427,74 @@ impl Video {
             .iter()
             .find(|(_, live)| live.last.role == Role::Send)
             .map(|(key, _)| *key)
+    }
+
+    /// Retains only sources accepted by `keep`, clearing CPU and GPU NV12 tracking for all others and returning their
+    /// dropped BGRA images and NV12 surface ids for renderer cleanup.
+    pub(super) fn retain_sources(
+        &mut self,
+        keep: impl Fn(&Key) -> bool,
+    ) -> (Vec<Arc<RenderImage>>, Vec<u64>) {
+        self.frames.retain(&keep);
+        let images = self.images.retain(&keep);
+        self.spares.retain(|key, _| keep(key));
+        self.nv12.retain(|key, _| keep(key));
+        let mut surfaces = Vec::new();
+        self.nv12_surfaces.retain(|key, &mut surface| {
+            if keep(key) {
+                true
+            } else {
+                surfaces.push(surface);
+                false
+            }
+        });
+        self.nv12_drawn.borrow_mut().retain(|key, _| keep(key));
+        self.probed.retain(|key, _| keep(key));
+        self.tile_bounds.borrow_mut().retain(&keep);
+        self.regrow.borrow_mut().retain(|key| keep(key));
+        self.held.retain(|key| keep(key));
+        if self.debug_preview.get().is_some_and(|key| !keep(&key)) {
+            self.debug_preview.set(None);
+        }
+        (images, surfaces)
+    }
+
+    /// Drops every cached picture, image, NV12 surface, and per-tile tracking entry for `key`.
+    pub(super) fn forget_source(&mut self, key: &Key) -> (Vec<Arc<RenderImage>>, Vec<u64>) {
+        let dropped = self.retain_sources(|candidate| candidate != key);
+        self.health.borrow_mut().forget(key);
+        dropped
+    }
+
+    /// Clears NV12 state for sources whose latest picture is no longer eligible for the GPU NV12 path (e.g. odd
+    /// dimensions or a non-NV12 format). Returns whether any active NV12 picture was removed and the dropped surface
+    /// ids to release from the renderer.
+    pub(super) fn prune_non_gpu_nv12(&mut self, gpu_keys: &[Key]) -> (bool, Vec<u64>) {
+        let mut dropped_keys = Vec::new();
+        self.nv12.retain(|key, _| {
+            if gpu_keys.contains(key) {
+                true
+            } else {
+                dropped_keys.push(*key);
+                false
+            }
+        });
+        let mut dropped_surfaces = Vec::new();
+        self.nv12_surfaces.retain(|key, &mut surface| {
+            if gpu_keys.contains(key) {
+                true
+            } else {
+                dropped_surfaces.push(surface);
+                false
+            }
+        });
+        self.nv12_drawn
+            .borrow_mut()
+            .retain(|key, _| gpu_keys.contains(key));
+        for key in &dropped_keys {
+            self.probed.remove(key);
+        }
+        (!dropped_keys.is_empty(), dropped_surfaces)
     }
 
     /// `describe` for capture logs: pictures received so far and the streams with their status.
@@ -489,6 +651,22 @@ fn main_window_video_occluded(_hwnd_raw: usize) -> bool {
     false
 }
 
+/// Whether the main window (`hwnd`) is minimized. Windows can leave a minimized window active (no other window took
+/// the activation), so this does not depend on the focus.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn main_window_iconic(hwnd_raw: usize) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+    // SAFETY: a read-only query on the main window handle.
+    hwnd_raw != 0 && unsafe { IsIconic(HWND(hwnd_raw as *mut _)).as_bool() }
+}
+
+#[cfg(not(windows))]
+fn main_window_iconic(_hwnd_raw: usize) -> bool {
+    false
+}
+
 #[cfg(windows)]
 pub(super) fn raw_hwnd_of(window: &gpui::Window) -> usize {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -520,6 +698,9 @@ impl Root {
         if self.video.main_hwnd == 0 {
             self.video.main_hwnd = raw_hwnd_of(window);
         }
+        if self.video.main_window.is_none() {
+            self.video.main_window = Some(window.window_handle());
+        }
         let active = window.is_window_active();
         let regained = active && !self.video.last_window_active;
         self.video.last_window_active = active;
@@ -536,6 +717,8 @@ impl Root {
         let frames = self.video.frames.clone();
         frames.clear();
         self.video_release(cx);
+        // A new call's engine decodes until told otherwise.
+        self.video.decode_paused = false;
         let Some(call) = &self.call else {
             return;
         };
@@ -575,7 +758,7 @@ impl Root {
 
     /// Whether the picture of a source can still be on a tile: a camera is on in the call's voice states (ours by
     /// `Event::VideoState`), a stream is one we send or watch.
-    fn video_source_live(&self, key: &Key) -> bool {
+    pub(super) fn video_source_live(&self, key: &Key) -> bool {
         let Some(call) = &self.call else {
             return false;
         };
@@ -617,23 +800,27 @@ impl Root {
             .filter(|key| !self.video_source_live(key))
             .collect();
         if !gone.is_empty() {
-            self.video.frames.retain(|key| !gone.contains(key));
-            for image in self.video.images.retain(|key| !gone.contains(key)) {
+            let (images, surfaces) = self.video.retain_sources(|key| !gone.contains(key));
+            for image in images {
                 cx.drop_image(image, None);
             }
+            self.release_nv12_surfaces(surfaces, cx);
             cx.notify();
         }
         // The sharer's own tile holds its picture while no window of the client is focused
         // (`pauseSelfStreamPreviewWhenUnfocused`, on unless the user turns it off: module 964404; module 555148 pauses
         // the self stream's video then). Additionally, when the main window is minimized, hidden, or covered at least
-        // 95% by an opaque foreground window on the same monitor and no popout window is open, pause all tile
-        // conversions/uploads; never pause merely because a smaller or translucent window took focus over fullscreen.
+        // 95% by an opaque foreground window on the same monitor and neither the call popout nor the overlay video
+        // window is showing video, pause all tile conversions/uploads; never pause merely because a smaller or
+        // translucent window took focus over fullscreen.
         let me = self.stores.current_user.as_ref().map(|me| me.id);
         let client_inactive = client_unfocused(cx);
         let pause_own = client_inactive && pause_own_preview_unfocused();
-        let pause_all = client_inactive
-            && !self.call_popped_out()
-            && main_window_video_occluded(self.video.main_hwnd);
+        let overlay_keys = self.overlay_video_keys();
+        let pause_all = !self.call_popped_out()
+            && overlay_keys.is_empty()
+            && (main_window_iconic(self.video.main_hwnd)
+                || (client_inactive && main_window_video_occluded(self.video.main_hwnd)));
         let was_paused = self.video.was_paused;
         self.video.was_paused = pause_all || pause_own;
         let pause = if pause_all {
@@ -643,8 +830,214 @@ impl Root {
         } else {
             super::video_health::Pause::None
         };
+        // Nothing of the call shows: the pictures are not even decoded. Each source resumes at a keyframe asked for
+        // when this ends, so no picture is drawn from a broken chain.
+        if self.video.decode_paused != pause_all
+            && let Some(call) = &self.call
+        {
+            self.video.decode_paused = pause_all;
+            call.controls.set_video_decode_paused(pause_all);
+            debug!(paused = pause_all, "remote video decoding");
+        }
+        let now = std::time::Instant::now();
+        // Snapshot sequence numbers and GPU-eligible NV12 handles once so `frames.latest` is never held across
+        // `AppContext::update_window`.
+        let use_gpu = gpu_video();
+        let (all_keys, gpu_frames) = {
+            let latest = self
+                .video
+                .frames
+                .latest
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut all = Vec::with_capacity(latest.len());
+            let mut gpu = Vec::new();
+            for (key, (seq, picture, colour)) in latest.iter() {
+                all.push((*key, *seq));
+                if use_gpu && gpu_picture(picture) {
+                    gpu.push((*key, *seq, picture.clone(), *colour));
+                }
+            }
+            (all, gpu)
+        };
+        let gpu_keys: Vec<Key> = gpu_frames.iter().map(|(key, ..)| *key).collect();
+        // If a source switches from even NV12 to odd dimensions or a non-NV12 format, clear its cached NV12 picture
+        // so tiles and PiP fall through to the CPU BGRA image instead of freezing on the last even NV12 frame.
+        let (nv12_dropped, dropped_surfaces) = self.video.prune_non_gpu_nv12(&gpu_keys);
+        self.release_nv12_surfaces(dropped_surfaces, cx);
+        // Secondary surfaces read BGRA images directly and do not redraw when `present_nv12` updates the GPU scene in
+        // place: keep their sources eligible for CPU conversion even after a static gap longer than `SHOWN_FRESH`.
+        let minimap_key = self
+            .stream_zoom
+            .shows_more(super::motion::now())
+            .then(|| self.stream_zoom.owner())
+            .flatten()
+            .filter(|_| {
+                self.call.as_ref().is_some_and(|call| {
+                    self.channel == Some(call.channel) || self.call_popped_out()
+                })
+            })
+            .map(|owner| (owner, VideoSource::Stream(owner)))
+            .filter(|key| !self.video_tile_covered(key));
+        let debug_key = super::voice_panel::rtc_debug::rtc_debug_window(cx)
+            .and_then(|_| self.video.debug_preview.get());
+        let secondary_cpu = |key: &Key| {
+            overlay_keys.contains(key) || minimap_key == Some(*key) || debug_key == Some(*key)
+        };
+        // A source that has a picture but that no view drew lately (its tile is off screen, the call view is not
+        // open) is not converted: the next view that draws it asks for its latest picture (`video_shown`). A source
+        // the GPU draws is converted only for the views that need a BGRA image (the overlay, the zoom minimap, RTC
+        // debug preview), while one of them draws it.
+        let unseen: Vec<Key> = {
+            let shown = self.video.shown.borrow();
+            all_keys
+                .iter()
+                .map(|(key, _)| key)
+                .filter(|key| {
+                    (gpu_keys.contains(key) || self.video.images.image(key).is_some())
+                        && !shown.fresh(key, now)
+                        && !secondary_cpu(key)
+                })
+                .copied()
+                .collect()
+        };
+        let mut holding: Vec<Key> = Vec::new();
+        let mut root_changed = nv12_dropped;
+        let mut popout_changed = false;
+        let target_window = self
+            .vv
+            .popout
+            .map(gpui::AnyWindowHandle::from)
+            .or(self.video.main_window);
+        if !gpu_frames.is_empty() {
+            for (key, seq, picture, colour) in gpu_frames {
+                let held = self.video.nv12.get(&key).map(|(shown, _)| *shown);
+                let needs_cpu = secondary_cpu(&key);
+                // Paused as the BGRA path is, or under an opaque layer: the picture waits.
+                if pause_all
+                    || (pause_own && Some(key.0) == me && key.1 == VideoSource::Stream(key.0))
+                    || held.is_some_and(|held| held >= seq)
+                {
+                    continue;
+                }
+                if held.is_some() && self.video_tile_covered(&key) {
+                    // Shown again by the tile's probe (`video_tile_probe`) once the layer stops hiding it.
+                    if !needs_cpu {
+                        holding.push(key);
+                    }
+                    continue;
+                }
+                let surface = *self
+                    .video
+                    .nv12_surfaces
+                    .entry(key)
+                    .or_insert_with(gpui::Nv12Frame::new_surface);
+                let frame = Arc::new(gpui::Nv12Frame {
+                    surface,
+                    generation: seq,
+                    width: picture.width,
+                    height: picture.height,
+                    data: Arc::new(PictureBytes(picture)),
+                    colour: gpui::Nv12Colour {
+                        bt709: colour.bt709,
+                        full_range: colour.full_range,
+                        chroma_centred: colour.chroma_centred,
+                    },
+                });
+                // The last drawn frame shows this source: the new picture goes in its place and that frame is
+                // presented again, with no redraw of the view around it. Target the call popout when popped out so
+                // the main window never starves it.
+                let presented = held.is_some()
+                    && target_window.is_some_and(|handle| {
+                        #[cfg(windows)]
+                        {
+                            gpui::AppContext::update_window(cx, handle, |_, window, _| {
+                                window.present_nv12(frame.clone())
+                            })
+                            .unwrap_or(false)
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            let _ = handle;
+                            false
+                        }
+                    });
+                if presented {
+                    self.video.nv12_drawn.borrow_mut().insert(key, now);
+                    self.video.nv12.insert(key, (seq, frame));
+                    self.video.nv12_tally[0] += 1;
+                    let mut health = self.video.health.borrow_mut();
+                    health.converted(key, true, now);
+                    health.drawn(key, now);
+                    if needs_cpu && !self.video.shown.borrow().fresh(&key, now) {
+                        root_changed = true;
+                    }
+                    continue;
+                }
+                // Not in the last drawn frame (another size, another window, or not drawn): a redraw shows it. When
+                // the call view has not drawn the source lately the picture waits, but a redraw is still asked for
+                // every `PROBE_EVERY`: a view that shows it draws the newest picture and its pictures flow again.
+                let unseen_nv12 = held.is_some()
+                    && self
+                        .video
+                        .nv12_drawn
+                        .borrow()
+                        .get(&key)
+                        .is_none_or(|at| now.saturating_duration_since(*at) >= NV12_FRESH);
+                if unseen_nv12 && !probe_due(&mut self.video.probed, &key, now) {
+                    self.video.nv12_tally[2] += 1;
+                    if !needs_cpu {
+                        holding.push(key);
+                    }
+                    continue;
+                }
+                self.video.nv12.insert(key, (seq, frame));
+                self.video.nv12_tally[1] += 1;
+                self.video.health.borrow_mut().converted(key, true, now);
+                if self.call_popped_out() && held.is_some() && !needs_cpu {
+                    popout_changed = true;
+                } else {
+                    root_changed = true;
+                }
+            }
+            let since = *self.video.nv12_tally_at.get_or_insert(now);
+            if now.saturating_duration_since(since) >= Duration::from_secs(5) {
+                let [presented, redrawn, unseen] = std::mem::take(&mut self.video.nv12_tally);
+                debug!(presented, redrawn, unseen, "nv12 pictures");
+                self.video.nv12_tally_at = Some(now);
+            }
+        }
+        if root_changed {
+            cx.notify();
+        } else if popout_changed
+            && let Some(popout) = self.vv.popout
+            && popout.update(cx, |_, _, cx| cx.notify()).is_err()
+        {
+            cx.notify();
+        }
+        // A source converted on the CPU that waits because no view drew it lately asks for a redraw now and then, as
+        // an NV12 one does: a view that still shows it draws it and asks for its latest picture (`video_shown`).
+        let mut probe = false;
+        for &(key, seq) in &all_keys {
+            if !unseen.contains(&key) || gpu_keys.contains(&key) {
+                continue;
+            }
+            if !pause_all
+                && self.video.images.behind(&key, seq)
+                && probe_due(&mut self.video.probed, &key, now)
+            {
+                probe = true;
+            }
+            holding.push(key);
+        }
+        if probe {
+            cx.notify();
+        }
+        self.video.held = holding;
         let paused = |key: &Key| {
-            pause_all || (pause_own && Some(key.0) == me && key.1 == VideoSource::Stream(key.0))
+            pause_all
+                || unseen.contains(key)
+                || (pause_own && Some(key.0) == me && key.1 == VideoSource::Stream(key.0))
         };
         {
             let mut health = self.video.health.borrow_mut();
@@ -652,16 +1045,12 @@ impl Root {
                 debug!(from = ?health.pause, to = ?pause, "video tile conversion pause changed");
             }
             health.pause = pause;
+            for key in &self.video.held {
+                health.paused(*key);
+            }
             if pause != super::video_health::Pause::None {
-                for key in self
-                    .video
-                    .frames
-                    .latest
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .keys()
-                {
-                    if paused(key) {
+                for (key, _) in &all_keys {
+                    if paused(key) && !self.video.held.contains(key) {
                         health.paused(*key);
                     }
                 }
@@ -670,7 +1059,6 @@ impl Root {
         for key in self.video.regrow.take() {
             self.video.images.redo(&key);
         }
-        let now = std::time::Instant::now();
         for (key, seq, picture, colour) in
             self.video
                 .frames
@@ -681,29 +1069,69 @@ impl Root {
                 .shown
                 .borrow()
                 .fit(&key, picture.width, picture.height, now);
+            let spare = self.video.spares.remove(&key).unwrap_or_default();
             cx.spawn(async move |this, cx| {
-                let image = cx
+                let (pixels, spare) = cx
                     .background_executor()
                     .spawn(async move {
                         // A panic here must still free the tile for its next picture.
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            render_image_fitted(&picture, fit, colour)
+                            bgra_fitted(&picture, fit, colour, spare)
                         }))
                         .unwrap_or_else(|_| {
                             warn!("video tile: a picture conversion panicked");
-                            None
+                            (None, Default::default())
                         })
                     })
                     .await;
                 let _ = this.update(cx, |root, cx| {
+                    let mut spare = spare;
+                    // Verify `seq >= slot.shown` (and slot still exists) before mutating the shared atlas tile in
+                    // place, so a reclaimed late conversion never overwrites a newer frame's GPU pixels.
+                    let accepted = root.video.images.accepts(&key, seq);
+                    let image = if accepted {
+                        pixels.map(|pixels| {
+                            let frame = image::Frame::new(pixels);
+                            match root.video.images.image(&key) {
+                                Some(old) if old.size(0) == frame_size(&frame) => {
+                                    let next = Arc::new(old.succeed(vec![frame]));
+                                    cx.replace_image(&next, None);
+                                    next
+                                }
+                                _ => Arc::new(RenderImage::new(vec![frame]).transient()),
+                            }
+                        })
+                    } else {
+                        if let Some(pixels) = pixels {
+                            spare.out = pixels.into_raw();
+                        }
+                        None
+                    };
                     let had_image = image.is_some();
-                    root.video.health.borrow_mut().converted(
-                        key,
-                        had_image,
-                        std::time::Instant::now(),
-                    );
+                    if accepted {
+                        root.video.health.borrow_mut().converted(
+                            key,
+                            had_image,
+                            std::time::Instant::now(),
+                        );
+                    }
+                    let id = image.as_ref().map(|image| image.id);
                     if let Some(old) = root.video.images.finish(key, seq, image) {
-                        cx.drop_image(old, None);
+                        if Some(old.id) == id {
+                            // Its pixels are in the atlas already; its buffer serves the next picture when no frame
+                            // still holds it.
+                            if let Some(frame) = Arc::try_unwrap(old)
+                                .ok()
+                                .and_then(|old| old.into_frames().into_iter().next())
+                            {
+                                spare.out = frame.into_buffer().into_raw();
+                            }
+                        } else {
+                            cx.drop_image(old, None);
+                        }
+                    }
+                    if root.video_source_live(&key) {
+                        root.video.spares.insert(key, spare);
                     }
                     // A newer picture that came during the conversion goes next, without waiting for another one.
                     root.video_convert(cx);
@@ -716,11 +1144,22 @@ impl Root {
         }
     }
 
-    /// A view draws `key`'s picture this frame: `shown` in logical pixels of the main window, scaled to device pixels.
-    /// A popped-out call is another window, whose scale is not known here: its pictures stay whole. When the view
-    /// now needs more pixels than the shown image has (the tile grew, the stream was zoomed or focused), the latest
-    /// picture is converted again at once rather than with the next one, which a paused stream never sends.
+    /// The call view draws `key`'s picture this frame (unless its main-window tile is covered): `shown` in logical
+    /// pixels of the main window, scaled to device pixels.
     pub(super) fn video_shown(&self, key: Key, shown: super::video_tiles::Shown) {
+        if self.video_tile_covered_in_render(&key) {
+            // Under a resting opaque layer: not drawn as far as the source goes (`fresh`), so its pictures wait.
+            return;
+        }
+        self.video_shown_unmasked(key, shown);
+    }
+
+    /// A view draws `key`'s picture this frame outside main-window call-tile occlusion (in-app PiP, separate overlay
+    /// window, or RTC debug window): `shown` in logical pixels of the main window, scaled to device pixels.
+    /// A popped-out call or separate window has its own scale: its pictures stay whole. When the view now needs more
+    /// pixels than the shown image has (the tile grew, the stream was zoomed or focused), the latest picture is
+    /// converted again at once rather than with the next one, which a paused stream never sends.
+    pub(super) fn video_shown_unmasked(&self, key: Key, shown: super::video_tiles::Shown) {
         use super::video_tiles::Shown;
         let scale = self.video.scale.get().max(1.);
         let shown = match shown {
@@ -731,7 +1170,12 @@ impl Root {
         let now = std::time::Instant::now();
         self.video.health.borrow_mut().drawn(key, now);
         let mut sizes = self.video.shown.borrow_mut();
+        let was_drawn = sizes.fresh(&key, now);
         sizes.note(key, shown, now);
+        if !was_drawn || self.video.decode_paused {
+            // Its pictures were not converted while no view drew it (or remote decode was paused): wake immediately.
+            self.video.frames.poke();
+        }
         let (Some((width, height)), Some(image)) = (
             self.video.frames.size_of(&key),
             self.video.images.image(&key),
@@ -751,22 +1195,233 @@ impl Root {
         }
     }
 
-    /// Every image goes back to gpui (the call ended).
-    pub(super) fn video_release(&mut self, cx: &mut Context<Self>) {
-        for image in self.video.images.clear() {
-            cx.drop_image(image, None);
+    /// Starts a frame's cover: none until a layer built in this frame sets one (`video_cover`); the tiles of this frame
+    /// are judged by the last frame's cover and tile bounds, and unmounted tiles drop out cleanly.
+    pub(super) fn video_cover_frame(&self, base: Option<Cover>) {
+        self.video.last_cover.set(self.video.cover.replace(base));
+        self.video.tile_bounds.borrow_mut().begin_frame();
+    }
+
+    /// A resting opaque layer of this frame hides `cover` of the main window.
+    pub(super) fn video_cover(&self, cover: Cover) {
+        if self.video.cover.get().is_none() {
+            self.video.cover.set(Some(cover));
         }
     }
 
-    /// The picture and image of `owner`'s stream belong to one stream session: when it ends or a new one starts, the
-    /// tile must not show the last picture of the old one (it waits for the new stream's first picture instead).
-    pub(super) fn video_forget_stream(&mut self, owner: u64, cx: &mut Context<Self>) {
+    /// Whether `key`'s call view tile is under the most recently completed main-window frame's cover (called outside
+    /// `Root::render`, e.g. from `video_convert`). Unmounted tiles have no current entry and are never reported
+    /// covered; a popped-out call is never covered by what the main window shows.
+    fn video_tile_covered(&self, key: &Key) -> bool {
+        !self.call_popped_out()
+            && self.video.cover.get().is_some_and(|cover| {
+                self.video
+                    .tile_bounds
+                    .borrow()
+                    .current_of(key)
+                    .is_some_and(|bounds| cover.hides(bounds))
+            })
+    }
+
+    /// Whether `key`'s call view tile was under the previous main-window frame's cover (called while `Root::render`
+    /// builds the current frame before its layout probes run).
+    fn video_tile_covered_in_render(&self, key: &Key) -> bool {
+        !self.call_popped_out()
+            && self.video.last_cover.get().is_some_and(|cover| {
+                self.video
+                    .tile_bounds
+                    .borrow()
+                    .previous_of(key)
+                    .is_some_and(|bounds| cover.hides(bounds))
+            })
+    }
+
+    /// Laid out over `key`'s call view tile: records where the tile is, and when the tile was taken as covered while
+    /// it is not (the layer began to leave, the window grew), wakes the picture task and draws again, so the tile
+    /// shows its latest picture at once.
+    pub(super) fn video_tile_probe(&self, key: Key) -> gpui::AnyElement {
+        use gpui::{IntoElement, Styled};
+        if self.vv.popout_render {
+            return gpui::div().into_any_element();
+        }
+        let covered = self.video_tile_covered_in_render(&key);
+        let generation = self.video.tile_bounds.borrow().generation();
+        let cover = self.video.cover.clone();
+        let tile_bounds = self.video.tile_bounds.clone();
+        let frames = self.video.frames.clone();
+        gpui::canvas(
+            move |bounds, window, _| {
+                let rect = edges(bounds);
+                tile_bounds.borrow_mut().record(generation, key, rect);
+                if covered && !cover.get().is_some_and(|cover| cover.hides(rect)) {
+                    frames.poke();
+                    window.refresh();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full()
+        .into_any_element()
+    }
+
+    /// Writes the latest decoded picture of `owner`'s stream to `path`: one text line (width, height, layout, matrix,
+    /// range, the tile's bounds in logical pixels and the window scale), then the samples as they are. Says what it
+    /// wrote.
+    #[cfg(feature = "capture")]
+    pub(super) fn video_write_picture(&self, owner: u64, path: &std::path::Path) -> String {
         let key: Key = (owner, VideoSource::Stream(owner));
-        self.video.frames.retain(|k| *k != key);
-        for image in self.video.images.retain(|k| *k != key) {
+        let Some((seq, picture, colour)) = self
+            .video
+            .frames
+            .latest
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+        else {
+            return "no picture".to_owned();
+        };
+        let bounds = {
+            let bounds = self.video.tile_bounds.borrow();
+            bounds.current_of(&key).or_else(|| bounds.previous_of(&key))
+        };
+        let header = format!(
+            "width={} height={} layout={:?} bt709={} full_range={} chroma_centred={} seq={} tile={:?} scale={}\n",
+            picture.width,
+            picture.height,
+            picture.layout,
+            colour.bt709,
+            colour.full_range,
+            colour.chroma_centred,
+            seq,
+            bounds,
+            self.video.scale.get(),
+        );
+        let mut bytes = header.clone().into_bytes();
+        bytes.extend_from_slice(&picture.data);
+        match std::fs::write(path, bytes) {
+            Ok(()) => header.trim_end().to_owned(),
+            Err(error) => format!("not written: {error}"),
+        }
+    }
+
+    /// Whether a source has a picture to show: an NV12 one the GPU draws or a BGRA image.
+    pub(super) fn video_has_picture(&self, key: &Key) -> bool {
+        self.video.nv12.contains_key(key) || self.video.images.image(key).is_some()
+    }
+
+    /// The call view draws `key`'s NV12 picture this frame (unless its tile is covered): its pictures keep coming,
+    /// and the latest one is taken at once when it had stopped.
+    pub(super) fn video_nv12_drawn(&self, key: Key) {
+        if self.video_tile_covered_in_render(&key) {
+            return;
+        }
+        self.video_nv12_shown(key);
+    }
+
+    /// A view other than the call view's tile (picture in picture) draws `key`'s NV12 picture this frame.
+    pub(super) fn video_nv12_shown(&self, key: Key) {
+        let now = std::time::Instant::now();
+        self.video.health.borrow_mut().drawn(key, now);
+        let was = self.video.nv12_drawn.borrow_mut().insert(key, now);
+        if was.is_none_or(|at| now.saturating_duration_since(at) >= NV12_FRESH) {
+            self.video.frames.poke();
+        }
+    }
+
+    /// The call view's element for an NV12 picture: drawn by the GPU, fitted inside its bounds as `ObjectFit::Contain`
+    /// fits an image.
+    pub(super) fn video_nv12_view(frame: Arc<gpui::Nv12Frame>) -> gpui::Canvas<()> {
+        Self::video_nv12_view_rounded(frame, gpui::Pixels::ZERO)
+    }
+
+    /// [`Self::video_nv12_view`] with the fitted picture's corners rounded, as `img(..).rounded(..)` rounds them.
+    pub(super) fn video_nv12_view_rounded(
+        frame: Arc<gpui::Nv12Frame>,
+        corner_radius: gpui::Pixels,
+    ) -> gpui::Canvas<()> {
+        gpui::canvas(
+            |_, _, _| {},
+            move |bounds, (), window, _| {
+                let fitted = gpui::ObjectFit::Contain.get_bounds(
+                    bounds,
+                    gpui::size(
+                        gpui::DevicePixels(frame.width as i32),
+                        gpui::DevicePixels(frame.height as i32),
+                    ),
+                );
+                #[cfg(windows)]
+                window.paint_nv12_rounded(fitted, corner_radius, frame);
+                #[cfg(not(windows))]
+                let _ = (fitted, corner_radius, frame, window);
+            },
+        )
+    }
+
+    /// Releases GPU textures cached for dropped NV12 surface ids on the main and call-popout windows. Deferred so
+    /// callers running inside a window update do not collide with the active window borrow.
+    fn release_nv12_surfaces(&self, surfaces: Vec<u64>, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        {
+            if surfaces.is_empty() {
+                return;
+            }
+            let handles: Vec<gpui::AnyWindowHandle> = self
+                .video
+                .main_window
+                .into_iter()
+                .chain(self.vv.popout.map(gpui::AnyWindowHandle::from))
+                .collect();
+            if handles.is_empty() {
+                return;
+            }
+            cx.defer(move |cx| {
+                for handle in handles {
+                    let _ = gpui::AppContext::update_window(cx, handle, |_, window, _| {
+                        for &surface in &surfaces {
+                            window.drop_nv12_surface(surface);
+                        }
+                    });
+                }
+            });
+        }
+        #[cfg(not(windows))]
+        let _ = (surfaces, cx);
+    }
+
+    /// Every image and NV12 surface goes back to gpui (the call ended).
+    pub(super) fn video_release(&mut self, cx: &mut Context<Self>) {
+        self.video.tile_bounds.borrow_mut().clear();
+        self.video.spares.clear();
+        self.video.nv12.clear();
+        let surfaces: Vec<u64> = self
+            .video
+            .nv12_surfaces
+            .drain()
+            .map(|(_, surface)| surface)
+            .collect();
+        self.video.nv12_drawn.borrow_mut().clear();
+        self.video.held.clear();
+        self.video.probed.clear();
+        self.video.regrow.borrow_mut().clear();
+        self.video.debug_preview.set(None);
+        for image in self.video.images.clear() {
             cx.drop_image(image, None);
         }
-        self.video.health.borrow_mut().forget(&key);
+        self.release_nv12_surfaces(surfaces, cx);
+    }
+
+    /// The picture, image, and NV12 state of `owner`'s stream belong to one stream session: when it ends or a new one
+    /// starts, the tile must not show the last picture of the old one (it waits for the new stream's first picture
+    /// instead).
+    pub(super) fn video_forget_stream(&mut self, owner: u64, cx: &mut Context<Self>) {
+        let key: Key = (owner, VideoSource::Stream(owner));
+        let (images, surfaces) = self.video.forget_source(&key);
+        for image in images {
+            cx.drop_image(image, None);
+        }
+        self.release_nv12_surfaces(surfaces, cx);
         cx.notify();
     }
 
@@ -780,9 +1435,11 @@ impl Root {
         }
         let pause = health.pause;
         let images = &self.video.images;
+        let held = &self.video.held;
         health.check(
             now,
             |key| match pause {
+                _ if held.contains(key) => true,
                 super::video_health::Pause::None => false,
                 super::video_health::Pause::WindowOccluded => true,
                 super::video_health::Pause::OwnPreviewUnfocused => {
@@ -2170,6 +2827,301 @@ mod tests {
                 .await
         });
         assert!(!frames.take_dirty());
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    /// A held source asks for a redraw at once, then at most once per `PROBE_EVERY`, each source on its own.
+    #[test]
+    fn a_held_source_asks_for_a_redraw_at_most_once_per_interval() {
+        let mut probed = HashMap::new();
+        let camera: Key = (1, VideoSource::Camera);
+        let stream: Key = (2, VideoSource::Stream(2));
+        let start = std::time::Instant::now();
+        assert!(probe_due(&mut probed, &camera, start));
+        assert!(!probe_due(&mut probed, &camera, start + PROBE_EVERY / 2));
+        assert!(probe_due(&mut probed, &stream, start + PROBE_EVERY / 2));
+        assert!(probe_due(&mut probed, &camera, start + PROBE_EVERY));
+        assert!(!probe_due(&mut probed, &stream, start + PROBE_EVERY));
+    }
+
+    fn dummy_nv12(surface: u64, generation: u64) -> Arc<gpui::Nv12Frame> {
+        Arc::new(gpui::Nv12Frame {
+            surface,
+            generation,
+            width: 4,
+            height: 2,
+            data: Arc::new(vec![0u8; gpui::Nv12Frame::len(4, 2)]),
+            colour: gpui::Nv12Colour::default(),
+        })
+    }
+
+    #[test]
+    fn switching_from_even_nv12_to_odd_or_non_nv12_clears_nv12_state() {
+        let mut video = Video::default();
+        let now = std::time::Instant::now();
+        let kept: Key = (1, VideoSource::Stream(1));
+        let switched_odd: Key = (2, VideoSource::Stream(2));
+        let cpu_only: Key = (3, VideoSource::Camera);
+
+        let even = dc_media::Picture {
+            width: 4,
+            height: 2,
+            layout: dc_media::Layout::Nv12,
+            data: vec![0u8; dc_media::Layout::Nv12.len(4, 2).unwrap()],
+        };
+        let odd = dc_media::Picture {
+            width: 3,
+            height: 2,
+            layout: dc_media::Layout::Nv12,
+            data: vec![0u8; dc_media::Layout::Nv12.len(3, 2).unwrap()],
+        };
+        let i420 = dc_media::Picture {
+            width: 4,
+            height: 2,
+            layout: dc_media::Layout::I420,
+            data: vec![0u8; dc_media::Layout::I420.len(4, 2).unwrap()],
+        };
+        assert!(gpu_picture(&even));
+        assert!(!gpu_picture(&odd));
+        assert!(!gpu_picture(&i420));
+
+        let s_kept = gpui::Nv12Frame::new_surface();
+        let s_odd = gpui::Nv12Frame::new_surface();
+        video.nv12.insert(kept, (1, dummy_nv12(s_kept, 1)));
+        video.nv12_surfaces.insert(kept, s_kept);
+        video.nv12_drawn.borrow_mut().insert(kept, now);
+        video.probed.insert(kept, now);
+
+        video.nv12.insert(switched_odd, (2, dummy_nv12(s_odd, 2)));
+        video.nv12_surfaces.insert(switched_odd, s_odd);
+        video.nv12_drawn.borrow_mut().insert(switched_odd, now);
+        video.probed.insert(switched_odd, now);
+        video.probed.insert(cpu_only, now);
+
+        // `switched_odd` drops out of `gpu_keys` (e.g. odd NV12 1279x720 or I420 fallback).
+        let (dropped, surfaces) = video.prune_non_gpu_nv12(&[kept]);
+        assert!(dropped);
+        assert_eq!(surfaces, vec![s_odd]);
+        assert!(!video.nv12.contains_key(&switched_odd));
+        assert!(!video.nv12_surfaces.contains_key(&switched_odd));
+        assert!(!video.nv12_drawn.borrow().contains_key(&switched_odd));
+        assert!(!video.probed.contains_key(&switched_odd));
+
+        // The source still on even NV12 and an unrelated CPU-only source stay intact.
+        assert!(video.nv12.contains_key(&kept));
+        assert_eq!(video.nv12_surfaces.get(&kept), Some(&s_kept));
+        assert!(video.nv12_drawn.borrow().contains_key(&kept));
+        assert!(video.probed.contains_key(&kept));
+        assert!(video.probed.contains_key(&cpu_only));
+
+        // Now `kept` switches to I420 as well (`gpu_keys` empty).
+        let (dropped, surfaces) = video.prune_non_gpu_nv12(&[]);
+        assert!(dropped);
+        assert_eq!(surfaces, vec![s_kept]);
+        assert!(video.nv12.is_empty());
+        assert!(video.nv12_surfaces.is_empty());
+        assert!(video.nv12_drawn.borrow().is_empty());
+
+        // Pruning again when already clear reports no transition.
+        let (dropped, surfaces) = video.prune_non_gpu_nv12(&[]);
+        assert!(!dropped);
+        assert!(surfaces.is_empty());
+    }
+
+    #[test]
+    fn forgetting_a_stream_clears_nv12_and_tracking_state_only_for_that_key() {
+        let mut video = Video::default();
+        let now = std::time::Instant::now();
+        let target: Key = (10, VideoSource::Stream(10));
+        let other: Key = (20, VideoSource::Stream(20));
+
+        let s_target = gpui::Nv12Frame::new_surface();
+        let s_other = gpui::Nv12Frame::new_surface();
+        let frame_for = |user| RemoteFrame {
+            user,
+            source: VideoSource::Stream(user),
+            picture: dc_media::Picture {
+                width: 4,
+                height: 2,
+                layout: dc_media::Layout::Nv12,
+                data: vec![0u8; dc_media::Layout::Nv12.len(4, 2).unwrap()],
+            },
+            colour: dc_media::Colour::default(),
+        };
+        video.frames.store(frame_for(10));
+        video.frames.store(frame_for(20));
+
+        let frame_gen = video.tile_bounds.borrow_mut().begin_frame();
+        for (key, surface) in [(target, s_target), (other, s_other)] {
+            video.nv12.insert(key, (1, dummy_nv12(surface, 1)));
+            video.nv12_surfaces.insert(key, surface);
+            video.nv12_drawn.borrow_mut().insert(key, now);
+            video.spares.insert(
+                key,
+                Spare {
+                    whole: vec![1; 8],
+                    out: vec![2; 8],
+                },
+            );
+            video.probed.insert(key, now);
+            video
+                .tile_bounds
+                .borrow_mut()
+                .record(frame_gen, key, (10., 10., 200., 120.));
+            video.regrow.borrow_mut().insert(key);
+            video.held.push(key);
+        }
+        video.debug_preview.set(Some(target));
+
+        let (images, surfaces) = video.forget_source(&target);
+        assert!(images.is_empty());
+        assert_eq!(surfaces, vec![s_target]);
+        assert!(video.frames.latest(10, VideoSource::Stream(10)).is_none());
+        assert!(!video.nv12.contains_key(&target));
+        assert!(!video.nv12_surfaces.contains_key(&target));
+        assert!(!video.nv12_drawn.borrow().contains_key(&target));
+        assert!(!video.spares.contains_key(&target));
+        assert!(!video.probed.contains_key(&target));
+        assert_eq!(video.tile_bounds.borrow().current_of(&target), None);
+        assert!(!video.regrow.borrow().contains(&target));
+        assert!(!video.held.contains(&target));
+        assert_eq!(video.debug_preview.get(), None);
+
+        // Other stream stays untouched.
+        assert!(video.frames.latest(20, VideoSource::Stream(20)).is_some());
+        assert!(video.nv12.contains_key(&other));
+        assert_eq!(video.nv12_surfaces.get(&other), Some(&s_other));
+        assert!(video.nv12_drawn.borrow().contains_key(&other));
+        assert!(video.spares.contains_key(&other));
+        assert!(video.probed.contains_key(&other));
+        assert!(video.tile_bounds.borrow().current_of(&other).is_some());
+        assert!(video.regrow.borrow().contains(&other));
+        assert!(video.held.contains(&other));
+    }
+}
+
+#[cfg(test)]
+mod gpu_colour_tests {
+    use std::sync::Arc;
+
+    /// gpui's coefficients are the standard BT.601 and BT.709 ones.
+    #[test]
+    fn the_coefficients_are_the_standard_ones() {
+        let close = |a: [f32; 6], b: [f32; 6]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.002);
+        let of = |bt709, full_range| {
+            gpui::Nv12Colour {
+                bt709,
+                full_range,
+                chroma_centred: false,
+            }
+            .coefficients()
+        };
+        assert!(close(
+            of(false, false),
+            [16. / 255., 1.164, 1.596, 2.018, 0.391, 0.813]
+        ));
+        assert!(close(
+            of(true, false),
+            [16. / 255., 1.164, 1.793, 2.112, 0.213, 0.533]
+        ));
+        assert!(close(of(false, true), [0., 1., 1.402, 1.772, 0.344, 0.714]));
+    }
+
+    /// A GPU picture is NV12 of even sizes holding exactly its bytes.
+    #[test]
+    fn only_even_sizes_with_exact_data_are_valid() {
+        let frame = |width: u32, height: u32, len: usize| gpui::Nv12Frame {
+            surface: gpui::Nv12Frame::new_surface(),
+            generation: 1,
+            width,
+            height,
+            data: Arc::new(vec![0u8; len]),
+            colour: gpui::Nv12Colour::default(),
+        };
+        assert_eq!(gpui::Nv12Frame::len(4, 2), 12);
+        assert!(frame(4, 2, 12).is_valid());
+        assert!(!frame(4, 2, 11).is_valid());
+        assert!(!frame(3, 2, gpui::Nv12Frame::len(3, 2)).is_valid());
+    }
+
+    /// The GPU path's colour conversion (gpui's coefficients, applied as the NV12 shader applies them: Cb in the first
+    /// chroma byte, Cr in the second) gives the CPU path's pixels for every matrix and range, on colours whose chroma
+    /// differs in both components.
+    #[test]
+    fn the_gpu_matrices_give_the_cpu_pixels() {
+        const BARS: [(u8, u8, u8); 8] = [
+            (180, 128, 128),
+            (162, 44, 142),
+            (131, 156, 44),
+            (112, 72, 58),
+            (84, 184, 198),
+            (65, 100, 212),
+            (35, 212, 114),
+            (16, 128, 128),
+        ];
+        let (width, height) = (32usize, 4usize);
+        let mut data = vec![0u8; width * height * 3 / 2];
+        for y in 0..height {
+            for x in 0..width {
+                data[y * width + x] = BARS[x / 4].0;
+            }
+        }
+        for y in 0..height / 2 {
+            for x in 0..width / 2 {
+                let at = width * height + y * width + x * 2;
+                data[at] = BARS[x / 2].1;
+                data[at + 1] = BARS[x / 2].2;
+            }
+        }
+        let picture = dc_media::Picture {
+            width: width as u32,
+            height: height as u32,
+            layout: dc_media::Layout::Nv12,
+            data,
+        };
+        assert!(super::gpu_picture(&picture));
+        for (bt709, full_range) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut cpu = vec![0u8; width * height * 4];
+            picture
+                .write_bgra_in(
+                    &mut cpu,
+                    dc_media::Colour {
+                        bt709,
+                        full_range,
+                        chroma_centred: false,
+                    },
+                )
+                .unwrap();
+            let [black, luma, cr_r, cb_b, cb_g, cr_g] = gpui::Nv12Colour {
+                bt709,
+                full_range,
+                chroma_centred: false,
+            }
+            .coefficients();
+            for (bar, (y, cb, cr)) in BARS.iter().enumerate() {
+                let l = (f32::from(*y) / 255. - black) * luma;
+                let (cb, cr) = (
+                    f32::from(*cb) / 255. - 128. / 255.,
+                    f32::from(*cr) / 255. - 128. / 255.,
+                );
+                let gpu = [l + cb_b * cb, l - cb_g * cb - cr_g * cr, l + cr_r * cr]
+                    .map(|value| (value.clamp(0., 1.) * 255.).round() as i32);
+                for x in [bar * 4 + 1, bar * 4 + 2] {
+                    let at = (width + x) * 4;
+                    let cpu = [cpu[at], cpu[at + 1], cpu[at + 2]].map(i32::from);
+                    for (gpu, cpu) in gpu.iter().zip(cpu) {
+                        assert!(
+                            (gpu - cpu).abs() <= 1,
+                            "bt709 {bt709} full {full_range} bar {bar}: gpu {gpu:?} cpu {cpu:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 

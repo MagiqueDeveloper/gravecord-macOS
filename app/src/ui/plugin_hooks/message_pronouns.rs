@@ -14,6 +14,11 @@ const ID: &str = "UserMessagesPronouns";
 /// `MessageType.AUTO_MODERATION_ACTION`.
 const AUTO_MODERATION_ACTION: u64 = 24;
 
+/// Whether the plugin is active (not bypassed).
+pub(in crate::ui) fn on() -> bool {
+    !crate::plugins::bypassed() && crate::plugins::with(|state| state.is_on(ID))
+}
+
 /// `(capitalized, show_self)`, while the plugin is on.
 fn read(state: &State) -> Option<(bool, bool)> {
     state.is_on(ID).then(|| {

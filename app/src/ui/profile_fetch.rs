@@ -101,6 +101,7 @@ impl Root {
             0
         };
         self.profile_fetches.ended(user, status, now_ms());
+        super::memory_trim::touch_profile_key(key);
     }
 }
 

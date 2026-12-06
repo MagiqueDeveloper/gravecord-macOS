@@ -310,7 +310,7 @@ impl ProfileEffectStore {
         if self
             .failed
             .get(&sku)
-            .is_some_and(|at| now_ms - at < FETCH_BACKOFF_MS)
+            .is_some_and(|at| now_ms >= *at && now_ms - at < FETCH_BACKOFF_MS)
         {
             return false;
         }
@@ -547,5 +547,19 @@ mod tests {
             product_route(SKU),
             "/collectibles-products/1564419597501989044?locale=en-US"
         );
+    }
+
+    #[test]
+    fn backward_clock_jump_does_not_wedge_retry_backoff() {
+        let mut store = ProfileEffectStore::default();
+        assert!(store.begin_fetch(SKU, 1_000_000.));
+        assert!(!store.fetched(SKU, &json!({"items":[]}), 1_000_000.));
+        // Still backed off shortly after failure.
+        assert!(!store.begin_fetch(SKU, 1_010_000.));
+        // Clock jumps backward: must not stay wedged waiting for the old future timestamp.
+        assert!(store.begin_fetch(SKU, 500_000.));
+        assert!(!store.fetched(SKU, &json!({"items":[]}), 500_000.));
+        assert!(!store.begin_fetch(SKU, 559_999.));
+        assert!(store.begin_fetch(SKU, 560_000.));
     }
 }

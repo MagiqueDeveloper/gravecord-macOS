@@ -20,7 +20,10 @@ use crate::Frame;
 use crate::Stereo;
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex, Weak, atomic::AtomicU32},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
 };
 
 /// Frames of watched stream audio waiting for the call's clock (120 ms) at most. A stream connection pushes one every
@@ -75,6 +78,9 @@ pub struct VideoHub {
     playout: Arc<Mutex<Option<Weak<crate::playout::CallPlayout>>>>,
     /// Active Go Live stream telemetry surfaced in [`crate::Controls::rtc_stats`].
     stream_stats: crate::rtc_stats::StreamStatsMap,
+    /// Nothing can show a remote picture (the window is minimised or covered): received pictures are not decoded, and
+    /// each source waits for a keyframe, asked for once decoding resumes.
+    decode_paused: Arc<AtomicBool>,
     /// The call simulator's observer of delivered pictures (`sim` feature); it never changes what the sink gets.
     #[cfg(feature = "sim")]
     tap: Arc<Mutex<Option<crate::sim::Tap>>>,
@@ -96,9 +102,19 @@ impl VideoHub {
             stream_connections: Arc::default(),
             playout: Arc::default(),
             stream_stats: crate::rtc_stats::StreamStatsMap::default(),
+            decode_paused: Arc::default(),
             #[cfg(feature = "sim")]
             tap: Arc::default(),
         }
+    }
+
+    /// Stops (or resumes) decoding the remote video of the call and of every watched stream; see `decode_paused`.
+    pub fn set_decode_paused(&self, paused: bool) {
+        self.decode_paused.store(paused, Ordering::Relaxed);
+    }
+
+    pub(crate) fn decode_paused(&self) -> bool {
+        self.decode_paused.load(Ordering::Relaxed)
     }
 
     /// The call simulator watches what this hub delivers (`sim` feature): who, which source and the size of every

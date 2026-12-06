@@ -103,7 +103,7 @@ pub(super) fn page_matches(page: Page, label: &str, query: &str) -> bool {
 pub(super) fn field_style() -> crate::editor::EditorStyle {
     let mut style = crate::ui::editor_style();
     style.line_height = 20.;
-    style.placeholder = crate::ui::hsla("--input-placeholder-text-default");
+    style.placeholder = "--input-placeholder-text-default".into();
     style
 }
 

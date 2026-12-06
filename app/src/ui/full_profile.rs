@@ -1234,10 +1234,10 @@ impl Root {
             let style = crate::editor::EditorStyle {
                 size: 14.,
                 line_height: 18.,
-                text: note_palette.text,
-                placeholder: note_palette.text,
+                text: note_palette.text.into(),
+                placeholder: note_palette.text.into(),
                 placeholder_italic: true,
-                caret: note_palette.text,
+                caret: note_palette.text.into(),
                 ..super::editor_style()
             };
             let mut editor = Editor::new(style, cx);
@@ -3059,10 +3059,10 @@ impl Root {
             editor.set_style(EditorStyle {
                 size: 14.,
                 line_height: 18.,
-                text: default,
-                placeholder,
+                text: default.into(),
+                placeholder: placeholder.into(),
                 placeholder_italic: true,
-                caret: default,
+                caret: default.into(),
                 ..super::editor_style()
             });
         });

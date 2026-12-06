@@ -545,10 +545,14 @@ impl Cache {
     }
 }
 
-fn now_ms() -> f64 {
+fn wall_now_ms() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0., |time| time.as_secs_f64() * 1000.)
+}
+
+fn monotonic_now_ms() -> f64 {
+    super::image_retry::now_ms() as f64
 }
 
 fn art_key(url: &str) -> String {
@@ -573,7 +577,7 @@ impl Root {
             return Some(over.sku);
         }
         let body = self.fetched.get(&format!("profile:{user}"))?;
-        Equipped::from_profile(body, guild, now_ms()).map(|effect| effect.sku_id)
+        Equipped::from_profile(body, guild, wall_now_ms()).map(|effect| effect.sku_id)
     }
 
     pub(super) fn profile_effect_hovered(&self, key: &str) -> bool {
@@ -621,7 +625,7 @@ impl Root {
         let painted = {
             let mut guard = self.profile_effects.borrow_mut();
             let cache = &mut *guard;
-            if cache.store.begin_fetch(sku, now_ms()) {
+            if cache.store.begin_fetch(sku, monotonic_now_ms()) {
                 let _ = self.requests.send(Request::Fetch {
                     key: format!("{PRODUCT_PREFIX}{sku}"),
                     route: dc_state::profile_effects::product_route(sku),
@@ -1021,7 +1025,7 @@ impl Root {
             .profile_effects
             .borrow_mut()
             .store
-            .fetched(sku, body, now_ms());
+            .fetched(sku, body, monotonic_now_ms());
         cx.notify();
         true
     }

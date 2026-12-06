@@ -104,8 +104,11 @@ impl Render for SidebarPopout {
             return div().into_any_element();
         };
         let channel_id = self.channel_id;
+        super::super::image_cache::start(cx);
         let body = entity.update(cx, |root, cx| {
-            root.sidebar_chat_view_body(channel_id, true, cx)
+            let body = root.sidebar_chat_view_body(channel_id, true, cx);
+            root.flush_image_demands(cx);
+            body
         });
         div()
             .id(SharedString::from(format!(

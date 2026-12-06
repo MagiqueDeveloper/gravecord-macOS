@@ -635,9 +635,16 @@ impl Root {
             OnScreen::Stream(owner) => (owner, (owner, VideoSource::Stream(owner))),
             OnScreen::Camera(user) => (user, (user, VideoSource::Camera)),
         };
-        let picture = self.video.images.image(&key).cloned();
-        // A window of its own scale: the picture is kept whole while it shows.
-        self.video_shown(key, super::video_tiles::Shown::Whole);
+        // An NV12 picture is drawn by the GPU as the call view draws it, and new ones are presented in place; otherwise
+        // the BGRA image, kept whole while it shows.
+        let nv12 = self.video.nv12.get(&key).map(|(_, frame)| frame.clone());
+        let picture = if nv12.is_some() {
+            self.video_nv12_shown(key);
+            None
+        } else {
+            self.video_shown_unmasked(key, super::video_tiles::Shown::Whole);
+            self.video.images.image(&key).cloned()
+        };
         let user = self.user_of(person);
         let avatar = {
             let (key, url) = avatar_source(&user);
@@ -698,13 +705,16 @@ impl Root {
         );
         self.video_pip.drawn_at.set(Some((x, y)));
         // The picture, or the person's 80px avatar (module 806911 renders the video component's avatar fallback).
-        let content = match picture {
-            Some(picture) => img(picture)
+        let content = match (nv12, picture) {
+            (Some(frame), _) => Self::video_nv12_view_rounded(frame, px(8.))
+                .size_full()
+                .into_any_element(),
+            (None, Some(picture)) => img(picture)
                 .size_full()
                 .rounded(px(8.))
                 .object_fit(gpui::ObjectFit::Contain)
                 .into_any_element(),
-            None => div()
+            (None, None) => div()
                 .size_full()
                 .flex()
                 .items_center()

@@ -150,6 +150,7 @@ struct Sent {
     at: Instant,
     size: u16,
     acked: bool,
+    reported_missing: bool,
     /// A feedback message described it, received or lost: it is no longer in flight.
     settled: bool,
     probe: Option<ProbeTag>,
@@ -221,6 +222,7 @@ impl SentHistory {
             at: now,
             size: size.min(usize::from(u16::MAX)) as u16,
             acked: false,
+            reported_missing: false,
             settled: false,
             probe: self.probe,
         });
@@ -290,10 +292,11 @@ impl SentHistory {
                     });
                 }
                 None => {
-                    // A packet reported lost may still be reported received by a later message.
-                    if sent.acked {
+                    // Feedback can cover the same hole again. Emit its first miss, and still accept a late ack.
+                    if sent.acked || sent.reported_missing {
                         continue;
                     }
+                    sent.reported_missing = true;
                     self.lost += 1;
                     out.push(PacketResult {
                         seq_id: sent.seq_id,
@@ -419,9 +422,8 @@ pub(crate) enum Usage {
 }
 
 /// `trendline_estimator.{h,cc}`: `kDefaultTrendlineWindowSize` (20 groups), `kDefaultTrendlineSmoothingCoeff` (0.9),
-/// `kDefaultTrendlineThresholdGain` (4.0). The pinned `discord_voice.node` carries Discord's own trendline window
-/// experiments (`trendline-window-size`, `trendline-window-duration-*`); which one a client is in is server side, so
-/// the libwebrtc default applies.
+/// `kDefaultTrendlineThresholdGain` (4.0). A 3,750 ms window (`window_size: 1000, min_window_size: 50`) delays overuse
+/// detection past 300 ms of queueing and causes multi-second freezes on congested low links without LossBasedBweV2.
 const TRENDLINE_WINDOW: usize = 20;
 const SMOOTHING: f64 = 0.9;
 const THRESHOLD_GAIN: f64 = 4.0;
@@ -718,8 +720,8 @@ impl LinkCapacity {
     }
 }
 
-/// `aimd_rate_control.cc`: `kDefaultRtt` (200 ms, the round trip it assumes without RTCP round trip times, which this
-/// client never measures since it sends no sender reports), `kDefaultBackoffFactor` (0.85), the 5 kb/s extra backoff,
+/// `aimd_rate_control.cc`: `kDefaultRtt` (200 ms until an RTCP round trip is measured), `kDefaultBackoffFactor` (0.85),
+/// the 5 kb/s extra backoff,
 /// the increase limit of 1.5 times the acknowledged rate plus 10 kb/s, the 8% a second multiplicative increase with its
 /// 1 kb/s minimum, and `GetNearMaxIncreaseRateBpsPerSecond` (`kFrameInterval` 1/30 s, `kPacketSize` 1200 bytes, a 100 ms
 /// detector delay, twice the response time, `kMinIncreaseRateBpsPerSecond` 4000).
@@ -757,9 +759,8 @@ pub(crate) struct Aimd {
     rtt: Duration,
     /// `SetInApplicationLimitedRegion`.
     in_alr: bool,
-    /// `WebRTC-DontIncreaseDelayBasedBweInAlr`: no increase while application limited (only a probe raises the estimate
-    /// then). The pinned engine names the field trial, but it is off unless a field trial string switches it on, which
-    /// is server side; its default, off, applies.
+    /// `WebRTC-DontIncreaseDelayBasedBweInAlr/Enabled/`: no AIMD increase while application
+    /// limited (only probes raise the estimate while under-utilizing the target).
     no_increase_in_alr: bool,
 }
 
@@ -774,7 +775,7 @@ impl Aimd {
             last_change: None,
             rtt: DEFAULT_RTT,
             in_alr: false,
-            no_increase_in_alr: false,
+            no_increase_in_alr: true,
         }
     }
 
@@ -915,6 +916,10 @@ pub(crate) struct DelayBased {
 }
 
 impl DelayBased {
+    pub fn set_round_trip(&mut self, rtt: Duration) {
+        self.rate.rtt = rtt;
+    }
+
     pub fn new(start: u32, minimum: u32, now: Instant) -> Self {
         Self {
             epoch: now,
@@ -1292,8 +1297,8 @@ pub(crate) struct ProbeCluster {
 /// (3 s), `kMinTimeBetweenAlrProbes` (5 s), `kProbeUncertainty` (0.05); `p1` (3), `p2` (6), `step_size` (2),
 /// `further_probe_threshold` (0.7), `alr_interval` (5 s), `alr_scale` (2), `alloc_p1` (1), `alloc_p2` (2),
 /// `alloc_current_bwe_limit` (2), `min_probe_packets_sent` (5), `min_probe_duration` (15 ms), `min_probe_delta`
-/// (2 ms). `initial_probe_duration` and `initial_min_probe_delta` apply only with repeated initial probing, which
-/// `allow_probe_without_media` switches on and which is off by default.
+/// (2 ms). `p1:6,p2:0`, `step_size:3`, and `min_probe_duration:40ms` regress `video::lossy` low-link drop recovery
+/// and reordered-probe measurements without LossBasedBweV2, so the libwebrtc defaults are retained here.
 const MAX_WAITING_FOR_PROBING_RESULT: Duration = Duration::from_secs(1);
 const BITRATE_DROP_THRESHOLD: f64 = 0.66;
 const BITRATE_DROP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -2001,6 +2006,8 @@ mod tests {
         assert_eq!(results[0].size, 1001);
         assert_eq!(results[1].received, None);
         assert_eq!((history.acked, history.lost, history.unknown), (2, 1, 1));
+        assert!(history.feedback(&report).is_empty(), "repeated hole");
+        assert_eq!(history.lost, 1);
         // The next message wraps the 24-bit reference forwards by one tick (64 ms) and reports 2 after all.
         let report = TransportCc {
             base: 2,
@@ -2292,5 +2299,87 @@ mod tests {
         // Calling `current` again right after must not re-drop the successor on cluster 8's stale deadline.
         assert_eq!(prober.current(late).map(|tag| tag.id), Some(9));
         assert_eq!(prober.dropped, 1);
+    }
+
+    #[test]
+    fn aimd_holds_estimate_while_application_limited() {
+        let start = Instant::now();
+        let mut aimd = Aimd::new(1_000_000, 150_000);
+        assert!(aimd.no_increase_in_alr);
+        aimd.in_alr = true;
+        aimd.update(Usage::Normal, Some(1_000_000.0), start);
+        for s in 1..=5 {
+            let rate = aimd.update(
+                Usage::Normal,
+                Some(1_000_000.0),
+                start + Duration::from_secs(s),
+            );
+            assert_eq!(rate, 1_000_000.0, "no increase while in ALR at s={s}");
+        }
+        // Overuse still backs off normally even while application limited.
+        let backed_off = aimd.update(
+            Usage::Overusing,
+            Some(800_000.0),
+            start + Duration::from_secs(6),
+        );
+        assert!(backed_off < 1_000_000.0, "backed off in ALR: {backed_off}");
+        // Leaving ALR allows normal recovery growth again.
+        aimd.in_alr = false;
+        aimd.update(
+            Usage::Normal,
+            Some(800_000.0),
+            start + Duration::from_secs(7),
+        );
+        let grown = aimd.update(
+            Usage::Normal,
+            Some(800_000.0),
+            start + Duration::from_secs(8),
+        );
+        assert!(grown > backed_off, "grows once ALR ends: {grown}");
+    }
+
+    #[test]
+    fn delay_based_holds_estimate_during_alr_but_accepts_probe_results() {
+        let start = Instant::now();
+        let mut estimator = DelayBased::new(1_000_000, 150_000, start);
+        // Steady 1.2 Mb/s feedback while application limited: estimate stays pinned at 1 Mb/s.
+        for batch in 0..10u64 {
+            let base_ms = batch * 100;
+            let packets: Vec<PacketResult> = (0..10u64)
+                .map(|i| {
+                    let ms = base_ms + i * 10;
+                    PacketResult {
+                        seq_id: batch * 10 + i,
+                        ssrc: 0,
+                        sent: start + Duration::from_millis(ms),
+                        size: 1500,
+                        received: Some(ms as i64 * 1000),
+                        probe: None,
+                    }
+                })
+                .collect();
+            estimator.feedback(&packets, start + Duration::from_millis(base_ms + 100), true);
+        }
+        assert_eq!(estimator.estimate(), 1_000_000);
+        // A probe cluster measured during ALR still raises the estimate.
+        let probe_start = start + Duration::from_millis(1_100);
+        let tag = ProbeTag {
+            id: 1,
+            min_probes: 5,
+            min_bytes: 6000,
+        };
+        let probe_packets: Vec<PacketResult> = (0..8u64)
+            .map(|i| PacketResult {
+                seq_id: 200 + i,
+                ssrc: 0,
+                sent: probe_start + Duration::from_millis(i * 2),
+                size: 1200,
+                received: Some((1_100 + i * 2) as i64 * 1000),
+                probe: Some(tag),
+            })
+            .collect();
+        let update = estimator.feedback(&probe_packets, start + Duration::from_millis(1_150), true);
+        assert!(update.probe);
+        assert!(estimator.estimate() > 1_000_000);
     }
 }

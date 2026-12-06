@@ -263,8 +263,13 @@ impl Root {
             }
             Action::CopyImage => {
                 if let Some(image) = self.menu_image() {
-                    log_effect("Copy Image", "clipboard image", image.bytes().len());
-                    self.copy_picture(image, cx);
+                    if image.bytes().is_empty() {
+                        self.refetch_menu_image();
+                        self.show_app_toast("Unable to copy image", cx);
+                    } else {
+                        log_effect("Copy Image", "clipboard image", image.bytes().len());
+                        self.copy_picture(image, cx);
+                    }
                 } else {
                     self.show_app_toast("Unable to copy image", cx);
                 }
@@ -352,6 +357,10 @@ impl Root {
         picture: std::sync::Arc<gpui::Image>,
         cx: &mut Context<Self>,
     ) {
+        if picture.bytes().is_empty() {
+            self.show_app_toast("Unable to copy image", cx);
+            return;
+        }
         let decode = cx
             .background_executor()
             .spawn(async move { crate::clipboard_image::decode(picture.bytes()) });
@@ -398,11 +407,33 @@ impl Root {
         }
     }
 
+    /// Asks for a thinned menu image's encoded bytes again so a later copy/save has them.
+    fn refetch_menu_image(&mut self) {
+        if let Some(super::menu::Hit::Media { key, url }) = self.menu_extra.hit.clone() {
+            let source = self
+                .images
+                .remembered_url(&key)
+                .map(str::to_owned)
+                .unwrap_or(url);
+            if !source.is_empty() && !self.images.retries.is_tracked(&key) {
+                self.images.retries.sent(&key, &source);
+                let _ = self
+                    .requests
+                    .send(crate::net::Request::Image { key, url: source });
+            }
+        }
+    }
+
     /// Module 115184 `saveImage`: a save dialog named after the file, then the picture's bytes go there.
     fn save_menu_image(&mut self, cx: &mut Context<Self>) {
         let (Some(image), Some(url)) = (self.menu_image(), self.menu_url()) else {
             return;
         };
+        if image.bytes().is_empty() {
+            self.refetch_menu_image();
+            self.show_app_toast("Unable to save image", cx);
+            return;
+        }
         self.save_picture(image, &url, cx);
     }
 
@@ -413,6 +444,10 @@ impl Root {
         url: &str,
         cx: &mut Context<Self>,
     ) {
+        if image.bytes().is_empty() {
+            self.show_app_toast("Unable to save image", cx);
+            return;
+        }
         let name = url
             .split(['?', '#'])
             .next()

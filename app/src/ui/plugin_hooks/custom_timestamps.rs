@@ -135,7 +135,7 @@ fn format_editor(cx: &mut Context<Root>, index: usize, current: &str) -> Entity<
     let editor = cx.new(|cx| {
         let mut style = super::super::editor_style();
         style.line_height = 20.;
-        style.placeholder = super::super::hsla("--input-placeholder-text-default");
+        style.placeholder = "--input-placeholder-text-default".into();
         let mut ed = Editor::new(style, cx);
         ed.set_single_line(true);
         ed.set_text(&initial);

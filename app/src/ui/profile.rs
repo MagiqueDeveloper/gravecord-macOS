@@ -172,6 +172,7 @@ impl Root {
         }
         let me = self.stores.current_user.as_ref().map(|current| current.id);
         let other = Some(user) != me;
+        self.clear_profile_popout();
         self.close_competing_popouts(super::keyboard::Layer::Profile);
         let mut route = format!(
             "/users/{user}/profile?type=popout&with_mutual_guilds={other}&with_mutual_friends={other}&with_mutual_friends_count=false"

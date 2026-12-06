@@ -31,6 +31,9 @@ const MAX_ATTEMPTS: u8 = 10;
 /// Reorder distances remembered for the wait before a first request.
 const REORDER_SAMPLES: usize = 64;
 const MAX_REQUESTS: usize = 64;
+/// A backward sequence jump larger than this (up to half the 16-bit space) indicates a stream restart
+/// rather than a late or duplicate packet.
+pub(crate) const BACKWARD_RESTART_THRESHOLD: u16 = 10_000;
 
 pub(crate) struct Packet {
     pub sequence: u16,
@@ -135,7 +138,38 @@ impl Window {
         let next = *self.next.get_or_insert(u64::from(sequence));
         let distance = sequence.wrapping_sub(next as u16);
         if distance >= 32768 {
-            let behind = u64::from((next as u16).wrapping_sub(sequence));
+            let behind = (next as u16).wrapping_sub(sequence);
+            if behind > BACKWARD_RESTART_THRESHOLD {
+                tracing::debug!(
+                    from = next as u16,
+                    to = sequence,
+                    behind,
+                    "video sequence number restart behind reorder window"
+                );
+                let restarted = u64::from(sequence);
+                self.packets.clear();
+                self.missing.clear();
+                self.expired.clear();
+                self.bytes = 0;
+                self.next = Some(restarted);
+                self.newest = restarted;
+                if payload.len() > MAX_PAYLOAD {
+                    self.next = Some(restarted + 1);
+                    return true;
+                }
+                self.bytes = payload.len();
+                self.packets.insert(
+                    restarted,
+                    Packet {
+                        sequence,
+                        timestamp,
+                        marker,
+                        payload: payload.to_vec(),
+                    },
+                );
+                return true;
+            }
+            let behind = u64::from(behind);
             if let Some(old) = next.checked_sub(behind)
                 && let Some(index) = self.expired.iter().position(|(known, _)| *known == old)
             {
@@ -487,5 +521,45 @@ mod tests {
         ));
         assert_eq!(window.bytes, 0);
         assert!(window.missing.is_empty());
+    }
+    #[test]
+    fn backward_jump_past_threshold_restarts_window_immediately() {
+        let now = Instant::now();
+        let mut window = Window::default();
+        assert!(!window.push(20_000, 100, true, &[1, 2], now));
+        assert_eq!(window.pop(now).0.unwrap().sequence, 20_000);
+        // Leave a hole at 20_001 by pushing 20_002.
+        assert!(!window.push(20_002, 200, true, &[3, 4], now));
+        assert_eq!(window.missing.len(), 1);
+        // Exactly 10,000 packets behind `next` (20_001): still treated as old/duplicate.
+        assert!(!window.push(10_001, 50, true, &[9], now));
+        assert_eq!(window.missing.len(), 1);
+        assert_eq!(window.bytes, 2);
+        // 10,001 packets behind `next` (20_001): sequence restart resets buffered state and yields the packet.
+        assert!(window.push(10_000, 300, true, &[5, 6, 7], now));
+        assert!(window.missing.is_empty());
+        assert_eq!(window.bytes, 3);
+        let (packet, lost) = window.pop(now);
+        assert!(!lost);
+        assert_eq!(packet.unwrap().sequence, 10_000);
+        assert!(!window.push(10_001, 400, true, &[8], now));
+        assert_eq!(window.pop(now).0.unwrap().sequence, 10_001);
+
+        // Wraparound boundary: `next = 5_000`, `60_536` is 10_000 behind (duplicate), `60_535` is 10_001 (restart).
+        let mut wrapped = Window::default();
+        assert!(!wrapped.push(4_999, 1, true, &[1], now));
+        wrapped.pop(now);
+        assert!(!wrapped.push(60_536, 2, true, &[2], now));
+        assert!(wrapped.pop(now).0.is_none());
+        assert!(wrapped.push(60_535, 3, true, &[3], now));
+        assert_eq!(wrapped.pop(now).0.unwrap().sequence, 60_535);
+
+        // Exactly half-space backward (`distance == 32_768`, `behind == 32_768`): also restarts.
+        let mut half = Window::default();
+        assert!(!half.push(100, 1, true, &[1], now));
+        half.pop(now); // next = 101
+        let target = 101u16.wrapping_add(32_768);
+        assert!(half.push(target, 2, true, &[2], now));
+        assert_eq!(half.pop(now).0.unwrap().sequence, target);
     }
 }

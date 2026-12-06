@@ -334,6 +334,11 @@ impl Controls {
             state.video_request = state.video_request.wrapping_add(1);
         });
     }
+    /// Stops decoding remote video while nothing can show it, and resumes at the next keyframe, which is asked for
+    /// at once; see `VideoHub::set_decode_paused`.
+    pub fn set_video_decode_paused(&self, paused: bool) {
+        self.shared.hub.set_decode_paused(paused);
+    }
     /// Sets how one person sounds to us: a volume factor (1.0 is 100%, up to [`MAX_USER_GAIN`]) and a local mute.
     /// Applies from the next 10 ms block, and holds for the rest of the call.
     pub fn set_user_mix(&self, user: u64, volume: f32, muted: bool) {

@@ -449,6 +449,32 @@ pub fn raw_mouse_active() -> bool {
     false
 }
 
+/// Never made on macOS: the settings page records modifier keys through window events instead.
+pub struct ModifierTap(());
+
+/// Refuses: macOS has no separate global modifier listener.
+pub fn watch_modifiers(
+    on_modifier: impl Fn(u32, bool) + Send + Sync + 'static,
+) -> Result<ModifierTap, &'static str> {
+    let _ = on_modifier;
+    Err("Modifier shortcuts are recorded from the window on this platform")
+}
+
+impl ModifierTap {
+    pub fn stop(self) {}
+}
+
+/// Side-specific modifier query; `None` lets callers fall back to window modifier booleans.
+pub fn active_modifier_codes(
+    control: bool,
+    shift: bool,
+    alt: bool,
+    platform: bool,
+) -> Option<Vec<u32>> {
+    let _ = (control, shift, alt, platform);
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

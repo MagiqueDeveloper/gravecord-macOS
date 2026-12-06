@@ -222,9 +222,11 @@ impl Root {
                     .flat_map(|g| g.emojis.iter())
                     .find(|e| e.id == *id)
                     .is_some_and(|e| e.animated);
-                let img = animate
+                let animated_img = animate
                     .then(|| self.images.get(&format!("custom-animated:{id}")))
-                    .flatten()
+                    .flatten();
+                let has_animated = animated_img.is_some();
+                let img = animated_img
                     .or_else(|| self.images.get(&format!("custom:{id}")))
                     .or_else(|| self.images.get(&format!("emoji-id:{id}")))
                     .cloned();
@@ -233,7 +235,7 @@ impl Root {
                 } else {
                     format!("emoji-id:{id}")
                 };
-                if img.is_none() {
+                if img.is_none() || (animated_known && animate && !has_animated) {
                     self.images.want(
                         key.clone(),
                         super::media_image::custom_reaction_emoji_url(

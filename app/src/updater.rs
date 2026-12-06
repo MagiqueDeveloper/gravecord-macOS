@@ -17,6 +17,10 @@
 //! staged the hourly check goes on: a version newer than the staged one is downloaded and verified beside it, replaces
 //! it, and the old file is deleted. The staged package stays installable throughout.
 //!
+//! The start updates too, before the main window opens (`launch`): a staged setup is installed at once, and the feed
+//! is asked with a short deadline; an update it offers downloads behind the update splash, is installed, and the new
+//! version starts in place of this one.
+//!
 //! On Linux the AppImage updates itself the same way (`cargo xtask package-linux --appimage`): the release carries
 //! `gravecord-<version>-x86_64.AppImage`, its zsync control file (`.zsync`) and its update manifest (`.manifest`),
 //! signed with the same release key. The manifest is checked first; then only the blocks the running AppImage lacks
@@ -127,6 +131,9 @@ pub fn set_channel(channel: Channel) {
     crate::storage::set("update.channel", serde_json::json!(channel.key()));
     if let Ok(mut ready) = READY.lock() {
         *ready = None;
+    }
+    if let Some(dir) = crate::storage::data_dir() {
+        launch::forget_staged(&dir.join("update"));
     }
     set_state(State::NotAvailable);
     let capture = crate::storage::is_capture_run();
@@ -788,13 +795,17 @@ async fn stream(
     Ok(())
 }
 
-/// Removes everything in `dir` except `keep` (a finished file and its partial one).
+/// Removes everything in `dir` except `keep` (a finished file and its partial one) and the notes the launch reads
+/// (`launch::is_note`).
 fn sweep(dir: &Path, keep: &[PathBuf]) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
-        if !keep.contains(&entry.path()) && entry.path().is_file() {
+        if !keep.contains(&entry.path())
+            && !launch::is_note(&entry.path())
+            && entry.path().is_file()
+        {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -1255,6 +1266,7 @@ async fn cycle() -> Result<()> {
         &current,
         channel,
         staged.as_ref(),
+        &|_| false,
         &|manifest| {
             // A staged setup keeps the "ready" state, and with it the button, while its successor downloads.
             if staged.is_none() {
@@ -1273,6 +1285,9 @@ async fn cycle() -> Result<()> {
         // The channel changed during the download: this setup belongs to the one left.
         let _ = std::fs::remove_file(&ready.path);
         return Ok(());
+    }
+    if kind == Asset::Setup {
+        launch::record_staged(&dir, &ready, channel);
     }
     let version = install_staged(&READY, &dir, ready);
     set_state(State::Ready { version });
@@ -1340,8 +1355,8 @@ fn offer_rule(
     }
 }
 
-/// Checks the feed and, for an acceptable version, downloads and verifies it ([`fetch_verified`]). `begin` runs just
-/// before the download. The staged setup is deleted only after its successor is complete and verified; until then
+/// Checks the feed and, for an acceptable version that `refuse` does not turn down, downloads and verifies it
+/// ([`fetch_verified`]). `begin` runs just before the download. The staged setup is deleted only after its successor is complete and verified; until then
 /// it stays, so a failed or interrupted download never costs the update already waiting. Everything else in the
 /// folder is removed. `None` means nothing newer was offered.
 async fn refresh(
@@ -1349,11 +1364,14 @@ async fn refresh(
     current: &Version,
     channel: Channel,
     staged: Option<&Ready>,
+    refuse: &(dyn Fn(&Version) -> bool + Sync),
     begin: &dyn Fn(&Manifest),
     progress: &dyn Fn(u64, u64),
 ) -> Result<Option<Ready>> {
     let staged_version = staged.map(|ready| &ready.manifest.version);
-    let accept = |offered: &Version| offer_rule(current, channel, staged_version, offered);
+    let accept = |offered: &Version| {
+        offer_rule(current, channel, staged_version, offered) && !refuse(offered)
+    };
     let found = check_offer(source.client, source.feed, source.policy, source.kind, &accept).await?;
     tracing::debug!(
         channel = channel.key(),
@@ -1689,6 +1707,8 @@ fn relaunch_when_closed(appimage: &Path) -> std::io::Result<()> {
         .spawn()
         .map(drop)
 }
+
+pub mod launch;
 
 #[cfg(test)]
 mod tests;

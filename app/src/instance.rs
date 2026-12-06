@@ -2,11 +2,11 @@
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(crate) use windows::{Instance, claim};
+pub(crate) use windows::{Acknowledger, Instance, claim};
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
-pub(crate) use unix::{Instance, claim};
+pub(crate) use unix::{Acknowledger, Instance, claim};
 
 pub enum Launch {
     Primary(Option<Instance>),

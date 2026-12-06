@@ -728,6 +728,32 @@ impl Drop for X11Service {
     }
 }
 
+/// Never made on Linux; [`watch_modifiers`] refuses and callers fall back to window modifier state.
+pub struct ModifierTap(());
+
+/// Refuses: side-specific modifier tap is currently only implemented on Windows.
+pub fn watch_modifiers(
+    on_modifier: impl Fn(u32, bool) + Send + Sync + 'static,
+) -> Result<ModifierTap, &'static str> {
+    let _ = on_modifier;
+    Err("Side-specific modifier recording is not available on this platform")
+}
+
+impl ModifierTap {
+    pub fn stop(self) {}
+}
+
+/// Side-specific modifier query; `None` lets callers fall back to window modifier booleans.
+pub fn active_modifier_codes(
+    control: bool,
+    shift: bool,
+    alt: bool,
+    platform: bool,
+) -> Option<Vec<u32>> {
+    let _ = (control, shift, alt, platform);
+    None
+}
+
 pub fn raw_mouse_active() -> bool {
     false
 }

@@ -594,9 +594,12 @@ const GAMEPAD_BUTTON: u32 = 3;
 pub(super) const WINDOWS: u32 = 1;
 
 /// 350535's `f = invert(u.Nu)` with `f["223"] = "`"`: lodash keeps the last name a code appears under.
+/// Windows emits `92` (`VK_RWIN`) for the right Windows key whereas `u.Nu` stores `93` as `"right meta"`.
 fn windows_key_name(code: u32) -> Option<&'static str> {
-    if code == 223 {
-        return Some("`");
+    match code {
+        223 => return Some("`"),
+        92 => return Some("right meta"),
+        _ => {}
     }
     WINDOWS_KEYS
         .iter()
@@ -667,7 +670,8 @@ pub(super) fn windows_code(key: &str) -> Option<u32> {
 pub(super) fn shortcut_down(shortcut: &[[u32; 3]], held: &[u32]) -> bool {
     !shortcut.is_empty()
         && shortcut.iter().all(|[kind, code, _]| {
-            matches!(*kind, KEYBOARD_KEY | KEYBOARD_MODIFIER_KEY) && held.contains(code)
+            matches!(*kind, KEYBOARD_KEY | KEYBOARD_MODIFIER_KEY)
+                && dc_hotkey::key_matches(*code, held)
         })
 }
 
@@ -682,6 +686,48 @@ pub(super) fn modifier_codes(modifiers: &Modifiers) -> Vec<u32> {
     .into_iter()
     .filter_map(|(down, code)| down.then_some(code))
     .collect()
+}
+
+/// Side-specific modifier virtual-key codes currently down for `modifiers`.
+///
+/// Falls back deterministically to [`modifier_codes`] in capture runs, unit tests, and platforms
+/// without side-specific modifier queries.
+pub(super) fn resolved_modifier_codes(modifiers: &Modifiers) -> Vec<u32> {
+    if cfg!(test) || storage::is_capture_run() {
+        return modifier_codes(modifiers);
+    }
+    dc_hotkey::active_modifier_codes(
+        modifiers.control,
+        modifiers.shift,
+        modifiers.alt,
+        modifiers.platform,
+    )
+    .unwrap_or_else(|| modifier_codes(modifiers))
+}
+
+/// Adds `[kind, code]` to a shortcut recorder's held parts, returning the updated combo when newly added.
+pub(super) fn push_recorded_part(
+    held: &mut Vec<[u32; 2]>,
+    kind: u32,
+    code: u32,
+) -> Option<Vec<[u32; 3]>> {
+    if held.contains(&[kind, code]) {
+        return None;
+    }
+    held.push([kind, code]);
+    Some(
+        held.iter()
+            .map(|[part_kind, part_code]| [*part_kind, *part_code, WINDOWS])
+            .collect(),
+    )
+}
+
+/// Removes `[kind, code]` from a shortcut recorder's held parts. Returns `true` when the last held part
+/// went up so the caller ends recording.
+pub(super) fn release_recorded_part(held: &mut Vec<[u32; 2]>, kind: u32, code: u32) -> bool {
+    let before = held.len();
+    held.retain(|entry| *entry != [kind, code]);
+    before > 0 && held.is_empty()
 }
 
 /// A slider being dragged: its key, its bounds in the window, and where it is (0 to 1).
@@ -734,6 +780,8 @@ pub(in crate::ui) struct VoiceState {
     recording_held: Vec<[u32; 2]>,
     /// Keys held now, for push to talk.
     held: Vec<u32>,
+    /// Side-specific modifier virtual-key codes last seen in the window.
+    held_modifiers: Vec<u32>,
     modifiers: Modifiers,
     drag: Option<Drag>,
     /// A focus handle per slider, so the arrow keys reach the one that was clicked.
@@ -766,6 +814,7 @@ impl VoiceState {
             recording: false,
             recording_held: Vec::new(),
             held: Vec::new(),
+            held_modifiers: Vec::new(),
             modifiers: Modifiers::default(),
             drag: None,
             slider_focus: Default::default(),
@@ -785,6 +834,68 @@ impl VoiceState {
         self.stored = Stored::default();
         push(&self.stored.effective());
         self.held.clear();
+        self.held_modifiers.clear();
+        self.modifiers = Modifiers::default();
+    }
+
+    fn apply_recorded_part(&mut self, kind: u32, code: u32) -> bool {
+        let Some(combo) = push_recorded_part(&mut self.recording_held, kind, code) else {
+            return false;
+        };
+        self.stored
+            .set_mode(true, |stored| stored.shortcut = combo);
+        true
+    }
+
+    fn apply_recorded_release(&mut self, kind: u32, code: u32) -> bool {
+        if release_recorded_part(&mut self.recording_held, kind, code) && self.recording {
+            self.recording = false;
+            return true;
+        }
+        false
+    }
+
+    fn apply_raw_modifier(&mut self, code: u32, down: bool) -> (bool, bool) {
+        if !self.recording {
+            return (false, false);
+        }
+        if down {
+            (self.apply_recorded_part(KEYBOARD_KEY, code), false)
+        } else {
+            (false, self.apply_recorded_release(KEYBOARD_KEY, code))
+        }
+    }
+
+    fn apply_modifier_codes(
+        &mut self,
+        modifiers: Modifiers,
+        after: &[u32],
+        raw_tap: bool,
+    ) -> (Vec<u32>, bool, bool) {
+        let before = std::mem::replace(&mut self.held_modifiers, after.to_vec());
+        self.modifiers = modifiers;
+        let mut ended = false;
+        for code in &before {
+            if !after.contains(code) {
+                if !raw_tap && self.apply_recorded_release(KEYBOARD_KEY, *code) {
+                    ended = true;
+                }
+                self.held.retain(|held| held != code);
+            }
+        }
+        let mut saved = false;
+        for &code in after {
+            if !before.contains(&code) {
+                if self.recording {
+                    if !raw_tap && self.apply_recorded_part(KEYBOARD_KEY, code) {
+                        saved = true;
+                    }
+                } else if !self.held.contains(&code) {
+                    self.held.push(code);
+                }
+            }
+        }
+        (before, saved, ended)
     }
 
     /// The voice settings as the upload's `mediaEngineState` carries them.
@@ -1342,8 +1453,11 @@ impl Root {
         if self.clips_key_down(keystroke, cx) || self.kb_key_down(keystroke, cx) {
             return true;
         }
-        // The modifiers held with the key count as pressed before it, in case their own change never came.
-        if keystroke.modifiers != self.voice.modifiers {
+        // Refresh modifiers before the key so side switches (e.g. Left Alt -> Right Alt while `alt`
+        // stays true) and missed modifier-change events reach `voice.held` and fallback recording.
+        let current_mods = resolved_modifier_codes(&keystroke.modifiers);
+        if keystroke.modifiers != self.voice.modifiers || current_mods != self.voice.held_modifiers
+        {
             self.voice_modifiers(keystroke.modifiers, cx);
         }
         let key = keystroke.key.as_str();
@@ -1357,6 +1471,11 @@ impl Root {
                 self.kb_sync_hooks();
                 self.sync_mouse_record_tap();
             } else if let Some(code) = code {
+                if self.modifier_record_tap.is_some() {
+                    for modifier in current_mods {
+                        self.record_part(KEYBOARD_KEY, modifier);
+                    }
+                }
                 self.record_part(KEYBOARD_KEY, code);
             }
             cx.notify();
@@ -1383,8 +1502,10 @@ impl Root {
             self.release_recorded(KEYBOARD_KEY, code);
             self.voice.held.retain(|held| *held != code);
         }
-        // Modifiers let go with the key (their own change may never come).
-        if keystroke.modifiers != self.voice.modifiers {
+        // Modifiers let go or switched with the key (their own change may never come).
+        let current_mods = resolved_modifier_codes(&keystroke.modifiers);
+        if keystroke.modifiers != self.voice.modifiers || current_mods != self.voice.held_modifiers
+        {
             self.voice_modifiers(keystroke.modifiers, cx);
         }
         self.update_push_to_talk();
@@ -1395,43 +1516,55 @@ impl Root {
     /// The desktop recorder takes one combo (`handleNativeChange` then `recordEnd`): it ends when the last of its
     /// keys is let go.
     fn release_recorded(&mut self, kind: u32, code: u32) {
-        let before = self.voice.recording_held.len();
-        self.voice
-            .recording_held
-            .retain(|held| *held != [kind, code]);
-        if self.voice.recording && before > 0 && self.voice.recording_held.is_empty() {
-            self.voice.recording = false;
+        if self.voice.apply_recorded_release(kind, code) {
             self.kb_sync_hooks();
             self.sync_mouse_record_tap();
         }
     }
 
-    /// gpui reports modifier keys only as a change of the set held.
+    /// gpui reports modifier keys only as a change of the set held; on Windows we resolve exact sides.
     pub(in crate::ui) fn voice_modifiers(&mut self, modifiers: Modifiers, cx: &mut Context<Self>) {
-        self.clips_modifiers(modifiers, cx);
-        let previous = self.voice.modifiers;
-        self.kb_modifiers(&previous, &modifiers, cx);
-        let before = modifier_codes(&self.voice.modifiers);
-        let after = modifier_codes(&modifiers);
-        self.voice.modifiers = modifiers;
-        for code in &before {
-            if !after.contains(code) {
-                self.release_recorded(KEYBOARD_KEY, *code);
-                self.voice.held.retain(|held| held != code);
-            }
+        let raw_tap = self.modifier_record_tap.is_some();
+        let after = resolved_modifier_codes(&modifiers);
+        self.clips_modifiers_codes(&after, raw_tap, cx);
+        let (before, saved, ended) = self.voice.apply_modifier_codes(modifiers, &after, raw_tap);
+        if !raw_tap {
+            self.kb_modifiers_codes(&before, &after, cx);
         }
-        for code in after {
-            if !before.contains(&code) {
-                if self.voice.recording {
-                    self.record_part(KEYBOARD_KEY, code);
-                    cx.notify();
-                } else if !self.voice.held.contains(&code) {
-                    self.voice.held.push(code);
-                }
-            }
+        if ended {
+            self.kb_sync_hooks();
+            self.sync_mouse_record_tap();
+        }
+        if saved {
+            self.voice_commit();
+            cx.notify();
         }
         self.update_push_to_talk();
         self.kb_window_keys(cx);
+    }
+
+    /// Global side-specific modifier transition from `dc_hotkey::watch_modifiers` while recording.
+    pub(in crate::ui) fn record_raw_modifier(
+        &mut self,
+        code: u32,
+        down: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.clips_raw_modifier(code, down, cx) || self.kb_raw_modifier(code, down, cx) {
+            return;
+        }
+        let (saved, ended) = self.voice.apply_raw_modifier(code, down);
+        if saved {
+            self.voice_commit();
+        }
+        if ended {
+            self.sync_ptt_hook();
+            self.kb_sync_hooks();
+            self.sync_mouse_record_tap();
+        }
+        if saved || ended {
+            cx.notify();
+        }
     }
 
     /// Push to talk is the voice mode now.
@@ -1442,6 +1575,16 @@ impl Root {
     /// The modifier keys down as the window last saw them.
     pub(in crate::ui) fn voice_modifiers_now(&self) -> Modifiers {
         self.voice.modifiers
+    }
+
+    /// The side-specific modifier virtual-key codes last seen in the window.
+    pub(in crate::ui) fn voice_held_modifiers(&self) -> &[u32] {
+        &self.voice.held_modifiers
+    }
+
+    /// Whether the native side-specific modifier tap is currently feeding active shortcut recorders.
+    pub(in crate::ui) fn has_modifier_record_tap(&self) -> bool {
+        self.modifier_record_tap.is_some()
     }
 
     /// The codes of the keys down in the window.
@@ -1470,20 +1613,9 @@ impl Root {
     /// A key went down while recording: the combo grows and is saved at once, as each `onChange` calls
     /// `setMode(PUSH_TO_TALK, {shortcut})`.
     fn record_part(&mut self, kind: u32, code: u32) {
-        if self.voice.recording_held.contains(&[kind, code]) {
-            return;
+        if self.voice.apply_recorded_part(kind, code) {
+            self.voice_commit();
         }
-        self.voice.recording_held.push([kind, code]);
-        let combo: Vec<[u32; 3]> = self
-            .voice
-            .recording_held
-            .iter()
-            .map(|[kind, code]| [*kind, *code, WINDOWS])
-            .collect();
-        self.voice
-            .stored
-            .set_mode(true, |stored| stored.shortcut = combo);
-        self.voice_commit();
     }
 
     /// Push to talk is held while every key of the keybind is down (in this window; the system-wide hook is
@@ -1653,17 +1785,28 @@ impl Root {
             if let Some(tap) = self.mouse_record_tap.take() {
                 tap.stop();
             }
+            if let Some(tap) = self.modifier_record_tap.take() {
+                tap.stop();
+            }
             return;
         }
-        if self.mouse_record_tap.is_some() {
-            return;
+        if self.mouse_record_tap.is_none() {
+            let updates = self.updates.clone();
+            match dc_hotkey::watch_mouse(move |code, down| {
+                let _ = updates.send(crate::net::Update::RawMouseButton { code, down });
+            }) {
+                Ok(tap) => self.mouse_record_tap = Some(tap),
+                Err(error) => tracing::warn!("mouse record tap not started: {error}"),
+            }
         }
-        let updates = self.updates.clone();
-        match dc_hotkey::watch_mouse(move |code, down| {
-            let _ = updates.send(crate::net::Update::RawMouseButton { code, down });
-        }) {
-            Ok(tap) => self.mouse_record_tap = Some(tap),
-            Err(error) => tracing::warn!("mouse record tap not started: {error}"),
+        if self.modifier_record_tap.is_none() {
+            let updates = self.updates.clone();
+            match dc_hotkey::watch_modifiers(move |code, down| {
+                let _ = updates.send(crate::net::Update::RawModifierKey { code, down });
+            }) {
+                Ok(tap) => self.modifier_record_tap = Some(tap),
+                Err(error) => tracing::debug!("modifier record tap not started: {error}"),
+            }
         }
     }
 
@@ -1673,6 +1816,8 @@ impl Root {
             return;
         }
         self.voice.held.clear();
+        self.voice.held_modifiers.clear();
+        self.voice.modifiers = Modifiers::default();
         set_push_to_talk_held(false);
         self.ptt_held_changed(false);
     }
@@ -2756,6 +2901,8 @@ impl Root {
                 this.voice.recording = !this.voice.recording;
                 this.voice.recording_held.clear();
                 this.voice.held.clear();
+                this.voice.held_modifiers.clear();
+                this.voice.modifiers = Modifiers::default();
                 set_push_to_talk_held(false);
                 this.ptt_down = false;
                 this.sync_ptt_hook();
@@ -3155,5 +3302,100 @@ mod tests {
         assert_eq!(Root::mouse_code(MouseButton::Left), None);
         assert_eq!(Root::mouse_button_from_code(0), None);
         assert_eq!(Root::mouse_button_from_code(5), None);
+    }
+
+    #[test]
+    fn side_specific_modifier_names_and_shortcut_text() {
+        assert_eq!(windows_key_name(92), Some("right meta"));
+        assert_eq!(windows_key_name(93), Some("right meta"));
+        assert_eq!(windows_code("right meta"), Some(93));
+        for (code, label) in [
+            (160, "SHIFT"),
+            (161, "RIGHT SHIFT"),
+            (162, "CTRL"),
+            (163, "RIGHT CTRL"),
+            (164, "ALT"),
+            (165, "RIGHT ALT"),
+            (91, "META"),
+            (92, "RIGHT META"),
+            (93, "RIGHT META"),
+        ] {
+            assert_eq!(shortcut_text(&[[KEYBOARD_KEY, code, WINDOWS]]), label);
+        }
+        assert_eq!(
+            shortcut_text(&[
+                [KEYBOARD_KEY, 163, WINDOWS],
+                [KEYBOARD_KEY, 161, WINDOWS]
+            ]),
+            "RIGHT CTRL + RIGHT SHIFT"
+        );
+    }
+
+    #[test]
+    fn voice_shortcut_down_distinguishes_sides_and_keeps_legacy_generic_codes() {
+        assert!(shortcut_down(&[[0, 163, 1], [0, 120, 1]], &[163, 120]));
+        assert!(!shortcut_down(&[[0, 163, 1], [0, 120, 1]], &[162, 120]));
+        assert!(!shortcut_down(&[[0, 162, 1], [0, 120, 1]], &[163, 120]));
+        assert!(shortcut_down(&[[0, 16, 1], [0, 120, 1]], &[160, 120]));
+        assert!(shortcut_down(&[[0, 16, 1], [0, 120, 1]], &[161, 120]));
+        assert!(shortcut_down(&[[0, 17, 1], [0, 120, 1]], &[163, 120]));
+        assert!(shortcut_down(&[[0, 18, 1], [0, 120, 1]], &[165, 120]));
+    }
+
+    #[test]
+    fn voice_recorder_captures_right_modifiers_and_both_sides_simultaneously() {
+        let mut voice = VoiceState::restore();
+        voice.recording = true;
+        // Single right modifier PTT (Right Ctrl).
+        assert_eq!(voice.apply_raw_modifier(163, true), (true, false));
+        // Duplicate repeat down is ignored; GPUI ModifiersChanged is ignored while raw tap is active.
+        assert_eq!(voice.apply_raw_modifier(163, true), (false, false));
+        let ctrl_mod = Modifiers {
+            control: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(
+            voice.apply_modifier_codes(ctrl_mod, &[162], true),
+            (Vec::new(), false, false)
+        );
+        assert_eq!(voice.stored.shortcut, vec![[KEYBOARD_KEY, 163, WINDOWS]]);
+        assert_eq!(voice.apply_raw_modifier(163, false), (false, true));
+        assert!(!voice.recording);
+
+        // Pressing Right Shift while Left Shift is already held (suppressed by GPUI's ModifiersChanged).
+        voice.recording = true;
+        voice.recording_held.clear();
+        assert_eq!(voice.apply_raw_modifier(160, true), (true, false));
+        assert_eq!(voice.apply_raw_modifier(161, true), (true, false));
+        assert_eq!(
+            voice.stored.shortcut,
+            vec![[KEYBOARD_KEY, 160, WINDOWS], [KEYBOARD_KEY, 161, WINDOWS]]
+        );
+        assert_eq!(voice.apply_raw_modifier(160, false), (false, false));
+        assert!(voice.recording);
+        assert_eq!(voice.apply_raw_modifier(161, false), (false, true));
+        assert!(!voice.recording);
+        assert_eq!(shortcut_text(&voice.stored.shortcut), "SHIFT + RIGHT SHIFT");
+
+        // In-window `held` tracks side switches (Left Alt -> Right Alt while `alt` stays true).
+        let alt_mod = Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        };
+        voice.apply_modifier_codes(alt_mod, &[164], false);
+        assert_eq!(voice.held, vec![164]);
+        voice.apply_modifier_codes(alt_mod, &[165], false);
+        assert_eq!(voice.held, vec![165]);
+        voice.apply_modifier_codes(Modifiers::default(), &[], false);
+        assert!(voice.held.is_empty());
+
+        // Stored round-trip preserves side-specific right modifier codes.
+        let saved: std::collections::HashMap<&str, serde_json::Value> =
+            voice.stored.values().into_iter().collect();
+        let reloaded = Stored::read(|key| saved.get(key).cloned());
+        assert_eq!(
+            reloaded.shortcut,
+            vec![[KEYBOARD_KEY, 160, WINDOWS], [KEYBOARD_KEY, 161, WINDOWS]]
+        );
     }
 }

@@ -126,6 +126,7 @@ impl Render for OverlayView {
         let mut failed = false;
         let id = window.window_handle().window_id();
         let body = self.root.upgrade().and_then(|root| {
+            super::image_cache::start(cx);
             root.update(cx, |root, cx| {
                 if root.overlay.failed {
                     // Module 911024 `eM`: the crash notice stays ten seconds, then the window goes.
@@ -388,6 +389,8 @@ pub(super) struct Overlay {
     pub(super) bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
     /// The click zones painted in the last frame.
     zone_bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
+    /// Live video sources painted in the overlay window's last frame.
+    pub(super) video_keys: RefCell<Vec<super::video_tiles::Key>>,
     pub(super) notices: Queue<Toast>,
     tick_at: Option<f64>,
     /// The game the overlay was mounted for, and when (the welcome nudge's clock).
@@ -521,6 +524,7 @@ impl Default for Overlay {
             modals: false,
             toast_hovered: None,
             reply: None,
+            video_keys: RefCell::new(Vec::new()),
         }
     }
 }
@@ -652,6 +656,25 @@ impl Root {
     /// The overlay's clock in ms.
     pub(super) fn overlay_now(&self) -> f64 {
         self.overlay.clock.elapsed().as_secs_f64() * 1000.
+    }
+
+    /// Whether the separate overlay window is open, visible over a game, and currently displaying at least one live
+    /// video tile.
+    pub(super) fn overlay_showing_video(&self) -> bool {
+        self.call.is_some()
+            && !self.overlay.failed
+            && self.overlay.window.is_some()
+            && self.overlay.shown.is_some()
+            && !self.overlay.video_keys.borrow().is_empty()
+    }
+
+    /// Snapshot of live video sources currently displayed by the separate overlay window (empty when hidden).
+    pub(super) fn overlay_video_keys(&self) -> Vec<super::video_tiles::Key> {
+        if self.overlay_showing_video() {
+            self.overlay.video_keys.borrow().clone()
+        } else {
+            Vec::new()
+        }
     }
 }
 
@@ -833,6 +856,7 @@ impl Root {
             self.overlay.hwnd = None;
             self.overlay.capture_excluded = None;
             self.overlay.shown = None;
+            self.overlay.video_keys.borrow_mut().clear();
             return None;
         }
         // One timer for the notice's end, armed on its first draw (not one per redraw).
@@ -1092,6 +1116,7 @@ impl Root {
             self.overlay.capture_excluded = None;
             self.overlay.shown = None;
             self.overlay.through = None;
+            self.overlay.video_keys.borrow_mut().clear();
             // Deferred: this may run while the overlay window itself is being updated.
             cx.defer(move |cx| {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
@@ -1200,6 +1225,7 @@ impl Root {
                 self.overlay.wheel = None;
                 self.overlay_close_context_menu();
                 if self.overlay.shown.take().is_some() {
+                    self.overlay.video_keys.borrow_mut().clear();
                     #[cfg(windows)]
                     if let Some(hwnd) = self.overlay.hwnd {
                         dc_overlay::platform::hide(hwnd);
@@ -3592,6 +3618,7 @@ impl Root {
         self.overlay.size = (width, height);
         self.overlay.animating = false;
         self.overlay.zone_bounds.borrow_mut().clear();
+        self.overlay.video_keys.borrow_mut().clear();
         self.overlay_sync_reply(window, cx);
         let locked = self.overlay.locked;
         let now = self.overlay_now();

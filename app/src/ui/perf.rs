@@ -109,6 +109,19 @@ impl Root {
         for (_, name) in largest.iter().take(6) {
             line.push_str(&format!(" large={name}"));
         }
+        // The largest fetched bodies by the kind of their key (ids left out).
+        let mut bodies: Vec<(usize, String)> = self
+            .fetched
+            .iter()
+            .map(|(key, body)| {
+                let kind: String = key.chars().filter(|c| !c.is_ascii_digit()).take(48).collect();
+                (body.to_string().len(), kind)
+            })
+            .collect();
+        bodies.sort_unstable_by(|a, b| b.cmp(a));
+        for (bytes, kind) in bodies.iter().take(10) {
+            line.push_str(&format!(" fetched={kind}@{bytes}"));
+        }
         line
     }
 

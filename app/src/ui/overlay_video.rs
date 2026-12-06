@@ -69,9 +69,19 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let person = self.user_of(user);
-        let picture = self.video.images.image(&(user, source)).cloned();
-        // The overlay is a window of its own scale: the picture is kept whole while it shows.
-        self.video_shown((user, source), super::video_tiles::Shown::Whole);
+        let key = (user, source);
+        let picture = self.video.images.image(&key).cloned();
+        let live_video = preview.is_none()
+            && (matches!(source, VideoSource::Camera) || self.video_source_live(&key));
+        if live_video {
+            let mut keys = self.overlay.video_keys.borrow_mut();
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+            // The overlay is a separate window with its own scale: main-window covers never hide it, and the picture
+            // is kept whole while it shows.
+            self.video_shown_unmasked(key, super::video_tiles::Shown::Whole);
+        }
         let fit = if cover {
             gpui::ObjectFit::Cover
         } else {

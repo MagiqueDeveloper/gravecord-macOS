@@ -89,7 +89,6 @@ async fn file(client: &dc_http::Client) -> Option<(Vec<u8>, bool)> {
 }
 
 /// Synchronously decodes the cached spinner clip from disk, if present and valid.
-#[cfg(feature = "capture")]
 pub fn load_cached() -> Option<Clip> {
     let cached = storage::data_dir()?.join("spinner").join(CLIP);
     let bytes = std::fs::read(&cached).ok()?;

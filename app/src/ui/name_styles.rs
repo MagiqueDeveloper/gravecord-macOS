@@ -872,7 +872,7 @@ fn should_animate_window(
 ) -> bool {
     matches!(shown, Shown::Animated | Shown::AnimatedOnce)
         && effect_animates
-        && (window_active || frozen || cfg!(feature = "capture"))
+        && (window_active || frozen)
 }
 
 impl IntoElement for NameText {
@@ -1125,7 +1125,7 @@ impl Element for NameText {
             let wants_animation = should_animate_window(
                 shown,
                 raster::animates(effect),
-                window.is_window_active(),
+                window.is_window_active() || cfg!(feature = "capture"),
                 frozen_time().is_some(),
             );
             let held = frozen_time().filter(|&seconds| {

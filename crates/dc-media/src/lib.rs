@@ -35,7 +35,7 @@ mod quality;
 
 pub use convert::fit_size;
 pub use encode::Backend;
-pub use picture::{Colour, Layout, Picture, shrink_packed};
+pub use picture::{Colour, Layout, Picture, shrink_packed, shrink_packed_into};
 
 #[cfg(target_os = "macos")]
 mod apple;

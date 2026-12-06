@@ -659,6 +659,7 @@ fn render_mask(art: &Art, frame: u32, side: u32) -> Option<Mask> {
         height: rendered.height,
         alpha,
         used: 0,
+        last_used: std::time::Instant::now(),
     })
 }
 
@@ -667,6 +668,7 @@ struct Mask {
     height: u32,
     alpha: Vec<u8>,
     used: u64,
+    last_used: std::time::Instant,
 }
 
 fn channel(value: f32) -> u8 {
@@ -722,6 +724,9 @@ const IN_POINT: u32 = 0;
 const FPS: f64 = 60.;
 /// Idle prepared animation ASTs are released after this window once playback finishes.
 const ART_IDLE: std::time::Duration = std::time::Duration::from_secs(5);
+/// Idle intermediate (non-resting) frame masks and tinted `RenderImage`s are released after this window once playback
+/// settles; every mounted player's current resting frame stays intact so cached regions never lose a drawn icon tile.
+const FRAME_IDLE: std::time::Duration = std::time::Duration::from_secs(10);
 
 struct CachedArt {
     art: Option<Art>,
@@ -733,8 +738,8 @@ struct Store {
     players: HashMap<u64, Player>,
     arts: HashMap<Anim, CachedArt>,
     masks: HashMap<MaskKey, Mask>,
-    images: HashMap<ImageKey, (Arc<RenderImage>, u64)>,
-    /// Evicted images, released from the atlas at the next draw.
+    images: HashMap<ImageKey, (Arc<RenderImage>, u64, std::time::Instant)>,
+    /// Evicted images, released from the atlas at the next draw or deferred trim.
     retired: Vec<Arc<RenderImage>>,
     tick: u64,
     rendered: u64,
@@ -767,27 +772,82 @@ impl Store {
             .any(|player| player.anim == anim && matches!(player.run, Run::Playing { .. }))
     }
 
-    /// Releases prepared Lottie ASTs for animations that are no longer playing and have been idle past `ART_IDLE`.
-    fn trim_idle(&mut self, now: std::time::Instant) {
-        let playing: Vec<Anim> = self
-            .players
-            .values()
-            .filter(|player| matches!(player.run, Run::Playing { .. }))
-            .map(|player| player.anim)
-            .collect();
+    fn active_frames(&self) -> (Vec<Anim>, Vec<(Anim, u32)>) {
+        let mut playing = Vec::new();
+        let mut resting = Vec::new();
+        for player in self.players.values() {
+            match player.run {
+                Run::Playing { .. } => {
+                    if !playing.contains(&player.anim) {
+                        playing.push(player.anim);
+                    }
+                }
+                Run::Rest(frame) => {
+                    let key = (player.anim, frame);
+                    if !resting.contains(&key) {
+                        resting.push(key);
+                    }
+                }
+            }
+        }
+        (playing, resting)
+    }
+
+    fn shrink_sparse(&mut self) {
+        if self.masks.capacity() > self.masks.len().saturating_mul(4) && self.masks.capacity() > 64
+        {
+            self.masks.shrink_to_fit();
+        }
+        if self.images.capacity() > self.images.len().saturating_mul(4)
+            && self.images.capacity() > 64
+        {
+            self.images.shrink_to_fit();
+        }
+    }
+
+    /// Releases prepared Lottie ASTs past `ART_IDLE` and intermediate (non-resting) frame masks/images past
+    /// `FRAME_IDLE`, returning retired `RenderImage`s to drop from window atlases.
+    fn trim_idle(&mut self, now: std::time::Instant) -> Vec<Arc<RenderImage>> {
+        let (playing, resting) = self.active_frames();
         self.arts.retain(|anim, cached| {
             playing.contains(anim) || now.saturating_duration_since(cached.last_used) < ART_IDLE
         });
+        let retired = &mut self.retired;
+        self.images.retain(|&(anim, _, frame, _, _), (image, _, last_used)| {
+            let keep = playing.contains(&anim)
+                || resting.contains(&(anim, frame))
+                || now.saturating_duration_since(*last_used) < FRAME_IDLE;
+            if !keep {
+                retired.push(image.clone());
+            }
+            keep
+        });
+        self.masks.retain(|&(anim, _, frame), mask| {
+            playing.contains(&anim)
+                || resting.contains(&(anim, frame))
+                || now.saturating_duration_since(mask.last_used) < FRAME_IDLE
+        });
+        self.shrink_sparse();
+        std::mem::take(&mut self.retired)
     }
 
-    fn release_unused(&mut self) {
-        let playing: Vec<Anim> = self
-            .players
-            .values()
-            .filter(|player| matches!(player.run, Run::Playing { .. }))
-            .map(|player| player.anim)
-            .collect();
+    /// Releases every non-playing AST and every non-playing, non-resting cached frame immediately, keeping mounted
+    /// players' current resting frames intact.
+    fn release_unused(&mut self) -> Vec<Arc<RenderImage>> {
+        let (playing, resting) = self.active_frames();
         self.arts.retain(|anim, _| playing.contains(anim));
+        let retired = &mut self.retired;
+        self.images.retain(|&(anim, _, frame, _, _), (image, _, _)| {
+            let keep = playing.contains(&anim) || resting.contains(&(anim, frame));
+            if !keep {
+                retired.push(image.clone());
+            }
+            keep
+        });
+        self.masks
+            .retain(|&(anim, _, frame), _| playing.contains(&anim) || resting.contains(&(anim, frame)));
+        self.shrink_sparse();
+        std::mem::take(&mut self.retired)
     }
 
     /// The player of `id`, mounted on first use.
@@ -816,16 +876,18 @@ impl Store {
     ) -> Option<Arc<RenderImage>> {
         self.tick += 1;
         let tick = self.tick;
+        let now = std::time::Instant::now();
         let key = (anim, side, frame, tint, panel);
-        if let Some((image, used)) = self.images.get_mut(&key) {
+        if let Some((image, used, last_used)) = self.images.get_mut(&key) {
             *used = tick;
+            *last_used = now;
             return Some(image.clone());
         }
         let mask_key = (anim, side, frame);
         if !self.masks.contains_key(&mask_key) {
-            let started = std::time::Instant::now();
-            let mask = render_mask(self.art(anim, started)?, frame, side)?;
-            self.render_us += started.elapsed().as_micros() as u64;
+            let mut mask = render_mask(self.art(anim, now)?, frame, side)?;
+            mask.last_used = now;
+            self.render_us += now.elapsed().as_micros() as u64;
             self.rendered += 1;
             self.masks.insert(mask_key, mask);
             // Once a static resting frame is cached as a tiny alpha mask (~2.3 KiB), release the prepared AST
@@ -850,17 +912,18 @@ impl Store {
         }
         let mask = self.masks.get_mut(&mask_key)?;
         mask.used = tick;
+        mask.last_used = now;
         let image = tinted(mask, tint, panel);
-        self.images.insert(key, (image.clone(), tick));
+        self.images.insert(key, (image.clone(), tick, now));
         while self.images.len() > IMAGE_LIMIT {
             let oldest = self
                 .images
                 .iter()
                 .filter(|(other, _)| **other != key)
-                .min_by_key(|(_, (_, used))| *used)
+                .min_by_key(|(_, (_, used, _))| *used)
                 .map(|(key, _)| *key);
             match oldest.and_then(|oldest| self.images.remove(&oldest)) {
-                Some((image, _)) => self.retired.push(image),
+                Some((image, _, _)) => self.retired.push(image),
                 None => break,
             }
         }
@@ -868,15 +931,28 @@ impl Store {
     }
 }
 
-/// Releases prepared Lottie ASTs for animations that have finished playing and gone idle (`memory_trim.rs`).
-pub(crate) fn trim_idle(now: std::time::Instant) {
-    with(|store| store.trim_idle(now));
+fn drop_retired(retired: Vec<Arc<RenderImage>>, cx: &mut gpui::App) {
+    if retired.is_empty() {
+        return;
+    }
+    cx.defer(move |cx| {
+        for image in retired {
+            cx.drop_image(image, None);
+        }
+    });
 }
 
-/// Releases the prepared Lottie ASTs of every animation not playing now (`memory_release.rs`). The resting frames
-/// stay cached as masks; a later play prepares its file again.
-pub(crate) fn release_unused() {
-    with(|store| store.release_unused());
+/// Releases prepared Lottie ASTs and idle non-resting icon frames (`memory_trim.rs`).
+pub(crate) fn trim_idle(now: std::time::Instant, cx: &mut gpui::App) {
+    let retired = with(|store| store.trim_idle(now));
+    drop_retired(retired, cx);
+}
+
+/// Releases the prepared Lottie ASTs and non-resting cached frames of animations not playing now (`memory_release.rs`).
+/// Mounted players' current resting frames stay cached; a later play prepares its file again.
+pub(crate) fn release_unused(cx: &mut gpui::App) {
+    let retired = with(|store| store.release_unused());
+    drop_retired(retired, cx);
 }
 
 fn tint_bytes(tint: Rgba) -> [u8; 4] {
@@ -1481,6 +1557,7 @@ mod tests {
             height: 1,
             alpha: vec![255, 128],
             used: 0,
+            last_used: std::time::Instant::now(),
         };
         let image = tinted(&mask, [10, 20, 30, 255], false);
         let bytes = image.as_bytes(0).expect("one frame");
@@ -1497,6 +1574,7 @@ mod tests {
             height: 20,
             alpha: vec![255; 400],
             used: 0,
+            last_used: std::time::Instant::now(),
         };
         let picture = tinted(&mask, [255; 4], true);
         let bytes = picture.as_bytes(0).unwrap();
@@ -1582,9 +1660,31 @@ mod tests {
         store.trim_idle(now + ART_IDLE + std::time::Duration::from_secs(1));
         assert!(store.arts.contains_key(&Anim::Microphone));
 
-        // Once settled, trim_idle drops the AST past ART_IDLE.
+        // Once settled, trim_idle drops the AST past ART_IDLE, drops intermediate frames past FRAME_IDLE, and keeps
+        // the mounted player's current resting frame intact.
         store.players.get_mut(&1).unwrap().run = Run::Rest(69);
-        store.trim_idle(now + ART_IDLE + std::time::Duration::from_secs(1));
+        assert!(
+            store
+                .image(Anim::Microphone, 69, 20, [255; 4], false)
+                .is_some()
+        );
+        let retired = store.trim_idle(now + ART_IDLE + std::time::Duration::from_secs(1));
         assert!(store.arts.is_empty());
+        assert!(retired.is_empty(), "intermediate frames within FRAME_IDLE stay warm");
+
+        let retired = store.trim_idle(now + FRAME_IDLE + std::time::Duration::from_secs(1));
+        assert!(!retired.is_empty(), "intermediate frame 5 and unmounted frame 0 retire");
+        assert!(
+            store
+                .images
+                .contains_key(&(Anim::Microphone, 20, 69, [255; 4], false)),
+            "mounted player's current resting frame stays cached"
+        );
+        assert!(
+            !store
+                .images
+                .contains_key(&(Anim::Microphone, 20, 5, [255; 4], false))
+        );
+        assert!(!store.masks.contains_key(&(Anim::Microphone, 20, 5)));
     }
 }

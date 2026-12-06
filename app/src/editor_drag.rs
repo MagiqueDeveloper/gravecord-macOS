@@ -699,11 +699,11 @@ mod dispatch_tests {
             font: gpui::font("Arial"),
             size: 16.,
             line_height: 22.,
-            text: gpui::white(),
-            placeholder: gpui::white(),
+            text: gpui::white().into(),
+            placeholder: gpui::white().into(),
             placeholder_italic: false,
-            selection: gpui::black(),
-            caret: gpui::white(),
+            selection: gpui::black().into(),
+            caret: gpui::white().into(),
         }
     }
 

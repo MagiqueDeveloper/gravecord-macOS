@@ -77,6 +77,9 @@ pub struct VideoSignal {
     pub primaries: Option<u8>,
     pub transfer: Option<u8>,
     pub matrix: Option<u8>,
+    /// `chroma_sample_loc_type_top_field` when the VUI has `chroma_loc_info` (section E.2.1, figure E-1): 0 (the
+    /// default) puts the chroma samples on the even luma columns, 1 half way between columns.
+    pub chroma_location: Option<u8>,
 }
 
 /// Reads an RBSP bit by bit, emulation prevention bytes removed.
@@ -435,7 +438,7 @@ impl SliceQp {
 }
 
 /// The [`VideoSignal`] of an SPS NAL unit (with its header byte). `None` when the unit is not an SPS, is cut short, or
-/// declares no `video_signal_type`: a decoder then assumes its own default.
+/// declares neither `video_signal_type` nor `chroma_loc_info`: a decoder then assumes its own default.
 pub fn video_signal(sps: &[u8]) -> Option<VideoSignal> {
     if sps.first()? & 31 != NAL_SPS {
         return None;
@@ -457,25 +460,38 @@ pub fn video_signal(sps: &[u8]) -> Option<VideoSignal> {
     if bits.flag()? {
         bits.flag()?; // overscan_appropriate_flag
     }
-    if !bits.flag()? {
-        return None; // no video_signal_type
-    }
-    bits.bits(3)?; // video_format
-    let full_range = bits.flag()?;
-    let (primaries, transfer, matrix) = if bits.flag()? {
-        (
-            Some(bits.bits(8)? as u8),
-            Some(bits.bits(8)? as u8),
-            Some(bits.bits(8)? as u8),
-        )
+    let has_signal_type = bits.flag()?;
+    let (full_range, primaries, transfer, matrix) = if has_signal_type {
+        bits.bits(3)?; // video_format
+        let full_range = bits.flag()?;
+        let (primaries, transfer, matrix) = if bits.flag()? {
+            (
+                Some(bits.bits(8)? as u8),
+                Some(bits.bits(8)? as u8),
+                Some(bits.bits(8)? as u8),
+            )
+        } else {
+            (None, None, None)
+        };
+        (full_range, primaries, transfer, matrix)
     } else {
-        (None, None, None)
+        (false, None, None, None)
     };
+    // `chroma_loc_info_present_flag` is independent of `video_signal_type_present_flag` (H.264 Annex E, E.1.1); a
+    // unit cut short here still keeps its signal type when present.
+    let chroma_location = match bits.flag() {
+        Some(true) => bits.ue().and_then(|value| u8::try_from(value).ok()),
+        _ => None,
+    };
+    if !has_signal_type && chroma_location.is_none() {
+        return None;
+    }
     Some(VideoSignal {
         full_range,
         primaries,
         transfer,
         matrix,
+        chroma_location,
     })
 }
 
@@ -637,6 +653,7 @@ mod tests {
                 primaries: Some(1),
                 transfer: Some(1),
                 matrix: Some(1),
+                chroma_location: None,
             })
         );
         // High profile, full range without a colour description, after an aspect ratio and overscan.
@@ -655,15 +672,62 @@ mod tests {
                 primaries: None,
                 transfer: None,
                 matrix: None,
+                chroma_location: None,
             })
         );
-        // No VUI, a VUI without a signal type, and units that are not an SPS.
+        // BT.601 limited range with the chroma samples half way between luma columns (`chroma_loc_info`, type 1).
+        let mut w = sps_head(77);
+        w.bits(1, 1).bits(0, 1).bits(0, 1).bits(1, 1);
+        w.bits(5, 3)
+            .bits(0, 1)
+            .bits(1, 1)
+            .bits(1, 8)
+            .bits(1, 8)
+            .bits(6, 8)
+            .bits(1, 1)
+            .ue(1)
+            .ue(1);
+        assert_eq!(
+            video_signal(&w.nal()).and_then(|signal| signal.chroma_location),
+            Some(1)
+        );
+        // No VUI, a VUI without signal type or chroma loc info, and units that are not an SPS.
         let mut w = sps_head(77);
         w.bits(0, 1);
         assert_eq!(video_signal(&w.nal()), None);
         let mut w = sps_head(66);
         w.bits(1, 1).bits(0, 1).bits(0, 1).bits(0, 1);
         assert_eq!(video_signal(&w.nal()), None);
+        let mut w = sps_head(66);
+        w.bits(1, 1).bits(0, 1).bits(0, 1).bits(0, 1).bits(0, 1);
+        assert_eq!(video_signal(&w.nal()), None);
+        // Per H.264 Annex E, `chroma_loc_info_present_flag` is independent of `video_signal_type_present_flag`.
+        let mut w = sps_head(77);
+        w.bits(1, 1) // vui_parameters_present_flag
+            .bits(0, 1) // aspect_ratio_info_present_flag
+            .bits(0, 1) // overscan_info_present_flag
+            .bits(0, 1) // video_signal_type_present_flag == 0
+            .bits(1, 1) // chroma_loc_info_present_flag == 1
+            .ue(1)
+            .ue(1);
+        assert_eq!(
+            video_signal(&w.nal()),
+            Some(VideoSignal {
+                full_range: false,
+                primaries: None,
+                transfer: None,
+                matrix: None,
+                chroma_location: Some(1),
+            })
+        );
+        assert_eq!(
+            crate::Colour::from_signal(video_signal(&w.nal())),
+            crate::Colour {
+                bt709: false,
+                full_range: false,
+                chroma_centred: true,
+            }
+        );
         assert_eq!(video_signal(&[0x68, 0xff]), None);
         assert_eq!(video_signal(&[0x67, 77]), None);
         // Emulation prevention bytes are skipped.

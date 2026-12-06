@@ -1,7 +1,7 @@
 //! Simulated devices for the call simulator (`crates/dc-callsim`), behind the `sim` feature. Nothing here opens a
 //! device or reads the screen: once [`activate`] ran, a camera start turns into a moving test picture
 //! ([`camera_rgba`], used by `camera::Camera::start`), and a screen share can be replaced by a [`Source`] that draws one
-//! of three kinds of content and encodes it like the screen worker does, at the rate it is steered to.
+//! of four kinds of content and encodes it like the screen worker does, at the rate it is steered to.
 //!
 //! The switch is process-wide and has no way back: a process that simulates calls never captures for real.
 
@@ -38,6 +38,9 @@ pub enum Content {
     /// Black text-like strokes on white (sharp edges the encoder must keep legible), a blinking caret and a line
     /// scrolled in every two seconds.
     Text,
+    /// Colour bars over a band of fine red and blue stripes, never changing: every chroma value and its order show, so
+    /// colour conversions and chroma scaling can be compared.
+    Bars,
 }
 
 impl Content {
@@ -46,6 +49,7 @@ impl Content {
             "motion" => Some(Self::Motion),
             "static" => Some(Self::Static),
             "text" => Some(Self::Text),
+            "bars" => Some(Self::Bars),
             _ => None,
         }
     }
@@ -55,6 +59,7 @@ impl Content {
             Self::Motion => "motion",
             Self::Static => "static",
             Self::Text => "text",
+            Self::Bars => "bars",
         }
     }
 }
@@ -162,6 +167,51 @@ impl Pattern {
                 }
                 chroma.fill(128);
             }
+            Content::Bars => bars(w, h, luma, chroma),
+        }
+    }
+}
+
+/// 75 % colour bars (white, yellow, cyan, green, magenta, red, blue, black) over the top three quarters, then red and
+/// blue stripes 4 pixels wide (2 chroma samples), as limited-range BT.601 I420.
+fn bars(w: usize, h: usize, luma: &mut [u8], chroma: &mut [u8]) {
+    const BARS: [(u8, u8, u8); 8] = [
+        (180, 128, 128),
+        (162, 44, 142),
+        (131, 156, 44),
+        (112, 72, 58),
+        (84, 184, 198),
+        (65, 100, 212),
+        (35, 212, 114),
+        (16, 128, 128),
+    ];
+    const RED: (u8, u8, u8) = (65, 100, 212);
+    const BLUE: (u8, u8, u8) = (35, 212, 114);
+    let band = h * 3 / 4;
+    let at = |x: usize, y: usize| {
+        if y < band {
+            BARS[(x * 8 / w.max(1)).min(7)]
+        } else if (x / 4).is_multiple_of(2) {
+            RED
+        } else {
+            BLUE
+        }
+    };
+    for (y, row) in luma.chunks_exact_mut(w).enumerate() {
+        for (x, value) in row.iter_mut().enumerate() {
+            *value = at(x, y).0;
+        }
+    }
+    let (u, v) = chroma.split_at_mut(w * h / 4);
+    for (y, (u, v)) in u
+        .chunks_exact_mut(w / 2)
+        .zip(v.chunks_exact_mut(w / 2))
+        .enumerate()
+    {
+        for x in 0..w / 2 {
+            let (_, cb, cr) = at(x * 2, y * 2);
+            u[x] = cb;
+            v[x] = cr;
         }
     }
 }
@@ -436,7 +486,12 @@ mod tests {
 
     #[test]
     fn each_content_draws_a_whole_picture_and_moves_as_it_should() {
-        for content in [Content::Motion, Content::Static, Content::Text] {
+        for content in [
+            Content::Motion,
+            Content::Static,
+            Content::Text,
+            Content::Bars,
+        ] {
             let pattern = Pattern::new(320, 180, content);
             let (mut a, mut b, mut c) = (Vec::new(), Vec::new(), Vec::new());
             pattern.frame(0, 30, &mut a);
@@ -453,6 +508,17 @@ mod tests {
                     assert_ne!(a, c, "a line scrolled in");
                     let dark = a[..320 * 180].iter().filter(|v| **v < 40).count();
                     assert!(dark > 320 * 180 / 50, "strokes on the page: {dark}");
+                }
+                Content::Bars => {
+                    assert_eq!(a, c, "the bars never change");
+                    let (luma, chroma) = a.split_at(320 * 180);
+                    assert_eq!(
+                        (luma[0], chroma[0], chroma[160 * 90]),
+                        (180, 128, 128),
+                        "white first"
+                    );
+                    assert_eq!(luma[319], 16, "black last");
+                    assert_eq!(chroma[20], 44, "yellow has little blue");
                 }
             }
             assert_eq!(Content::parse(content.name()), Some(content));

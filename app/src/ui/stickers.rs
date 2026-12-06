@@ -470,7 +470,7 @@ impl Root {
 
     /// The pack list arrived (`STICKER_PACKS_FETCH_SUCCESS`).
     pub(super) fn sticker_packs_fetched(&mut self, cx: &mut Context<Self>) {
-        if let Some(body) = self.fetched.get(PACKS_KEY).cloned() {
+        if let Some(body) = self.fetched.remove(PACKS_KEY) {
             self.stores.stickers.set_packs(&body);
         }
         if self.sticker_ui.picker.is_some() {

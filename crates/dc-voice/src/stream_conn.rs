@@ -1428,6 +1428,7 @@ pub(crate) async fn run(
                             receiver_reports = estimation.receiver_reports,
                             rembs = estimation.rembs,
                             fallback = estimation.fallback,
+                            rtt_ms = loss_tracker.receiver_rtt(video_ssrc, now).map(|rtt| rtt.as_millis() as u64),
                             target = estimation.target,
                             encoder_rate = estimation.encoder_rate,
                             dropped_pictures = estimation.dropped_pictures,
@@ -1766,6 +1767,7 @@ pub(crate) async fn run(
                         if let Some(crypto) = transport.as_ref() {
                             sender.set_in_flight(crypto.sent.in_flight());
                         }
+                        sender.set_round_trip(loss_tracker.receiver_rtt(video_ssrc, now));
                         if sender.feedback_resolved(&feedback, &resolved_twcc, now)
                             && let Some(capture) = &capture
                         {

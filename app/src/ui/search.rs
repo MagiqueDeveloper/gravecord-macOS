@@ -371,7 +371,7 @@ impl Root {
             style.size = 14.;
             style.line_height = 22.;
             style.font.weight = FontWeight(500.);
-            style.placeholder = color("--input-placeholder-text-default").into();
+            style.placeholder = "--input-placeholder-text-default".into();
             let mut field = Editor::new(style, cx);
             field.set_ellipsis_placeholder(true);
             field.set_reports_all_edits(true);

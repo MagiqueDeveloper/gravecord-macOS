@@ -61,7 +61,7 @@ fn follow_art(index: usize) -> &'static str {
 
 /// The Follow modal's state (`B` of module 464035): the announcement channel, the chosen server and channel.
 pub(super) struct FollowModal {
-    channel: Id,
+    pub(super) channel: Id,
     guild: Option<Id>,
     destination: Option<Id>,
     pub(super) open: Option<Select>,

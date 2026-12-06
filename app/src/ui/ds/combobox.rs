@@ -340,9 +340,9 @@ impl Root {
                 let mut style = editor_style();
                 style.size = 16.;
                 style.line_height = 20.;
-                style.text = hsla("--input-text-default");
-                style.caret = hsla("--input-text-default");
-                style.placeholder = hsla("--input-placeholder-text-default");
+                style.text = "--input-text-default".into();
+                style.caret = "--input-text-default".into();
+                style.placeholder = "--input-placeholder-text-default".into();
                 let mut editor = Editor::new(style, cx);
                 editor.set_single_line(true);
                 editor.set_reports_all_edits(true);

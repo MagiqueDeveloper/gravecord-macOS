@@ -116,6 +116,84 @@ impl PresenceStore {
                 .contains(&user)
     }
 
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn contains_user(&self, user: Id) -> bool {
+        self.by_user.contains_key(&user)
+    }
+
+    pub fn latest_revision(&self, user: Id) -> u64 {
+        self.by_user
+            .get(&user)
+            .into_iter()
+            .flatten()
+            .filter_map(|scope| self.entries.get(&(*scope, user)))
+            .map(|presence| presence.revision)
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub fn asked_len(&self) -> usize {
+        self.asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// Evicts oldest unprotected guild-scoped presence entries down to `max_entries` (non-active guilds first),
+    /// keeping friend-scope (`None`), the signed-in account, and `protected_users`. Also bounds `asked` to
+    /// prevent unbounded multi-day growth without dropping any protected user or retained presence user.
+    pub fn prune_to(
+        &mut self,
+        max_entries: usize,
+        active_guilds: &HashSet<Id>,
+        protected_users: &HashSet<Id>,
+    ) -> usize {
+        let mut removed = 0;
+        if self.entries.len() > max_entries {
+            let excess = self.entries.len() - max_entries;
+            let mut candidates: Vec<(bool, u64, Id, Id)> = self
+                .entries
+                .iter()
+                .filter_map(|(&(scope, user), presence)| {
+                    let guild = scope?;
+                    if self.me == Some(user) || protected_users.contains(&user) {
+                        return None;
+                    }
+                    Some((active_guilds.contains(&guild), presence.revision, guild, user))
+                })
+                .collect();
+            candidates.sort_unstable();
+            for (_, _, guild, user) in candidates.into_iter().take(excess) {
+                self.remove_entry(Some(guild), user);
+                removed += 1;
+            }
+        }
+        crate::shrink_map_if_sparse(&mut self.entries);
+        crate::shrink_map_if_sparse(&mut self.by_user);
+
+        let mut asked = self
+            .asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if asked.len() > max_entries {
+            let me = self.me;
+            let by_user = &self.by_user;
+            asked.retain(|user| {
+                me == Some(*user) || protected_users.contains(user) || by_user.contains_key(user)
+            });
+            crate::shrink_set_if_sparse(&mut asked);
+        }
+        removed
+    }
+
     fn remove_entry(&mut self, scope: Option<Id>, user: Id) {
         if self.entries.remove(&(scope, user)).is_some()
             && let Some(scopes) = self.by_user.get_mut(&user)
@@ -568,5 +646,51 @@ mod tests {
             assert!(store.get(user, None).is_some());
         }
         assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn prune_to_bounds_entries_and_asked_while_keeping_friends_and_protected_users() {
+        let mut store = PresenceStore::default();
+        store.set_current_user(Some(1));
+        store.dispatch(
+            "PRESENCE_UPDATE",
+            &json!({"user":{"id":"2"},"status":"online"}),
+        );
+        for user in 10..60u64 {
+            store.dispatch(
+                "PRESENCE_UPDATE",
+                &real(&user.to_string(), "100", "online", json!({}), json!([])),
+            );
+            store.mark_asked(user);
+        }
+        for user in 60..70u64 {
+            store.dispatch(
+                "PRESENCE_UPDATE",
+                &real(&user.to_string(), "200", "online", json!({}), json!([])),
+            );
+            store.mark_asked(user);
+        }
+        // Offline user still visible on screen.
+        store.mark_asked(999);
+        // Long-gone offline users no longer protected.
+        for ghost in 1000..1500u64 {
+            store.mark_asked(ghost);
+        }
+
+        let active = HashSet::from([200u64]);
+        let protected = HashSet::from([10u64, 999u64]);
+        let removed = store.prune_to(15, &active, &protected);
+        assert!(removed > 0);
+        assert_eq!(store.len(), 15);
+        assert!(store.get(2, None).is_some(), "friend scope stays");
+        assert!(store.get(10, Some(100)).is_some(), "protected user stays");
+        // All 10 active guild (200) entries stay before any inactive guild (100) entry.
+        for user in 60..70u64 {
+            assert!(store.get(user, Some(200)).is_some());
+        }
+        // `asked` dropped unreferenced ghosts while retaining protected offline user 999.
+        assert!(store.was_asked(999));
+        assert!(!store.was_asked(1200));
+        assert!(store.asked_len() <= 20);
     }
 }

@@ -6,7 +6,7 @@ pub use dc_proto::backoff;
 mod compression;
 
 use backoff::Backoff;
-use compression::Inflater;
+use compression::{Compression, Inflater};
 use dc_proto::identity::{IdentifyState, Identity};
 use dc_proto::op::Op;
 use dc_proto::secrets::Token;
@@ -160,20 +160,26 @@ struct Session {
     /// reads "lasted 2 minutes" for a call that ended at once).
     voice: Option<serde_json::Value>,
     socket_json: bool,
+    compression: Compression,
 }
 
-fn gateway_url_for(base: &str, json: bool) -> String {
+fn gateway_url_for(base: &str, json: bool, compression: Compression) -> String {
     let encoding = if json { "json" } else { "etf" };
     format!(
-        "{}/?encoding={}&v={}&compress=zstd-stream",
+        "{}/?encoding={}&v={}&compress={}",
         base.trim_end_matches('/'),
         encoding,
-        pin::API_VERSION
+        pin::API_VERSION,
+        compression.query_value(),
     )
 }
 
 pub fn gateway_url(base: &str) -> String {
-    gateway_url_for(base, JSON_ENCODING.load(Ordering::Relaxed))
+    gateway_url_for(
+        base,
+        JSON_ENCODING.load(Ordering::Relaxed),
+        Compression::ZstdStream,
+    )
 }
 
 /// Runs on the current tokio runtime until `Shutdown` or an authentication failure.
@@ -201,6 +207,7 @@ pub fn spawn(
         last_ack: None,
         voice: None,
         socket_json: false,
+        compression: Compression::ZstdStream,
     };
     tokio::spawn(session.run());
     (command_tx, event_rx)
@@ -295,7 +302,7 @@ impl Session {
         let base = self.resume_url.as_deref().unwrap_or(pin::GATEWAY_ENDPOINT);
         let json = JSON_ENCODING.load(Ordering::Relaxed);
         self.socket_json = json;
-        let url = gateway_url_for(base, json);
+        let url = gateway_url_for(base, json, self.compression);
         info!("gateway connecting to {base}");
         dc_proto::replay::record_gateway_send("connect", None, &Value::Null);
         let url = dc_proto::replay::rewrite(&url);
@@ -403,15 +410,30 @@ impl Session {
         }
     }
 
+    fn on_decompression_error(&mut self, error: &std::io::Error) -> Next {
+        if self.compression == Compression::ZstdStream {
+            warn!(%error, "gateway: zstd-stream failed; reconnecting with zlib-stream");
+            self.compression = Compression::ZlibStream;
+            Next::ReconnectNow
+        } else {
+            warn!(
+                %error,
+                compression = self.compression.query_value(),
+                "gateway decompression failed"
+            );
+            Next::Reconnect
+        }
+    }
+
     async fn drive(&mut self, mut socket: Socket, hello_by: tokio::time::Instant) -> Next {
         self.identified = false;
         self.established = false;
         self.immediate = false;
-        let mut inflater = match Inflater::new() {
+        let mut inflater = match Inflater::new(self.compression) {
             Ok(inflater) => inflater,
             Err(error) => {
-                warn!("zstd init failed: {error}");
-                return Next::Reconnect;
+                let _ = close(&mut socket, CLOSE_RECONNECT).await;
+                return self.on_decompression_error(&error);
             }
         };
         let hello_deadline = tokio::time::sleep_until(hello_by);
@@ -509,22 +531,24 @@ impl Session {
                     let (payload, frame_bytes): (Value, usize) = match frame {
                         Some(Ok(Message::Binary(bytes))) => {
                             let frame_len = bytes.len();
-                            let res = inflater.feed(&bytes).map(|raw| {
-                                inflated = Some(Instant::now());
-                                if self.socket_json {
-                                    serde_json::from_slice::<Value>(&raw).map_err(|e| e.to_string())
-                                } else {
-                                    etf::unpack(&raw).map_err(|e| e.to_string())
-                                }
-                            });
-                            match res {
-                                Ok(Ok(payload)) => (payload, frame_len),
-                                Ok(Err(error)) => {
-                                    warn!("gateway payload did not decode: {error}");
-                                    return Next::Reconnect;
-                                }
+                            let raw = match inflater.feed(&bytes) {
+                                Ok(Some(raw)) => raw,
+                                Ok(None) => continue,
                                 Err(error) => {
-                                    warn!("gateway decompression failed: {error}");
+                                    let _ = close(&mut socket, CLOSE_RECONNECT).await;
+                                    return self.on_decompression_error(&error);
+                                }
+                            };
+                            inflated = Some(Instant::now());
+                            let parsed = if self.socket_json {
+                                serde_json::from_slice::<Value>(&raw).map_err(|e| e.to_string())
+                            } else {
+                                etf::unpack(&raw).map_err(|e| e.to_string())
+                            };
+                            match parsed {
+                                Ok(payload) => (payload, frame_len),
+                                Err(error) => {
+                                    warn!("gateway payload did not decode: {error}");
                                     return Next::Reconnect;
                                 }
                             }
@@ -722,6 +746,7 @@ mod tests {
             established: false,
             voice: None,
             socket_json: false,
+            compression: Compression::ZstdStream,
         };
         session.backoff.fail(&mut rand::rng());
         commands_tx
@@ -776,6 +801,7 @@ mod tests {
             established: false,
             voice: None,
             socket_json: false,
+            compression: Compression::ZstdStream,
         };
         session.reset();
         session.reset();
@@ -796,9 +822,67 @@ mod tests {
             "wss://gateway-us-east1-d.discord.gg/?encoding=etf&v=9&compress=zstd-stream"
         );
         assert_eq!(
-            gateway_url_for("wss://gateway-us-east1-d.discord.gg/", true),
+            gateway_url_for(
+                "wss://gateway-us-east1-d.discord.gg/",
+                true,
+                Compression::ZstdStream
+            ),
             "wss://gateway-us-east1-d.discord.gg/?encoding=json&v=9&compress=zstd-stream"
         );
+        assert_eq!(
+            gateway_url_for(
+                "wss://gateway-us-east1-d.discord.gg/",
+                false,
+                Compression::ZlibStream
+            ),
+            "wss://gateway-us-east1-d.discord.gg/?encoding=etf&v=9&compress=zlib-stream"
+        );
+        assert_eq!(
+            gateway_url_for(
+                "wss://gateway-us-east1-d.discord.gg/",
+                true,
+                Compression::ZlibStream
+            ),
+            "wss://gateway-us-east1-d.discord.gg/?encoding=json&v=9&compress=zlib-stream"
+        );
+    }
+
+    #[test]
+    fn zstd_failure_switches_session_to_zlib_stream_once() {
+        let (events, _rx) = mpsc::unbounded_channel();
+        let (_tx, commands) = mpsc::unbounded_channel();
+        let mut session = Session {
+            config: Config {
+                token: Token::new("t"),
+                identity: Identity::new(),
+                state: IdentifyState::default(),
+            },
+            events,
+            commands,
+            backoff: Backoff::new(Duration::from_secs(1), Duration::from_secs(60)),
+            seq: 4,
+            session_id: Some("s".into()),
+            resume_url: None,
+            last_ack: None,
+            active: true,
+            identified: false,
+            pending_sends: VecDeque::new(),
+            immediate: false,
+            established: false,
+            voice: None,
+            socket_json: false,
+            compression: Compression::ZstdStream,
+        };
+        let err = std::io::Error::new(std::io::ErrorKind::InvalidData, "corrupt zstd frame");
+        assert_eq!(session.on_decompression_error(&err), Next::ReconnectNow);
+        assert_eq!(session.compression, Compression::ZlibStream);
+        // Subsequent zlib-stream errors stay on zlib-stream and use normal backoff reconnect.
+        let zlib_err = std::io::Error::new(std::io::ErrorKind::InvalidData, "corrupt zlib frame");
+        assert_eq!(session.on_decompression_error(&zlib_err), Next::Reconnect);
+        assert_eq!(session.compression, Compression::ZlibStream);
+        // Session reset preserves the fallback compression mode for the session lifetime.
+        session.reset();
+        assert_eq!(session.compression, Compression::ZlibStream);
     }
 
     #[test]

@@ -77,6 +77,7 @@ impl Root {
             ("images.refills_asked", refills.asked),
             ("images.refills_untracked", refills.untracked),
             ("images.refills_done", refills.done),
+            ("images.draw_misses", super::image_retry::draw_misses() as usize),
         ] {
             rows.push(row(name, Size { items, bytes: 0 }, Accuracy::Count));
         }
@@ -88,6 +89,29 @@ impl Root {
             },
             Accuracy::Exact,
         ));
+        // The encoded pictures split: the emoji sheet's cells, pictures the sprite atlas holds (drawn lately), the rest.
+        let tracked = super::image_cache::tracked_ids();
+        let (mut cells, mut drawn, mut other) = (Size::default(), Size::default(), Size::default());
+        let mut thin = Size::default();
+        for (key, image) in self.images.iter() {
+            let part = if image.bytes().is_empty() {
+                &mut thin
+            } else if key.starts_with("sprite:")
+                || key.starts_with("dsprite:")
+                || key.starts_with("button-sprite:")
+            {
+                &mut cells
+            } else if tracked.contains(&image.id) {
+                &mut drawn
+            } else {
+                &mut other
+            };
+            part.add(1, image.bytes().len());
+        }
+        rows.push(row("images.encoded.cells", cells, Accuracy::Exact));
+        rows.push(row("images.encoded.drawn", drawn, Accuracy::Exact));
+        rows.push(row("images.encoded.not_drawn", other, Accuracy::Exact));
+        rows.push(row("images.without_bytes", thin, Accuracy::Count));
         let mut generated = Size::default();
         for image in self.generated_images.borrow().values() {
             generated.add(1, image.bytes.len());

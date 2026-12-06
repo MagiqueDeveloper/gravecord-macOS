@@ -180,10 +180,10 @@ pub(super) fn profile_field_style(
         font,
         size,
         line_height: lh,
-        text,
-        placeholder,
+        text: text.into(),
+        placeholder: placeholder.into(),
         placeholder_italic: true,
-        caret: text,
+        caret: text.into(),
         ..super::editor_style()
     }
 }

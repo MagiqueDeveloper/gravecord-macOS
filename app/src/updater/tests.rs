@@ -475,6 +475,8 @@ enum Route {
     Redirect(String),
     /// Announces the whole body, sends the first `.1` bytes and closes the connection.
     Truncated(Vec<u8>, usize),
+    /// Answers nothing for this long, then closes the connection.
+    Stall(Duration),
 }
 
 struct Server {
@@ -556,6 +558,9 @@ fn handle(
         Some(Route::Redirect(to)) => {
             let extra = format!("Location: {to}\r\n");
             let _ = stream.write_all(head("302 Found", &extra, 0).as_bytes());
+        }
+        Some(Route::Stall(wait)) => {
+            std::thread::sleep(*wait);
         }
         Some(Route::Truncated(body, sent)) => {
             let _ = stream.write_all(head("200 OK", "", body.len()).as_bytes());
@@ -1217,6 +1222,7 @@ async fn refresh_against(
         &version("0.4.0"),
         Channel::Stable,
         staged,
+        &|_| false,
         &|_| {
             begun.fetch_add(1, AtomicOrdering::SeqCst);
         },
@@ -1542,4 +1548,689 @@ fn the_appimage_is_replaced_whole_and_started_again_but_never_from_a_capture_run
     assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o755);
     assert_eq!(started.lock().unwrap().as_deref(), Some(target.as_path()));
     assert!(!staged.exists(), "the staged copy is gone once placed");
+}
+
+// ---- updating at launch ----
+
+mod at_launch {
+    use super::super::launch::*;
+    use super::*;
+    use std::time::Instant;
+
+    /// A scratch folder under the build's target folder when it is named, else the system's temporary folder.
+    struct Folder(PathBuf);
+    impl Folder {
+        fn new(tag: &str) -> Self {
+            let base = std::env::var_os("CARGO_TARGET_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir);
+            let dir = base
+                .join("launch-update-tests")
+                .join(format!("{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    type Runs = Mutex<Vec<(PathBuf, Vec<OsString>)>>;
+
+    fn recorder(runs: &Runs) -> impl Fn(&Path, &[OsString]) -> std::io::Result<()> + '_ {
+        move |path, args| {
+            runs.lock().unwrap().push((path.to_owned(), args.to_vec()));
+            Ok(())
+        }
+    }
+
+    fn open_gate() -> Gate {
+        Gate {
+            capture: false,
+            debug_build: false,
+            windows: true,
+            installed: true,
+            primary: true,
+        }
+    }
+
+    #[test]
+    fn only_an_installed_release_holding_the_instance_claim_updates_at_launch() {
+        assert_eq!(gate(&open_gate()), Ok(()));
+        let with = |change: fn(&mut Gate)| {
+            let mut gate_in = open_gate();
+            change(&mut gate_in);
+            gate(&gate_in)
+        };
+        assert_eq!(with(|g| g.capture = true), Err(Skip::Capture));
+        assert_eq!(with(|g| g.debug_build = true), Err(Skip::DevelopmentBuild));
+        assert_eq!(with(|g| g.windows = false), Err(Skip::Unsupported));
+        assert_eq!(with(|g| g.installed = false), Err(Skip::NotInstalled));
+        assert_eq!(with(|g| g.primary = false), Err(Skip::NoInstanceClaim));
+        // A capture run is refused before anything else is looked at.
+        let everything_wrong = Gate {
+            capture: true,
+            debug_build: true,
+            windows: false,
+            installed: false,
+            primary: false,
+        };
+        assert_eq!(gate(&everything_wrong), Err(Skip::Capture));
+    }
+
+    fn record(version: &str, channel: &str, prerelease: bool) -> StagedRecord {
+        StagedRecord {
+            version: version.to_owned(),
+            url: "https://example.com/setup.exe".to_owned(),
+            size: 1,
+            sha256: "00".repeat(32),
+            prerelease,
+            channel: channel.to_owned(),
+        }
+    }
+
+    fn tried(version: &str, from: &str) -> AttemptRecord {
+        AttemptRecord {
+            version: version.to_owned(),
+            from: from.to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_staged_setup_is_installed_only_when_newer_on_this_channel_and_not_tried_before() {
+        let current = version("0.4.0");
+        let plan = |rec: &StagedRecord, attempt: Option<&AttemptRecord>| {
+            plan_staged(&current, Channel::Stable, rec, attempt)
+        };
+        assert_eq!(
+            plan(&record("0.5.0", "stable", false), None),
+            StagedPlan::Install
+        );
+        // Not newer, the same version, another channel's, a pre-release on stable, no version at all.
+        for rec in [
+            record("0.3.9", "stable", false),
+            record("0.4.0", "stable", false),
+            record("0.5.0", "nightly", false),
+            record("0.5.0", "stable", true),
+            record("nonsense", "stable", false),
+        ] {
+            assert!(
+                matches!(plan(&rec, None), StagedPlan::Discard(_)),
+                "{rec:?}"
+            );
+        }
+        // Tried from this version already: left to the button. Tried from another version: tried again.
+        assert!(matches!(
+            plan(
+                &record("0.5.0", "stable", false),
+                Some(&tried("0.5.0", "0.4.0"))
+            ),
+            StagedPlan::Keep(_)
+        ));
+        assert_eq!(
+            plan(
+                &record("0.5.0", "stable", false),
+                Some(&tried("0.5.0", "0.3.0"))
+            ),
+            StagedPlan::Install
+        );
+        // An attempt at another version does not hold this one back.
+        assert_eq!(
+            plan(
+                &record("0.5.1", "stable", false),
+                Some(&tried("0.5.0", "0.4.0"))
+            ),
+            StagedPlan::Install
+        );
+        // After a switch from nightly to stable, the stable release replaces the nightly that sorts below it.
+        let nightly = version("0.5.0-nightly.202611171830");
+        assert_eq!(
+            plan_staged(
+                &nightly,
+                Channel::Stable,
+                &record("0.4.0", "stable", false),
+                None
+            ),
+            StagedPlan::Install
+        );
+    }
+
+    #[test]
+    fn attempts_compare_by_equality() {
+        let attempt = tried("0.4.0", "0.5.0-nightly.1");
+        assert!(attempted(
+            Some(&attempt),
+            &version("0.5.0-nightly.1"),
+            &version("0.4.0")
+        ));
+        assert!(!attempted(
+            Some(&attempt),
+            &version("0.5.0-nightly.2"),
+            &version("0.4.0")
+        ));
+        assert!(!attempted(
+            Some(&attempt),
+            &version("0.5.0-nightly.1"),
+            &version("0.4.1")
+        ));
+        assert!(!attempted(
+            None,
+            &version("0.5.0-nightly.1"),
+            &version("0.4.0")
+        ));
+    }
+
+    /// A signed setup for `version` staged in `dir` with its note, as a finished download leaves it.
+    fn stage(dir: &Path, version: &str, channel: Channel) -> Ready {
+        let ready = staged_in(dir, version, &test_key());
+        record_staged(dir, &ready, channel);
+        ready
+    }
+
+    fn env<'a>(
+        dir: &'a Path,
+        public: &'a [u8; 32],
+        current: &'a Version,
+        run: &'a dyn Fn(&Path, &[OsString]) -> std::io::Result<()>,
+    ) -> Env<'a> {
+        Env {
+            dir,
+            install_dir: dir,
+            public_key: public,
+            current,
+            channel: Channel::Stable,
+            carried: &NO_ARGS,
+            run,
+        }
+    }
+
+    static NO_ARGS: Carried = Carried {
+        minimized: false,
+        inactive: false,
+        link: None,
+    };
+
+    #[test]
+    fn a_staged_newer_setup_is_installed_once_and_left_to_the_button_after() {
+        let folder = Folder::new("staged");
+        let dir = &folder.0;
+        let ready = stage(dir, "0.5.0", Channel::Stable);
+        let public = test_key().verifying_key().to_bytes();
+        let current = version("0.4.0");
+        let runs = Runs::default();
+        let run = recorder(&runs);
+        let outcome = staged_step(&env(dir, &public, &current, &run));
+        assert_eq!(outcome, StagedOutcome::Installed);
+        let ran = runs.lock().unwrap().clone();
+        assert_eq!(ran, vec![(ready.path.clone(), setup_args(dir))]);
+        let attempt: AttemptRecord =
+            serde_json::from_slice(&std::fs::read(dir.join(ATTEMPT_RECORD)).unwrap()).unwrap();
+        assert_eq!(attempt, tried("0.5.0", "0.4.0"));
+        // The setup failed and the old version started again: the staged setup stays behind the button.
+        match staged_step(&env(dir, &public, &current, &run)) {
+            StagedOutcome::Kept(kept) => assert_eq!(kept.path, ready.path),
+            other => panic!("expected the staged setup to be kept, got {other:?}"),
+        }
+        assert_eq!(
+            runs.lock().unwrap().len(),
+            1,
+            "never a second automatic install"
+        );
+        // The update worked: the new version deletes the setup, its note and the attempt.
+        let updated = version("0.5.0");
+        assert_eq!(
+            staged_step(&env(dir, &public, &updated, &run)),
+            StagedOutcome::Nothing
+        );
+        assert_eq!(files_in(dir), Vec::<String>::new());
+        assert_eq!(runs.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_staged_setup_changed_on_disk_is_deleted_and_never_run() {
+        let public = test_key().verifying_key().to_bytes();
+        let current = version("0.4.0");
+        let runs = Runs::default();
+        let run = recorder(&runs);
+        // One byte of the file changed: the note's digest no longer matches.
+        let folder = Folder::new("tampered");
+        let ready = stage(&folder.0, "0.5.0", Channel::Stable);
+        let mut bytes = std::fs::read(&ready.path).unwrap();
+        bytes[0] ^= 1;
+        std::fs::write(&ready.path, &bytes).unwrap();
+        assert_eq!(
+            staged_step(&env(&folder.0, &public, &current, &run)),
+            StagedOutcome::Nothing
+        );
+        assert_eq!(files_in(&folder.0), Vec::<String>::new());
+        // The note rewritten to match the changed file: only the release signature can refuse it, and does.
+        let folder = Folder::new("forged-note");
+        let ready = stage(&folder.0, "0.5.0", Channel::Stable);
+        let mut bytes = std::fs::read(&ready.path).unwrap();
+        bytes[0] ^= 1;
+        std::fs::write(&ready.path, &bytes).unwrap();
+        let mut forged = ready.clone();
+        forged.manifest.sha256 = digest(&bytes);
+        record_staged(&folder.0, &forged, Channel::Stable);
+        assert_eq!(
+            staged_step(&env(&folder.0, &public, &current, &run)),
+            StagedOutcome::Nothing
+        );
+        assert_eq!(files_in(&folder.0), Vec::<String>::new());
+        // A setup signed with another key.
+        let folder = Folder::new("other-key");
+        stage(&folder.0, "0.5.0", Channel::Stable);
+        let other = ed25519_dalek::SigningKey::from_bytes(&[7; 32])
+            .verifying_key()
+            .to_bytes();
+        assert_eq!(
+            staged_step(&env(&folder.0, &other, &current, &run)),
+            StagedOutcome::Nothing
+        );
+        assert!(
+            runs.lock().unwrap().is_empty(),
+            "nothing unverified is ever run"
+        );
+    }
+
+    #[test]
+    fn the_staged_file_is_found_by_its_version_never_by_a_path_in_the_note() {
+        let folder = Folder::new("by-version");
+        let dir = &folder.0;
+        let ready = stage(dir, "0.5.0", Channel::Stable);
+        // The verified file under another name: the note's version names a file that is not there.
+        std::fs::rename(&ready.path, dir.join("elsewhere.exe")).unwrap();
+        let public = test_key().verifying_key().to_bytes();
+        assert!(verify_staged(dir, &ready_record(dir), &public).is_err());
+        let current = version("0.4.0");
+        let runs = Runs::default();
+        let run = recorder(&runs);
+        assert_eq!(
+            staged_step(&env(dir, &public, &current, &run)),
+            StagedOutcome::Nothing
+        );
+        assert!(runs.lock().unwrap().is_empty());
+    }
+
+    fn ready_record(dir: &Path) -> StagedRecord {
+        serde_json::from_slice(&std::fs::read(dir.join(STAGED_RECORD)).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_staged_setup_of_the_other_channel_is_deleted() {
+        let folder = Folder::new("channel");
+        stage(&folder.0, "0.5.0", Channel::Nightly);
+        let public = test_key().verifying_key().to_bytes();
+        let current = version("0.4.0");
+        let runs = Runs::default();
+        let run = recorder(&runs);
+        assert_eq!(
+            staged_step(&env(&folder.0, &public, &current, &run)),
+            StagedOutcome::Nothing
+        );
+        assert_eq!(files_in(&folder.0), Vec::<String>::new());
+        assert!(runs.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_setup_that_does_not_start_stays_behind_the_button() {
+        let folder = Folder::new("no-start");
+        let ready = stage(&folder.0, "0.5.0", Channel::Stable);
+        let public = test_key().verifying_key().to_bytes();
+        let current = version("0.4.0");
+        let refuse = |_: &Path, _: &[OsString]| Err(std::io::Error::other("blocked"));
+        match staged_step(&env(&folder.0, &public, &current, &refuse)) {
+            StagedOutcome::Kept(kept) => assert_eq!(*kept, ready),
+            other => panic!("expected the staged setup to be kept, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sweeping_keeps_the_launch_notes() {
+        let folder = Folder::new("sweep-notes");
+        for name in [STAGED_RECORD, ATTEMPT_RECORD, RELAUNCH_RECORD, "old.exe"] {
+            std::fs::write(folder.0.join(name), b"x").unwrap();
+        }
+        sweep(&folder.0, &[]);
+        assert_eq!(
+            files_in(&folder.0),
+            vec![
+                ATTEMPT_RECORD.to_owned(),
+                RELAUNCH_RECORD.to_owned(),
+                STAGED_RECORD.to_owned()
+            ]
+        );
+    }
+
+    // ---- the launch's arguments across the update ----
+
+    const LINK: &str = "discord://-/channels/1/2/3";
+
+    fn args(list: &[&str]) -> Vec<String> {
+        std::iter::once("gravecord.exe")
+            .chain(list.iter().copied())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn the_launchs_arguments_are_read_and_merged_with_those_an_update_carried() {
+        let plain = Carried::from_args(args(&[]));
+        assert_eq!(plain, NO_ARGS.clone());
+        let boot = Carried::from_args(args(&["--start-inactive", "--start-minimized"]));
+        assert!(boot.minimized && boot.inactive && boot.link.is_none());
+        let link = Carried::from_args(args(&[LINK]));
+        assert_eq!(link.link.as_deref(), Some(LINK));
+        // A link the app does not open is not carried.
+        assert_eq!(Carried::from_args(args(&["discord-bad://x"])).link, None);
+        let merged = link.clone().merged(Some(boot.clone()));
+        assert!(merged.minimized && merged.inactive);
+        assert_eq!(merged.link.as_deref(), Some(LINK));
+        assert_eq!(boot.clone().merged(None), boot);
+    }
+
+    #[test]
+    fn an_install_leaves_the_arguments_for_the_new_version_once() {
+        let folder = Folder::new("carry");
+        let dir = &folder.0;
+        stage(dir, "0.5.0", Channel::Stable);
+        let public = test_key().verifying_key().to_bytes();
+        let current = version("0.4.0");
+        let runs = Runs::default();
+        let run = recorder(&runs);
+        let carried = Carried {
+            minimized: true,
+            inactive: true,
+            link: Some(LINK.to_owned()),
+        };
+        let mut with_args = env(dir, &public, &current, &run);
+        with_args.carried = &carried;
+        assert_eq!(staged_step(&with_args), StagedOutcome::Installed);
+        // The setup is started with its own arguments only.
+        assert_eq!(runs.lock().unwrap()[0].1, setup_args(dir));
+        let now = unix_now_for_tests();
+        // The old version reading it (the setup failed) ignores and drops it.
+        let written = std::fs::read(dir.join(RELAUNCH_RECORD)).unwrap();
+        assert_eq!(take_relaunch(dir, &current, now), None);
+        assert!(!dir.join(RELAUNCH_RECORD).exists());
+        // The new version takes it once.
+        std::fs::write(dir.join(RELAUNCH_RECORD), &written).unwrap();
+        assert_eq!(
+            take_relaunch(dir, &version("0.5.0"), now),
+            Some(carried.clone())
+        );
+        assert_eq!(take_relaunch(dir, &version("0.5.0"), now), None);
+    }
+
+    fn unix_now_for_tests() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    fn relaunch(dir: &Path, from: &str, to: &str, written: u64, link: &str) {
+        let record = RelaunchRecord {
+            from: from.to_owned(),
+            to: to.to_owned(),
+            written,
+            carried: Carried {
+                minimized: true,
+                inactive: false,
+                link: Some(link.to_owned()),
+            },
+        };
+        std::fs::write(
+            dir.join(RELAUNCH_RECORD),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn carried_arguments_are_refused_when_stale_misdated_or_for_another_version() {
+        let folder = Folder::new("carry-refused");
+        let dir = &folder.0;
+        let now = 1_800_000_000;
+        let new = version("0.5.0");
+        let window = CARRY_FOR.as_secs();
+        for (from, to, written) in [
+            ("0.4.0", "0.5.0", now - window - 1),
+            ("0.4.0", "0.5.0", now + 3600),
+            ("0.4.0", "0.5.1", now),
+            ("0.5.0", "0.5.0", now),
+            ("x", "y", now),
+        ] {
+            relaunch(dir, from, to, written, LINK);
+            assert_eq!(
+                take_relaunch(dir, &new, now),
+                None,
+                "{from} -> {to} at {written}"
+            );
+            assert!(!dir.join(RELAUNCH_RECORD).exists());
+        }
+        std::fs::write(dir.join(RELAUNCH_RECORD), b"{not json").unwrap();
+        assert_eq!(take_relaunch(dir, &new, now), None);
+        assert!(!dir.join(RELAUNCH_RECORD).exists());
+        // Fresh and for this version, but its link is not one the app opens: the flags stay, the link does not.
+        relaunch(dir, "0.4.0", "0.5.0", now - window, "https://example.com/");
+        let carried = take_relaunch(dir, &new, now).unwrap();
+        assert!(carried.minimized);
+        assert_eq!(carried.link, None);
+    }
+
+    #[test]
+    fn an_install_without_arguments_drops_an_older_note() {
+        let folder = Folder::new("carry-none");
+        let dir = &folder.0;
+        stage(dir, "0.5.0", Channel::Stable);
+        relaunch(dir, "0.3.0", "0.4.0", 0, LINK);
+        let public = test_key().verifying_key().to_bytes();
+        let current = version("0.4.0");
+        let runs = Runs::default();
+        let run = recorder(&runs);
+        assert_eq!(
+            staged_step(&env(dir, &public, &current, &run)),
+            StagedOutcome::Installed
+        );
+        assert!(!dir.join(RELAUNCH_RECORD).exists());
+    }
+
+    #[test]
+    fn a_staged_install_is_handed_over_and_the_start_does_not_wait() {
+        let progress = Progress::handed_over();
+        assert_eq!(progress.phase(), Phase::Handover);
+        assert_eq!(progress.wait_decided(Instant::now()), Phase::Handover);
+    }
+
+    // ---- the check at launch ----
+
+    struct Launch {
+        folder: Folder,
+        public: [u8; 32],
+        current: Version,
+        runs: Runs,
+        progress: Progress,
+    }
+
+    impl Launch {
+        fn new(tag: &str) -> Self {
+            Self {
+                folder: Folder::new(tag),
+                public: test_key().verifying_key().to_bytes(),
+                current: version("0.4.0"),
+                runs: Runs::default(),
+                progress: Progress::default(),
+            }
+        }
+
+        async fn check(
+            &self,
+            feed: &Url,
+            attempt: Option<&AttemptRecord>,
+            deadline: Duration,
+        ) -> Option<Ready> {
+            let client = client_for(feed);
+            let source = Source {
+                client: &client,
+                feed,
+                policy: Policy::loopback_for_tests(),
+                public_key: &self.public,
+                dir: &self.folder.0,
+                kind: Asset::Setup,
+                running: None,
+            };
+            let run = recorder(&self.runs);
+            let env = env(&self.folder.0, &self.public, &self.current, &run);
+            let (kept, phase) = run_check(
+                &source,
+                &env,
+                None,
+                attempt,
+                tokio::time::Instant::now() + deadline,
+                &self.progress,
+            )
+            .await;
+            self.progress.set(phase);
+            kept
+        }
+    }
+
+    #[tokio::test]
+    async fn an_offered_update_is_downloaded_verified_and_installed_at_launch() {
+        let launch = Launch::new("check-install");
+        let setup = signed_setup(b"setup 0.5.0", "0.5.0", &test_key());
+        let server = serve_release("0.5.0", setup.clone());
+        let kept = launch
+            .check(&server.url("/update.json"), None, Duration::from_secs(5))
+            .await;
+        assert_eq!(kept, None);
+        assert_eq!(launch.progress.phase(), Phase::Quit);
+        let path = launch.folder.0.join("gravecord-setup-0.5.0.exe");
+        assert_eq!(std::fs::read(&path).unwrap(), setup);
+        assert_eq!(
+            launch.runs.lock().unwrap().clone(),
+            vec![(path, setup_args(&launch.folder.0))]
+        );
+        let attempt: AttemptRecord =
+            serde_json::from_slice(&std::fs::read(launch.folder.0.join(ATTEMPT_RECORD)).unwrap())
+                .unwrap();
+        assert_eq!(attempt, tried("0.5.0", "0.4.0"));
+    }
+
+    #[tokio::test]
+    async fn nothing_newer_or_a_bad_setup_starts_normally() {
+        let launch = Launch::new("check-none");
+        let server = serve_release("0.4.0", signed_setup(b"same", "0.4.0", &test_key()));
+        let kept = launch
+            .check(&server.url("/update.json"), None, Duration::from_secs(5))
+            .await;
+        assert_eq!(kept, None);
+        assert_eq!(launch.progress.phase(), Phase::Start);
+        assert_eq!(server.requests(), vec!["/update.json".to_owned()]);
+        // A newer release whose setup is signed with another key: downloaded, refused, deleted, never run.
+        let launch = Launch::new("check-badsig");
+        let other = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+        let server = serve_release("0.5.0", signed_setup(b"setup 0.5.0", "0.5.0", &other));
+        let kept = launch
+            .check(&server.url("/update.json"), None, Duration::from_secs(5))
+            .await;
+        assert_eq!(kept, None);
+        assert_eq!(launch.progress.phase(), Phase::Start);
+        assert!(launch.runs.lock().unwrap().is_empty());
+        assert_eq!(files_in(&launch.folder.0), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn an_offline_feed_starts_normally() {
+        let launch = Launch::new("check-offline");
+        // A port nothing listens on.
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let feed = Url::parse(&format!("http://127.0.0.1:{port}/update.json")).unwrap();
+        let kept = launch.check(&feed, None, Duration::from_secs(5)).await;
+        assert_eq!(kept, None);
+        assert_eq!(launch.progress.phase(), Phase::Start);
+        assert!(launch.runs.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_feed_that_does_not_answer_is_given_up_at_the_deadline() {
+        let launch = Launch::new("check-stall");
+        let server = Server::start(HashMap::from([(
+            "/update.json",
+            Route::Stall(Duration::from_secs(4)),
+        )]));
+        let started = Instant::now();
+        let kept = launch
+            .check(
+                &server.url("/update.json"),
+                None,
+                Duration::from_millis(300),
+            )
+            .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(kept, None);
+        assert_eq!(launch.progress.phase(), Phase::Start);
+        assert!(launch.runs.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_version_tried_before_from_this_version_is_not_downloaded_again() {
+        let launch = Launch::new("check-tried");
+        let server = serve_release("0.5.0", signed_setup(b"setup 0.5.0", "0.5.0", &test_key()));
+        let attempt = tried("0.5.0", "0.4.0");
+        let kept = launch
+            .check(
+                &server.url("/update.json"),
+                Some(&attempt),
+                Duration::from_secs(5),
+            )
+            .await;
+        assert_eq!(kept, None);
+        assert_eq!(launch.progress.phase(), Phase::Start);
+        assert_eq!(server.requests(), vec!["/update.json".to_owned()]);
+        assert!(launch.runs.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_download_the_start_stopped_waiting_for_is_kept_for_the_button() {
+        let launch = Launch::new("check-abandoned");
+        // The start gave up waiting before the check offered anything.
+        assert_eq!(launch.progress.wait_decided(Instant::now()), Phase::Start);
+        let server = serve_release("0.5.0", signed_setup(b"setup 0.5.0", "0.5.0", &test_key()));
+        let kept = launch
+            .check(&server.url("/update.json"), None, Duration::from_secs(5))
+            .await;
+        let kept = kept.expect("the verified setup is handed back for the button");
+        assert_eq!(kept.manifest.version, version("0.5.0"));
+        assert!(
+            launch.runs.lock().unwrap().is_empty(),
+            "never installed once the start moved on"
+        );
+        assert!(!launch.folder.0.join(ATTEMPT_RECORD).exists());
+        assert_eq!(launch.progress.phase(), Phase::Start);
+    }
+
+    #[test]
+    fn the_start_waits_for_a_decision_until_its_deadline_only() {
+        let progress = Arc::new(Progress::default());
+        let started = Instant::now();
+        assert_eq!(
+            progress.wait_decided(started + Duration::from_millis(100)),
+            Phase::Start
+        );
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        assert_eq!(progress.phase(), Phase::Start);
+    }
 }

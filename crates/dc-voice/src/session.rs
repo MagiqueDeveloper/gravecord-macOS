@@ -1399,6 +1399,11 @@ pub(crate) async fn run(
                     let mut sender = VideoSender::new(video_ssrc, rtx_ssrc, CAMERA_MIN_BITRATE, CALL_START_BITRATE, CAMERA_MAX_BITRATE);
                     sender.set_framerate(camera::FPS);
                     sender.set_keyframe_interval(keyframe_interval);
+                    sender.set_round_trip(
+                        loss_tracker
+                            .receiver_rtt(video_ssrc, now)
+                            .or_else(|| loss_tracker.receiver_rtt(ssrc, now)),
+                    );
                     video_sender = Some(sender);
                     text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::video(ssrc, Some((video_ssrc, rtx_ssrc, Context::Call, None)))).await?;
                     video_announced = true;
@@ -1891,10 +1896,20 @@ pub(crate) async fn run(
                             && let Some(feedback) = rtp::feedback(&compound, sender.video_ssrc())
                             && video_announced
                             && dave.media_secure()
-                            && sender.feedback_resolved(&feedback, &resolved_twcc, now)
-                            && let Some(started) = &camera
                         {
-                            started.force_keyframe();
+                            if let Some(crypto) = transport.as_ref() {
+                                sender.set_in_flight(crypto.sent.in_flight());
+                            }
+                            sender.set_round_trip(
+                                loss_tracker
+                                    .receiver_rtt(sender.video_ssrc(), now)
+                                    .or_else(|| loss_tracker.receiver_rtt(ssrc, now)),
+                            );
+                            if sender.feedback_resolved(&feedback, &resolved_twcc, now)
+                                && let Some(started) = &camera
+                            {
+                                started.force_keyframe();
+                            }
                         }
                     } else if length >= 12 {
                         decryption_failures += 1;

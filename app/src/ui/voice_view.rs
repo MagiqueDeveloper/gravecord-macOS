@@ -2578,15 +2578,41 @@ impl Root {
                     // controls when in the call (`zoom-controls`, design/dom/popouts/stream-focused-darker-cozy.json);
                     // non-focused tiles show Options both in-call and while observing (`outside`).
                     .when(!outside && zoom_controls, |this| {
-                        let image = match &media {
-                            TileMedia::Video(key) => self.video.images.image(key).cloned(),
-                            _ => None,
+                        let (aspect, image) = match &media {
+                            TileMedia::Video(key) => {
+                                let image = self.video.images.image(key).cloned();
+                                match self.video.nv12.get(key) {
+                                    Some((_, frame)) => {
+                                        // Only the minimap, while it shows, needs a BGRA image of the picture, small.
+                                        if self.stream_zoom.shows_more(super::motion::now()) {
+                                            self.video_shown(
+                                                *key,
+                                                super::video_tiles::Shown::Contain(320., 180.),
+                                            );
+                                        }
+                                        (
+                                            Some(
+                                                frame.width as f32 / (frame.height as f32).max(1.),
+                                            ),
+                                            image,
+                                        )
+                                    }
+                                    None => (
+                                        image.as_ref().map(|image| {
+                                            let shape = image.size(0);
+                                            shape.width.0 as f32 / (shape.height.0 as f32).max(1.)
+                                        }),
+                                        image,
+                                    ),
+                                }
+                            }
+                            _ => (None, None),
                         };
                         // `marginBottom: controlsBottom` on the action row (module 175203).
                         this.child(
                             div()
                                 .mb(px(self.vv.controls_bottom.get()))
-                                .child(self.stream_zoom_controls(image, cx)),
+                                .child(self.stream_zoom_controls(aspect, image, cx)),
                         )
                     })
                     .when(!is_focus && !(!outside && zoom_controls), |this| {
@@ -2648,7 +2674,7 @@ impl Root {
         match person.tile.kind {
             TileKind::Stream => {
                 let key = (user, dc_voice::VideoSource::Stream(user));
-                if self.video.images.image(&key).is_some() && self.video_stream_of(user).is_some() {
+                if self.video_has_picture(&key) && self.video_stream_of(user).is_some() {
                     TileMedia::Video(key)
                 } else {
                     TileMedia::None
@@ -2657,7 +2683,7 @@ impl Root {
             TileKind::User => {
                 let key = (user, dc_voice::VideoSource::Camera);
                 if video_tiles::shows_video(&person.tile) {
-                    if self.video.images.image(&key).is_some() {
+                    if self.video_has_picture(&key) {
                         TileMedia::Video(key)
                     } else {
                         TileMedia::None
@@ -2713,11 +2739,55 @@ impl Root {
                     .child(inner)
                     .into_any_element()
             }
+            TileMedia::Video(key) if self.video.nv12.contains_key(&key) => {
+                let frame = self.video.nv12[&key].1.clone();
+                self.video_nv12_drawn(key);
+                let view = Self::video_nv12_view(frame);
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(rgba(0x000000ff))
+                    .child(self.video_tile_probe(key))
+                    .child(if key.1 == dc_voice::VideoSource::Camera {
+                        view.size_full().into_any_element()
+                    } else {
+                        // As the BGRA picture below: zoomed about the tile's centre, moved by the pan, cropped by
+                        // the tile.
+                        let zoom = self.stream_zoom.of(key.0);
+                        let ease = if self.stream_zoom.picture_eases(super::motion::now()) {
+                            super::motion::css(150., super::motion::Ease::EaseOut).full_motion()
+                        } else {
+                            super::motion::css(0., super::motion::Ease::EaseOut)
+                        };
+                        let [pan_x, pan_y, level, _] = super::motion::animate(
+                            super::motion::key(&("vstream-zoom", key.0)),
+                            [
+                                f64::from(zoom.pan.0),
+                                f64::from(zoom.pan.1),
+                                f64::from(zoom.level),
+                                0.,
+                            ],
+                            ease,
+                        )
+                        .map(|value| value as f32);
+                        let (width, height) =
+                            (layout.tile_width * level, layout.tile_height * level);
+                        view.absolute()
+                            .left(px((layout.tile_width - width) / 2. + pan_x))
+                            .top(px((layout.tile_height - height) / 2. + pan_y))
+                            .w(px(width))
+                            .h(px(height))
+                            .aspect_ratio(layout.tile_width / layout.tile_height)
+                            .into_any_element()
+                    })
+                    .into_any_element()
+            }
             TileMedia::Video(key) => match self.video.images.image(&key) {
                 Some(image) => div()
                     .absolute()
                     .inset_0()
                     .bg(rgba(0x000000ff))
+                    .child(self.video_tile_probe(key))
                     .child(
                         // A stream keeps its own shape inside the tile (`fit` of module 555148). The element takes
                         // the tile's ratio, or the layout gives it the picture's and the tile crops it.

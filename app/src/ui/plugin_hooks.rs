@@ -133,7 +133,7 @@ pub(in crate::ui) mod save_favorite_gifs;
 pub(in crate::ui) mod scheduled_messages;
 pub(in crate::ui) mod sekai_stickers;
 pub(in crate::ui) mod shiki_codeblocks;
-mod show_badges_in_chat;
+pub(in crate::ui) mod show_badges_in_chat;
 pub(in crate::ui) mod show_me_your_name;
 pub(in crate::ui) mod show_message_embeds;
 pub(in crate::ui) mod show_timeout_duration;
@@ -268,7 +268,7 @@ pub(in crate::ui) use message_logger_enhanced::{
     IMAGE_PREFIX as MLE_IMAGE_PREFIX, message_logger_enhanced_on, message_logger_enhanced_view_open,
 };
 mod message_peek;
-mod message_pronouns;
+pub(in crate::ui) mod message_pronouns;
 mod message_tags;
 mod more_quick_reactions;
 pub(in crate::ui) use more_quick_reactions::{

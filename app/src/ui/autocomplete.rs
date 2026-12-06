@@ -653,6 +653,7 @@ impl Root {
     }
 
     fn request_autocomplete_images(&mut self, entries: &[Entry]) {
+        let mut sheet_cells = Vec::new();
         for entry in entries {
             match entry {
                 Entry::User { user, .. } => {
@@ -672,13 +673,37 @@ impl Root {
                         let emoji = &EMOJIS[usize::from(*index)];
                         if emoji.sprite.is_none() {
                             self.request_emoji_image(emoji.surrogates);
-                        } else if self.requested.insert("emoji-sheet".to_owned()) {
-                            let _ = self.requests.send(Request::EmojiSheet);
+                        } else {
+                            sheet_cells.push(item.image_key(0));
                         }
                     }
                 },
                 _ => {}
             }
+        }
+        if !sheet_cells.is_empty() {
+            self.ensure_emoji_sheet();
+            self.request_emoji_cells(sheet_cells);
+        }
+    }
+
+    pub(super) fn request_open_autocomplete_emoji_cells(&mut self) {
+        let Some(open) = self.autocomplete.open.as_ref() else {
+            return;
+        };
+        let cells: Vec<String> = open
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Emoji {
+                    item: item @ picker::Item::Unicode(index),
+                    ..
+                } if EMOJIS[usize::from(*index)].sprite.is_some() => Some(item.image_key(0)),
+                _ => None,
+            })
+            .collect();
+        if !cells.is_empty() {
+            self.request_emoji_cells(cells);
         }
     }
 
