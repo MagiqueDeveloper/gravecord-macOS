@@ -2132,9 +2132,13 @@ mod tests {
         assert!(animated(bytes));
         assert!(!animated(include_bytes!("../../../tests/fixtures/avif_still.avif")));
 
+        let image = Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Webp,
+            bytes.to_vec(),
+        ));
         let size = (16, 8);
-        let still = poster(bytes, size, false, None).unwrap();
-        let (frames, _) = frames_of(bytes, size, false).unwrap();
+        let still = poster(&image, size, false, None).unwrap();
+        let (frames, _) = frames_of(&image, size, false).unwrap();
         let frames: Vec<_> = frames
             .map(|frame| prepared(frame, size, false, None))
             .collect();
@@ -2944,10 +2948,8 @@ mod tests {
         let view = ImageBytes(Arc::clone(&image));
         assert_eq!(view.as_ref().as_ptr(), image.bytes().as_ptr());
         assert_eq!(view.as_ref().len(), image.bytes().len());
-        let decoded: Vec<_> = frames_of(&image)
-            .expect("animated GIF frames")
-            .collect::<Result<Vec<_>, _>>()
-            .expect("all frames decode");
+        let (frames, _) = frames_of(&image, (1, 1), false).expect("animated GIF frames");
+        let decoded: Vec<_> = frames.collect();
         assert_eq!(decoded.len(), 3);
     }
 }

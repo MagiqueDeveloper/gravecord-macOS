@@ -4329,7 +4329,7 @@ index 3741851..0f6d669 100644
                      },
                  )
 diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
-index 4e2e1a7..7529d95 100644
+index 4e2e1a7..825e52a 100644
 --- a/crates/gpui/src/window.rs
 +++ b/crates/gpui/src/window.rs
 @@ -8,8 +8,8 @@ use crate::subscription::SingleSubscriberSet;
@@ -6192,8 +6192,8 @@ index 4e2e1a7..7529d95 100644
  }
  
 +#[cfg(target_os = "macos")]
-+fn resize_straight_alpha_image(
-+    image: &image::RgbaImage,
++fn resize_straight_alpha_image<C: std::ops::Deref<Target = [u8]>>(
++    image: &image::ImageBuffer<image::Rgba<u8>, C>,
 +    width: u32,
 +    height: u32,
 +) -> image::RgbaImage {

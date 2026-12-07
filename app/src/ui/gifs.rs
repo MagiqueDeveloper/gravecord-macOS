@@ -2230,7 +2230,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn a_webm_result_keeps_playback_and_uses_alternative_art_for_its_tile() {
+    fn a_webm_result_is_skipped_when_no_decodable_image_alternative_exists() {
         let body = json!([
             {
                 "id": "video", "url": "https://provider.example/video",
@@ -2249,11 +2249,10 @@ mod tests {
             },
         ]);
         let list = gifs_of(&body);
-        assert_eq!(list[0].picture, "https://provider.example/video.webm");
-        assert!(is_video_picture(&list[0].picture));
-        assert_eq!(list[0].thumbnail_url(&list[0].picture), "https://provider.example/preview.png");
-        assert_eq!(list[1].thumbnail_url(&list[1].picture), list[1].picture);
-        assert_eq!(list[2].thumbnail_url(&list[2].picture), list[2].picture);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "image");
+        assert_eq!(list[0].picture, "https://provider.example/animated.webp");
+        assert!(!is_video_picture(&list[0].picture));
     }
 
     #[test]

@@ -19,7 +19,6 @@ jobs:
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
       CARGO_BUILD_JOBS: "3"
       GRAVECORD_DIST_DIR: ${{ github.workspace }}/gravecord-dist
-      GRAVECORD_RELEASE_KEYS: ${{ runner.temp }}/gravecord-release-keys
     steps:
       - uses: actions/checkout@v4
         with:
@@ -32,10 +31,12 @@ jobs:
             echo "::error::Add the 64-hex-digit Ed25519 seed (gravecord-release-ed25519.seed) as the GRAVECORD_RELEASE_KEY repository secret."
             exit 1
           fi
-          mkdir -p "$GRAVECORD_RELEASE_KEYS"
-          chmod 700 "$GRAVECORD_RELEASE_KEYS"
-          printf '%s' "$GRAVECORD_RELEASE_KEY" > "$GRAVECORD_RELEASE_KEYS/gravecord-release-ed25519.seed"
-          chmod 600 "$GRAVECORD_RELEASE_KEYS/gravecord-release-ed25519.seed"
+          RELEASE_KEYS="$RUNNER_TEMP/gravecord-release-keys"
+          echo "GRAVECORD_RELEASE_KEYS=$RELEASE_KEYS" >> "$GITHUB_ENV"
+          mkdir -p "$RELEASE_KEYS"
+          chmod 700 "$RELEASE_KEYS"
+          printf '%s' "$GRAVECORD_RELEASE_KEY" > "$RELEASE_KEYS/gravecord-release-ed25519.seed"
+          chmod 600 "$RELEASE_KEYS/gravecord-release-ed25519.seed"
       - name: Prepare native tools
         run: |
           test "$(uname -m)" = arm64
