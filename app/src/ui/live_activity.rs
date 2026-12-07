@@ -1168,10 +1168,13 @@ impl Root {
                     )
                     && end > start
                 {
-                    let progress = ((now - start) as f32 / (end - start) as f32).clamp(0., 1.);
+                    let spotify_now = dc_http::spotify::server_now_ms();
+                    let progress =
+                        ((spotify_now - start) as f32 / (end - start) as f32).clamp(0., 1.);
                     // Module 753713: the bar is a progress bar named Playback progress whose value reads "{elapsed} of
                     // {duration}" in words, the elapsed time rounded down to ten seconds.
-                    let spoken = playback_value_text((now - start) / 1000, (end - start) / 1000);
+                    let spoken =
+                        playback_value_text((spotify_now - start) / 1000, (end - start) / 1000);
                     details = details.child(
                         div()
                             .id(SharedString::from(format!("activity-progress-{user}-{index}-{large}")))
@@ -1185,7 +1188,7 @@ impl Root {
                             .line_height(px(16.))
                             .text_color(subtle)
                             .child(duration_text(
-                                (now - start).clamp(0, end - start) / 1000,
+                                (spotify_now - start).clamp(0, end - start) / 1000,
                                 true,
                             ))
                             .child(
@@ -2061,7 +2064,7 @@ pub(crate) fn build_activity_menu_items(ctx: &ActivityMenuCtx) -> Vec<ActivityMe
             // `y.A` (module 160768) names Play by whether there is an account; `N.A` (module 341335) says why a
             // disabled row is.
             let play_disabled = controls.play_disabled();
-            let sync_disabled = controls.own || controls.same_user || controls.same_party;
+            let sync_disabled = controls.sync_disabled();
             let spotify = || ("name", dc_intl::Arg::from("Spotify"));
             group2.push(ActivityMenuItem {
                 label: dc_intl::format(
@@ -2087,8 +2090,10 @@ pub(crate) fn build_activity_menu_items(ctx: &ActivityMenuCtx) -> Vec<ActivityMe
                 subtext: sync_disabled.then(|| {
                     if controls.own {
                         dc_intl::string("AOU/CR").into_owned()
-                    } else {
+                    } else if controls.same_user || controls.same_party {
                         dc_intl::string("m8CScv").into_owned()
+                    } else {
+                        dc_intl::format("SqJBnN", &[spotify()])
                     }
                 }),
                 disabled: sync_disabled,

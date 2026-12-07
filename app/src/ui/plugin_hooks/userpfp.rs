@@ -11,6 +11,10 @@
 //! GAP: the "Allow Host" notice (the desktop client's content security policy; this client loads any https picture).
 
 use super::super::{Root, color, editor_style, modal};
+use super::dataset_cache::{
+    LookupLru, OptUserId, VisitOptStr, atomic_write_file, binary_search_u64, is_file_fresh,
+    read_str, read_u32, write_str,
+};
 use crate::editor::{Editor, EditorEvent};
 use crate::plugins::State;
 use dc_state::{Id, User};
@@ -20,10 +24,17 @@ use gpui::{
     IntoElement, ParentElement, PathPromptOptions, SharedString, StatefulInteractiveElement,
     Styled, StyledImage as _, Subscription, Window, div, img, px,
 };
+use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::fmt;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 const ID: &str = "UserPFP";
 const STORAGE: &str = "plugin-userpfp-avatars";
@@ -32,6 +43,10 @@ const INVITE_LINK: &str = "https://discord.gg/userpfp-1129784704267210844";
 /// UserPFP's own donation page, as the plugin card links it (not this project's support link).
 const DONATION_URL: &str = "https://ko-fi.com/coolesding";
 pub(in crate::ui) const KEY: &str = "plugin-userpfp-database";
+const DISK_FILE: &str = "userpfp.v1.bin";
+const DISK_MAGIC: &[u8; 8] = b"GVUFP001";
+const DISK_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+const MAX_SOURCE_STR: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq)]
 struct Settings {
@@ -94,7 +109,57 @@ struct PackedUrls {
     data: String,
 }
 
+fn decode_packed_url(entry: &str) -> Option<String> {
+    if let Some(rest) = entry.strip_prefix(URL_USERPFP_IMG) {
+        let mut out = String::with_capacity(USERPFP_IMG_URL.len() + rest.len());
+        out.push_str(USERPFP_IMG_URL);
+        out.push_str(rest);
+        Some(out)
+    } else {
+        entry.strip_prefix(URL_VERBATIM).map(str::to_owned)
+    }
+}
+
 impl PackedUrls {
+    fn from_spans(mut spans: Vec<(Id, u32, u32)>, raw: &str) -> Self {
+        spans.sort_unstable_by_key(|(id, _, _)| *id);
+        spans.dedup_by_key(|(id, _, _)| *id);
+        let estimated: usize = spans
+            .iter()
+            .filter_map(|&(_, s, e)| raw.get(s as usize..e as usize))
+            .map(|url| {
+                1 + url
+                    .strip_prefix(USERPFP_IMG_URL)
+                    .map_or(url.len(), str::len)
+            })
+            .sum();
+        let mut users = Vec::with_capacity(spans.len());
+        let mut ends = Vec::with_capacity(spans.len());
+        let mut data = String::with_capacity(estimated);
+        for (id, s, e) in spans {
+            let Some(url) = raw.get(s as usize..e as usize) else {
+                continue;
+            };
+            if let Some(rest) = url.strip_prefix(USERPFP_IMG_URL) {
+                data.push(URL_USERPFP_IMG);
+                data.push_str(rest);
+            } else {
+                data.push(URL_VERBATIM);
+                data.push_str(url);
+            }
+            let Ok(end) = u32::try_from(data.len()) else {
+                break;
+            };
+            users.push(id);
+            ends.push(end);
+        }
+        Self {
+            users: users.into_boxed_slice(),
+            ends: ends.into_boxed_slice(),
+            data,
+        }
+    }
+
     fn from_remote(remote: &serde_json::Map<String, Value>) -> Self {
         let mut pairs: Vec<(Id, &str)> = remote
             .iter()
@@ -138,14 +203,7 @@ impl PackedUrls {
         let index = self.users.binary_search(&user).ok()?;
         let start = index.checked_sub(1).map_or(0, |before| self.ends[before]) as usize;
         let entry = self.data.get(start..self.ends[index] as usize)?;
-        if let Some(rest) = entry.strip_prefix(URL_USERPFP_IMG) {
-            let mut out = String::with_capacity(USERPFP_IMG_URL.len() + rest.len());
-            out.push_str(USERPFP_IMG_URL);
-            out.push_str(rest);
-            Some(out)
-        } else {
-            entry.strip_prefix(URL_VERBATIM).map(str::to_owned)
-        }
+        decode_packed_url(entry)
     }
 
     fn contains(&self, user: Id) -> bool {
@@ -153,10 +211,269 @@ impl PackedUrls {
     }
 }
 
+#[derive(Clone, Debug)]
+struct DiskUrls {
+    path: PathBuf,
+    source_url: String,
+    user_count: usize,
+    data_len: u32,
+    users_offset: u64,
+    ends_offset: u64,
+    data_offset: u64,
+}
+
+impl DiskUrls {
+    fn write_from(path: &Path, source_url: &str, packed: &PackedUrls, seq: u64) -> io::Result<Self> {
+        let user_count = u32::try_from(packed.users.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many userpfp users"))?;
+        let data_len = u32::try_from(packed.data.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "userpfp data too large"))?;
+        atomic_write_file(path, seq, |writer| {
+            writer.write_all(DISK_MAGIC)?;
+            writer.write_all(&user_count.to_le_bytes())?;
+            writer.write_all(&data_len.to_le_bytes())?;
+            write_str(writer, source_url)?;
+            for &id in packed.users.iter() {
+                writer.write_all(&id.to_le_bytes())?;
+            }
+            for &end in packed.ends.iter() {
+                writer.write_all(&end.to_le_bytes())?;
+            }
+            writer.write_all(packed.data.as_bytes())
+        })?;
+        Self::open(path)
+    }
+
+    fn open(path: &Path) -> io::Result<Self> {
+        let mut file = File::open(path)?;
+        let file_len = file.metadata()?.len();
+        let mut magic = [0u8; 8];
+        file.read_exact(&mut magic)?;
+        if &magic != DISK_MAGIC {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "bad userpfp magic",
+            ));
+        }
+        let user_count = read_u32(&mut file)? as usize;
+        let data_len = read_u32(&mut file)?;
+        let source_url = read_str(&mut file, MAX_SOURCE_STR)?;
+        let users_offset = file.stream_position()?;
+        let users_bytes = (user_count as u64)
+            .checked_mul(8)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "userpfp overflow"))?;
+        let ends_offset = users_offset
+            .checked_add(users_bytes)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "userpfp overflow"))?;
+        let ends_bytes = (user_count as u64)
+            .checked_mul(4)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "userpfp overflow"))?;
+        let data_offset = ends_offset
+            .checked_add(ends_bytes)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "userpfp overflow"))?;
+        let expected_len = data_offset
+            .checked_add(u64::from(data_len))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "userpfp overflow"))?;
+        if file_len != expected_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "userpfp file length mismatch",
+            ));
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            source_url,
+            user_count,
+            data_len,
+            users_offset,
+            ends_offset,
+            data_offset,
+        })
+    }
+
+    fn get(&self, user: Id) -> io::Result<Option<String>> {
+        if self.user_count == 0 {
+            return Ok(None);
+        }
+        let mut file = File::open(&self.path)?;
+        let Some(index) = binary_search_u64(&mut file, self.users_offset, self.user_count, user)?
+        else {
+            return Ok(None);
+        };
+        let (start, end) = if let Some(prev) = index.checked_sub(1) {
+            file.seek(SeekFrom::Start(self.ends_offset + (prev as u64) * 4))?;
+            (read_u32(&mut file)?, read_u32(&mut file)?)
+        } else {
+            file.seek(SeekFrom::Start(self.ends_offset))?;
+            (0, read_u32(&mut file)?)
+        };
+        if end < start || end > self.data_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "corrupt userpfp offsets",
+            ));
+        }
+        let mut buf = vec![0u8; (end - start) as usize];
+        file.seek(SeekFrom::Start(self.data_offset + u64::from(start)))?;
+        file.read_exact(&mut buf)?;
+        let entry = std::str::from_utf8(&buf)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid userpfp utf-8"))?;
+        Ok(decode_packed_url(entry))
+    }
+}
+
+/// Zero-AST streaming parser for UserPFP's `{"avatars": {"<id>": "<url>"}}` JSON.
+fn parse_remote_bytes(bytes: &[u8]) -> Option<PackedUrls> {
+    struct AvatarsSeed<'a> {
+        spans: &'a mut Vec<(Id, u32, u32)>,
+        raw: &'a mut String,
+        seen: &'a mut bool,
+    }
+    impl<'de> DeserializeSeed<'de> for AvatarsSeed<'_> {
+        type Value = ();
+
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+            deserializer.deserialize_any(self)
+        }
+    }
+    impl<'de> Visitor<'de> for AvatarsSeed<'_> {
+        type Value = ();
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("userpfp avatars map")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            *self.seen = true;
+            while let Some(OptUserId(user)) = map.next_key::<OptUserId>()? {
+                if let Some(id) = user {
+                    let start = self.raw.len();
+                    let mut append = |url: &str| self.raw.push_str(url);
+                    if map.next_value_seed(VisitOptStr(&mut append))?
+                        && let (Ok(s), Ok(e)) =
+                            (u32::try_from(start), u32::try_from(self.raw.len()))
+                    {
+                        self.spans.push((id, s, e));
+                    } else {
+                        self.raw.truncate(start);
+                    }
+                } else {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(())
+        }
+
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_none<E: de::Error>(self) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(())
+        }
+    }
+
+    struct RootVisitor;
+    impl<'de> Visitor<'de> for RootVisitor {
+        type Value = Option<PackedUrls>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("userpfp response object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Option<PackedUrls>, A::Error> {
+            let mut spans = Vec::new();
+            let mut raw = String::new();
+            let mut seen = false;
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "avatars" {
+                    map.next_value_seed(AvatarsSeed {
+                        spans: &mut spans,
+                        raw: &mut raw,
+                        seen: &mut seen,
+                    })?;
+                } else {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(seen.then(|| PackedUrls::from_spans(spans, &raw)))
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    de.deserialize_map(RootVisitor).ok().flatten()
+}
+
+enum RemoteStore {
+    Memory(Arc<PackedUrls>),
+    Disk(Arc<DiskUrls>),
+}
+
+static REMOTE: RwLock<Option<(u64, RemoteStore)>> = RwLock::new(None);
+static REMOTE_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Parses raw UserPFP HTTP bytes off the UI thread and spills directly to `cache_dir()/userpfp.v1.bin`.
+pub(crate) fn ingest_bytes(source_url: &str, bytes: &[u8]) -> bool {
+    let Some(packed) = parse_remote_bytes(bytes) else {
+        return false;
+    };
+    let seq = REMOTE_GEN.fetch_add(1, Ordering::Relaxed) + 1;
+    if !cfg!(test)
+        && let Some(cache_dir) = crate::storage::cache_dir()
+    {
+        let path = cache_dir.join(DISK_FILE);
+        if let Ok(disk) = DiskUrls::write_from(&path, source_url, &packed, seq) {
+            if let Ok(mut slot) = REMOTE.write() {
+                *slot = Some((seq, RemoteStore::Disk(Arc::new(disk))));
+            }
+            return true;
+        }
+    }
+    if let Ok(mut slot) = REMOTE.write() {
+        *slot = Some((seq, RemoteStore::Memory(Arc::new(packed))));
+    }
+    true
+}
+
+fn lookup_shared_remote(user: Id) -> Option<String> {
+    let (generation, disk) = {
+        let guard = REMOTE.read().ok()?;
+        let (gen_id, store) = guard.as_ref()?;
+        match store {
+            RemoteStore::Memory(packed) => return packed.get(user),
+            RemoteStore::Disk(disk) => (*gen_id, Arc::clone(disk)),
+        }
+    };
+    REMOTE_LRU.with(|cache| {
+        cache
+            .borrow_mut()
+            .get_or_insert_with(generation, user, || disk.get(user).ok().flatten())
+    })
+}
+
 /// Combined avatar lookup: in-session overrides win over the remote list, which wins over local storage.
 struct AvatarStore {
     local: HashMap<Id, String>,
     remote: PackedUrls,
+    use_shared_remote: bool,
     overrides: HashMap<Id, Option<String>>,
 }
 
@@ -165,7 +482,16 @@ impl AvatarStore {
         Self {
             local,
             remote: PackedUrls::default(),
+            use_shared_remote: true,
             overrides: HashMap::new(),
+        }
+    }
+
+    fn remote_get(&self, user: Id) -> Option<String> {
+        if self.use_shared_remote {
+            lookup_shared_remote(user)
+        } else {
+            self.remote.get(user)
         }
     }
 
@@ -173,8 +499,7 @@ impl AvatarStore {
         if let Some(entry) = self.overrides.get(&user) {
             return entry.clone();
         }
-        self.remote
-            .get(user)
+        self.remote_get(user)
             .or_else(|| self.local.get(&user).cloned())
     }
 
@@ -182,11 +507,23 @@ impl AvatarStore {
         if let Some(entry) = self.overrides.get(&user) {
             return entry.is_some();
         }
-        self.remote.contains(user) || self.local.contains_key(&user)
+        let in_remote = if self.use_shared_remote {
+            lookup_shared_remote(user).is_some()
+        } else {
+            self.remote.contains(user)
+        };
+        in_remote || self.local.contains_key(&user)
     }
 
     fn apply_remote(&mut self, remote: &serde_json::Map<String, Value>) {
         self.remote = PackedUrls::from_remote(remote);
+        self.use_shared_remote = false;
+        self.overrides.clear();
+    }
+
+    fn apply_shared_remote(&mut self) {
+        self.remote = PackedUrls::default();
+        self.use_shared_remote = true;
         self.overrides.clear();
     }
 
@@ -198,6 +535,7 @@ impl AvatarStore {
 thread_local! {
     /// `data.avatars`: the local ones, then the remote list over them.
     static AVATARS: RefCell<Option<AvatarStore>> = const { RefCell::new(None) };
+    static REMOTE_LRU: RefCell<LookupLru<String>> = RefCell::new(LookupLru::default());
     static ASKED: Cell<bool> = const { Cell::new(false) };
     static DIALOG: RefCell<Option<Dialog>> = const { RefCell::new(None) };
 }
@@ -303,7 +641,7 @@ pub(in crate::ui) fn userpfp_server_avatar(
 }
 
 impl Root {
-    /// `start`: the list is fetched the first time the plugin is seen on.
+    /// `start`: reuses a fresh `userpfp.v1.bin` table matching `settings.source`, else fetches once.
     pub(in crate::ui) fn userpfp_prepare(&mut self) {
         if ASKED.with(Cell::get) {
             return;
@@ -314,6 +652,21 @@ impl Root {
         ASKED.with(|asked| asked.set(true));
         if settings.source.is_empty() {
             return;
+        }
+        if !cfg!(test)
+            && let Some(cache_dir) = crate::storage::cache_dir()
+        {
+            let path = cache_dir.join(DISK_FILE);
+            if is_file_fresh(&path, DISK_TTL)
+                && let Ok(disk) = DiskUrls::open(&path)
+                && disk.source_url == settings.source
+            {
+                let seq = REMOTE_GEN.fetch_add(1, Ordering::Relaxed) + 1;
+                if let Ok(mut slot) = REMOTE.write() {
+                    *slot = Some((seq, RemoteStore::Disk(Arc::new(disk))));
+                }
+                return;
+            }
         }
         let _ = self.requests.send(crate::net::Request::FetchPublicJson {
             key: KEY.to_owned(),
@@ -330,6 +683,18 @@ impl Root {
     ) -> bool {
         if key != KEY {
             return false;
+        }
+        if let Some(ok) = body.get("streamed").and_then(Value::as_bool) {
+            if ok {
+                avatars(|_| ());
+                AVATARS.with(|cell| {
+                    if let Some(store) = cell.borrow_mut().as_mut() {
+                        store.apply_shared_remote();
+                    }
+                });
+                cx.notify();
+            }
+            return true;
         }
         if let Some(remote) = body["avatars"].as_object() {
             avatars(|_| ());
@@ -848,5 +1213,28 @@ mod tests {
             store.get(7).as_deref(),
             Some("https://custom.example/7.png")
         );
+
+        let raw = serde_json::to_vec(&json!({ "avatars": remote, "meta": 123 })).unwrap();
+        let streamed = parse_remote_bytes(&raw).expect("stream parse userpfp");
+        let dir =
+            std::env::temp_dir().join(format!("gravecord-userpfp-test-{}", std::process::id()));
+        let path = dir.join(DISK_FILE);
+        let disk = DiskUrls::write_from(&path, "https://src.example/data.json", &streamed, 1)
+            .expect("write userpfp.v1.bin");
+        assert_eq!(disk.source_url, "https://src.example/data.json");
+        assert_eq!(
+            disk.get(2).unwrap().as_deref(),
+            Some("https://raw.githubusercontent.com/UserPFP/img/main/2.gif")
+        );
+        assert_eq!(
+            disk.get(5).unwrap().as_deref(),
+            Some("https://raw.githubusercontent.com/UserPFP/img/main/5.png")
+        );
+        assert_eq!(
+            disk.get(9).unwrap().as_deref(),
+            Some("https://other.example/9.png")
+        );
+        assert_eq!(disk.get(7).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

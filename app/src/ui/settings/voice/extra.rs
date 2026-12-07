@@ -718,7 +718,7 @@ impl Root {
             // Connect and the call would wait forever. The channel's page still opens, with Join Voice disabled.
             Some(VoiceBlock::Locked) => {
                 tracing::info!("voice join refused: no Connect permission");
-                self.open_voice_view(guild, channel, cx);
+                self.open_voice_view_mode(guild, channel, false, cx);
                 return;
             }
             None => {}

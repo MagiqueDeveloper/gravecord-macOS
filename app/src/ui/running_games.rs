@@ -47,9 +47,9 @@ pub(super) struct Games {
     /// When an update the limiter refused is due again, and the due time a (detached) timer is set for.
     retry_at: Option<u64>,
     retry_timer: Option<u64>,
-    /// The times the `W` and `Y` timers of module 655116 (the Spotify track's end, a stopped listen-along) are set
-    /// for; a timer whose time is no longer the store's does nothing.
-    pub(super) spotify_timers: [Option<i64>; 2],
+    /// The times the Spotify track-end (`W`), listen-along divergence/next-track (`Y`), and delayed host-pause
+    /// timers are set for; a timer whose time is no longer the store's does nothing.
+    pub(super) spotify_timers: [Option<i64>; 3],
     /// `LocalActivityStore`: the activities games set over the local RPC pipe.
     pub(super) local: dc_state::local_activity::LocalActivityStore,
     connected: bool,
@@ -90,7 +90,7 @@ impl Games {
             limiter: SendLimiter::default(),
             retry_at: None,
             retry_timer: None,
-            spotify_timers: [None, None],
+            spotify_timers: [None, None, None],
             local: dc_state::local_activity::LocalActivityStore::default(),
             connected: false,
             menu: RefCell::new(None),
@@ -481,10 +481,13 @@ impl Root {
             show,
             &status,
         );
+        // Not in the pinned client: SpotifyCrack's `keepSpotifyActivityOnIdle` (`plugin_hooks/spotify_crack.rs`).
+        let spotify_idle = self.detect.idle.since_ms.is_some()
+            && !super::plugin_hooks::spotify_keep_activity_on_idle();
         let spotify = self
             .stores
             .spotify
-            .should_show_activity(self.detect.idle.since_ms.is_some())
+            .should_show_activity(spotify_idle)
             .then(|| {
                 let me = self.stores.current_user.as_ref()?.id;
                 self.stores.spotify.activity(me)

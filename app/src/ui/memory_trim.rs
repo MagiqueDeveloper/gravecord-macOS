@@ -64,13 +64,22 @@ pub(crate) fn start(root: &Entity<Root>, cx: &mut App) {
     .detach();
 }
 
-/// Combined cache threshold (128 MiB across decoded + encoded UI caches) where off-screen encoded eviction
-/// switches to tighter limits instead of waiting for `Images` alone to exceed 128 MiB.
-const COMBINED_PRESSURE_BYTES: usize = 128 * 1024 * 1024;
-const PRESSURE_ENCODED_BUDGET: usize = 48 * 1024 * 1024;
-const PRESSURE_ENCODED_SOFT: usize = 32 * 1024 * 1024;
-const PRESSURE_ENCODED_IDLE_MS: u64 = 180_000;
-const PRESSURE_ENCODED_RECENT_MS: u64 = 30_000;
+/// Combined cache threshold (28 MiB across decoded + encoded UI caches) where off-screen encoded eviction
+/// switches to tighter limits instead of waiting for `Images` alone to exceed `ENCODED_BUDGET`.
+const COMBINED_PRESSURE_BYTES: usize = 28 * 1024 * 1024;
+const PRESSURE_ENCODED_BUDGET: usize = 4 * 1024 * 1024;
+const PRESSURE_ENCODED_SOFT: usize = 2 * 1024 * 1024;
+const PRESSURE_ENCODED_IDLE_MS: u64 = 10_000;
+const PRESSURE_ENCODED_RECENT_MS: u64 = 8_000;
+/// Maximum off-screen disk-cacheable encoded bytes kept for departed channels/routes right after switching routes.
+const ROUTE_CHANGE_ENCODED_BUDGET: usize = 2 * 1024 * 1024;
+/// Minimum bytes reclaimed by a route-change trim before waking the allocator heap trimmer.
+const ROUTE_CHANGE_HEAP_TRIM_MIN_BYTES: usize = 1024 * 1024;
+/// Delay before the one-shot post-paint follow-up trim releases images painted on the route just left.
+const ROUTE_CHANGE_FOLLOWUP_DELAY: Duration = Duration::from_millis(250);
+/// Minimum encoded byte size for thinning an on-screen (`protected`) static disk-backed image once its GPU atlas
+/// tile is already resident (`hollow_ids()`).
+const PROTECTED_THIN_MIN_BYTES: usize = 64 * 1024;
 /// Shop pictures idle off-screen while the Shop is closed expire after 10s, their decoded copies with them (they come
 /// back from the shop-art disk cache): leaving the Shop gives its memory back within one or two passes.
 const SHOP_CLOSED_IDLE_MS: u64 = 10_000;
@@ -136,6 +145,7 @@ thread_local! {
     static NITRO_ATLAS_LEFT_AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
     static PROFILE_LRU: std::cell::RefCell<ProfileLru> = std::cell::RefCell::new(ProfileLru::default());
     static GIF_SEARCH_LRU: std::cell::RefCell<ProfileLru> = std::cell::RefCell::new(ProfileLru::default());
+    static ROUTE_TRIM_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Records recent use/arrival of a `profile:*` key in `Root::fetched` for LRU eviction.
@@ -162,24 +172,101 @@ fn thins_drawn() -> bool {
     true
 }
 
+fn is_animated_media_url(url: &str) -> bool {
+    if crate::net::is_shop_animated_url(url) {
+        return true;
+    }
+    let (path, rest) = match url.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (url.split('#').next().unwrap_or(url), ""),
+    };
+    let lower_path = path.to_ascii_lowercase();
+    if lower_path.ends_with(".gif")
+        || lower_path.ends_with(".gifv")
+        || lower_path.ends_with(".apng")
+        || lower_path.ends_with(".avif")
+    {
+        return true;
+    }
+    let query = rest.split('#').next().unwrap_or(rest).to_ascii_lowercase();
+    query.split('&').any(|pair| {
+        pair == "animated=true"
+            || pair == "format=gif"
+            || pair == "format=apng"
+            || pair == "format=avif"
+    })
+}
+
 /// The pictures that may be kept without their encoded bytes while the atlas holds them: pure `img()` stills whose
-/// bytes are never read directly (excluding gradients, clips, animated tiles, and Discover `/app-icons/` which feed
-/// banner palette extraction), read back from the disk cache by their address.
-fn thinnable(key: &str, url: &str) -> bool {
+/// bytes are not needed for animation streaming or palette extraction (`thin_drawn` also rejects animated image bytes),
+/// read back from the disk cache by their address.
+fn thinnable_with_disk_cache(key: &str, url: &str, disk_cache_enabled: bool) -> bool {
+    if !disk_cache_enabled {
+        return false;
+    }
     // The gradient's picture and the Wumpus clip are read from their bytes.
     if key == super::nitro::home::BACKGROUND_KEY || key == "nitro-home:wumpus" {
         return false;
     }
-    let page_art = key.starts_with("nitro-art:")
+    if is_animated_media_url(url) {
+        return false;
+    }
+    if key.starts_with("shop:img:") {
+        return !url.starts_with("data:") && !url.starts_with("file:");
+    }
+    let static_still = key.starts_with("nitro-art:")
         || key.starts_with("nitro-home:")
         || key.starts_with("sticker:")
         || key == "video-background:upsell-art"
+        || key.starts_with("attachment:")
+        || key.starts_with("embed:")
+        || key.starts_with("lightbox:stage:")
+        || key.starts_with("lightbox:original:")
+        || key.starts_with("guild-banner:")
+        || key.starts_with("banner:")
         || (key.starts_with("discover:img:")
             && (url.contains("/discovery-splashes/") || url.contains("/icons/")))
         || (key.starts_with("https://")
             && key == url
             && (url.contains("/assets/content/") || url.contains("/promotions/premium-marketing/")));
-    page_art && crate::net::disk_cacheable_raw_image(key, url)
+    static_still && crate::net::disk_cacheable_raw_image_kind(key, url)
+}
+
+#[cfg(test)]
+fn thinnable(key: &str, url: &str) -> bool {
+    thinnable_with_disk_cache(key, url, crate::ui::start_cache::enabled())
+}
+
+/// Decides whether one hollow (GPU-atlas-resident) image may drop its raw encoded bytes.
+/// Off-screen entries use `thinnable_with_disk_cache`; on-screen (`protected`) static disk-backed stills
+/// are also thinned when `bytes_len >= PROTECTED_THIN_MIN_BYTES`, except while shown inside an open lightbox.
+#[allow(clippy::too_many_arguments)]
+fn thinnable_entry(
+    key: &str,
+    url: &str,
+    id: u64,
+    bytes_len: usize,
+    protected: &std::collections::HashSet<u64>,
+    lightbox_open: bool,
+    lightbox_active_key: Option<&str>,
+    disk_cache_enabled: bool,
+) -> bool {
+    if !thinnable_with_disk_cache(key, url, disk_cache_enabled) {
+        return false;
+    }
+    if protected.contains(&id) {
+        if bytes_len < PROTECTED_THIN_MIN_BYTES {
+            return false;
+        }
+        if lightbox_open
+            && (key.starts_with("lightbox:stage:")
+                || key.starts_with("lightbox:original:")
+                || lightbox_active_key == Some(key))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(Clone, Copy, Default)]
@@ -191,6 +278,13 @@ struct OpenSurfaces {
     quests: bool,
     nitro: bool,
     profile: bool,
+    lightbox: bool,
+}
+
+#[derive(Clone, Copy)]
+struct OpenChannelMedia<'a> {
+    embed_messages: &'a std::collections::HashSet<dc_state::Id>,
+    attachments: &'a std::collections::HashSet<dc_state::Id>,
 }
 
 fn embed_message_id(key: &str) -> Option<dc_state::Id> {
@@ -201,11 +295,17 @@ fn embed_message_id(key: &str) -> Option<dc_state::Id> {
         .ok()
 }
 
+fn attachment_key_id(key: &str) -> Option<dc_state::Id> {
+    key.strip_prefix("attachment:")?
+        .parse::<dc_state::Id>()
+        .ok()
+}
+
 fn closed_surface_evictable(
     key: &str,
     url: &str,
     open: OpenSurfaces,
-    open_embed_messages: Option<&std::collections::HashSet<dc_state::Id>>,
+    open_media: Option<OpenChannelMedia<'_>>,
 ) -> bool {
     if key == super::nitro::home::BACKGROUND_KEY
         || key == "nitro-home:wumpus"
@@ -219,9 +319,15 @@ fn closed_surface_evictable(
         || key == "overlay_nux_settings"
         || key.starts_with("language-flag:")
         || key == "theme_upsell_banner";
-    let closed_channel_embed = open_embed_messages.is_some_and(|messages| {
-        embed_message_id(key).is_some_and(|message_id| !messages.contains(&message_id))
+    let closed_channel_embed = open_media.is_some_and(|media| {
+        embed_message_id(key).is_some_and(|message_id| !media.embed_messages.contains(&message_id))
     });
+    let closed_channel_attachment = open_media.is_some_and(|media| {
+        attachment_key_id(key)
+            .is_some_and(|attachment_id| !media.attachments.contains(&attachment_id))
+    });
+    let closed_lightbox = !open.lightbox
+        && (key.starts_with("lightbox:original:") || key.starts_with("lightbox:stage:"));
     (!open.stickers && key.starts_with("sticker:"))
         || (!open.discover && key.starts_with("discover:img:"))
         || (!open.settings && settings_art)
@@ -234,7 +340,9 @@ fn closed_surface_evictable(
             && key.starts_with("https://")
             && key == url
             && (url.contains("/assets/content/") || url.contains("/promotions/premium-marketing/")))
+        || closed_lightbox
         || closed_channel_embed
+        || closed_channel_attachment
 }
 
 fn closed_surface_atlas_evictable(key: &str, url: &str, open_or_recent: OpenSurfaces) -> bool {
@@ -249,7 +357,7 @@ fn closed_surface_encoded_evictable(
     key: &str,
     url: &str,
     open: OpenSurfaces,
-    open_embed_messages: &std::collections::HashSet<dc_state::Id>,
+    open_media: OpenChannelMedia<'_>,
     immediate_hidden: bool,
     disk_cache_enabled: bool,
 ) -> bool {
@@ -259,9 +367,64 @@ fn closed_surface_encoded_evictable(
     if immediate_hidden && key.starts_with("app_icon:") {
         return false;
     }
-    let matched = closed_surface_evictable(key, url, open, Some(open_embed_messages))
+    let matched = closed_surface_evictable(key, url, open, Some(open_media))
         || (immediate_hidden && !open.shop && key.starts_with("shop:img:"));
     matched && disk_cache_enabled && crate::net::disk_cacheable_raw_image_kind(key, url)
+}
+
+fn route_change_encoded_evictable(
+    key: &str,
+    url: &str,
+    open: OpenSurfaces,
+    open_media: OpenChannelMedia<'_>,
+    disk_cache_enabled: bool,
+) -> bool {
+    if !disk_cache_enabled {
+        return false;
+    }
+    if !open.shop
+        && key.starts_with("shop:img:")
+        && !url.starts_with("data:")
+        && !url.starts_with("file:")
+    {
+        return true;
+    }
+    if !crate::net::disk_cacheable_raw_image_kind(key, url) {
+        return false;
+    }
+    let departed_attachment = attachment_key_id(key)
+        .is_some_and(|attachment_id| !open_media.attachments.contains(&attachment_id));
+    let departed_embed = embed_message_id(key)
+        .is_some_and(|message_id| !open_media.embed_messages.contains(&message_id));
+    let closed_lightbox = !open.lightbox
+        && (key.starts_with("lightbox:original:") || key.starts_with("lightbox:stage:"));
+    let departed_route_art = (!open.discover && key.starts_with("discover:img:"))
+        || (!open.quests && (key.starts_with("quest-reward:") || key.starts_with("quests:")))
+        || (!open.nitro
+            && (key.starts_with("nitro-art:") || key.starts_with("nitro-home:"))
+            && key != super::nitro::home::BACKGROUND_KEY
+            && key != "nitro-home:wumpus");
+    departed_attachment || departed_embed || closed_lightbox || departed_route_art
+}
+
+fn evict_route_change_encoded_in(
+    images: &mut super::image_retry::Images,
+    requested: &mut std::collections::HashSet<String>,
+    open_surfaces: OpenSurfaces,
+    open_media: OpenChannelMedia<'_>,
+    protected: &std::collections::HashSet<u64>,
+    budget: usize,
+    disk_cache_enabled: bool,
+) -> (Vec<String>, usize) {
+    let before = images.encoded_bytes();
+    let dropped = images.evict_matching_to_budget(protected, budget, |key, url| {
+        route_change_encoded_evictable(key, url, open_surfaces, open_media, disk_cache_enabled)
+    });
+    for key in &dropped {
+        requested.remove(key);
+    }
+    let freed = before.saturating_sub(images.encoded_bytes());
+    (dropped, freed)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -271,7 +434,7 @@ fn evict_closed_surface_encoded_in(
     now_ms: u64,
     min_idle_ms: u64,
     open_surfaces: OpenSurfaces,
-    open_embed_messages: &std::collections::HashSet<dc_state::Id>,
+    open_media: OpenChannelMedia<'_>,
     protected: &std::collections::HashSet<u64>,
     tracked: &std::collections::HashSet<u64>,
     disk_cache_enabled: bool,
@@ -285,7 +448,7 @@ fn evict_closed_surface_encoded_in(
                 key,
                 url,
                 open_surfaces,
-                open_embed_messages,
+                open_media,
                 immediate_hidden,
                 disk_cache_enabled,
             )
@@ -332,6 +495,7 @@ impl Root {
             + self.images.encoded_bytes()
             + self.gif_tiles.borrow().decoded_used()
             + self.member_avatars.borrow().tracked_bytes()
+            + self.nameplates.borrow().perf_size().bytes
             + {
                 let pe = self.profile_effects.borrow();
                 pe.decoded_bytes() + pe.encoded_bytes()
@@ -451,7 +615,7 @@ impl Root {
                 super::image_retry::now_ms(),
                 &protected,
                 super::image_retry::ENCODED_BUDGET,
-                super::image_retry::ENCODED_BUDGET * 3 / 4,
+                super::image_retry::ENCODED_SOFT_BUDGET,
                 super::image_retry::ENCODED_IDLE_MS,
                 super::image_retry::ENCODED_RECENT_MS,
                 shop_idle,
@@ -472,12 +636,34 @@ impl Root {
             self.requested.remove(&key);
         }
         if thins_drawn() {
-            // What is on screen keeps its bytes: a new size of it decodes at once instead of waiting for the disk.
-            let mut hollow = super::image_cache::hollow_ids();
-            hollow.retain(|id| !protected.contains(id));
+            let hollow = super::image_cache::hollow_ids();
             if !hollow.is_empty() {
-                for thin in self.images.thin_drawn(&hollow, thinnable) {
+                let lightbox_open = self.lightbox.is_some();
+                let lightbox_active_key = self
+                    .lightbox
+                    .as_ref()
+                    .and_then(|open| open.items.get(open.index))
+                    .map(|item| item.key.clone());
+                let disk_cache_enabled = crate::ui::start_cache::enabled();
+                let before_thin = self.images.encoded_bytes();
+                for thin in self.images.thin_drawn_if(&hollow, |key, url, id, bytes_len| {
+                    thinnable_entry(
+                        key,
+                        url,
+                        id,
+                        bytes_len,
+                        &protected,
+                        lightbox_open,
+                        lightbox_active_key.as_deref(),
+                        disk_cache_enabled,
+                    )
+                }) {
                     super::image_cache::thin(&thin);
+                }
+                if before_thin.saturating_sub(self.images.encoded_bytes())
+                    >= ROUTE_CHANGE_HEAP_TRIM_MIN_BYTES
+                {
+                    crate::heap_trim::wake();
                 }
             }
         }
@@ -548,6 +734,7 @@ impl Root {
                 quests: !quests_atlas_due,
                 nitro: !nitro_atlas_due,
                 profile: profile_open,
+                lightbox: open_surfaces.lightbox,
             };
             let surface_atlas_ids =
                 self.images
@@ -651,6 +838,7 @@ impl Root {
                 drop_discover_json,
             );
         }
+        self.prune_inactive_member_lists();
         let budget = if pressure {
             dc_state::StoreBudget::CRITICAL
         } else {
@@ -688,6 +876,160 @@ impl Root {
             quests: self.quests_active(),
             nitro: self.nitro_open && self.guild.is_none() && self.channel.is_none(),
             profile: self.profile.is_some() || self.full_profile.is_some(),
+            lightbox: self.lightbox.is_some(),
+        }
+    }
+
+    fn collect_open_channel_media(
+        &self,
+    ) -> (
+        std::collections::HashSet<dc_state::Id>,
+        std::collections::HashSet<dc_state::Id>,
+    ) {
+        let mut open_embed_messages = std::collections::HashSet::new();
+        let mut open_attachments = std::collections::HashSet::new();
+        for channel in self.pinned_channel_set() {
+            if let Some(messages) = self.stores.messages.get(&channel) {
+                for message in messages {
+                    open_embed_messages.insert(message.id);
+                    for attachment in &message.attachments {
+                        open_attachments.insert(attachment.id);
+                    }
+                    if let Some(copy) = message.forwarded_copy() {
+                        for attachment in &copy.attachments {
+                            open_attachments.insert(attachment.id);
+                        }
+                    }
+                }
+            }
+        }
+        (open_embed_messages, open_attachments)
+    }
+
+    /// Synchronous encoded-only trim invoked directly inside `select()` when switching channels
+    /// (where no `&mut App` is threaded through). Releases departed-channel disk-cacheable encoded
+    /// bytes above [`ROUTE_CHANGE_ENCODED_BUDGET`] and prunes stale inactive `MemberList` caches.
+    pub(in crate::ui) fn trim_offscreen_encoded_on_route_change(&mut self) {
+        super::image_cache::sync_painted();
+        let protected = self.protected_image_ids();
+        let open_surfaces = self.open_surfaces();
+        let disk_cache_enabled = crate::ui::start_cache::enabled();
+        let (open_embed_messages, open_attachments) = self.collect_open_channel_media();
+        let open_media = OpenChannelMedia {
+            embed_messages: &open_embed_messages,
+            attachments: &open_attachments,
+        };
+        let (dropped, freed) = evict_route_change_encoded_in(
+            &mut self.images,
+            &mut self.requested,
+            open_surfaces,
+            open_media,
+            &protected,
+            ROUTE_CHANGE_ENCODED_BUDGET,
+            disk_cache_enabled,
+        );
+        if !dropped.is_empty() {
+            self.images.shrink_sparse();
+            super::image_retry::shrink_set_if_sparse(&mut self.requested);
+        }
+        if self.stores.member_lists.list_count() > 1 {
+            self.prune_inactive_member_lists();
+        }
+        if freed >= ROUTE_CHANGE_HEAP_TRIM_MIN_BYTES {
+            crate::heap_trim::wake();
+        }
+    }
+
+    /// Immediate route/channel-switch trim: evicts off-screen disk-cacheable encoded bytes belonging
+    /// to departed channels/routes down to [`ROUTE_CHANGE_ENCODED_BUDGET`], releases off-screen Shop
+    /// decoded atlas tiles right when leaving Shop, prunes stale member lists, and wakes `heap_trim`
+    /// when at least 1 MiB was freed. Schedules one coalesced post-paint follow-up pass when painted
+    /// images from the previous route are still marked `protected` prior to the new route's paint.
+    pub(in crate::ui) fn trim_offscreen_on_route_change(&mut self, cx: &mut gpui::App) {
+        self.trim_offscreen_on_route_change_pass(true, cx);
+    }
+
+    fn trim_offscreen_on_route_change_pass(&mut self, schedule_followup: bool, cx: &mut gpui::App) {
+        super::image_cache::sync_painted();
+        let protected = self.protected_image_ids();
+        let open_surfaces = self.open_surfaces();
+        let disk_cache_enabled = crate::ui::start_cache::enabled();
+        let before_pixels = super::image_cache::pixels_size().bytes;
+        if !open_surfaces.shop {
+            let tracked = super::image_cache::tracked_ids();
+            let shop_atlas_ids =
+                self.images
+                    .tracked_ids_matching(&tracked, &protected, |key, url| {
+                        key.starts_with("shop:img:")
+                            && !url.starts_with("data:")
+                            && !url.starts_with("file:")
+                    });
+            if !shop_atlas_ids.is_empty() {
+                super::image_cache::release(&shop_atlas_ids, cx);
+            }
+        }
+        let (open_embed_messages, open_attachments) = self.collect_open_channel_media();
+        let open_media = OpenChannelMedia {
+            embed_messages: &open_embed_messages,
+            attachments: &open_attachments,
+        };
+        let (dropped, freed_encoded) = evict_route_change_encoded_in(
+            &mut self.images,
+            &mut self.requested,
+            open_surfaces,
+            open_media,
+            &protected,
+            ROUTE_CHANGE_ENCODED_BUDGET,
+            disk_cache_enabled,
+        );
+        let gone = self.images.take_gone_ids();
+        if !gone.is_empty() {
+            super::image_cache::forget_unpainted(&gone, cx);
+        }
+        if !dropped.is_empty() {
+            self.images.shrink_sparse();
+            super::image_retry::shrink_set_if_sparse(&mut self.requested);
+        }
+        if self.stores.member_lists.list_count() > 1 {
+            self.prune_inactive_member_lists();
+        }
+        let freed_pixels = before_pixels.saturating_sub(super::image_cache::pixels_size().bytes);
+        if freed_encoded.saturating_add(freed_pixels) >= ROUTE_CHANGE_HEAP_TRIM_MIN_BYTES {
+            crate::heap_trim::wake();
+        }
+        if schedule_followup {
+            let has_protected_departed = self.images.iter().any(|(key, image)| {
+                protected.contains(&image.id)
+                    && self.images.remembered_url(key).is_some_and(|url| {
+                        route_change_encoded_evictable(
+                            key,
+                            url,
+                            open_surfaces,
+                            open_media,
+                            disk_cache_enabled,
+                        )
+                    })
+            });
+            if has_protected_departed {
+                let generation = ROUTE_TRIM_GEN.with(|cell| {
+                    let next = cell.get().wrapping_add(1);
+                    cell.set(next);
+                    next
+                });
+                let root = self.weak.clone();
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(ROUTE_CHANGE_FOLLOWUP_DELAY)
+                        .await;
+                    if ROUTE_TRIM_GEN.get() != generation {
+                        return;
+                    }
+                    let _ = root.update(cx, |root, cx| {
+                        root.trim_offscreen_on_route_change_pass(false, cx);
+                    });
+                })
+                .detach();
+            }
         }
     }
 
@@ -703,19 +1045,18 @@ impl Root {
         tracked: &std::collections::HashSet<u64>,
     ) {
         let open_surfaces = self.open_surfaces();
-        let open_embed_messages: std::collections::HashSet<dc_state::Id> = self
-            .pinned_channel_set()
-            .into_iter()
-            .filter_map(|channel| self.stores.messages.get(&channel))
-            .flat_map(|messages| messages.iter().map(|message| message.id))
-            .collect();
+        let (open_embed_messages, open_attachments) = self.collect_open_channel_media();
+        let open_media = OpenChannelMedia {
+            embed_messages: &open_embed_messages,
+            attachments: &open_attachments,
+        };
         evict_closed_surface_encoded_in(
             &mut self.images,
             &mut self.requested,
             now_ms,
             min_idle_ms,
             open_surfaces,
-            &open_embed_messages,
+            open_media,
             protected,
             tracked,
             crate::ui::start_cache::enabled(),
@@ -772,7 +1113,7 @@ impl Root {
             if let Some(guild) = self.guild
                 && let Some(list) = self.stores.member_lists.get(&guild)
             {
-                for row in &list.rows {
+                for row in list.rows.populated_values() {
                     if keep.len() >= MAX_PLUGIN_PROFILES {
                         return keep;
                     }
@@ -865,6 +1206,9 @@ const GPUI_IDLE_TRIM_AFTER: Duration = Duration::from_secs(15);
 const GPUI_QUIET_MAX_DRAWS: u64 = 3;
 /// Minimum interval between quiet-rate trims when no draw burst or route change intervened.
 const GPUI_QUIET_RETRIM_AFTER: Duration = Duration::from_secs(30);
+/// Maximum delay before reclaiming high-water GPUI scratch buffers even while continuous animations
+/// (such as `AlwaysAnimate` or playing GIFs) keep `delta_draws > GPUI_QUIET_MAX_DRAWS`.
+const GPUI_ACTIVE_RETRIM_AFTER: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct IdleRoute {
@@ -884,6 +1228,7 @@ struct IdleTrimState {
     last_trimmed_at: Option<Instant>,
     last_route: Option<IdleRoute>,
     pending_after_activity: bool,
+    pending_since: Option<Instant>,
 }
 
 /// Releases high-water GPUI arenas, spare and oversized rendered frame/layout buffers, glyph raster bounds,
@@ -901,6 +1246,7 @@ fn idle_trim_due(
 ) -> bool {
     if state.last_route.is_some_and(|prev| prev != route) {
         state.pending_after_activity = true;
+        state.pending_since.get_or_insert(now);
     }
     state.last_route = Some(route);
 
@@ -909,6 +1255,7 @@ fn idle_trim_due(
 
     if delta_draws.is_some_and(|delta| delta > GPUI_QUIET_MAX_DRAWS) {
         state.pending_after_activity = true;
+        state.pending_since.get_or_insert(now);
     }
 
     if state.last_trimmed_draw == Some(draws) {
@@ -925,11 +1272,19 @@ fn idle_trim_due(
             || state
                 .last_trimmed_at
                 .is_none_or(|at| now.saturating_duration_since(at) >= GPUI_QUIET_RETRIM_AFTER));
+    let active_ready = state.pending_after_activity
+        && state
+            .pending_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= GPUI_ACTIVE_RETRIM_AFTER)
+        && state
+            .last_trimmed_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= GPUI_ACTIVE_RETRIM_AFTER);
 
-    if fully_idle || quiet_ready {
+    if fully_idle || quiet_ready || active_ready {
         state.last_trimmed_draw = Some(draws);
         state.last_trimmed_at = Some(now);
         state.pending_after_activity = false;
+        state.pending_since = None;
         true
     } else {
         false
@@ -944,6 +1299,7 @@ thread_local! {
             last_trimmed_at: None,
             last_route: None,
             pending_after_activity: false,
+            pending_since: None,
         })
     };
 }
@@ -968,6 +1324,7 @@ fn startup_quiet_trim_due(
     }
     if state.last_route.is_some_and(|prev| prev != route) {
         state.pending_after_activity = true;
+        state.pending_since.get_or_insert(now);
     }
     state.last_route = Some(route);
 
@@ -976,6 +1333,7 @@ fn startup_quiet_trim_due(
 
     if delta_draws.is_some_and(|delta| delta > GPUI_QUIET_MAX_DRAWS) {
         state.pending_after_activity = true;
+        state.pending_since.get_or_insert(now);
         return false;
     }
     if last_draw.is_none() || state.last_trimmed_draw == Some(draws) {
@@ -985,6 +1343,7 @@ fn startup_quiet_trim_due(
         state.last_trimmed_draw = Some(draws);
         state.last_trimmed_at = Some(now);
         state.pending_after_activity = false;
+        state.pending_since = None;
         true
     } else {
         false
@@ -1637,9 +1996,15 @@ mod tests {
             quests: true,
             nitro: true,
             profile: true,
+            lightbox: true,
         };
         let all_closed = OpenSurfaces::default();
         let open_embeds = std::collections::HashSet::from([100u64, 200u64]);
+        let open_attachments = std::collections::HashSet::from([501u64]);
+        let open_media = OpenChannelMedia {
+            embed_messages: &open_embeds,
+            attachments: &open_attachments,
+        };
 
         assert!(closed_surface_evictable(
             "sticker:7",
@@ -1648,7 +2013,7 @@ mod tests {
                 stickers: false,
                 ..all_open
             },
-            Some(&open_embeds),
+            Some(open_media),
         ));
         assert!(!closed_surface_evictable(
             "sticker:7",
@@ -1657,25 +2022,25 @@ mod tests {
                 stickers: true,
                 ..all_closed
             },
-            Some(&open_embeds),
+            Some(open_media),
         ));
         assert!(!closed_surface_evictable(
             super::super::nitro::home::BACKGROUND_KEY,
             "https://cdn.discordapp.com/assets/bg.png",
             all_closed,
-            Some(&open_embeds),
+            Some(open_media),
         ));
         assert!(!closed_surface_evictable(
             "nitro-home:wumpus",
             "https://cdn.discordapp.com/assets/wumpus.webp",
             all_closed,
-            Some(&open_embeds),
+            Some(open_media),
         ));
         assert!(!closed_surface_evictable(
             super::super::quests::HERO_VIDEO_KEY,
             "https://cdn.discordapp.com/assets/hero.mp4",
             all_closed,
-            Some(&open_embeds),
+            Some(open_media),
         ));
         assert!(closed_surface_evictable(
             "discover:img:https://cdn.discordapp.com/discovery-splashes/1/a.jpg",
@@ -1684,7 +2049,7 @@ mod tests {
                 discover: false,
                 ..all_open
             },
-            Some(&open_embeds),
+            Some(open_media),
         ));
         let settings_closed = OpenSurfaces {
             settings: false,
@@ -1694,7 +2059,7 @@ mod tests {
             "app_icon:3",
             "https://discord.com/assets/abc.webp",
             settings_closed,
-            Some(&open_embeds),
+            Some(open_media),
         ));
         // Tiny `app_icon:*` previews remain excluded from thinning and 60 s atlas release.
         assert!(!thinnable(
@@ -1768,25 +2133,70 @@ mod tests {
             "embed:100:0:image",
             embed_url,
             all_closed,
-            Some(&open_embeds),
+            Some(open_media),
         ));
         assert!(closed_surface_evictable(
             "embed:999:0:image",
             embed_url,
             all_closed,
-            Some(&open_embeds),
+            Some(open_media),
         ));
         assert!(!closed_surface_evictable(
             "embed:not-a-snowflake:0:image",
             embed_url,
             all_closed,
-            Some(&open_embeds),
+            Some(open_media),
         ));
         assert!(!closed_surface_atlas_evictable(
             "embed:999:0:image",
             embed_url,
             all_closed,
         ));
+        // Closed-channel `attachment:*` and closed lightbox stage/original images are evictable.
+        let att_url = "https://media.discordapp.net/attachments/1/2/photo.png";
+        assert!(!closed_surface_evictable(
+            "attachment:501",
+            att_url,
+            all_closed,
+            Some(open_media),
+        ));
+        assert!(closed_surface_evictable(
+            "attachment:999",
+            att_url,
+            all_closed,
+            Some(open_media),
+        ));
+        assert!(closed_surface_evictable(
+            "lightbox:original:attachment:501",
+            att_url,
+            all_closed,
+            Some(open_media),
+        ));
+        assert!(closed_surface_evictable(
+            "lightbox:stage:attachment:501",
+            att_url,
+            all_closed,
+            Some(open_media),
+        ));
+        assert!(!closed_surface_evictable(
+            "lightbox:original:attachment:501",
+            att_url,
+            OpenSurfaces {
+                lightbox: true,
+                ..all_closed
+            },
+            Some(open_media),
+        ));
+        assert!(is_animated_media_url(
+            "https://cdn.discordapp.com/attachments/1/2/clip.gif"
+        ));
+        assert!(is_animated_media_url(
+            "https://cdn.discordapp.com/attachments/1/2/clip.webp?animated=true"
+        ));
+        assert!(is_animated_media_url(
+            "https://cdn.discordapp.com/media/v1/collectibles-shop/1/animated"
+        ));
+        assert!(!is_animated_media_url(att_url));
     }
 
     #[test]
@@ -1962,6 +2372,40 @@ mod tests {
     }
 
     #[test]
+    fn gpui_idle_trim_reclaims_periodically_during_continuous_animations() {
+        let t0 = Instant::now();
+        let friends = IdleRoute::default();
+        let mut state = IdleTrimState::default();
+
+        // Startup baseline + continuous 60fps animation (`delta_draws = 600 > 3`).
+        assert!(!idle_trim_due(&mut state, 10, Some(t0), friends, t0));
+        assert!(!idle_trim_due(
+            &mut state,
+            610,
+            Some(t0 + Duration::from_secs(10)),
+            friends,
+            t0 + Duration::from_secs(10),
+        ));
+        assert!(!idle_trim_due(
+            &mut state,
+            1210,
+            Some(t0 + Duration::from_secs(20)),
+            friends,
+            t0 + Duration::from_secs(20),
+        ));
+        assert!(
+            idle_trim_due(
+                &mut state,
+                1810,
+                Some(t0 + Duration::from_secs(30)),
+                friends,
+                t0 + Duration::from_secs(30),
+            ),
+            "sustained animation must still trigger high-water trim after GPUI_ACTIVE_RETRIM_AFTER"
+        );
+    }
+
+    #[test]
     fn critical_pre_release_snapshot_protects_on_screen_encoded_assets() {
         let mut images = super::super::image_retry::Images::default();
         let payload = vec![0xAB; 64];
@@ -2106,6 +2550,11 @@ mod tests {
         );
 
         let open_embeds = std::collections::HashSet::from([100u64]);
+        let open_attachments = std::collections::HashSet::new();
+        let open_media = OpenChannelMedia {
+            embed_messages: &open_embeds,
+            attachments: &open_attachments,
+        };
         // `protected` covers on-screen + AlwaysAnimate active pins (including composed nameplates and
         // a `shop:img:*` reused by an active member-avatar decoration).
         let protected =
@@ -2123,7 +2572,7 @@ mod tests {
             now_ms.saturating_add(5_000),
             CLOSED_SURFACE_IDLE_MS,
             closed_except_profile,
-            &open_embeds,
+            open_media,
             &protected,
             &tracked,
             true,
@@ -2137,7 +2586,7 @@ mod tests {
             now_ms,
             0,
             closed_except_profile,
-            &open_embeds,
+            open_media,
             &protected,
             &tracked,
             false,
@@ -2157,7 +2606,7 @@ mod tests {
             now_ms,
             0,
             routes_open,
-            &open_embeds,
+            open_media,
             &protected,
             &tracked,
             true,
@@ -2177,7 +2626,7 @@ mod tests {
             now_ms,
             0,
             closed_except_profile,
-            &open_embeds,
+            open_media,
             &protected,
             &tracked,
             true,
@@ -2197,5 +2646,237 @@ mod tests {
         assert!(images.contains_key(data_nitro));
         assert!(images.contains_key(nameplate));
         assert!(images.contains_key(avatar_live));
+    }
+
+    #[test]
+    fn route_change_evicts_departed_channel_and_shop_media_to_budget_keeping_active_and_picker() {
+        let mut images = super::super::image_retry::Images::default();
+        let mut requested = std::collections::HashSet::new();
+        let mut insert = |key: &str, url: &str, size: usize, seed: u8, at_ms: u64| -> u64 {
+            let mut bytes = vec![seed; size];
+            bytes[0] = seed;
+            let image =
+                std::sync::Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes));
+            let id = image.id;
+            images.remember_url(key, url);
+            images.insert_at(key.to_owned(), image, at_ms);
+            requested.insert(key.to_owned());
+            id
+        };
+
+        let chunk = 1024 * 1024;
+        // Departed channel + closed lightbox + departed Shop art (total 4 MiB, freshly touched at t=9999).
+        insert(
+            "attachment:200",
+            "https://media.discordapp.net/attachments/1/200/old.png",
+            chunk,
+            1,
+            1_000,
+        );
+        insert(
+            "embed:201:0:image",
+            "https://media.discordapp.net/external/old/https/example.com/e.png",
+            chunk,
+            2,
+            2_000,
+        );
+        insert(
+            "lightbox:original:attachment:200",
+            "https://media.discordapp.net/attachments/1/200/old_full.png",
+            chunk,
+            3,
+            3_000,
+        );
+        insert(
+            "shop:img:https://cdn.discordapp.com/media/v1/collectibles-shop/9/static",
+            "https://cdn.discordapp.com/media/v1/collectibles-shop/9/static",
+            chunk,
+            4,
+            4_000,
+        );
+        // Active channel media, pinned GIF picker tile, and protected on-screen Shop decoration must stay.
+        insert(
+            "attachment:100",
+            "https://media.discordapp.net/attachments/1/100/active.png",
+            chunk,
+            5,
+            500,
+        );
+        insert(
+            "embed:101:0:image",
+            "https://media.discordapp.net/external/new/https/example.com/active.png",
+            chunk,
+            6,
+            500,
+        );
+        let picker_id = insert(
+            "gif:555",
+            "https://media.tenor.com/abc/tile.webp",
+            chunk,
+            7,
+            500,
+        );
+        let protected_shop_id = insert(
+            "shop:img:https://cdn.discordapp.com/avatar-decoration-presets/8/static.png",
+            "https://cdn.discordapp.com/avatar-decoration-presets/8/static.png",
+            chunk,
+            8,
+            500,
+        );
+
+        let open_embeds = std::collections::HashSet::from([101u64]);
+        let open_attachments = std::collections::HashSet::from([100u64]);
+        let open_media = OpenChannelMedia {
+            embed_messages: &open_embeds,
+            attachments: &open_attachments,
+        };
+        let protected = std::collections::HashSet::from([picker_id, protected_shop_id]);
+        let open_surfaces = OpenSurfaces::default();
+
+        let (dropped, freed) = evict_route_change_encoded_in(
+            &mut images,
+            &mut requested,
+            open_surfaces,
+            open_media,
+            &protected,
+            ROUTE_CHANGE_ENCODED_BUDGET,
+            true,
+        );
+        // Oldest 2 MiB of departed media evicted immediately (recent_ms = 0), keeping 2 MiB budget.
+        assert_eq!(
+            dropped,
+            vec!["attachment:200".to_owned(), "embed:201:0:image".to_owned()]
+        );
+        assert_eq!(freed, 2 * chunk);
+        assert!(!requested.contains("attachment:200"));
+        assert!(!requested.contains("embed:201:0:image"));
+        assert!(images.contains_key("lightbox:original:attachment:200"));
+        assert!(images.contains_key(
+            "shop:img:https://cdn.discordapp.com/media/v1/collectibles-shop/9/static"
+        ));
+        assert!(images.contains_key("attachment:100"));
+        assert!(images.contains_key("embed:101:0:image"));
+        assert!(images.contains_key("gif:555"));
+        assert!(images.contains_key(
+            "shop:img:https://cdn.discordapp.com/avatar-decoration-presets/8/static.png"
+        ));
+    }
+
+    #[test]
+    fn large_protected_static_disk_backed_images_thin_while_small_animated_and_active_lightbox_stay()
+    {
+        let mut images = super::super::image_retry::Images::default();
+        let mut insert = |key: &str, url: &str, format: gpui::ImageFormat, size: usize, seed: u8| {
+            let image = std::sync::Arc::new(gpui::Image::from_bytes(format, vec![seed; size]));
+            let id = image.id;
+            images.remember_url(key, url);
+            images.insert(key.to_owned(), image);
+            id
+        };
+
+        let large_chat_id = insert(
+            "attachment:10",
+            "https://media.discordapp.net/attachments/1/10/big.png",
+            gpui::ImageFormat::Png,
+            PROTECTED_THIN_MIN_BYTES,
+            1,
+        );
+        let large_shop_id = insert(
+            "shop:img:https://cdn.discordapp.com/media/v1/collectibles-shop/10/static",
+            "https://cdn.discordapp.com/media/v1/collectibles-shop/10/static",
+            gpui::ImageFormat::Png,
+            PROTECTED_THIN_MIN_BYTES + 1024,
+            2,
+        );
+        let small_protected_id = insert(
+            "attachment:11",
+            "https://media.discordapp.net/attachments/1/11/small.png",
+            gpui::ImageFormat::Png,
+            PROTECTED_THIN_MIN_BYTES - 1,
+            3,
+        );
+        let small_offscreen_id = insert(
+            "attachment:12",
+            "https://media.discordapp.net/attachments/1/12/offscreen.png",
+            gpui::ImageFormat::Png,
+            1024,
+            4,
+        );
+        let anim_url_id = insert(
+            "attachment:13",
+            "https://media.discordapp.net/attachments/1/13/loop.gif",
+            gpui::ImageFormat::Png,
+            PROTECTED_THIN_MIN_BYTES + 2048,
+            5,
+        );
+        let nitro_bg_id = insert(
+            super::super::nitro::home::BACKGROUND_KEY,
+            "https://cdn.discordapp.com/assets/bg.png",
+            gpui::ImageFormat::Png,
+            PROTECTED_THIN_MIN_BYTES + 2048,
+            6,
+        );
+        let active_lightbox_id = insert(
+            "lightbox:stage:attachment:14",
+            "https://media.discordapp.net/attachments/1/14/zoom.png",
+            gpui::ImageFormat::Png,
+            PROTECTED_THIN_MIN_BYTES + 2048,
+            7,
+        );
+        let active_lightbox_src_id = insert(
+            "attachment:14",
+            "https://media.discordapp.net/attachments/1/14/zoom.png",
+            gpui::ImageFormat::Png,
+            PROTECTED_THIN_MIN_BYTES + 2048,
+            8,
+        );
+
+        let hollow = std::collections::HashSet::from([
+            large_chat_id,
+            large_shop_id,
+            small_protected_id,
+            small_offscreen_id,
+            anim_url_id,
+            nitro_bg_id,
+            active_lightbox_id,
+            active_lightbox_src_id,
+        ]);
+        let protected = std::collections::HashSet::from([
+            large_chat_id,
+            large_shop_id,
+            small_protected_id,
+            anim_url_id,
+            nitro_bg_id,
+            active_lightbox_id,
+            active_lightbox_src_id,
+        ]);
+
+        let thinned = images.thin_drawn_if(&hollow, |key, url, id, bytes_len| {
+            thinnable_entry(
+                key,
+                url,
+                id,
+                bytes_len,
+                &protected,
+                true,
+                Some("attachment:14"),
+                true,
+            )
+        });
+        let thinned_ids: std::collections::HashSet<u64> = thinned.iter().map(|i| i.id).collect();
+        assert_eq!(
+            thinned_ids,
+            std::collections::HashSet::from([large_chat_id, large_shop_id, small_offscreen_id])
+        );
+        assert!(!images.has_bytes("attachment:10"));
+        assert!(!images.has_bytes(
+            "shop:img:https://cdn.discordapp.com/media/v1/collectibles-shop/10/static"
+        ));
+        assert!(!images.has_bytes("attachment:12"));
+        assert!(images.has_bytes("attachment:11"));
+        assert!(images.has_bytes("attachment:13"));
+        assert!(images.has_bytes(super::super::nitro::home::BACKGROUND_KEY));
+        assert!(images.has_bytes("lightbox:stage:attachment:14"));
+        assert!(images.has_bytes("attachment:14"));
     }
 }

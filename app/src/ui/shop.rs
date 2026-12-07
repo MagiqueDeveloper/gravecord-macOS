@@ -240,6 +240,8 @@ pub(super) struct State {
     /// How many times the page was built since it opened, and the time spent building it.
     pub page_builds: u32,
     pub page_build_us: u64,
+    /// Animated `shop_animated_media` tile keys whose bounds intersected `content_mask` on their last paint.
+    pub anim_visible: std::rc::Rc<std::cell::RefCell<HashSet<String>>>,
     /// The loading times of this opening (milliseconds after it): each answer, the first content frame and the first
     /// complete frame, as the harness reports them.
     pub timings: Vec<(String, u64)>,
@@ -274,6 +276,7 @@ impl State {
         self.img_asked = HashMap::new();
         self.img_seen = HashMap::new();
         self.shelf_glide = HashMap::new();
+        self.anim_visible.borrow_mut().clear();
         if keep_skus.is_empty() {
             self.products = HashMap::new();
         } else {
@@ -438,10 +441,12 @@ impl Root {
         self.discover.open = false;
         self.quests.open = false;
         self.clear_navigation_overlays();
+        self.trim_offscreen_on_route_change(cx);
         self.shop_enter(cx);
     }
 
     pub(super) fn shop_enter(&mut self, cx: &mut Context<Self>) {
+        self.shop.anim_visible.borrow_mut().clear();
         self.shop_entry_marketing_dismiss();
         self.shop_search_editor(cx);
         self.shop.scroll.set_offset(point(px(0.), px(0.)));
@@ -514,6 +519,7 @@ impl Root {
 
     pub(super) fn shop_set_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
         self.shop.tab = tab;
+        self.shop.anim_visible.borrow_mut().clear();
         self.shop.game_shop = None;
         self.shop.wishlist_open = false;
         self.shop.close_menu();
@@ -2735,13 +2741,22 @@ impl Root {
         url: Option<&str>,
         box_aspect: f32,
     ) -> Option<AnyElement> {
-        let image = self.shop_img_box(url?, 865., 865. / box_aspect)?;
-        let aspect = image::ImageReader::new(std::io::Cursor::new(image.bytes()))
-            .with_guessed_format()
-            .ok()
-            .and_then(|reader| reader.into_dimensions().ok())
-            .filter(|(_, height)| *height > 0)
-            .map(|(width, height)| width as f32 / height as f32);
+        let url = url?;
+        let image = self.shop_img_box(url, 865., 865. / box_aspect)?;
+        let aspect = if let Some(&cached) = self.shop.img_aspect.get(url) {
+            Some(cached)
+        } else {
+            let measured = image::ImageReader::new(std::io::Cursor::new(image.bytes()))
+                .with_guessed_format()
+                .ok()
+                .and_then(|reader| reader.into_dimensions().ok())
+                .filter(|(width, height)| *width > 0 && *height > 0)
+                .map(|(width, height)| width as f32 / height as f32);
+            if let Some(ratio) = measured {
+                self.shop.img_aspect.insert(url.to_owned(), ratio);
+            }
+            measured
+        };
         match aspect {
             Some(aspect) if aspect > box_aspect => Some(
                 div()

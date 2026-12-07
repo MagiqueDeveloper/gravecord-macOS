@@ -181,7 +181,7 @@ impl Root {
     /// Returns visible member list row indices after hiding blocked users and empty role groups.
     pub(in crate::ui) fn client_side_block_member_indices(
         &self,
-        rows: &[MemberRow],
+        rows: &dc_state::member_list::SparseRows,
         guild: Option<Id>,
     ) -> Option<Vec<usize>> {
         let settings = current()?;

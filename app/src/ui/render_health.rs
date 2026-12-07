@@ -44,7 +44,7 @@ pub(crate) struct WindowState {
 
 impl WindowState {
     fn shown(&self) -> bool {
-        self.visible && !self.minimized
+        self.visible && !self.minimized && !self.occluded
     }
 }
 
@@ -52,11 +52,17 @@ pub(crate) fn window_state(window: AnyWindowHandle, cx: &mut App) -> Option<Wind
     window
         .update(cx, |_, window, _| {
             let hwnd = super::voice_video::raw_hwnd_of(window);
+            let visible = window.is_visible() && hwnd_visible(hwnd);
+            let minimized = hwnd_minimized(hwnd);
+            let occluded = visible
+                && !minimized
+                && (!super::memory_release::window_effectively_visible(window)
+                    || super::voice_video::main_window_video_occluded(hwnd));
             WindowState {
                 focused: window.is_window_active(),
-                visible: window.is_visible() && hwnd_visible(hwnd),
-                minimized: hwnd_minimized(hwnd),
-                occluded: super::voice_video::main_window_video_occluded(hwnd),
+                visible,
+                minimized,
+                occluded,
                 pending_frame: window.has_pending_frame(),
             }
         })
@@ -160,6 +166,10 @@ pub(crate) struct Watchdog {
     previous: Option<gpui_platform::RenderHealth>,
     /// Since when draws have been made with none presented.
     failing_since: Option<Instant>,
+    /// Whether the previous look saw the window hidden, minimized, or occluded.
+    was_suppressed: bool,
+    /// When the window last returned from hidden/minimized/occluded, giving `since_request` one `STALL` grace window.
+    resumed_at: Option<Instant>,
     last_warning: Option<Instant>,
 }
 
@@ -175,8 +185,17 @@ impl Watchdog {
         let Some(window) = window.filter(WindowState::shown) else {
             self.pending_since = None;
             self.failing_since = None;
+            self.was_suppressed = true;
+            self.resumed_at = None;
             return None;
         };
+        if self.was_suppressed {
+            self.was_suppressed = false;
+            self.resumed_at = Some(now);
+        }
+        let in_resume_grace = self
+            .resumed_at
+            .is_some_and(|at| now.saturating_duration_since(at) < STALL);
         let presented = previous
             .as_ref()
             .is_none_or(|previous| health.frames_presented > previous.frames_presented);
@@ -215,7 +234,7 @@ impl Watchdog {
                 secs(health.since_vsync_tick)
             ));
         }
-        if health.since_request.is_some_and(|since| since >= STALL) {
+        if !in_resume_grace && health.since_request.is_some_and(|since| since >= STALL) {
             causes.push(format!(
                 "no frame was requested for {}",
                 secs(health.since_request)
@@ -446,5 +465,28 @@ mod tests {
             .look(Instant::now(), &stopped, shown(false))
             .expect("vsync stopped");
         assert!(warning.contains("vsync"), "{warning}");
+    }
+
+    #[test]
+    fn an_occluded_window_with_deferred_frames_does_not_warn_or_trip_on_resume() {
+        let mut watchdog = Watchdog::default();
+        let start = Instant::now();
+        let occluded = Some(WindowState {
+            focused: false,
+            visible: true,
+            minimized: false,
+            occluded: true,
+            pending_frame: true,
+        });
+        let mut quiet = health(10, 10);
+        quiet.since_request = Some(Duration::from_secs(60));
+        for look in 0..6 {
+            assert_eq!(watchdog.look(start + WATCH * look, &quiet, occluded), None);
+        }
+        // Immediately upon uncovering, stale `since_request` from occlusion gets one grace window.
+        assert_eq!(
+            watchdog.look(start + WATCH * 6, &quiet, shown(true)),
+            None
+        );
     }
 }

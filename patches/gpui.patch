@@ -1,5 +1,5 @@
 diff --git a/crates/gpui/src/app.rs b/crates/gpui/src/app.rs
-index 75da2eb..fa978bd 100644
+index 75da2eb..c6982d9 100644
 --- a/crates/gpui/src/app.rs
 +++ b/crates/gpui/src/app.rs
 @@ -983,6 +983,8 @@ pub struct App {
@@ -149,7 +149,7 @@ index 75da2eb..fa978bd 100644
          self.platform.open_with_system(path)
      }
  
-@@ -3126,6 +3191,20 @@ impl App {
+@@ -3126,12 +3191,31 @@ impl App {
          self.loading_assets.remove(&asset_id);
      }
  
@@ -167,10 +167,23 @@ index 75da2eb..fa978bd 100644
 +            .is_some_and(|entry| entry.replace_loaded(output))
 +    }
 +
++    /// Whether an asset entry exists in GPUI's cache (loading or loaded), without fetching it.
++    pub(crate) fn is_asset_present<A: Asset>(&self, source: &A::Source) -> bool {
++        let asset_id = (TypeId::of::<A>(), hash(source));
++        self.loading_assets.contains_key(&asset_id)
++    }
++
      /// Check whether an asset is present in GPUI's cache (loading or loaded),
      /// without fetching it.
      #[cfg(any(test, feature = "test-support"))]
-@@ -3210,6 +3289,18 @@ impl App {
+     pub fn has_asset<A: Asset>(&self, source: &A::Source) -> bool {
+-        let asset_id = (TypeId::of::<A>(), hash(source));
+-        self.loading_assets.contains_key(&asset_id)
++        self.is_asset_present::<A>(source)
+     }
+ 
+     /// Starts loading an uncached asset and returns its result once available.
+@@ -3210,6 +3294,18 @@ impl App {
          self.platform.can_select_mixed_files_and_dirs()
      }
  
@@ -189,7 +202,7 @@ index 75da2eb..fa978bd 100644
      /// Removes an image from the sprite atlas on all windows.
      ///
      /// If the current window is being updated, it will be removed from `App.windows`, you can use `current_window` to specify the current window.
-@@ -3888,3 +3979,50 @@ mod test {
+@@ -3888,3 +3984,50 @@ mod test {
          MissingGlyph::new(grapheme.into(), FallbackFontClass::Proportional)
      }
  }
@@ -527,7 +540,7 @@ index 4c7bee1..aa3d3ef 100644
          match &mut *self.state.borrow_mut() {
              CachedLoadState::Loading(views) => {
 diff --git a/crates/gpui/src/assets.rs b/crates/gpui/src/assets.rs
-index cb8b47e..0c67b25 100644
+index cb8b47e..004e22f 100644
 --- a/crates/gpui/src/assets.rs
 +++ b/crates/gpui/src/assets.rs
 @@ -37,6 +37,8 @@ pub struct ImageId(pub usize);
@@ -539,7 +552,7 @@ index cb8b47e..0c67b25 100644
  }
  
  /// A cached and processed image, in BGRA format
-@@ -45,7 +47,12 @@ pub struct RenderImage {
+@@ -45,7 +47,14 @@ pub struct RenderImage {
      pub id: ImageId,
      /// The scale factor of this image on render.
      pub(crate) scale_factor: f32,
@@ -549,19 +562,32 @@ index cb8b47e..0c67b25 100644
 +    /// The size and delay of each frame, kept when the pixels were let go ([`Self::without_pixels`]); `None` while the
 +    /// frames hold their pixels.
 +    released: Option<SmallVec<[(u32, u32, Delay); 1]>>,
++    /// Optional `(max_side, cover)` decode cap used when creating this image via `ScaledImageDecoder`.
++    pub(crate) max_decode: Option<(u32, bool)>,
  }
  
  impl PartialEq for RenderImage {
-@@ -64,10 +71,80 @@ impl RenderImage {
+@@ -64,10 +73,94 @@ impl RenderImage {
          Self {
              id: ImageId(NEXT_ID.fetch_add(1, SeqCst)),
              scale_factor: 1.0,
 +            transient: false,
              data: data.into(),
 +            released: None,
++            max_decode: None,
          }
      }
  
++    pub(crate) fn with_max_decode(mut self, max_decode: Option<(u32, bool)>) -> Self {
++        self.max_decode = max_decode;
++        self
++    }
++
++    /// The `(max_side, cover)` decode cap applied when this image was decoded, if any.
++    pub fn max_decode(&self) -> Option<(u32, bool)> {
++        self.max_decode
++    }
++
 +    /// The same picture (its id, sizes and delays) without its pixels, for once the sprite atlas holds every copy that
 +    /// is drawn: a window draws it from its tiles; a size with no tile yet needs the pixels back
 +    /// ([`Self::with_pixels_from`]), asked for through `take_images_wanting_pixels`.
@@ -579,6 +605,7 @@ index cb8b47e..0c67b25 100644
 +                    })
 +                    .collect(),
 +            ),
++            max_decode: self.max_decode,
 +        }
 +    }
 +
@@ -593,6 +620,7 @@ index cb8b47e..0c67b25 100644
 +            transient: self.transient,
 +            data: decoded.data,
 +            released: None,
++            max_decode: self.max_decode,
 +        })
 +    }
 +
@@ -622,6 +650,7 @@ index cb8b47e..0c67b25 100644
 +            transient: self.transient,
 +            data: data.into(),
 +            released: None,
++            max_decode: self.max_decode,
 +        }
 +    }
 +
@@ -633,7 +662,7 @@ index cb8b47e..0c67b25 100644
      /// Convert this image into a byte slice.
      pub fn as_bytes(&self, frame_index: usize) -> Option<&[u8]> {
          self.data
-@@ -77,6 +154,12 @@ impl RenderImage {
+@@ -77,6 +170,12 @@ impl RenderImage {
  
      /// Get the size of this image, in pixels.
      pub fn size(&self, frame_index: usize) -> Size<DevicePixels> {
@@ -646,7 +675,7 @@ index cb8b47e..0c67b25 100644
          self.data
              .get(frame_index)
              .map(|frame| {
-@@ -94,6 +177,12 @@ impl RenderImage {
+@@ -94,6 +193,12 @@ impl RenderImage {
  
      /// Get the delay of this frame from the previous
      pub fn delay(&self, frame_index: usize) -> Delay {
@@ -659,7 +688,7 @@ index cb8b47e..0c67b25 100644
          self.data
              .get(frame_index)
              .map(|frame| frame.delay())
-@@ -102,7 +191,10 @@ impl RenderImage {
+@@ -102,7 +207,10 @@ impl RenderImage {
  
      /// Get the number of frames for this image.
      pub fn frame_count(&self) -> usize {
@@ -671,7 +700,7 @@ index cb8b47e..0c67b25 100644
      }
  }
  
-@@ -130,4 +222,37 @@ mod tests {
+@@ -130,4 +238,37 @@ mod tests {
          assert_eq!(image.delay(0), Delay::from_numer_denom_ms(100, 1));
          let _ = format!("{image:?}");
      }
@@ -1050,10 +1079,23 @@ index 9b34aa2..03e071e 100644
                  ((), element_state)
              },
 diff --git a/crates/gpui/src/elements/img.rs b/crates/gpui/src/elements/img.rs
-index a9878f4..21a1012 100644
+index a9878f4..70397e3 100644
 --- a/crates/gpui/src/elements/img.rs
 +++ b/crates/gpui/src/elements/img.rs
-@@ -24,6 +24,87 @@ use thiserror::Error;
+@@ -13,6 +13,7 @@ use image::{ImageError, ImageFormat};
+ use scheduler::Instant;
+ use std::{
+     fs,
++    hash::{Hash, Hasher},
+     io::{self},
+     ops::{Deref, DerefMut},
+     path::{Path, PathBuf},
+@@ -20,10 +21,148 @@ use std::{
+     sync::Arc,
+     time::Duration,
+ };
++use smallvec::SmallVec;
+ use thiserror::Error;
  
  use super::{Stateful, StatefulInteractiveElement};
  
@@ -1132,25 +1174,535 @@ index a9878f4..21a1012 100644
 +    })
 +}
 +
++thread_local! {
++    static SCALED_DECODES: std::cell::RefCell<collections::FxHashMap<u64, SmallVec<[(u32, bool); 2]>>> =
++        std::cell::RefCell::new(Default::default());
++}
++
++fn note_scaled_decode(image_id: u64, spec: (u32, bool)) {
++    SCALED_DECODES.with(|map| {
++        let mut map = map.borrow_mut();
++        let specs = map.entry(image_id).or_default();
++        if !specs.contains(&spec) {
++            specs.push(spec);
++        }
++    });
++}
++
 +/// Replaces the decoded picture `img()` uses for `image`, once its decode finished: with the same picture without its
 +/// pixels, or with them again. Whether it was replaced.
 +pub fn replace_decoded_image(image: &Arc<Image>, data: Arc<RenderImage>, cx: &mut App) -> bool {
-+    cx.replace_loaded_asset::<AssetLogger<ImageDecoder>>(image, Ok(data))
++    if let Some((max_side, cover)) = data.max_decode {
++        cx.replace_loaded_asset::<AssetLogger<ScaledImageDecoder>>(
++            &ScaledImage {
++                image: image.clone(),
++                max_side,
++                cover,
++            },
++            Ok(data),
++        )
++    } else {
++        cx.replace_loaded_asset::<AssetLogger<ImageDecoder>>(image, Ok(data))
++    }
++}
++
++/// Vertical margin outside `window.content_mask().bounds` within which deferred `Img` elements
++/// begin decoding asynchronously so scrolling reveals them without flashing.
++const OFF_SCREEN_PREFETCH_MARGIN: Pixels = px(200.);
++
++fn is_visible_in_mask(bounds: Bounds<Pixels>, mask: Bounds<Pixels>) -> bool {
++    mask.size.width > Pixels::ZERO
++        && mask.size.height > Pixels::ZERO
++        && bounds.size.width > Pixels::ZERO
++        && bounds.size.height > Pixels::ZERO
++        && bounds.intersects(&mask)
++}
++
++fn should_decode_in_mask(bounds: Bounds<Pixels>, mask: Bounds<Pixels>) -> bool {
++    if mask.size.width <= Pixels::ZERO
++        || mask.size.height <= Pixels::ZERO
++        || bounds.size.width <= Pixels::ZERO
++        || bounds.size.height <= Pixels::ZERO
++    {
++        return false;
++    }
++    let prefetch = Bounds {
++        origin: crate::point(mask.origin.x, mask.origin.y - OFF_SCREEN_PREFETCH_MARGIN),
++        size: crate::size(
++            mask.size.width,
++            mask.size.height + OFF_SCREEN_PREFETCH_MARGIN * 2.0,
++        ),
++    };
++    bounds.intersects(&prefetch)
 +}
 +
  /// The delay before showing the loading state.
  pub const LOADING_DELAY: Duration = Duration::from_millis(200);
  
-@@ -483,6 +564,9 @@ impl Element for Img {
+@@ -125,6 +264,7 @@ where
+ pub struct ImageStyle {
+     grayscale: bool,
+     object_fit: ObjectFit,
++    max_decode_side: Option<u32>,
+     loading: Option<Box<dyn Fn() -> AnyElement>>,
+     fallback: Option<Box<dyn Fn() -> AnyElement>>,
+ }
+@@ -134,6 +274,7 @@ impl Default for ImageStyle {
+         Self {
+             grayscale: false,
+             object_fit: ObjectFit::Contain,
++            max_decode_side: None,
+             loading: None,
+             fallback: None,
+         }
+@@ -157,6 +298,13 @@ pub trait StyledImage: Sized {
+         self
+     }
+ 
++    /// Cap the decoded physical dimension of static `ImageSource::Image` sources (0 disables).
++    /// With `ObjectFit::Cover`, constrains the shorter axis so narrow panoramas are never upscaled.
++    fn max_decode_side(mut self, max_side: u32) -> Self {
++        self.image_style().max_decode_side = (max_side > 0).then_some(max_side);
++        self
++    }
++
+     /// Set a fallback function that will be invoked to render an error view should
+     /// the image fail to load.
+     fn with_fallback(mut self, fallback: impl Fn() -> AnyElement + 'static) -> Self {
+@@ -229,6 +377,12 @@ impl Img {
+             ..self
+         }
+     }
++
++    fn max_decode(&self) -> Option<(u32, bool)> {
++        self.style
++            .max_decode_side
++            .map(|side| (side, matches!(self.style.object_fit, ObjectFit::Cover)))
++    }
+ }
+ 
+ impl Deref for Stateful<Img> {
+@@ -256,6 +410,7 @@ struct ImgState {
+ pub struct ImgLayoutState {
+     frame_index: usize,
+     replacement: Option<AnyElement>,
++    deferred_load: bool,
+ }
+ 
+ impl Element for Img {
+@@ -280,6 +435,7 @@ impl Element for Img {
+         let mut layout_state = ImgLayoutState {
+             frame_index: 0,
+             replacement: None,
++            deferred_load: false,
+         };
+ 
+         window.with_optional_element_state(global_id, |state, window| {
+@@ -292,6 +448,7 @@ impl Element for Img {
+             });
+ 
+             let mut frame_index = state.as_ref().map(|state| state.frame_index).unwrap_or(0);
++            let max_decode = self.max_decode();
+ 
+             let layout_id = self.interactivity.request_layout(
+                 global_id,
+@@ -300,14 +457,25 @@ impl Element for Img {
+                 cx,
+                 |mut style, window, cx| {
+                     let mut replacement_id = None;
++                    let cache = self
++                        .image_cache
++                        .clone()
++                        .or_else(|| window.image_cache_stack.last().cloned());
++                    // When both dimensions are explicitly definite, layout does not depend on
++                    // intrinsic image dimensions, so defer starting uncached async decodes until
++                    // `paint()` can check whether the image intersects the visible/prefetch mask.
++                    let can_defer = cache.is_none()
++                        && matches!(style.size.width, Length::Definite(_))
++                        && matches!(style.size.height, Length::Definite(_))
++                        && matches!(self.source, ImageSource::Image(_) | ImageSource::Resource(_));
++                    let loaded = if can_defer && !self.source.is_present(max_decode, cx) {
++                        layout_state.deferred_load = true;
++                        None
++                    } else {
++                        self.source.use_data_scaled(cache, max_decode, window, cx)
++                    };
+ 
+-                    match self.source.use_data(
+-                        self.image_cache
+-                            .clone()
+-                            .or_else(|| window.image_cache_stack.last().cloned()),
+-                        window,
+-                        cx,
+-                    ) {
++                    match loaded {
+                         Some(Ok(data)) => {
+                             let frame_count = data.frame_count();
+                             let max_frame_index = frame_count.saturating_sub(1);
+@@ -393,6 +561,7 @@ impl Element for Img {
+                                 state.started_loading = None;
+                             }
+                         }
++                        None if layout_state.deferred_load => {}
+                         None => {
+                             if let Some(state) = &mut state {
+                                 if let Some((started_loading, _)) = state.started_loading {
+@@ -465,6 +634,8 @@ impl Element for Img {
+         cx: &mut App,
+     ) {
+         let source = self.source.clone();
++        let max_decode = self.max_decode();
++        let has_loading = self.style.loading.is_some();
+         self.interactivity.paint(
+             global_id,
+             inspector_id,
+@@ -473,16 +644,31 @@ impl Element for Img {
+             window,
+             cx,
+             |style, window, cx| {
+-                if let Some(Ok(data)) = source.use_data(
+-                    self.image_cache
+-                        .clone()
+-                        .or_else(|| window.image_cache_stack.last().cloned()),
+-                    window,
+-                    cx,
+-                ) {
++                let cache = self
++                    .image_cache
++                    .clone()
++                    .or_else(|| window.image_cache_stack.last().cloned());
++                let mask = window.content_mask().bounds;
++                let paint_bounds = window.paint_scale_bounds(bounds);
++                let in_mask = is_visible_in_mask(paint_bounds, mask);
++                if layout_state.deferred_load && !in_mask && !should_decode_in_mask(paint_bounds, mask)
++                {
++                    return;
++                }
++                let data = source.use_data_scaled(cache.clone(), max_decode, window, cx);
++                if let Some(Ok(data)) = data {
                      if data.frame_count() == 0 {
                          return;
                      }
++                    if !in_mask
++                        && cache.is_none()
++                        && matches!(source, ImageSource::Image(_) | ImageSource::Resource(_))
++                    {
++                        return;
++                    }
 +                    if let ImageSource::Image(image) = &source {
 +                        note_painted_image(window, image, &data);
 +                    }
                      let new_bounds = self
                          .style
                          .object_fit
+@@ -498,8 +684,37 @@ impl Element for Img {
+                             self.style.grayscale,
+                         )
+                         .log_err();
+-                } else if let Some(replacement) = &mut layout_state.replacement {
+-                    replacement.paint(window, cx);
++                } else {
++                    if data.is_none() && layout_state.deferred_load && has_loading {
++                        window.with_optional_element_state::<ImgState, _>(
++                            global_id,
++                            |state, window| {
++                                let state = state.map(|state| {
++                                    let mut state = state.unwrap_or(ImgState {
++                                        frame_index: 0,
++                                        last_frame_time: None,
++                                        started_loading: None,
++                                    });
++                                    if state.started_loading.is_none() {
++                                        let current_view = window.current_view();
++                                        let task = window.spawn(cx, async move |cx| {
++                                            cx.background_executor().timer(LOADING_DELAY).await;
++                                            cx.update(move |_, cx| {
++                                                cx.notify(current_view);
++                                            })
++                                            .ok();
++                                        });
++                                        state.started_loading = Some((Instant::now(), task));
++                                    }
++                                    state
++                                });
++                                ((), state)
++                            },
++                        );
++                    }
++                    if let Some(replacement) = &mut layout_state.replacement {
++                        replacement.paint(window, cx);
++                    }
+                 }
+             },
+         )
+@@ -529,11 +744,39 @@ impl IntoElement for Img {
+ impl StatefulInteractiveElement for Img {}
+ 
+ impl ImageSource {
++    fn is_present(&self, max_decode: Option<(u32, bool)>, cx: &App) -> bool {
++        match self {
++            ImageSource::Resource(resource) => cx.is_asset_present::<ImgResourceLoader>(resource),
++            ImageSource::Custom(_) | ImageSource::Render(_) => true,
++            ImageSource::Image(data) => {
++                if let Some((max_side, cover)) = max_decode {
++                    cx.is_asset_present::<AssetLogger<ScaledImageDecoder>>(&ScaledImage {
++                        image: data.clone(),
++                        max_side,
++                        cover,
++                    })
++                } else {
++                    cx.is_asset_present::<AssetLogger<ImageDecoder>>(data)
++                }
++            }
++        }
++    }
++
+     pub(crate) fn use_data(
+         &self,
+         cache: Option<AnyImageCache>,
+         window: &mut Window,
+         cx: &mut App,
++    ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
++        self.use_data_scaled(cache, None, window, cx)
++    }
++
++    fn use_data_scaled(
++        &self,
++        cache: Option<AnyImageCache>,
++        max_decode: Option<(u32, bool)>,
++        window: &mut Window,
++        cx: &mut App,
+     ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
+         match self {
+             ImageSource::Resource(resource) => {
+@@ -545,7 +788,21 @@ impl ImageSource {
+             }
+             ImageSource::Custom(loading_fn) => loading_fn(window, cx),
+             ImageSource::Render(data) => Some(Ok(data.to_owned())),
+-            ImageSource::Image(data) => window.use_asset::<AssetLogger<ImageDecoder>>(data, cx),
++            ImageSource::Image(data) => {
++                if let Some((max_side, cover)) = max_decode {
++                    note_scaled_decode(data.id, (max_side, cover));
++                    window.use_asset::<AssetLogger<ScaledImageDecoder>>(
++                        &ScaledImage {
++                            image: data.clone(),
++                            max_side,
++                            cover,
++                        },
++                        cx,
++                    )
++                } else {
++                    window.use_asset::<AssetLogger<ImageDecoder>>(data, cx)
++                }
++            }
+         }
+     }
+ 
+@@ -576,7 +833,19 @@ impl ImageSource {
+                 cx.remove_asset::<ImgResourceLoader>(resource);
+             }
+             ImageSource::Custom(_) | ImageSource::Render(_) => {}
+-            ImageSource::Image(data) => cx.remove_asset::<AssetLogger<ImageDecoder>>(data),
++            ImageSource::Image(data) => {
++                cx.remove_asset::<AssetLogger<ImageDecoder>>(data);
++                let scaled = SCALED_DECODES.with(|map| map.borrow_mut().remove(&data.id));
++                if let Some(specs) = scaled {
++                    for (max_side, cover) in specs {
++                        cx.remove_asset::<AssetLogger<ScaledImageDecoder>>(&ScaledImage {
++                            image: data.clone(),
++                            max_side,
++                            cover,
++                        });
++                    }
++                }
++            }
+         }
+     }
+ 
+@@ -587,7 +856,58 @@ impl ImageSource {
+         match self {
+             ImageSource::Resource(resource) => cx.has_asset::<ImgResourceLoader>(resource),
+             ImageSource::Custom(_) | ImageSource::Render(_) => false,
+-            ImageSource::Image(data) => cx.has_asset::<AssetLogger<ImageDecoder>>(data),
++            ImageSource::Image(data) => {
++                if cx.has_asset::<AssetLogger<ImageDecoder>>(data) {
++                    return true;
++                }
++                SCALED_DECODES.with(|map| {
++                    map.borrow().get(&data.id).is_some_and(|specs| {
++                        specs.iter().any(|&(max_side, cover)| {
++                            cx.has_asset::<AssetLogger<ScaledImageDecoder>>(&ScaledImage {
++                                image: data.clone(),
++                                max_side,
++                                cover,
++                            })
++                        })
++                    })
++                })
++            }
++        }
++    }
++}
++
++#[derive(Clone)]
++struct ScaledImage {
++    image: Arc<Image>,
++    max_side: u32,
++    cover: bool,
++}
++
++impl Hash for ScaledImage {
++    fn hash<H: Hasher>(&self, state: &mut H) {
++        self.image.id.hash(state);
++        self.max_side.hash(state);
++        self.cover.hash(state);
++    }
++}
++
++#[derive(Clone)]
++enum ScaledImageDecoder {}
++
++impl Asset for ScaledImageDecoder {
++    type Source = ScaledImage;
++    type Output = Result<Arc<RenderImage>, ImageCacheError>;
++
++    fn load(
++        source: Self::Source,
++        cx: &mut App,
++    ) -> impl Future<Output = Self::Output> + Send + 'static {
++        let renderer = cx.svg_renderer();
++        async move {
++            source
++                .image
++                .to_image_data_max_side(renderer, Some((source.max_side, source.cover)))
++                .map_err(Into::into)
+         }
+     }
+ }
+@@ -738,7 +1058,6 @@ mod tests {
+     use super::*;
+     use crate::{ParentElement as _, TestAppContext, canvas, div, point, px, size};
+     use image::{Frame, ImageBuffer, Rgba};
+-    use smallvec::SmallVec;
+ 
+     const TEST_IMG_ID: &str = "test-img";
+ 
+@@ -915,4 +1234,115 @@ mod tests {
+                 .into_any_element()
+         });
+     }
++
++    fn encoded_png(width: u32, height: u32, seed: u8) -> Arc<Image> {
++        let mut bytes = Vec::new();
++        let buffer = ImageBuffer::from_pixel(width, height, Rgba([seed, 34, 56, 255]));
++        buffer
++            .write_to(&mut std::io::Cursor::new(&mut bytes), ImageFormat::Png)
++            .expect("encode test png");
++        Arc::new(Image::from_bytes(crate::ImageFormat::Png, bytes))
++    }
++
++    #[gpui::test]
++    fn definite_size_off_screen_img_defers_decode_beyond_prefetch_margin(cx: &mut TestAppContext) {
++        struct ClipView {
++            far: Arc<Image>,
++            near: Arc<Image>,
++            collapsed: Arc<Image>,
++        }
++        impl crate::Render for ClipView {
++            fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
++                div()
++                    .size(px(200.))
++                    .overflow_hidden()
++                    .child(
++                        div()
++                            .absolute()
++                            .top(px(500.))
++                            .left(px(0.))
++                            .child(img(self.far.clone()).w(px(50.)).h(px(50.))),
++                    )
++                    .child(
++                        div()
++                            .absolute()
++                            .top(px(320.))
++                            .left(px(0.))
++                            .child(img(self.near.clone()).w(px(50.)).h(px(50.))),
++                    )
++                    .child(
++                        div()
++                            .w(px(50.))
++                            .h(px(0.))
++                            .overflow_hidden()
++                            .child(img(self.collapsed.clone()).w(px(50.)).h(px(50.))),
++                    )
++            }
++        }
++
++        use crate::AppContext as _;
++        let far = encoded_png(8, 8, 1);
++        let near = encoded_png(8, 8, 2);
++        let collapsed = encoded_png(8, 8, 3);
++        let view = cx.new(|_| ClipView {
++            far: far.clone(),
++            near: near.clone(),
++            collapsed: collapsed.clone(),
++        });
++        let window = cx.add_empty_window();
++
++        window.draw(point(px(0.), px(0.)), size(px(200.), px(200.)), |_, _| {
++            view.clone().into_any_element()
++        });
++
++        cx.read(|cx| {
++            assert!(
++                !far.is_asset_cached(cx),
++                "image 300px past content mask must not start decoding"
++            );
++            assert!(
++                near.is_asset_cached(cx),
++                "image 120px past content mask (inside 200px prefetch margin) should start decoding"
++            );
++            assert!(
++                !collapsed.is_asset_cached(cx),
++                "image inside 0-height overflow_hidden clip must not start decoding"
++            );
++        });
++    }
++
++    #[gpui::test]
++    fn max_decode_side_downscales_static_image_without_affecting_full_res(cx: &mut TestAppContext) {
++        let large = encoded_png(400, 200, 12);
++        let small = encoded_png(64, 32, 13);
++        let renderer = cx.read(|cx| cx.svg_renderer());
++
++        let scaled = large
++            .to_image_data_max_side(renderer.clone(), Some((100, false)))
++            .expect("decode scaled");
++        assert_eq!(scaled.size(0), size(crate::DevicePixels(100), crate::DevicePixels(50)));
++        assert_eq!(scaled.max_decode(), Some((100, false)));
++
++        let cover_scaled = large
++            .to_image_data_max_side(renderer.clone(), Some((100, true)))
++            .expect("decode cover scaled");
++        assert_eq!(
++            cover_scaled.size(0),
++            size(crate::DevicePixels(200), crate::DevicePixels(100))
++        );
++
++        let full = large
++            .to_image_data(renderer.clone())
++            .expect("decode full");
++        assert_eq!(full.size(0), size(crate::DevicePixels(400), crate::DevicePixels(200)));
++        assert_eq!(full.max_decode(), None);
++
++        let untouched = small
++            .to_image_data_max_side(renderer, Some((100, false)))
++            .expect("decode small");
++        assert_eq!(
++            untouched.size(0),
++            size(crate::DevicePixels(64), crate::DevicePixels(32))
++        );
++    }
+ }
 diff --git a/crates/gpui/src/elements/list.rs b/crates/gpui/src/elements/list.rs
 index 4268774..4ebb5ec 100644
 --- a/crates/gpui/src/elements/list.rs
@@ -1776,7 +2328,7 @@ index 0000000..788c6db
 +    }
 +}
 diff --git a/crates/gpui/src/platform.rs b/crates/gpui/src/platform.rs
-index b84bcc5..f6d1ff3 100644
+index b84bcc5..6b84530 100644
 --- a/crates/gpui/src/platform.rs
 +++ b/crates/gpui/src/platform.rs
 @@ -1290,6 +1290,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
@@ -1792,7 +2344,7 @@ index b84bcc5..f6d1ff3 100644
      /// Requests that the operating system draw attention to this window.
      fn request_attention(&self) {}
      fn is_active(&self) -> bool;
-@@ -1327,6 +1333,21 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
+@@ -1327,6 +1333,24 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
      fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
      fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
      fn draw(&self, scene: &Scene);
@@ -1811,10 +2363,13 @@ index b84bcc5..f6d1ff3 100644
 +    }
 +    /// Flushes and asks the platform graphics driver to discard idle staging memory.
 +    fn trim_gpu_memory(&self) {}
++    /// Marks the window as completely covered by another opaque window so the platform can
++    /// suppress background frame wakes and paints until it becomes visible again.
++    fn set_occluded(&self, _occluded: bool) {}
      fn schedule_frame(&self) {}
      fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
      fn is_subpixel_rendering_supported(&self) -> bool;
-@@ -1547,6 +1568,17 @@ pub trait PlatformDispatcher: Send + Sync {
+@@ -1547,6 +1571,17 @@ pub trait PlatformDispatcher: Send + Sync {
  #[expect(missing_docs)]
  pub trait PlatformTextSystem: Send + Sync {
      fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()>;
@@ -1832,7 +2387,7 @@ index b84bcc5..f6d1ff3 100644
      /// Installs a nonblocking sink for unresolved grapheme clusters.
      fn set_missing_glyph_sink(&self, _sink: Option<Arc<dyn MissingGlyphSink>>) {}
      /// Get all available font names.
-@@ -1688,6 +1720,7 @@ impl PlatformTextSystem for NoopTextSystem {
+@@ -1688,6 +1723,7 @@ impl PlatformTextSystem for NoopTextSystem {
              runs.push(ShapedRun {
                  font_id: FontId(0),
                  glyphs,
@@ -1840,7 +2395,7 @@ index b84bcc5..f6d1ff3 100644
              });
          } else {
              position = px(0.);
-@@ -1803,6 +1836,22 @@ pub trait PlatformAtlas {
+@@ -1803,6 +1839,22 @@ pub trait PlatformAtlas {
      ) -> Result<Option<AtlasTile>>;
      fn remove(&self, key: &AtlasKey);
  
@@ -1863,7 +2418,7 @@ index b84bcc5..f6d1ff3 100644
      #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
      fn contains(&self, _key: &AtlasKey) -> bool {
          false
-@@ -1819,6 +1868,11 @@ pub trait AtlasBackend {
+@@ -1819,6 +1871,11 @@ pub trait AtlasBackend {
      ) -> Result<AtlasTile>;
  
      fn remove(&mut self, tile: AtlasTile);
@@ -1875,7 +2430,7 @@ index b84bcc5..f6d1ff3 100644
  }
  
  #[doc(hidden)]
-@@ -1839,8 +1893,19 @@ impl<Backend> AtlasState<Backend> {
+@@ -1839,8 +1896,19 @@ impl<Backend> AtlasState<Backend> {
          self.tiles_by_key.contains_key(key)
      }
  
@@ -1895,7 +2450,7 @@ index b84bcc5..f6d1ff3 100644
          reset_backend(&mut self.backend);
      }
  }
-@@ -1876,7 +1941,53 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
+@@ -1876,7 +1944,53 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
      pub fn remove(&mut self, key: &AtlasKey) {
          if let Some(tile) = self.tiles_by_key.remove(key) {
              self.backend.remove(tile);
@@ -1914,7 +2469,7 @@ index b84bcc5..f6d1ff3 100644
 +            && self.backend.upload(tile, bytes)
 +        {
 +            return true;
-+        }
+         }
 +        self.remove(key);
 +        false
 +    }
@@ -1944,12 +2499,12 @@ index b84bcc5..f6d1ff3 100644
 +            && self.tiles_by_key.capacity() > self.tiles_by_key.len().saturating_mul(4)
 +        {
 +            self.tiles_by_key.shrink_to_fit();
-         }
++        }
 +        evicted
      }
  }
  
-@@ -2016,7 +2127,7 @@ pub enum AtlasTextureKind {
+@@ -2016,7 +2130,7 @@ pub enum AtlasTextureKind {
      Subpixel = 2,
  }
  
@@ -1958,7 +2513,7 @@ index b84bcc5..f6d1ff3 100644
  #[repr(C)]
  #[expect(missing_docs)]
  pub struct TileId(pub u32);
-@@ -3095,6 +3206,42 @@ pub enum CursorStyle {
+@@ -3095,6 +3209,42 @@ pub enum CursorStyle {
      /// A cursor indicating that the operation will result in a context menu
      /// corresponds to the CSS cursor value `context-menu`
      ContextualMenu,
@@ -2001,7 +2556,159 @@ index b84bcc5..f6d1ff3 100644
  }
  
  /// A clipboard item that should be copied to the clipboard
-@@ -3703,6 +3850,7 @@ mod atlas_tests {
+@@ -3360,24 +3510,65 @@ pub struct Image {
+     pub id: u64,
+ }
+ 
++fn compute_downscale_dimensions(
++    width: u32,
++    height: u32,
++    max_side: u32,
++    cover: bool,
++) -> Option<(u32, u32)> {
++    if max_side == 0 || width == 0 || height == 0 {
++        return None;
++    }
++    let limiting = if cover {
++        width.min(height)
++    } else {
++        width.max(height)
++    };
++    if limiting <= max_side {
++        return None;
++    }
++    let scale = f64::from(max_side) / f64::from(limiting);
++    let new_w = (f64::from(width) * scale).round().max(1.0) as u32;
++    let new_h = (f64::from(height) * scale).round().max(1.0) as u32;
++    if new_w >= width && new_h >= height {
++        return None;
++    }
++    Some((new_w, new_h))
++}
++
+ pub(crate) fn decode_static_image(
+     bytes: &[u8],
+     format: image::ImageFormat,
++) -> Result<SmallVec<[Frame; 1]>> {
++    decode_static_image_max_side(bytes, format, None)
++}
++
++pub(crate) fn decode_static_image_max_side(
++    bytes: &[u8],
++    format: image::ImageFormat,
++    max_decode: Option<(u32, bool)>,
+ ) -> Result<SmallVec<[Frame; 1]>> {
+     let decoder = image::ImageReader::with_format(Cursor::new(bytes), format)
+         .into_decoder()
+         .context("creating image decoder")?;
+-    decode_static_image_from_decoder(decoder)
++    decode_static_image_from_decoder(decoder, max_decode)
+ }
+ 
+ pub(crate) fn decode_static_image_from_decoder(
+     mut decoder: impl image::ImageDecoder,
++    max_decode: Option<(u32, bool)>,
+ ) -> Result<SmallVec<[Frame; 1]>> {
+     let orientation = decoder
+         .orientation()
+         .context("reading decoder's orientation")?;
+     let mut image = DynamicImage::from_decoder(decoder).context("decoding image")?;
+     image.apply_orientation(orientation);
++    if let Some((max_side, cover)) = max_decode
++        && let Some((new_w, new_h)) =
++            compute_downscale_dimensions(image.width(), image.height(), max_side, cover)
++    {
++        image = image.resize_exact(new_w, new_h, image::imageops::FilterType::Triangle);
++    }
+ 
+     let mut data = image.into_rgba8();
+     for pixel in data.chunks_exact_mut(4) {
+@@ -3421,13 +3612,20 @@ pub(crate) fn decode_gif_image(bytes: &[u8]) -> Result<SmallVec<[Frame; 1]>> {
+ }
+ 
+ pub(crate) fn decode_webp_image(bytes: &[u8]) -> Result<SmallVec<[Frame; 1]>> {
++    decode_webp_image_max_side(bytes, None)
++}
++
++pub(crate) fn decode_webp_image_max_side(
++    bytes: &[u8],
++    max_decode: Option<(u32, bool)>,
++) -> Result<SmallVec<[Frame; 1]>> {
+     let mut decoder = WebPDecoder::new(Cursor::new(bytes))?;
+ 
+     if decoder.has_animation() {
+         let _ = decoder.set_background_color(Rgba([0, 0, 0, 0]));
+         decode_animated_frames(decoder, "WebP")
+     } else {
+-        decode_static_image_from_decoder(decoder)
++        decode_static_image_from_decoder(decoder, max_decode)
+     }
+ }
+ 
+@@ -3493,23 +3691,51 @@ impl Image {
+ 
+     /// Convert the clipboard image to an `ImageData` object.
+     pub fn to_image_data(&self, svg_renderer: SvgRenderer) -> Result<Arc<RenderImage>> {
++        self.to_image_data_max_side(svg_renderer, None)
++    }
++
++    /// Decodes the image into a [`RenderImage`], optionally downscaling static frames when their
++    /// dimensions exceed `max_side` physical pixels (`(max_side, cover)`: when `cover` is `true`,
++    /// the shorter side is constrained so `ObjectFit::Cover` crops never upscale narrow images).
++    pub fn to_image_data_max_side(
++        &self,
++        svg_renderer: SvgRenderer,
++        max_decode: Option<(u32, bool)>,
++    ) -> Result<Arc<RenderImage>> {
++        let max_decode = max_decode.filter(|(side, _)| *side > 0);
+         let frames = match self.format {
+             ImageFormat::Gif => decode_gif_image(&self.bytes)?,
+-            ImageFormat::Png => decode_static_image(&self.bytes, image::ImageFormat::Png)?,
+-            ImageFormat::Jpeg => decode_static_image(&self.bytes, image::ImageFormat::Jpeg)?,
+-            ImageFormat::Webp => decode_webp_image(&self.bytes)?,
+-            ImageFormat::Bmp => decode_static_image(&self.bytes, image::ImageFormat::Bmp)?,
+-            ImageFormat::Tiff => decode_static_image(&self.bytes, image::ImageFormat::Tiff)?,
+-            ImageFormat::Ico => decode_static_image(&self.bytes, image::ImageFormat::Ico)?,
++            ImageFormat::Png => {
++                decode_static_image_max_side(&self.bytes, image::ImageFormat::Png, max_decode)?
++            }
++            ImageFormat::Jpeg => {
++                decode_static_image_max_side(&self.bytes, image::ImageFormat::Jpeg, max_decode)?
++            }
++            ImageFormat::Webp => decode_webp_image_max_side(&self.bytes, max_decode)?,
++            ImageFormat::Bmp => {
++                decode_static_image_max_side(&self.bytes, image::ImageFormat::Bmp, max_decode)?
++            }
++            ImageFormat::Tiff => {
++                decode_static_image_max_side(&self.bytes, image::ImageFormat::Tiff, max_decode)?
++            }
++            ImageFormat::Ico => {
++                decode_static_image_max_side(&self.bytes, image::ImageFormat::Ico, max_decode)?
++            }
+             ImageFormat::Svg => {
+-                return svg_renderer
+-                    .render_single_frame(&self.bytes, 1.0)
+-                    .map_err(Into::into);
++                let mut rendered = svg_renderer.render_single_frame(&self.bytes, 1.0)?;
++                if let Some(inner) = Arc::get_mut(&mut rendered) {
++                    inner.max_decode = max_decode;
++                }
++                return Ok(rendered);
++            }
++            ImageFormat::Pnm => {
++                decode_static_image_max_side(&self.bytes, image::ImageFormat::Pnm, max_decode)?
+             }
+-            ImageFormat::Pnm => decode_static_image(&self.bytes, image::ImageFormat::Pnm)?,
+         };
+ 
+-        Ok(Arc::new(RenderImage::new(frames)))
++        Ok(Arc::new(
++            RenderImage::new(frames).with_max_decode(max_decode),
++        ))
+     }
+ 
+     /// Get the format of the clipboard image
+@@ -3703,6 +3929,7 @@ mod atlas_tests {
          AtlasKey::Image(RenderImageParams {
              image_id: crate::ImageId(image_id),
              frame_index: 0,
@@ -2009,7 +2716,7 @@ index b84bcc5..f6d1ff3 100644
          })
      }
  
-@@ -3772,6 +3920,102 @@ mod atlas_tests {
+@@ -3772,6 +3999,102 @@ mod atlas_tests {
          assert_eq!(state.backend.removed_tiles, vec![tile]);
          Ok(())
      }
@@ -3622,7 +4329,7 @@ index 3741851..0f6d669 100644
                      },
                  )
 diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
-index 4e2e1a7..d447ad8 100644
+index 4e2e1a7..7529d95 100644
 --- a/crates/gpui/src/window.rs
 +++ b/crates/gpui/src/window.rs
 @@ -8,8 +8,8 @@ use crate::subscription::SingleSubscriberSet;
@@ -4478,7 +5185,7 @@ index 4e2e1a7..d447ad8 100644
  
          #[cfg(feature = "profiler")]
          {
-@@ -3815,6 +4350,74 @@ impl Window {
+@@ -3815,6 +4350,80 @@ impl Window {
          arena_scope.exit(&cx.element_arena)
      }
  
@@ -4544,6 +5251,12 @@ index 4e2e1a7..d447ad8 100644
 +        }
 +    }
 +
++    /// Marks this window as completely covered by another opaque window so the platform can
++    /// suppress background frame wakes and draws until it is visible again.
++    pub fn set_occluded(&self, occluded: bool) {
++        self.platform_window.set_occluded(occluded);
++    }
++
 +    /// Packed DXGI adapter LUID (`((high as u32 as u64) << 32) | (low as u64)`) of the GPU rendering this window,
 +    /// when available on the platform renderer.
 +    pub fn gpu_adapter_luid(&self) -> Option<u64> {
@@ -4553,7 +5266,7 @@ index 4e2e1a7..d447ad8 100644
      fn record_entities_accessed(&mut self, cx: &mut App) {
          let entities = cx.entities.take_accessed();
          let handle = self.handle;
-@@ -3910,6 +4513,16 @@ impl Window {
+@@ -3910,6 +4519,16 @@ impl Window {
              self.a11y.begin_frame();
          }
  
@@ -4570,7 +5283,7 @@ index 4e2e1a7..d447ad8 100644
          let _inspector_width: Pixels = rems(30.0).to_pixels(self.rem_size());
          let root_size = {
              #[cfg(any(feature = "inspector", debug_assertions))]
-@@ -3928,14 +4541,8 @@ impl Window {
+@@ -3928,14 +4547,8 @@ impl Window {
              }
          };
  
@@ -4586,7 +5299,7 @@ index 4e2e1a7..d447ad8 100644
          #[cfg(feature = "profiler")]
          let prepaint_start = Instant::now();
          self.layout_engine
-@@ -3974,6 +4581,7 @@ impl Window {
+@@ -3974,6 +4587,7 @@ impl Window {
  
          self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
  
@@ -4594,7 +5307,7 @@ index 4e2e1a7..d447ad8 100644
          // Now actually paint the elements.
          #[cfg(feature = "profiler")]
          let paint_start = Instant::now();
-@@ -3996,6 +4604,13 @@ impl Window {
+@@ -3996,6 +4610,13 @@ impl Window {
          #[cfg(any(feature = "inspector", debug_assertions))]
          self.paint_inspector_hitbox(cx);
  
@@ -4608,7 +5321,7 @@ index 4e2e1a7..d447ad8 100644
          #[cfg(feature = "profiler")]
          self.window_profiler
              .record_draw_phases(profiler::DrawPhases {
-@@ -4202,6 +4817,10 @@ impl Window {
+@@ -4202,6 +4823,10 @@ impl Window {
  
              let paint_start = self.paint_index();
              let content_mask = deferred_draw.content_mask;
@@ -4619,7 +5332,7 @@ index 4e2e1a7..d447ad8 100644
              if let Some(element) = deferred_draw.element.as_mut() {
                  let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
                      self.with_rendered_view(deferred_draw.current_view, |window| {
-@@ -4217,6 +4836,19 @@ impl Window {
+@@ -4217,6 +4842,19 @@ impl Window {
                  self.reuse_paint(deferred_draw.paint_range.clone());
              }
              let paint_end = self.paint_index();
@@ -4639,7 +5352,7 @@ index 4e2e1a7..d447ad8 100644
              deferred_draw.paint_range = paint_start..paint_end;
          }
          self.next_frame.deferred_draws = deferred_draws;
-@@ -4289,6 +4921,7 @@ impl Window {
+@@ -4289,6 +4927,7 @@ impl Window {
                      prepaint_range: deferred_draw.prepaint_range.clone(),
                      paint_range: deferred_draw.paint_range.clone(),
                      accessed_entities: deferred_draw.accessed_entities.clone(),
@@ -4647,7 +5360,7 @@ index 4e2e1a7..d447ad8 100644
                  }),
          );
      }
-@@ -4301,6 +4934,7 @@ impl Window {
+@@ -4301,6 +4940,7 @@ impl Window {
              mouse_listeners_index: self.next_frame.mouse_listeners.len(),
              input_handlers_index: self.next_frame.input_handlers.len(),
              cursor_styles_index: self.next_frame.cursor_styles.len(),
@@ -4655,7 +5368,7 @@ index 4e2e1a7..d447ad8 100644
              accessed_element_states_index: self.next_frame.accessed_element_states.len(),
              tab_handle_index: self.next_frame.tab_stops.paint_index(),
              line_layout_index: self.text_system.layout_index(),
-@@ -4328,6 +4962,14 @@ impl Window {
+@@ -4328,6 +4968,14 @@ impl Window {
                  .iter_mut()
                  .map(|handler| handler.take()),
          );
@@ -4670,7 +5383,7 @@ index 4e2e1a7..d447ad8 100644
          self.next_frame.mouse_listeners.extend(
              self.rendered_frame.mouse_listeners
                  [range.start.mouse_listeners_index..range.end.mouse_listeners_index]
-@@ -4416,6 +5058,9 @@ impl Window {
+@@ -4416,6 +5064,9 @@ impl Window {
      ) -> R {
          self.invalidator.debug_assert_paint_or_prepaint();
          if let Some(mask) = mask {
@@ -4680,7 +5393,7 @@ index 4e2e1a7..d447ad8 100644
              let mask = mask.intersect(&self.content_mask());
              self.content_mask_stack.push(mask);
              let result = f(self);
-@@ -4458,7 +5103,9 @@ impl Window {
+@@ -4458,7 +5109,9 @@ impl Window {
          result
      }
  
@@ -4691,7 +5404,7 @@ index 4e2e1a7..d447ad8 100644
          &mut self,
          opacity: Option<f32>,
          f: impl FnOnce(&mut Self) -> R,
-@@ -4772,6 +5419,7 @@ impl Window {
+@@ -4772,6 +5425,7 @@ impl Window {
              prepaint_range: PrepaintStateIndex::default()..PrepaintStateIndex::default(),
              paint_range: PaintIndex::default()..PaintIndex::default(),
              accessed_entities: FxHashSet::default(),
@@ -4699,7 +5412,7 @@ index 4e2e1a7..d447ad8 100644
          });
      }
  
-@@ -4780,10 +5428,201 @@ impl Window {
+@@ -4780,10 +5434,201 @@ impl Window {
      /// for performance reasons.
      ///
      /// This method should only be called as part of the paint phase of element drawing.
@@ -4901,7 +5614,7 @@ index 4e2e1a7..d447ad8 100644
          let clipped_bounds = bounds.intersect(&content_mask.bounds);
          if !clipped_bounds.is_empty() {
              self.next_frame
-@@ -4816,9 +5655,12 @@ impl Window {
+@@ -4816,9 +5661,12 @@ impl Window {
          let scale_factor = self.scale_factor();
          let content_mask = self.snapped_content_mask();
          let opacity = self.element_opacity();
@@ -4914,7 +5627,7 @@ index 4e2e1a7..d447ad8 100644
              if shadow.inset {
                  continue;
              }
-@@ -4838,6 +5680,55 @@ impl Window {
+@@ -4838,6 +5686,55 @@ impl Window {
          }
      }
  
@@ -4970,7 +5683,7 @@ index 4e2e1a7..d447ad8 100644
      /// Paint the inset shadows from `shadows` into the scene at the current z-index. Should
      /// be called after the element's background so the shadow layers on top of the fill.
      /// Drop shadows are skipped; paint those with [`Self::paint_drop_shadows`] before the background.
-@@ -4852,9 +5743,12 @@ impl Window {
+@@ -4852,9 +5749,12 @@ impl Window {
          let scale_factor = self.scale_factor();
          let content_mask = self.snapped_content_mask();
          let opacity = self.element_opacity();
@@ -4983,7 +5696,7 @@ index 4e2e1a7..d447ad8 100644
              if !shadow.inset {
                  continue;
              }
-@@ -4935,6 +5829,12 @@ impl Window {
+@@ -4935,6 +5835,12 @@ impl Window {
          self.invalidator.debug_assert_paint();
  
          let opacity = self.element_opacity();
@@ -4996,7 +5709,7 @@ index 4e2e1a7..d447ad8 100644
          let snapped_bounds = self.snap_bounds(quad.bounds);
          let snapped_border_widths = self.snap_border_widths(quad.border_widths);
          let quad = Quad {
-@@ -5009,6 +5909,11 @@ impl Window {
+@@ -5009,6 +5915,11 @@ impl Window {
          let content_mask = self.content_mask();
          let opacity = self.element_opacity();
          path.content_mask = content_mask;
@@ -5008,7 +5721,7 @@ index 4e2e1a7..d447ad8 100644
          let color: Background = color.into();
          path.color = color.opacity(opacity);
          self.next_frame
-@@ -5042,7 +5947,10 @@ impl Window {
+@@ -5042,7 +5953,10 @@ impl Window {
          self.invalidator.debug_assert_paint();
  
          let scale_factor = self.scale_factor();
@@ -5020,7 +5733,7 @@ index 4e2e1a7..d447ad8 100644
          let bounds = Bounds {
              origin: origin.map(|c| ScaledPixels(round_to_device_pixel(c.0, scale_factor))),
              size: size(self.snap_stroke(width), self.snap_stroke(height)),
-@@ -5054,7 +5962,7 @@ impl Window {
+@@ -5054,7 +5968,7 @@ impl Window {
              pad: 0,
              bounds,
              content_mask: self.snapped_content_mask(),
@@ -5029,7 +5742,7 @@ index 4e2e1a7..d447ad8 100644
              color: style.color.unwrap_or_default().opacity(opacity),
              wavy: false.into(),
          });
-@@ -5080,6 +5988,9 @@ impl Window {
+@@ -5080,6 +5994,9 @@ impl Window {
  
          let element_opacity = self.element_opacity();
          let scale_factor = self.scale_factor();
@@ -5039,7 +5752,7 @@ index 4e2e1a7..d447ad8 100644
          let glyph_origin = origin.scale(scale_factor);
  
          let quantized_origin = Point::new(
-@@ -5100,7 +6011,7 @@ impl Window {
+@@ -5100,7 +6017,7 @@ impl Window {
              glyph_id,
              font_size,
              subpixel_variant,
@@ -5048,7 +5761,7 @@ index 4e2e1a7..d447ad8 100644
              is_emoji: false,
              subpixel_rendering,
              dilation,
-@@ -5183,6 +6094,8 @@ impl Window {
+@@ -5183,6 +6100,8 @@ impl Window {
          self.invalidator.debug_assert_paint();
  
          let scale_factor = self.scale_factor();
@@ -5057,7 +5770,7 @@ index 4e2e1a7..d447ad8 100644
          let glyph_origin = origin.scale(scale_factor);
          let integer_origin = glyph_origin.map(|c| ScaledPixels(round_half_toward_zero(c.0)));
          let params = RenderGlyphParams {
-@@ -5190,7 +6103,7 @@ impl Window {
+@@ -5190,7 +6109,7 @@ impl Window {
              glyph_id,
              font_size,
              subpixel_variant: Default::default(),
@@ -5066,7 +5779,7 @@ index 4e2e1a7..d447ad8 100644
              is_emoji: true,
              subpixel_rendering: false,
              dilation: 0,
-@@ -5242,7 +6155,7 @@ impl Window {
+@@ -5242,7 +6161,7 @@ impl Window {
          self.invalidator.debug_assert_paint();
  
          let element_opacity = self.element_opacity();
@@ -5075,7 +5788,7 @@ index 4e2e1a7..d447ad8 100644
  
          let params = RenderSvgParams {
              path,
-@@ -5311,6 +6224,9 @@ impl Window {
+@@ -5311,6 +6230,9 @@ impl Window {
      ) -> Result<()> {
          self.invalidator.debug_assert_paint();
  
@@ -5085,7 +5798,7 @@ index 4e2e1a7..d447ad8 100644
          let visible_bounds = bounds.intersect(&image_bounds);
          if visible_bounds.size.width <= Pixels::ZERO || visible_bounds.size.height <= Pixels::ZERO {
              return Ok(());
-@@ -5319,23 +6235,78 @@ impl Window {
+@@ -5319,23 +6241,78 @@ impl Window {
              return Ok(());
          }
  
@@ -5127,10 +5840,10 @@ index 4e2e1a7..d447ad8 100644
 +                };
 +                let source = data.size(frame_index);
 +                if let Some((width, height)) = fit
-+                    && let Some(buffer) = image::RgbaImage::from_raw(
++                    && let Some(buffer) = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(
 +                        source.width.0 as u32,
 +                        source.height.0 as u32,
-+                        bytes.to_vec(),
++                        bytes,
 +                    )
 +                {
 +                    // The bytes are premultiplied, which is the form a filter must work on; the channel order does
@@ -5173,7 +5886,7 @@ index 4e2e1a7..d447ad8 100644
  
          let visible_bounds_snapped = self.snap_bounds(visible_bounds);
  
-@@ -5411,7 +6382,7 @@ impl Window {
+@@ -5411,7 +6388,7 @@ impl Window {
  
          self.invalidator.debug_assert_paint();
  
@@ -5182,7 +5895,7 @@ index 4e2e1a7..d447ad8 100644
          let content_mask = self.snapped_content_mask();
          self.next_frame.scene.insert_primitive(PaintSurface {
              order: 0,
-@@ -5421,15 +6392,187 @@ impl Window {
+@@ -5421,15 +6398,187 @@ impl Window {
          });
      }
  
@@ -5370,7 +6083,7 @@ index 4e2e1a7..d447ad8 100644
          }
  
          Ok(())
-@@ -5444,6 +6587,7 @@ impl Window {
+@@ -5444,6 +6593,7 @@ impl Window {
                      &RenderImageParams {
                          image_id: data.id,
                          frame_index,
@@ -5378,7 +6091,7 @@ index 4e2e1a7..d447ad8 100644
                      }
                      .into(),
                  )
-@@ -5525,6 +6669,7 @@ impl Window {
+@@ -5525,6 +6675,7 @@ impl Window {
      pub fn layout_bounds(&mut self, layout_id: LayoutId) -> Bounds<Pixels> {
          self.invalidator.debug_assert_prepaint();
  
@@ -5386,7 +6099,7 @@ index 4e2e1a7..d447ad8 100644
          let scale_factor = self.scale_factor();
          let mut bounds = self
              .layout_engine
-@@ -5665,6 +6810,11 @@ impl Window {
+@@ -5665,6 +6816,11 @@ impl Window {
          }
      }
  
@@ -5398,7 +6111,7 @@ index 4e2e1a7..d447ad8 100644
      /// Notifies native text services that the focused component's selection changed.
      ///
      /// Text components should call this after application-driven selection changes,
-@@ -5864,6 +7014,7 @@ impl Window {
+@@ -5864,6 +7020,7 @@ impl Window {
      /// Dispatch a mouse, keyboard, or touch event on the window.
      #[profiling::function]
      pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
@@ -5406,7 +6119,7 @@ index 4e2e1a7..d447ad8 100644
          #[cfg(feature = "profiler")]
          self.window_profiler.begin_input(event.kind_name());
          let update_count_before = self.invalidator.update_count();
-@@ -6918,6 +8069,13 @@ impl Window {
+@@ -6918,6 +8075,13 @@ impl Window {
          self.platform_window.activate();
      }
  
@@ -5420,7 +6133,7 @@ index 4e2e1a7..d447ad8 100644
      /// Requests that the operating system draw attention to this window.
      pub fn request_attention(&self) {
          self.platform_window.request_attention();
-@@ -6925,14 +8083,31 @@ impl Window {
+@@ -6925,14 +8089,31 @@ impl Window {
  
      /// Minimize the current window at the platform level.
      pub fn minimize_window(&self) {
@@ -5452,7 +6165,7 @@ index 4e2e1a7..d447ad8 100644
      /// Toggle simple (borderless) fullscreen, where the window covers the entire
      /// screen including the menu bar and, on notched displays, the area around the
      /// notch. Unlike [`Window::toggle_fullscreen`], this does not move the window
-@@ -7157,6 +8332,21 @@ impl Window {
+@@ -7157,6 +8338,21 @@ impl Window {
          }
      }
  
@@ -5474,7 +6187,7 @@ index 4e2e1a7..d447ad8 100644
      /// Register a callback that can interrupt the closing of the current window based the returned boolean.
      /// If the callback returns false, the window won't be closed.
      pub fn on_window_should_close(
-@@ -8163,6 +9353,37 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
+@@ -8163,6 +9359,37 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
      }
  }
  
@@ -5512,7 +6225,7 @@ index 4e2e1a7..d447ad8 100644
  #[cfg(test)]
  mod tests {
      use std::{
-@@ -8184,6 +9405,20 @@ mod tests {
+@@ -8184,6 +9411,20 @@ mod tests {
          size,
      };
  
@@ -5533,7 +6246,7 @@ index 4e2e1a7..d447ad8 100644
      #[gpui::test]
      async fn test_focus_handle_release(cx: &mut TestAppContext) {
          let (handle, survivor) = cx.update(|cx| (cx.focus_handle(), cx.focus_handle()));
-@@ -10517,6 +11752,69 @@ mod tests {
+@@ -10517,6 +11758,69 @@ mod tests {
      }
  }
  
@@ -5603,7 +6316,7 @@ index 4e2e1a7..d447ad8 100644
  #[cfg(all(test, any(feature = "inspector", debug_assertions)))]
  mod inspector_tests {
      use super::*;
-@@ -10677,4 +11975,121 @@ mod inspector_tests {
+@@ -10677,4 +11981,121 @@ mod inspector_tests {
          })
          .expect("closed inspector has no bookkeeping and no style overrides");
      }
@@ -5851,6 +6564,51 @@ index 6647a8e..8c02d12 100644
      fn request_attention(&self) {}
  
      fn is_active(&self) -> bool {
+diff --git a/crates/gpui_macos/src/system_notifications.rs b/crates/gpui_macos/src/system_notifications.rs
+index 4bfd952..95af6f3 100644
+--- a/crates/gpui_macos/src/system_notifications.rs
++++ b/crates/gpui_macos/src/system_notifications.rs
+@@ -130,12 +130,14 @@ impl NotificationCenter {
+         let delegate = NotificationResponseDelegate::new(sender);
+         center.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+ 
+-        Some(Self {
++        let this = Self {
+             center,
+             _delegate: delegate,
+             categories: RefCell::new(HashMap::new()),
+             authorization_requested: Cell::new(false),
+-        })
++        };
++        this.request_authorization();
++        Some(this)
+     }
+ 
+     fn request_authorization(&self) {
+@@ -156,7 +158,9 @@ impl NotificationCenter {
+         });
+         self.center
+             .requestAuthorizationWithOptions_completionHandler(
+-                UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
++                UNAuthorizationOptions::Alert
++                    | UNAuthorizationOptions::Sound
++                    | UNAuthorizationOptions::Badge,
+                 &completion,
+             );
+     }
+@@ -293,9 +297,9 @@ define_class!(
+             _notification: &UNNotification,
+             completion_handler: &block2::DynBlock<dyn Fn(UNNotificationPresentationOptions)>,
+         ) {
+-            completion_handler
+-                .call((UNNotificationPresentationOptions::Banner
+-                    | UNNotificationPresentationOptions::List,));
++            completion_handler.call((UNNotificationPresentationOptions::Banner
++                | UNNotificationPresentationOptions::List
++                | UNNotificationPresentationOptions::Badge,));
+         }
+     }
+ );
 diff --git a/crates/gpui_macos/src/window.rs b/crates/gpui_macos/src/window.rs
 index 32a6a54..b0addd5 100644
 --- a/crates/gpui_macos/src/window.rs
@@ -9940,7 +10698,7 @@ index 55f18b5..9fe3928 100644
          gpui::profiler::save_task_timing();
      }
 diff --git a/crates/gpui_windows/src/events.rs b/crates/gpui_windows/src/events.rs
-index 4dd0c38..1cab158 100644
+index 4dd0c38..1da9294 100644
 --- a/crates/gpui_windows/src/events.rs
 +++ b/crates/gpui_windows/src/events.rs
 @@ -226,9 +226,12 @@ impl WindowsWindowInner {
@@ -10066,7 +10824,7 @@ index 4dd0c38..1cab158 100644
          // Make sure the first `draw_window` after recovery (whether it comes
          // from the forced WM_GPUI_FORCE_UPDATE_WINDOW or a stray WM_PAINT in
          // between) is treated as a forced render so it both clears
-@@ -1346,6 +1368,8 @@ impl WindowsWindowInner {
+@@ -1346,11 +1368,21 @@ impl WindowsWindowInner {
  
      fn handle_dm_pointer_hit_test(&self, wparam: WPARAM) -> Option<isize> {
          self.state.direct_manipulation.on_pointer_hit_test(wparam);
@@ -10075,7 +10833,20 @@ index 4dd0c38..1cab158 100644
          None
      }
  
-@@ -1358,16 +1382,48 @@ impl WindowsWindowInner {
+     #[inline]
+     fn draw_window(&self, handle: HWND, force_render: bool) -> Option<isize> {
++        if !force_render
++            && !self.state.force_render_pending.get()
++            && self.state.frame_demand.is_occluded()
++        {
++            self.state.frame_demand.note_occluded_dirty();
++            unsafe { ValidateRect(Some(handle), None).ok().log_err() };
++            return Some(0);
++        }
+         let Some(_guard) = self.state.draw_coordinator.try_begin_draw() else {
+             log::debug!("deferring re-entrant draw of window {handle:?}");
+             if force_render {
+@@ -1358,16 +1390,48 @@ impl WindowsWindowInner {
              }
              // Validate the region so a nested message pump doesn't keep
              // re-dispatching WM_PAINT for the still-invalid region in a busy
@@ -10129,7 +10900,7 @@ index 4dd0c38..1cab158 100644
  
          let events = self.state.direct_manipulation.drain_events();
          if !events.is_empty() {
-@@ -1379,7 +1435,19 @@ impl WindowsWindowInner {
+@@ -1379,7 +1443,19 @@ impl WindowsWindowInner {
              }
          }
  
@@ -10150,7 +10921,7 @@ index 4dd0c38..1cab158 100644
          if force_render {
              // Re-enable drawing after a device loss recovery. The forced render
              // will rebuild the scene with fresh atlas textures.
-@@ -1389,14 +1457,17 @@ impl WindowsWindowInner {
+@@ -1389,14 +1465,17 @@ impl WindowsWindowInner {
              (None, FrameRequestSource::NativeCallback),
              |(at, source)| (Some(at), source),
          );
@@ -10171,10 +10942,10 @@ index 4dd0c38..1cab158 100644
  
 diff --git a/crates/gpui_windows/src/frame_demand.rs b/crates/gpui_windows/src/frame_demand.rs
 new file mode 100644
-index 0000000..add65b3
+index 0000000..384bea8
 --- /dev/null
 +++ b/crates/gpui_windows/src/frame_demand.rs
-@@ -0,0 +1,363 @@
+@@ -0,0 +1,438 @@
 +//! Which windows the vsync thread invalidates.
 +//!
 +//! The vsync thread used to invalidate every window on every vsync, so an idle window still took a `WM_PAINT` and a
@@ -10245,6 +11016,8 @@ index 0000000..add65b3
 +    wanted: AtomicBool,
 +    woken: AtomicBool,
 +    drew: AtomicBool,
++    occluded: AtomicBool,
++    dirty_while_occluded: AtomicBool,
 +    gate: &'static VsyncGate,
 +    /// The refresh period of the window's monitor in nanoseconds; 0 while unknown (every tick lets it through).
 +    interval: AtomicU64,
@@ -10263,14 +11036,47 @@ index 0000000..add65b3
 +            wanted: AtomicBool::new(true),
 +            woken: AtomicBool::new(false),
 +            drew: AtomicBool::new(false),
++            occluded: AtomicBool::new(false),
++            dirty_while_occluded: AtomicBool::new(false),
 +            gate,
 +            interval: AtomicU64::new(0),
 +            due: AtomicU64::new(0),
 +        }
 +    }
 +
++    /// Marks the window as completely covered by another opaque window. While occluded, wakes record
++    /// `dirty_while_occluded` without waking the vsync thread, and `wanted()` returns `false`.
++    /// Clearing occlusion immediately wakes the window so the first visible frame renders without delay.
++    pub(crate) fn set_occluded(&self, occluded: bool) {
++        let prev = self.occluded.swap(occluded, Ordering::AcqRel);
++        if occluded {
++            if self.wanted.swap(false, Ordering::AcqRel) {
++                self.dirty_while_occluded.store(true, Ordering::Release);
++            }
++        } else {
++            let was_dirty = self.dirty_while_occluded.swap(false, Ordering::AcqRel);
++            if prev || was_dirty {
++                self.wake();
++            }
++        }
++    }
++
++    /// Whether the window is currently marked fully occluded.
++    pub(crate) fn is_occluded(&self) -> bool {
++        self.occluded.load(Ordering::Acquire)
++    }
++
++    /// Records that a skipped paint occurred while occluded so uncovering triggers a fresh frame.
++    pub(crate) fn note_occluded_dirty(&self) {
++        self.dirty_while_occluded.store(true, Ordering::Release);
++    }
++
 +    /// Something changed or asked for a frame: the window wants frames again.
 +    pub(crate) fn wake(&self) {
++        if self.occluded.load(Ordering::Acquire) {
++            self.dirty_while_occluded.store(true, Ordering::Release);
++            return;
++        }
 +        crate::health::woken();
 +        self.woken.store(true, Ordering::Release);
 +        if !self.wanted.swap(true, Ordering::AcqRel) {
@@ -10280,7 +11086,7 @@ index 0000000..add65b3
 +
 +    /// Whether the vsync thread invalidates the window at the next vsync.
 +    pub(crate) fn wanted(&self) -> bool {
-+        self.wanted.load(Ordering::Acquire)
++        !self.occluded.load(Ordering::Acquire) && self.wanted.load(Ordering::Acquire)
 +    }
 +
 +    /// The window is now on a monitor refreshing every `interval` (`None`: not known).
@@ -10314,6 +11120,13 @@ index 0000000..add65b3
 +    /// window still wants frames.
 +    pub(crate) fn end_frame(&self) -> bool {
 +        let keep = self.drew.load(Ordering::Acquire) || self.woken.load(Ordering::Acquire);
++        if self.occluded.load(Ordering::Acquire) {
++            if keep {
++                self.dirty_while_occluded.store(true, Ordering::Release);
++            }
++            self.wanted.store(false, Ordering::Release);
++            return false;
++        }
 +        if keep {
 +            if !self.wanted.swap(true, Ordering::AcqRel) {
 +                self.gate.notify();
@@ -10440,6 +11253,39 @@ index 0000000..add65b3
 +        demand.end_frame();
 +        demand.wake();
 +        assert!(waiter.join().unwrap());
++    }
++
++    #[test]
++    fn occluded_window_suppresses_wakes_until_uncovered() {
++        static GATE: VsyncGate = VsyncGate::new();
++        let demand = FrameDemand::with_gate(&GATE);
++        demand.begin_frame();
++        demand.end_frame();
++        assert!(!demand.wanted());
++
++        demand.set_occluded(true);
++        assert!(demand.is_occluded());
++        demand.wake();
++        assert!(!demand.wanted(), "wake while occluded must not mark wanted");
++        assert!(
++            !GATE.wait(Duration::from_millis(5)),
++            "wake while occluded must not notify VsyncGate"
++        );
++
++        demand.begin_frame();
++        demand.drew();
++        assert!(
++            !demand.end_frame(),
++            "end_frame while occluded must not keep vsync demand"
++        );
++        assert!(!demand.wanted());
++
++        let waiter = std::thread::spawn(|| GATE.wait(Duration::from_secs(5)));
++        std::thread::sleep(Duration::from_millis(15));
++        demand.set_occluded(false);
++        assert!(!demand.is_occluded());
++        assert!(demand.wanted(), "uncovering must immediately resume frames");
++        assert!(waiter.join().unwrap(), "uncovering must notify VsyncGate");
 +    }
 +
 +    const SECOND: u64 = 1_000_000_000;
@@ -10833,7 +11679,7 @@ index 0000000..9f5b447
 +    }
 +}
 diff --git a/crates/gpui_windows/src/platform.rs b/crates/gpui_windows/src/platform.rs
-index 4cf4b6b..d1d3235 100644
+index 4cf4b6b..b7e9638 100644
 --- a/crates/gpui_windows/src/platform.rs
 +++ b/crates/gpui_windows/src/platform.rs
 @@ -28,7 +28,9 @@ use windows::{
@@ -10893,7 +11739,7 @@ index 4cf4b6b..d1d3235 100644
              disable_direct_composition,
              has_package_identity: has_package_identity(),
              drop_target_helper,
-@@ -432,60 +446,174 @@ impl WindowsPlatform {
+@@ -432,60 +446,175 @@ impl WindowsPlatform {
          };
          let stop = Arc::new(AtomicBool::new(false));
          *self.vsync_stop.borrow_mut() = Some(stop.clone());
@@ -11019,8 +11865,9 @@ index 4cf4b6b..d1d3235 100644
                      for hwnd in all_windows.read().iter() {
 +                        // A hidden or minimized window is not invalidated: it is drawn by the paint that
 +                        // shows it again. A shown one is invalidated only while it wants frames.
-+                        if !hwnd.is_shown() {
-+                            // Hidden windows may not consume WM_PAINT until shown again.
++                        if !hwnd.is_shown() || hwnd.frame_demand.is_occluded() {
++                            // Hidden, minimized, or fully occluded windows are not invalidated
++                            // on vsync or IDLE_SWEEP until shown/uncovered again.
 +                            hwnd.frame_signal.take();
 +                            continue;
 +                        }
@@ -11088,7 +11935,7 @@ index 4cf4b6b..d1d3235 100644
  fn encode_restart_arguments(arguments: &[OsString]) -> OsString {
      // `Start-Process` accepts a single native command line, so quote each argument according to
      // the Windows argv parsing rules before passing the complete string through the environment.
-@@ -597,6 +725,12 @@ impl Platform for WindowsPlatform {
+@@ -597,6 +726,12 @@ impl Platform for WindowsPlatform {
      }
  
      fn quit(&self) {
@@ -11101,7 +11948,7 @@ index 4cf4b6b..d1d3235 100644
          self.foreground_executor()
              .spawn(async { unsafe { PostQuitMessage(0) } })
              .detach();
-@@ -752,6 +886,7 @@ impl Platform for WindowsPlatform {
+@@ -752,6 +887,7 @@ impl Platform for WindowsPlatform {
          self.raw_window_handles.write().push(TrackedWindow {
              handle: handle.into(),
              frame_signal: window.state.frame_signal.clone(),
@@ -11109,7 +11956,7 @@ index 4cf4b6b..d1d3235 100644
          });
  
          Ok(Box::new(window))
-@@ -1217,7 +1352,25 @@ impl WindowsPlatformInner {
+@@ -1217,7 +1353,25 @@ impl WindowsPlatformInner {
              | WM_GPUI_DISPLAYS_CHANGED
              | WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(msg, wparam, lparam),
              WM_POWERBROADCAST => self.handle_power_broadcast(wparam, lparam),
@@ -11136,7 +11983,7 @@ index 4cf4b6b..d1d3235 100644
              WM_QUERYENDSESSION => Some(1),
              WM_ENDSESSION if wparam.0 != 0 => self.handle_end_session(),
              _ => None,
-@@ -1401,12 +1554,20 @@ impl WindowsPlatformInner {
+@@ -1401,12 +1555,20 @@ impl WindowsPlatformInner {
      fn handle_power_broadcast(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
          match wparam.0 as u32 {
              PBT_APMSUSPEND => {
@@ -11157,7 +12004,7 @@ index 4cf4b6b..d1d3235 100644
                  if let Some(enabled) = unsafe { power_saving_status(lparam) } {
                      if self.state.low_power_mode_enabled.replace(enabled) != enabled {
                          self.with_callback(
-@@ -1434,6 +1595,65 @@ impl WindowsPlatformInner {
+@@ -1434,6 +1596,65 @@ impl WindowsPlatformInner {
      }
  }
  
@@ -11223,7 +12070,7 @@ index 4cf4b6b..d1d3235 100644
  unsafe fn power_saving_status(lparam: LPARAM) -> Option<bool> {
      let setting = unsafe { (lparam.0 as *const POWERBROADCAST_SETTING).as_ref()? };
      if setting.PowerSetting != GUID_POWER_SAVING_STATUS || setting.DataLength != 4 {
-@@ -1464,6 +1684,11 @@ impl Drop for WindowsPlatform {
+@@ -1464,6 +1685,11 @@ impl Drop for WindowsPlatform {
              if let Some(notification) = self.power_saving_notification.borrow_mut().take() {
                  UnregisterPowerSettingNotification(notification).log_err();
              }
@@ -11235,7 +12082,7 @@ index 4cf4b6b..d1d3235 100644
              DestroyWindow(self.handle)
                  .context("Destroying platform window")
                  .log_err();
-@@ -1705,6 +1930,45 @@ fn should_auto_hide_scrollbars() -> Result<bool> {
+@@ -1705,6 +1931,45 @@ fn should_auto_hide_scrollbars() -> Result<bool> {
      Ok(ui_settings.AutoHideScrollBars()?)
  }
  
@@ -11281,7 +12128,7 @@ index 4cf4b6b..d1d3235 100644
  fn check_device_lost(device: &ID3D11Device) -> bool {
      let device_state = unsafe { device.GetDeviceRemovedReason() };
      match device_state {
-@@ -1784,15 +2048,20 @@ fn handle_gpu_device_lost(
+@@ -1784,15 +2049,20 @@ fn handle_gpu_device_lost(
          );
      }
  
@@ -11304,7 +12151,7 @@ index 4cf4b6b..d1d3235 100644
              }
          }
          std::thread::sleep(std::time::Duration::from_millis(200));
-@@ -1807,6 +2076,10 @@ fn handle_gpu_device_lost(
+@@ -1807,6 +2077,10 @@ fn handle_gpu_device_lost(
              }
          }
      }
@@ -11315,7 +12162,7 @@ index 4cf4b6b..d1d3235 100644
      Ok(())
  }
  
-@@ -1921,6 +2194,17 @@ mod tests {
+@@ -1921,6 +2195,17 @@ mod tests {
  
      use crate::{read_from_clipboard, write_to_clipboard};
      use gpui::ClipboardItem;
@@ -12339,7 +13186,7 @@ index 5121c41..8eb2964 100644
      }
  }
 diff --git a/crates/gpui_windows/src/window.rs b/crates/gpui_windows/src/window.rs
-index 5d8415a..157933b 100644
+index 5d8415a..d243895 100644
 --- a/crates/gpui_windows/src/window.rs
 +++ b/crates/gpui_windows/src/window.rs
 @@ -55,6 +55,8 @@ pub struct WindowsWindowState {
@@ -12441,10 +13288,14 @@ index 5d8415a..157933b 100644
      pub(crate) fn is_maximized(&self) -> bool {
          !self.is_fullscreen() && unsafe { IsZoomed(self.hwnd) }.as_bool()
      }
-@@ -974,6 +1038,16 @@ impl PlatformWindow for WindowsWindow {
+@@ -974,6 +1038,20 @@ impl PlatformWindow for WindowsWindow {
          self.state.callbacks.request_frame.set(Some(callback));
      }
  
++    fn set_occluded(&self, occluded: bool) {
++        self.state.frame_demand.set_occluded(occluded);
++    }
++
 +    // GPUI asks here, without the frame waker, when a window only needs a present.
 +    fn schedule_frame(&self) {
 +        self.state.frame_demand.wake();
@@ -12458,7 +13309,7 @@ index 5d8415a..157933b 100644
      fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {
          self.state.callbacks.input.set(Some(callback));
      }
-@@ -1036,13 +1110,57 @@ impl PlatformWindow for WindowsWindow {
+@@ -1036,13 +1114,57 @@ impl PlatformWindow for WindowsWindow {
      }
  
      fn draw(&self, scene: &Scene) {

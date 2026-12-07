@@ -48,14 +48,98 @@ impl Root {
         Some((guild_id, member_list::list_id(guild, channel, None)))
     }
 
-    /// The guilds a dropped or new connection keeps subscribed (661670 `w`): the open one and the voice call's
-    /// (`RTCConnectionStore`, module 495867).
+    /// Shared guild whose member presence subscription backs an active non-friend Listen Along host.
+    fn syncing_host_guild(&self) -> Option<Id> {
+        self.stores
+            .spotify
+            .syncing_with()
+            .and_then(|sync| sync.host_guild_id)
+            .or_else(|| self.spotify_actions.subscribed_member.map(|(guild, _)| guild))
+    }
+
+    /// The guilds a dropped or new connection keeps subscribed (661670 `w`): the open one, the voice call's
+    /// (`RTCConnectionStore`, module 495867), and the active Listen Along host's shared guild.
     fn kept_guilds(&self) -> Vec<Id> {
-        self.guild
+        let mut kept: Vec<Id> = self
+            .guild
             .into_iter()
             .chain(self.call.as_ref().map(|call| call.guild))
+            .chain(self.syncing_host_guild())
             .filter(|guild| *guild != 0)
-            .collect()
+            .collect();
+        kept.sort_unstable();
+        kept.dedup();
+        kept
+    }
+
+    /// Finds a shared guild where `user` is known so op 37 `"members"` delivers live Spotify presence updates
+    /// when `user` is not a friend (`relationships.get(&user) != Some(&1)`).
+    fn find_shared_guild_for(&self, user: Id, preferred: Option<Id>) -> Option<Id> {
+        if let Some(guild) = preferred
+            && self.stores.guild(guild).is_some()
+        {
+            return Some(guild);
+        }
+        if let Some(guild) = self.guild
+            && self.stores.guild(guild).is_some()
+            && (self.stores.members.get(guild, user).is_some()
+                || self.stores.presence.get(user, Some(guild)).is_some())
+        {
+            return Some(guild);
+        }
+        for guild in self.stores.presence.user_scopes(user) {
+            if self.stores.guild(guild).is_some() {
+                return Some(guild);
+            }
+        }
+        if let Some(guild) = self
+            .stores
+            .guilds
+            .iter()
+            .find(|guild| self.stores.members.get(guild.id, user).is_some())
+            .map(|guild| guild.id)
+        {
+            return Some(guild);
+        }
+        self.stores.voice_states.iter().find_map(|(&guild, list)| {
+            (guild != 0
+                && self.stores.guild(guild).is_some()
+                && list.iter().any(|state| state.user_id == user))
+            .then_some(guild)
+        })
+    }
+
+    /// Synchronizes the refcounted op 37 member presence subscription with the current Listen Along host.
+    pub(super) fn update_spotify_member_subscription(&mut self) {
+        let desired = if let Some(sync) = self.stores.spotify.syncing_with() {
+            let user = sync.user_id;
+            let preferred = sync.host_guild_id;
+            let is_friend = self.stores.relationships.get(&user) == Some(&1);
+            if is_friend {
+                None
+            } else {
+                let guild = self.find_shared_guild_for(user, preferred);
+                if guild != preferred {
+                    self.stores.spotify.set_sync_host_guild(guild);
+                }
+                guild.map(|g| (g, user))
+            }
+        } else {
+            None
+        };
+        if self.spotify_actions.subscribed_member == desired {
+            return;
+        }
+        if let Some((old_guild, old_user)) = self.spotify_actions.subscribed_member.take() {
+            self.guild_subscriptions
+                .unsubscribe_member(old_guild, old_user);
+        }
+        if let Some((new_guild, new_user)) = desired {
+            self.guild_subscriptions
+                .subscribe_member(new_guild, new_user);
+            self.spotify_actions.subscribed_member = Some((new_guild, new_user));
+        }
+        self.flush_guild_subscriptions();
     }
 
     /// Sends the subscription changes not sent yet (661670 `flush` and `GUILD_SUBSCRIPTIONS_FLUSH`, which leaves out
@@ -131,28 +215,32 @@ impl Root {
 
     /// The heights the member list draws its rows at, in order.
     pub(super) fn member_row_heights(&self, list: Option<&member_list::MemberList>) -> Vec<f32> {
+        let Some(list) = list else {
+            return Vec::new();
+        };
         let hide_headers = super::plugin_hooks::no_role_headers::is_enabled();
-        list.map(|list| list.rows.as_slice())
-            .unwrap_or_default()
-            .iter()
-            .enumerate()
-            .map(|(index, row)| {
-                let is_group = matches!(row, member_list::Row::Group { .. })
-                    || list.and_then(|list| list.group_at(index)).is_some();
-                if hide_headers && is_group {
-                    return 0.;
+        let mut heights = vec![42.; list.rows.len()];
+        if hide_headers {
+            for (index, height) in heights.iter_mut().enumerate() {
+                if list.group_at(index).is_some() {
+                    *height = 0.;
                 }
-                match row {
-                    member_list::Row::Member { user, .. }
-                        if list.and_then(|list| list.group_at(index)).is_none()
-                            && self.has_presence_line(user, self.guild) =>
-                    {
-                        44.
-                    }
-                    _ => 42.,
-                }
-            })
-            .collect()
+            }
+        }
+        for (&index, row) in list.rows.populated() {
+            if index >= heights.len() {
+                break;
+            }
+            if hide_headers && matches!(row, member_list::Row::Group { .. }) {
+                heights[index] = 0.;
+            } else if let member_list::Row::Member { user, .. } = row
+                && list.group_at(index).is_none()
+                && self.has_presence_line(user, self.guild)
+            {
+                heights[index] = 44.;
+            }
+        }
+        heights
     }
 
     /// The ranges the member list's scrolled view wants (289287 `getDimensions`, less what sits above the rows as
@@ -229,6 +317,38 @@ impl Root {
         if self
             .guild_subscriptions
             .subscribe_channel(guild, channel, &ranges, false)
+        {
+            self.flush_guild_subscriptions();
+        }
+    }
+
+    /// Drops cached `MemberList` entries and gateway channel range subscriptions for inactive guilds
+    /// and non-active channel lists inside the open guild, keeping only the active guild's active list
+    /// and any guild currently shown in `SidebarChat`.
+    pub(super) fn prune_inactive_member_lists(&mut self) {
+        let mut keep_lists = std::collections::HashMap::new();
+        let mut active_channel = None;
+        if let Some((guild_id, list_id)) = self.open_list_id() {
+            keep_lists.insert(guild_id, list_id);
+            if let Some(channel) = self.channel
+                && let Some(guild) = self.stores.guild(guild_id)
+                && let Some(list_ch) = list_channel(guild, channel)
+            {
+                active_channel = Some((guild_id, list_ch.id));
+            }
+        }
+        for channel in super::plugin_hooks::sidebar_chat::shown_channels() {
+            if let Some(guild) = self.stores.guild_of_channel(channel) {
+                keep_lists
+                    .entry(guild.id)
+                    .or_insert_with(|| self.stores.member_lists.shown_id(guild.id).to_owned());
+            }
+        }
+        let keep_guilds: std::collections::HashSet<Id> = keep_lists.keys().copied().collect();
+        self.stores.member_lists.retain_active(&keep_lists);
+        if self
+            .guild_subscriptions
+            .prune_member_list_channels(&keep_guilds, active_channel)
         {
             self.flush_guild_subscriptions();
         }

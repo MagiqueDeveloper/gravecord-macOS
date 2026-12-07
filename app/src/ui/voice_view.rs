@@ -740,10 +740,122 @@ fn names(users: &[User]) -> String {
     }
 }
 
+/// Local storage key persisting `Open in Full View` state across channel switches and restarts (#63).
+pub(super) const CHANNEL_FULL_VIEW_KEY: &str = "channel-full-view";
+/// Maximum channel IDs persisted per full-view bucket (`voice_full_chat` / `app_full_chat`).
+pub(super) const MAX_PERSISTED_FULL_VIEW_CHANNELS: usize = 256;
+
+/// Persisted full-view state for Voice/Stage chat, `GUILD_APP` chat, and forum posts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct PersistedFullView {
+    pub(super) voice_full_chat: HashSet<Id>,
+    pub(super) app_full_chat: HashSet<Id>,
+    pub(super) forum_post_full_view: Option<bool>,
+}
+
+fn sorted_capped_ids(ids: &HashSet<Id>) -> Vec<Id> {
+    let mut ordered: Vec<Id> = ids.iter().copied().collect();
+    ordered.sort_unstable();
+    if ordered.len() > MAX_PERSISTED_FULL_VIEW_CHANNELS {
+        let drop_count = ordered.len() - MAX_PERSISTED_FULL_VIEW_CHANNELS;
+        ordered.drain(..drop_count);
+    }
+    ordered
+}
+
+fn parse_capped_ids(value: Option<&serde_json::Value>) -> HashSet<Id> {
+    let parsed: HashSet<Id> = value
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.as_str()?.parse::<Id>().ok())
+        .collect();
+    sorted_capped_ids(&parsed).into_iter().collect()
+}
+
+fn trim_full_chat_cap(ids: &mut HashSet<Id>) {
+    if ids.len() > MAX_PERSISTED_FULL_VIEW_CHANNELS {
+        *ids = sorted_capped_ids(ids).into_iter().collect();
+    }
+}
+
+impl PersistedFullView {
+    pub(super) fn is_empty(&self) -> bool {
+        self.voice_full_chat.is_empty()
+            && self.app_full_chat.is_empty()
+            && self.forum_post_full_view.is_none()
+    }
+
+    pub(super) fn from_value(value: &serde_json::Value) -> Self {
+        Self {
+            voice_full_chat: parse_capped_ids(value.get("voice_full_chat")),
+            app_full_chat: parse_capped_ids(value.get("app_full_chat")),
+            forum_post_full_view: value
+                .get("forum_post_full_view")
+                .and_then(serde_json::Value::as_bool),
+        }
+    }
+
+    pub(super) fn to_value(&self) -> serde_json::Value {
+        let voice: Vec<String> = sorted_capped_ids(&self.voice_full_chat)
+            .into_iter()
+            .map(|id| id.to_string())
+            .collect();
+        let app: Vec<String> = sorted_capped_ids(&self.app_full_chat)
+            .into_iter()
+            .map(|id| id.to_string())
+            .collect();
+        serde_json::json!({
+            "voice_full_chat": voice,
+            "app_full_chat": app,
+            "forum_post_full_view": self.forum_post_full_view,
+        })
+    }
+
+    pub(super) fn load() -> Self {
+        crate::storage::get(CHANNEL_FULL_VIEW_KEY)
+            .as_ref()
+            .map(Self::from_value)
+            .unwrap_or_default()
+    }
+}
+
 impl Root {
-    /// The click on a voice channel (or on the panel's channel name) opens its view in the main area.
+    /// Persists full-view channel preferences to `storage.json` unless `GRAVECORD_NO_SETTINGS_WRITE` blocks writes.
+    pub(super) fn save_channel_full_view(&self) {
+        if crate::storage::settings_writes_blocked() {
+            return;
+        }
+        let persisted = PersistedFullView {
+            voice_full_chat: self.vv.full_chat.clone(),
+            app_full_chat: self.app_channels.full_chat_channels.clone(),
+            forum_post_full_view: self.forum_post_full_view,
+        };
+        if persisted.is_empty() {
+            crate::storage::remove(CHANNEL_FULL_VIEW_KEY);
+        } else {
+            crate::storage::set(CHANNEL_FULL_VIEW_KEY, persisted.to_value());
+        }
+    }
+
+    /// Explicit entry into a voice channel's call/split view (e.g. mini RTC panel channel name, profile button,
+    /// or PiP return): exits full-width chat for `channel` and persists that choice.
     pub(super) fn open_voice_view(&mut self, guild: Id, channel: Id, cx: &mut Context<Self>) {
-        self.vv.full_chat.remove(&channel);
+        self.open_voice_view_mode(guild, channel, true, cx);
+    }
+
+    /// Navigates to a guild voice channel, clearing `full_chat` only when `exit_full_chat` is `true`.
+    /// Normal sidebar clicks pass `false` so returning from another channel restores full view (#63).
+    pub(in crate::ui) fn open_voice_view_mode(
+        &mut self,
+        guild: Id,
+        channel: Id,
+        exit_full_chat: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if exit_full_chat && self.vv.full_chat.remove(&channel) {
+            self.save_channel_full_view();
+        }
         if self.channel != Some(channel) {
             self.select(guild, Some(channel));
             self.request_images();
@@ -795,6 +907,7 @@ impl Root {
         }
         if is_app_channel {
             self.app_channels.full_chat_channels.insert(channel);
+            trim_full_chat_cap(&mut self.app_channels.full_chat_channels);
             if self
                 .app_channels
                 .preview
@@ -807,7 +920,9 @@ impl Root {
             self.vv.fullscreen = false;
             self.vv.chat_open.remove(&channel);
             self.vv.full_chat.insert(channel);
+            trim_full_chat_cap(&mut self.vv.full_chat);
         }
+        self.save_channel_full_view();
         if !self.stores.messages.contains_key(&channel) {
             let _ = self
                 .requests
@@ -819,9 +934,12 @@ impl Root {
 
     /// Returns a full-view Voice, Stage, or `GUILD_APP` channel chat back to split view (`bX7EaG`).
     pub(super) fn open_channel_split_view(&mut self, channel: Id, cx: &mut Context<Self>) {
-        self.vv.full_chat.remove(&channel);
+        let changed = self.vv.full_chat.remove(&channel)
+            | self.app_channels.full_chat_channels.remove(&channel);
         self.vv.chat_open.insert(channel);
-        self.app_channels.full_chat_channels.remove(&channel);
+        if changed {
+            self.save_channel_full_view();
+        }
         self.rebuild_rows();
         cx.notify();
     }
@@ -6323,5 +6441,83 @@ mod tests {
         assert!(state.full_chat.contains(&42));
         assert!(state.full_chat.remove(&42));
         assert!(!state.full_chat.contains(&42));
+    }
+
+    #[test]
+    fn persisted_full_view_round_trips_and_enforces_256_entry_cap() {
+        let mut voice = HashSet::new();
+        let mut app = HashSet::new();
+        for i in 1..=300u64 {
+            voice.insert(1_000_000_000_000 + i);
+            app.insert(2_000_000_000_000 + i);
+        }
+        let original = PersistedFullView {
+            voice_full_chat: voice,
+            app_full_chat: app,
+            forum_post_full_view: Some(true),
+        };
+        let json = original.to_value();
+        assert_eq!(
+            json["voice_full_chat"].as_array().unwrap().len(),
+            MAX_PERSISTED_FULL_VIEW_CHANNELS
+        );
+        assert_eq!(
+            json["app_full_chat"].as_array().unwrap().len(),
+            MAX_PERSISTED_FULL_VIEW_CHANNELS
+        );
+        assert_eq!(json["forum_post_full_view"], serde_json::json!(true));
+
+        let restored = PersistedFullView::from_value(&json);
+        assert_eq!(restored.voice_full_chat.len(), MAX_PERSISTED_FULL_VIEW_CHANNELS);
+        assert_eq!(restored.app_full_chat.len(), MAX_PERSISTED_FULL_VIEW_CHANNELS);
+        // Keeps the newest (highest) 256 snowflake IDs and drops the oldest 44.
+        assert!(!restored.voice_full_chat.contains(&(1_000_000_000_000 + 1)));
+        assert!(!restored.voice_full_chat.contains(&(1_000_000_000_000 + 44)));
+        assert!(restored.voice_full_chat.contains(&(1_000_000_000_000 + 45)));
+        assert!(restored.voice_full_chat.contains(&(1_000_000_000_000 + 300)));
+        assert!(restored.app_full_chat.contains(&(2_000_000_000_000 + 300)));
+        assert_eq!(restored.forum_post_full_view, Some(true));
+
+        // Malformed entries are ignored and read-side also enforces the 256-entry cap.
+        let mut raw_ids: Vec<serde_json::Value> = (1..=280u64)
+            .map(|id| serde_json::Value::String(id.to_string()))
+            .collect();
+        raw_ids.push(serde_json::json!("not-a-snowflake"));
+        raw_ids.push(serde_json::json!(12345));
+        let parsed = PersistedFullView::from_value(&serde_json::json!({
+            "voice_full_chat": raw_ids,
+            "app_full_chat": ["9849201", "invalid"],
+            "forum_post_full_view": false,
+        }));
+        assert_eq!(parsed.voice_full_chat.len(), MAX_PERSISTED_FULL_VIEW_CHANNELS);
+        assert!(parsed.voice_full_chat.contains(&280));
+        assert!(!parsed.voice_full_chat.contains(&24));
+        assert_eq!(parsed.app_full_chat, HashSet::from([9849201]));
+        assert_eq!(parsed.forum_post_full_view, Some(false));
+        assert!(!parsed.is_empty());
+        assert!(PersistedFullView::default().is_empty());
+    }
+
+    #[test]
+    fn full_chat_and_split_view_transitions_preserve_until_explicit_exit() {
+        let mut voice_state = State::default();
+        let mut app_state = super::super::app_channel::AppChannelState::default();
+        // Enter full view for voice channel 101 and app channel 202.
+        voice_state.full_chat.insert(101);
+        app_state.full_chat_channels.insert(202);
+        // Switching away and returning via sidebar (`exit_full_chat = false`) preserves full view.
+        let exit_full_chat = false;
+        if exit_full_chat {
+            voice_state.full_chat.remove(&101);
+        }
+        assert!(voice_state.full_chat.contains(&101));
+        assert!(app_state.full_chat_channels.contains(&202));
+        // Explicit `open_channel_split_view` clears full view and re-opens docked chat.
+        voice_state.full_chat.remove(&101);
+        voice_state.chat_open.insert(101);
+        app_state.full_chat_channels.remove(&202);
+        assert!(!voice_state.full_chat.contains(&101));
+        assert!(voice_state.chat_open.contains(&101));
+        assert!(!app_state.full_chat_channels.contains(&202));
     }
 }

@@ -23,6 +23,10 @@ pub enum Update {
         request: u64,
         reply: crate::spotify::Reply,
     },
+    SpotifySyncConfirmed {
+        generation: u64,
+        drift_ms: Option<i64>,
+    },
     GatewayConnected(bool),
     /// The network came or went, or the machine woke (`system_events`).
     System(dc_gateway::SystemEvent),
@@ -741,6 +745,65 @@ impl Drop for InFlightUrlGuard {
     fn drop(&mut self) {
         if let Ok(mut map) = IMAGE_INFLIGHT.lock() {
             map.remove(&self.key);
+        }
+    }
+}
+
+/// Coalesces concurrent identical `Request::Fetch` GET routes within one network session so parallel callers
+/// (for instance `profile:<id>` + `shop:profile` or duplicate `/games?game_ids=...` batches) share a single HTTP GET
+/// while every distinct request key still receives its own `Update::Fetched`.
+#[derive(Clone, Default)]
+struct InFlightFetches {
+    waiters: Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>>,
+}
+
+impl InFlightFetches {
+    /// Registers `key` under `route`. Returns `Some(guard)` when this caller owns the HTTP GET, or `None` when
+    /// an identical route is already in flight and will deliver to `key` on completion.
+    fn join(&self, route: &str, key: String) -> Option<InFlightFetchGuard> {
+        let mut map = self.waiters.lock().ok()?;
+        match map.get_mut(route) {
+            Some(keys) => {
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+                None
+            }
+            None => {
+                map.insert(route.to_owned(), vec![key]);
+                Some(InFlightFetchGuard {
+                    waiters: self.waiters.clone(),
+                    route: Some(route.to_owned()),
+                })
+            }
+        }
+    }
+}
+
+struct InFlightFetchGuard {
+    waiters: Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>>,
+    route: Option<String>,
+}
+
+impl InFlightFetchGuard {
+    fn finish(mut self) -> Vec<String> {
+        let Some(route) = self.route.take() else {
+            return Vec::new();
+        };
+        self.waiters
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&route))
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for InFlightFetchGuard {
+    fn drop(&mut self) {
+        if let Some(route) = self.route.take()
+            && let Ok(mut map) = self.waiters.lock()
+        {
+            map.remove(&route);
         }
     }
 }
@@ -1579,6 +1642,9 @@ impl Request {
                     Inert::Deny
                 }
             }
+            Request::Spotify(
+                crate::spotify::Command::SystemWake | crate::spotify::Command::SetSyncing { .. },
+            ) => Inert::Allow,
             Request::Spotify(_)
             | Request::Presence { .. }
             | Request::VoiceState { .. }
@@ -3349,6 +3415,7 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
     let forward = updates.clone();
     let gw_client = client.clone();
     let start_page = Arc::new(std::sync::Mutex::new(StartPage::None));
+    let in_flight_fetches = InFlightFetches::default();
     let ready_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let saw_ready = ready_seen.clone();
     tokio::spawn(async move {
@@ -4087,12 +4154,28 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                 });
             }
             Request::Fetch { key, route } => {
+                let Some(fetch_guard) = in_flight_fetches.join(&route, key) else {
+                    continue;
+                };
                 let flight = InFlight::start();
                 tokio::spawn(async move {
                     let _flight = flight;
                     match client.get(&route).await {
                         Ok(body) => {
-                            let _ = updates.send(Update::Fetched { key, body });
+                            let mut keys = fetch_guard.finish();
+                            let last = keys.pop();
+                            for waiter_key in keys {
+                                let _ = updates.send(Update::Fetched {
+                                    key: waiter_key,
+                                    body: body.clone(),
+                                });
+                            }
+                            if let Some(waiter_key) = last {
+                                let _ = updates.send(Update::Fetched {
+                                    key: waiter_key,
+                                    body,
+                                });
+                            }
                         }
                         Err(error) => {
                             let empty = matches!(
@@ -4109,8 +4192,24 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                             } else {
                                 warn!("fetch failed: {error}");
                             }
-                            let body = fetch_failure(&key, &error);
-                            let _ = updates.send(Update::Fetched { key, body });
+                            let (status, err_body) = fetch_error_parts(&error);
+                            let mut keys = fetch_guard.finish();
+                            let last = keys.pop();
+                            for waiter_key in keys {
+                                let body =
+                                    fetch_failure_from_parts(&waiter_key, status, err_body.clone());
+                                let _ = updates.send(Update::Fetched {
+                                    key: waiter_key,
+                                    body,
+                                });
+                            }
+                            if let Some(waiter_key) = last {
+                                let body = fetch_failure_from_parts(&waiter_key, status, err_body);
+                                let _ = updates.send(Update::Fetched {
+                                    key: waiter_key,
+                                    body,
+                                });
+                            }
                         }
                     }
                 });
@@ -4138,7 +4237,21 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
             }
             Request::FetchPublicJson { key, url } => {
                 tokio::spawn(async move {
+                    let streaming = crate::ui::is_streaming_public_dataset(&key);
                     let body = match client.fetch_public(&url).await {
+                        Ok(bytes) if streaming => {
+                            let key_bg = key.clone();
+                            let url_bg = url.clone();
+                            let ok = tokio::task::spawn_blocking(move || {
+                                let ok = crate::ui::ingest_public_dataset(&key_bg, &url_bg, &bytes);
+                                drop(bytes);
+                                crate::heap_trim::wake();
+                                ok
+                            })
+                            .await
+                            .unwrap_or(false);
+                            json!({ "streamed": ok })
+                        }
                         Ok(bytes) => {
                             serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|error| {
                                 warn!("public json not parsed: {error}");
@@ -4147,7 +4260,11 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                         }
                         Err(error) => {
                             warn!("public json fetch failed: {error}");
-                            Value::Null
+                            if streaming {
+                                json!({ "streamed": false })
+                            } else {
+                                Value::Null
+                            }
                         }
                     };
                     let _ = updates.send(Update::Fetched { key, body });
@@ -5424,8 +5541,8 @@ pub(crate) fn expected_empty_reply(method: &reqwest::Method, route: &str, status
     )
 }
 
-pub(crate) fn fetch_failure(key: &str, error: &dc_http::Error) -> Value {
-    let (status, body) = match error {
+fn fetch_error_parts(error: &dc_http::Error) -> (u16, Value) {
+    match error {
         dc_http::Error::Status { status, body, .. } => (status.as_u16(), body.clone()),
         // The wait the last 429 asked for stays where readers of a 429 body look (`body.retry_after`, seconds).
         dc_http::Error::RateLimited { retry_after, .. } => (
@@ -5433,7 +5550,10 @@ pub(crate) fn fetch_failure(key: &str, error: &dc_http::Error) -> Value {
             retry_after.map_or(Value::Null, |seconds| json!({"retry_after": seconds})),
         ),
         _ => (0, Value::Null),
-    };
+    }
+}
+
+fn fetch_failure_from_parts(key: &str, status: u16, body: Value) -> Value {
     let mut out = json!({"ok": false, "fetch_failed": true, "status": status, "body": body});
     if key.starts_with("invite:") {
         // 970163 resolves failures to an absent invite, with a separate USER_BANNED marker; the error body is not
@@ -5445,6 +5565,12 @@ pub(crate) fn fetch_failure(key: &str, error: &dc_http::Error) -> Value {
         out["error"] = json!(true);
     }
     out
+}
+
+#[cfg(test)]
+pub(crate) fn fetch_failure(key: &str, error: &dc_http::Error) -> Value {
+    let (status, body) = fetch_error_parts(error);
+    fetch_failure_from_parts(key, status, body)
 }
 
 /// What a plugin service call sends (`Request::PluginService`).
@@ -8087,5 +8213,32 @@ mod sheet_tests {
         assert_eq!(image_fetch_timeout("attachment:1"), IMAGE_TIMEOUT);
         assert_eq!(image_fetch_timeout("avatar:1"), IMAGE_TIMEOUT);
         assert_eq!(image_fetch_timeout("shop:img:1"), IMAGE_TIMEOUT);
+    }
+
+    #[test]
+    fn in_flight_fetches_coalesce_identical_routes_and_clean_up_on_drop() {
+        let inflight = super::InFlightFetches::default();
+        let route = "/users/42/profile?with_mutual_guilds=true";
+        let owner = inflight
+            .join(route, "profile:42".to_owned())
+            .expect("first caller owns the GET");
+        assert!(inflight.join(route, "profile:42".to_owned()).is_none());
+        assert!(inflight.join(route, "shop:profile".to_owned()).is_none());
+        let other = inflight
+            .join("/games?game_ids=1", "game-profile-batch:1".to_owned())
+            .expect("distinct route starts immediately");
+        assert_eq!(
+            owner.finish(),
+            vec!["profile:42".to_owned(), "shop:profile".to_owned()]
+        );
+        // After completion, a new request for the same route owns a fresh GET.
+        assert!(inflight.join(route, "profile:42".to_owned()).is_some());
+        // Dropping without finish cleans up so aborted tasks never wedge a route.
+        drop(other);
+        assert!(
+            inflight
+                .join("/games?game_ids=1", "game-profile-batch:2".to_owned())
+                .is_some()
+        );
     }
 }

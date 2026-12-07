@@ -66,11 +66,108 @@ pub(in crate::ui) enum Display {
 // ---------------------------------------------------------------------------------------------------------------
 // Fonts
 
+type GlyphEntry = Option<(u16, Option<u16>)>;
+type FetchedFont = (Option<std::path::PathBuf>, Vec<u8>);
+
 struct Loaded {
     family: SharedString,
-    data: Arc<Vec<u8>>,
+    /// On-disk `.ttf` registered via `add_font_files` (zero DirectWrite / heap copy).
+    path: Option<std::path::PathBuf>,
+    /// In-memory font bytes used only when no disk cache file is available.
+    fallback_data: Option<Arc<Vec<u8>>>,
+    /// Pre-extracted `(units_per_em, ascender, descender)` so `face_metrics` needs no font bytes.
+    metrics: Option<(u16, i16, i16)>,
+    /// Cached `(glyph_id, hor_advance)` per character (pre-seeded with printable ASCII before bytes are dropped).
+    glyphs: Mutex<HashMap<char, GlyphEntry>>,
     face: FontFace,
     kerning: kerning::Kerning,
+}
+
+impl Loaded {
+    fn from_bytes(
+        family: SharedString,
+        face: FontFace,
+        path: Option<std::path::PathBuf>,
+        bytes: Vec<u8>,
+    ) -> Self {
+        let kerning = kerning_of(&bytes);
+        let parsed = ttf_parser::Face::parse(&bytes, 0).ok();
+        let metrics = parsed
+            .as_ref()
+            .map(|f| (f.units_per_em(), f.ascender(), f.descender()));
+        let mut glyphs = HashMap::with_capacity(96);
+        if let Some(parsed) = parsed {
+            for code in 0x20u8..=0x7eu8 {
+                let c = code as char;
+                let entry = parsed
+                    .glyph_index(c)
+                    .map(|g| (g.0, parsed.glyph_hor_advance(g)));
+                glyphs.insert(c, entry);
+            }
+        }
+        let fallback_data = if path.is_some() {
+            None
+        } else {
+            Some(Arc::new(bytes))
+        };
+        Self {
+            family,
+            path,
+            fallback_data,
+            metrics,
+            glyphs: Mutex::new(glyphs),
+            face,
+            kerning,
+        }
+    }
+
+    fn load_bytes(&self) -> Option<Arc<Vec<u8>>> {
+        if let Some(data) = &self.fallback_data {
+            return Some(data.clone());
+        }
+        let path = self.path.as_ref()?;
+        std::fs::read(path).ok().map(Arc::new)
+    }
+
+    /// Resolves `(glyph_id, hor_advance)` for every character in `chars`, reading the font file at most
+    /// once only if an uncached (typically non-ASCII) character is encountered.
+    fn glyph_entries(&self, text: &str) -> Option<Vec<(char, GlyphEntry)>> {
+        let cache = self.glyphs.lock().ok()?;
+        let mut missing = Vec::new();
+        for c in text.chars() {
+            if !cache.contains_key(&c) && !missing.contains(&c) {
+                missing.push(c);
+            }
+        }
+        if !missing.is_empty() {
+            drop(cache);
+            let bytes = self.load_bytes()?;
+            let parsed = ttf_parser::Face::parse(&bytes, 0).ok()?;
+            let resolved: Vec<(char, GlyphEntry)> = missing
+                .into_iter()
+                .map(|c| {
+                    let entry = parsed
+                        .glyph_index(c)
+                        .map(|g| (g.0, parsed.glyph_hor_advance(g)));
+                    (c, entry)
+                })
+                .collect();
+            let mut cache = self.glyphs.lock().ok()?;
+            for (c, entry) in resolved {
+                cache.insert(c, entry);
+            }
+            return Some(
+                text.chars()
+                    .map(|c| (c, cache.get(&c).copied().flatten()))
+                    .collect(),
+            );
+        }
+        Some(
+            text.chars()
+                .map(|c| (c, cache.get(&c).copied().flatten()))
+                .collect(),
+        )
+    }
 }
 
 /// The `kern` pairs of a font file's GPOS table.
@@ -103,18 +200,36 @@ fn loaded(font: NameFont) -> Option<Arc<Loaded>> {
     }
 }
 
+fn existing_font_path(hash: &str) -> Option<std::path::PathBuf> {
+    let filename = format!("{hash}.ttf");
+    for dir in [crate::storage::cache_dir(), crate::storage::data_dir()]
+        .into_iter()
+        .flatten()
+    {
+        let candidate = dir.join("fonts").join(&filename);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 fn cache_path(hash: &str) -> Option<std::path::PathBuf> {
-    let dir = crate::storage::data_dir()?.join("fonts");
+    let base = crate::storage::cache_dir().or_else(crate::storage::data_dir)?;
+    let dir = base.join("fonts");
     std::fs::create_dir_all(&dir).ok()?;
     Some(dir.join(format!("{hash}.ttf")))
 }
 
-/// The decoded font file: from the disk cache, else from the official asset host.
-fn fetch(hash: &str) -> Option<Vec<u8>> {
-    let cached = cache_path(hash);
-    if let Some(bytes) = cached.as_ref().and_then(|path| std::fs::read(path).ok()) {
-        return Some(bytes);
+/// The decoded font file and its persisted disk path (when available): from the disk cache, else
+/// downloaded from the official asset host and saved to `cache_dir()/fonts/<hash>.ttf`.
+fn fetch(hash: &str) -> Option<(Option<std::path::PathBuf>, Vec<u8>)> {
+    if let Some(path) = existing_font_path(hash)
+        && let Ok(bytes) = std::fs::read(&path)
+    {
+        return Some((Some(path), bytes));
     }
+    let cached = cache_path(hash);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -127,13 +242,16 @@ fn fetch(hash: &str) -> Option<Vec<u8>> {
     let url = format!("{}/assets/{hash}.woff2", dc_proto::pin::WEBAPP_ORIGIN);
     let compressed = runtime.block_on(client.fetch_public(&url)).ok()?;
     let bytes = wuff::decompress_woff2(&compressed).ok()?;
-    if let Some(path) = cached {
+    let persisted = cached.and_then(|path| {
         let partial = path.with_extension("part");
-        if std::fs::write(&partial, &bytes).is_ok() {
-            let _ = std::fs::rename(&partial, &path);
+        if std::fs::write(&partial, &bytes).is_ok() && std::fs::rename(&partial, &path).is_ok() {
+            Some(path)
+        } else {
+            let _ = std::fs::remove_file(&partial);
+            path.is_file().then_some(path)
         }
-    }
-    Some(bytes)
+    });
+    Some((persisted, bytes))
 }
 
 /// The family name gpui will find the face under: the typographic family of the file, else the plain one.
@@ -211,16 +329,16 @@ fn request_font(font: NameFont, cx: &mut App) {
         }
         known.insert(font, FontState::Loading);
     }
-    let slot: Arc<Mutex<Option<Option<Vec<u8>>>>> = Arc::default();
+    let slot: Arc<Mutex<Option<Option<FetchedFont>>>> = Arc::default();
     let worker = slot.clone();
     std::thread::spawn(move || {
-        let bytes = fetch(face.hash);
+        let fetched = fetch(face.hash);
         if let Ok(mut slot) = worker.lock() {
-            *slot = Some(bytes);
+            *slot = Some(fetched);
         }
     });
     cx.spawn(async move |cx| {
-        let bytes = loop {
+        let fetched = loop {
             cx.background_executor()
                 .timer(Duration::from_millis(50))
                 .await;
@@ -229,8 +347,8 @@ fn request_font(font: NameFont, cx: &mut App) {
             }
         };
         cx.update(|cx| {
-            let state = bytes
-                .and_then(|bytes| register(&face, bytes, cx))
+            let state = fetched
+                .and_then(|(path, bytes)| register(&face, path, bytes, cx))
                 .map_or(FontState::Failed, FontState::Ready);
             if let Ok(mut known) = fonts().lock() {
                 known.insert(font, state);
@@ -241,21 +359,35 @@ fn request_font(font: NameFont, cx: &mut App) {
     .detach();
 }
 
-fn register(face: &FontFace, bytes: Vec<u8>, cx: &mut App) -> Option<Arc<Loaded>> {
+fn register(
+    face: &FontFace,
+    path: Option<std::path::PathBuf>,
+    bytes: Vec<u8>,
+    cx: &mut App,
+) -> Option<Arc<Loaded>> {
     let names = family_names(&bytes);
-    let data = Arc::new(bytes);
-    cx.text_system()
-        .add_fonts(vec![Cow::Owned(data.as_ref().clone())])
-        .ok()?;
+    let registered_from_file = path
+        .as_ref()
+        .is_some_and(|p| cx.text_system().add_font_files(vec![p.clone()]).is_ok());
+    if !registered_from_file {
+        cx.text_system()
+            .add_fonts(vec![Cow::Owned(bytes.clone())])
+            .ok()?;
+    }
     let known = cx.text_system().all_font_names();
     let family = names.into_iter().find(|name| known.contains(name))?;
-    tracing::debug!(family = face.family, registered = %family, "display name font ready");
-    Some(Arc::new(Loaded {
-        kerning: kerning_of(&data),
-        family: family.into(),
-        data,
-        face: *face,
-    }))
+    tracing::debug!(
+        family = face.family,
+        registered = %family,
+        file_backed = registered_from_file,
+        "display name font ready"
+    );
+    Some(Arc::new(Loaded::from_bytes(
+        family.into(),
+        *face,
+        path,
+        bytes,
+    )))
 }
 
 /// The normal font (gg sans) carrying an effect: the rasteriser needs its outlines, which the text system holds but does
@@ -285,16 +417,16 @@ fn default_face(weight: FontWeight, cx: &mut App) -> Option<Arc<Loaded>> {
         }
         known.insert(weight, None);
     }
-    let slot: Arc<Mutex<Option<Option<Vec<u8>>>>> = Arc::default();
+    let slot: Arc<Mutex<Option<Option<FetchedFont>>>> = Arc::default();
     let worker = slot.clone();
     std::thread::spawn(move || {
-        let bytes = fetch(hash);
+        let fetched = fetch(hash);
         if let Ok(mut slot) = worker.lock() {
-            *slot = Some(bytes);
+            *slot = Some(fetched);
         }
     });
     cx.spawn(async move |cx| {
-        let bytes = loop {
+        let fetched = loop {
             cx.background_executor()
                 .timer(Duration::from_millis(50))
                 .await;
@@ -303,20 +435,20 @@ fn default_face(weight: FontWeight, cx: &mut App) -> Option<Arc<Loaded>> {
             }
         };
         cx.update(|cx| {
-            if let (Some(bytes), Ok(mut known)) = (bytes, default_faces().lock()) {
+            if let (Some((path, bytes)), Ok(mut known)) = (fetched, default_faces().lock()) {
                 known.insert(
                     weight,
-                    Some(Arc::new(Loaded {
-                        family: "gg sans".into(),
-                        kerning: kerning_of(&bytes),
-                        data: Arc::new(bytes),
-                        face: FontFace {
+                    Some(Arc::new(Loaded::from_bytes(
+                        "gg sans".into(),
+                        FontFace {
                             family: "gg sans",
                             weight,
                             letter_spacing_em: 0.,
                             hash,
                         },
-                    })),
+                        path,
+                        bytes,
+                    ))),
                 );
             }
             cx.refresh_windows();
@@ -392,11 +524,11 @@ fn shape(text: &str, font: &Font, font_size: Pixels, color: Hsla, window: &Windo
 
 /// The face's ascent and descent for a line, rounded one by one the way the browser rounds them.
 fn face_metrics(face: &Loaded, font_size: Pixels) -> Option<(Pixels, Pixels)> {
-    let parsed = ttf_parser::Face::parse(&face.data, 0).ok()?;
-    let scale = f32::from(font_size) / f32::from(parsed.units_per_em());
+    let (units_per_em, ascender, descender) = face.metrics?;
+    let scale = f32::from(font_size) / f32::from(units_per_em);
     Some((
-        px((f32::from(parsed.ascender()) * scale).round()),
-        px((-f32::from(parsed.descender()) * scale).round()),
+        px((f32::from(ascender) * scale).round()),
+        px((-f32::from(descender) * scale).round()),
     ))
 }
 
@@ -408,21 +540,20 @@ fn direct_layout(
     font_size: Pixels,
     spacing: Pixels,
 ) -> Option<Vec<Cluster>> {
-    let parsed = ttf_parser::Face::parse(&face.data, 0).ok()?;
-    let scale = f32::from(font_size) / f32::from(parsed.units_per_em());
-    let mut glyphs = Vec::new();
+    let (units_per_em, _, _) = face.metrics?;
+    let scale = f32::from(font_size) / f32::from(units_per_em);
     let mut previous = None;
     for c in text.chars() {
         if continues_cluster(c, previous) || c.is_control() {
             return None;
         }
-        let glyph = parsed.glyph_index(c)?;
-        glyphs.push((
-            c,
-            glyph.0,
-            f32::from(parsed.glyph_hor_advance(glyph)?) * scale,
-        ));
         previous = Some(c);
+    }
+    let entries = face.glyph_entries(text)?;
+    let mut glyphs = Vec::with_capacity(entries.len());
+    for (c, entry) in entries {
+        let (glyph_id, advance) = entry?;
+        glyphs.push((c, glyph_id, f32::from(advance?) * scale));
     }
     let mut x = 0.;
     let mut out = Vec::with_capacity(glyphs.len());
@@ -443,9 +574,8 @@ fn direct_layout(
 
 /// Whether every letter of `text` has a glyph in the face's file.
 fn covers(text: &str, face: &Loaded) -> bool {
-    ttf_parser::Face::parse(&face.data, 0)
-        .map(|parsed| text.chars().all(|c| parsed.glyph_index(c).is_some()))
-        .unwrap_or(false)
+    face.glyph_entries(text)
+        .is_some_and(|entries| entries.into_iter().all(|(_, entry)| entry.is_some()))
 }
 
 fn plan(
@@ -689,6 +819,7 @@ fn image(
     animated: bool,
     held: Option<f32>,
     spec: &raster::Spec,
+    face: &Arc<Loaded>,
     cx: &mut App,
 ) -> Option<Arc<RenderImage>> {
     // A clock held at one moment (capture) renders only that frame, under its own key.
@@ -702,8 +833,13 @@ fn image(
     entry.touched = Instant::now();
     if entry.image.is_none() && !entry.pending {
         entry.pending = true;
-        let spec = spec.clone();
+        let mut spec = spec.clone();
+        let face = Arc::clone(face);
         let task = cx.background_executor().spawn(async move {
+            let Some(font_bytes) = face.load_bytes() else {
+                return Vec::new();
+            };
+            spec.font = font_bytes;
             if let Some(at) = held {
                 raster::render(&spec, Some(at)).into_iter().collect()
             } else if animated {
@@ -1137,7 +1273,7 @@ impl Element for NameText {
             let wants_animation = should_animate_window(
                 shown,
                 raster::animates(effect),
-                window.is_window_active() || cfg!(feature = "capture"),
+                window.is_window_active() && !super::voice_video::is_fake_unfocused(),
                 visible,
                 always,
                 frozen_time().is_some(),
@@ -1148,9 +1284,9 @@ impl Element for NameText {
                         || (shown == Shown::AnimatedOnce && seconds < cycle))
             });
             let once_done = active_state.is_some_and(|state| state.once_done(cycle, now));
-            let resting = image(key, false, held, &spec, cx);
+            let resting = image(key, false, held, &spec, face, cx);
             let frames = if wants_animation && !once_done && held.is_none() {
-                image(key, true, None, &spec, cx)
+                image(key, true, None, &spec, face, cx)
             } else {
                 None
             };
@@ -1242,7 +1378,7 @@ impl NameText {
     fn spec(
         &self,
         plan: &Plan,
-        face: &Loaded,
+        _face: &Loaded,
         colors: &[Rgb],
         palette: Palette,
         line_height: Pixels,
@@ -1280,7 +1416,8 @@ impl NameText {
         }
         let zero = shape("0", &plan.font, plan.font_size, Hsla::black(), window).width;
         Some(raster::Spec {
-            font: face.data.clone(),
+            // Loaded lazily off the UI thread inside `image()` only on a raster cache miss.
+            font: Arc::new(Vec::new()),
             size: f32::from(plan.font_size),
             glyphs,
             width: f32::from(plan.width),

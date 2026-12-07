@@ -687,7 +687,8 @@ impl Root {
             false,
             self.viewport,
             super::media_image::pixel_ratio(),
-        ) {
+        ) && fetch_key.starts_with("lightbox:stage:")
+        {
             self.request_image(fetch_key, url);
         }
     }
@@ -1666,14 +1667,28 @@ impl Root {
         open.more = false;
         let item = open.items[open.index].clone();
         if image {
-            let picture = self
-                .images
-                .get(&format!("lightbox:original:{}", item.key))
-                .or_else(|| self.images.get(&format!("lightbox:stage:{}", item.key)))
-                .or_else(|| self.images.get(&item.key))
-                .cloned();
-            match picture {
-                Some(picture) => self.copy_picture(picture, cx),
+            let candidates = [
+                format!("lightbox:original:{}", item.key),
+                format!("lightbox:stage:{}", item.key),
+                item.key.clone(),
+            ];
+            let found = candidates
+                .iter()
+                .find_map(|key| {
+                    self.images
+                        .get(key)
+                        .filter(|pic| !pic.bytes().is_empty())
+                        .map(|pic| (key.clone(), pic.clone()))
+                })
+                .or_else(|| {
+                    candidates
+                        .iter()
+                        .find_map(|key| self.images.get(key).map(|pic| (key.clone(), pic.clone())))
+                });
+            match found {
+                Some((key, picture)) => {
+                    self.copy_picture_with_source(Some(key), Some(item.url), picture, cx);
+                }
                 None => self.put_app_toast("Unable to copy image".to_owned(), false, cx),
             }
         } else {

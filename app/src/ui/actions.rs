@@ -263,13 +263,11 @@ impl Root {
             }
             Action::CopyImage => {
                 if let Some(image) = self.menu_image() {
-                    if image.bytes().is_empty() {
-                        self.refetch_menu_image();
-                        self.show_app_toast("Unable to copy image", cx);
-                    } else {
+                    let (key, url) = self.menu_media_source();
+                    if !image.bytes().is_empty() {
                         log_effect("Copy Image", "clipboard image", image.bytes().len());
-                        self.copy_picture(image, cx);
                     }
+                    self.copy_picture_with_source(key, url, image, cx);
                 } else {
                     self.show_app_toast("Unable to copy image", cx);
                 }
@@ -350,6 +348,38 @@ impl Root {
         }
     }
 
+    fn finish_copy_decoded(
+        &mut self,
+        decoded: Option<image::RgbaImage>,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(windows)]
+        let written = decoded
+            .ok_or("the picture could not be decoded")
+            .and_then(|picture| crate::clipboard_image::write(&picture));
+        // Elsewhere gpui's clipboard offers the picture as `image/png`, the type X11 and Wayland programs read.
+        #[cfg(not(windows))]
+        let written = decoded
+            .ok_or("the picture could not be decoded")
+            .and_then(|picture| {
+                crate::clipboard_image::png(&picture).ok_or("PNG encoding failed")
+            })
+            .map(|png| {
+                if !crate::inert::on() {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_image(
+                        &gpui::Image::from_bytes(gpui::ImageFormat::Png, png),
+                    ));
+                }
+            });
+        match written {
+            Ok(()) => self.show_success_toast("Image Copied!".into(), cx),
+            Err(reason) => {
+                tracing::warn!(reason, "copy image failed");
+                self.show_app_toast("Unable to copy image", cx);
+            }
+        }
+    }
+
     /// Module 115184 `copyImage`: the picture goes on the clipboard as a bitmap and as PNG (`clipboard_image`), then
     /// "Image Copied!" or, when it cannot be decoded or the clipboard refuses it, "Unable to copy image".
     pub(super) fn copy_picture(
@@ -366,31 +396,47 @@ impl Root {
             .spawn(async move { crate::clipboard_image::decode(picture.bytes()) });
         cx.spawn(async move |this, cx| {
             let decoded = decode.await;
-            let _ = this.update(cx, |this, cx| {
-                #[cfg(windows)]
-                let written = decoded
-                    .ok_or("the picture could not be decoded")
-                    .and_then(|picture| crate::clipboard_image::write(&picture));
-                // Elsewhere gpui's clipboard offers the picture as `image/png`, the type X11 and Wayland programs read.
-                #[cfg(not(windows))]
-                let written = decoded
-                    .ok_or("the picture could not be decoded")
-                    .and_then(|picture| {
-                        crate::clipboard_image::png(&picture).ok_or("PNG encoding failed")
-                    })
-                    .map(|png| {
-                        if !crate::inert::on() {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_image(
-                                &gpui::Image::from_bytes(gpui::ImageFormat::Png, png),
-                            ));
-                        }
-                    });
-                match written {
-                    Ok(()) => this.show_success_toast("Image Copied!".into(), cx),
-                    Err(reason) => {
-                        tracing::warn!(reason, "copy image failed");
-                        this.show_app_toast("Unable to copy image", cx);
+            let _ = this.update(cx, |this, cx| this.finish_copy_decoded(decoded, cx));
+        })
+        .detach();
+    }
+
+    /// Like [`Self::copy_picture`], transparently reloading bytes from disk cache when `picture` was thinned
+    /// while on screen, and triggering a background refetch if the disk entry is gone.
+    pub(super) fn copy_picture_with_source(
+        &mut self,
+        key: Option<String>,
+        url: Option<String>,
+        picture: std::sync::Arc<gpui::Image>,
+        cx: &mut Context<Self>,
+    ) {
+        if !picture.bytes().is_empty() {
+            self.copy_picture(picture, cx);
+            return;
+        }
+        let Some(source) = self.resolve_image_source(key.as_deref(), url) else {
+            self.show_app_toast("Unable to copy image", cx);
+            return;
+        };
+        let is_shop = key.as_deref().is_some_and(|k| k.starts_with("shop:img:"));
+        let source_bg = source.clone();
+        let decode = cx.background_executor().spawn(async move {
+            let cached = read_cached_image_bytes(&source_bg, is_shop)?;
+            let len = cached.len();
+            crate::clipboard_image::decode(&cached).map(|decoded| (decoded, len))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = decode.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Some((decoded, len)) => {
+                    log_effect("Copy Image", "clipboard image", len);
+                    this.finish_copy_decoded(Some(decoded), cx);
+                }
+                None => {
+                    if let Some(key) = key {
+                        this.refetch_image_key(key, source);
                     }
+                    this.show_app_toast("Unable to copy image", cx);
                 }
             });
         })
@@ -407,20 +453,27 @@ impl Root {
         }
     }
 
-    /// Asks for a thinned menu image's encoded bytes again so a later copy/save has them.
-    fn refetch_menu_image(&mut self) {
-        if let Some(super::menu::Hit::Media { key, url }) = self.menu_extra.hit.clone() {
-            let source = self
-                .images
-                .remembered_url(&key)
-                .map(str::to_owned)
-                .unwrap_or(url);
-            if !source.is_empty() && !self.images.retries.is_tracked(&key) {
-                self.images.retries.sent(&key, &source);
-                let _ = self
-                    .requests
-                    .send(crate::net::Request::Image { key, url: source });
-            }
+    fn menu_media_source(&self) -> (Option<String>, Option<String>) {
+        match self.menu_extra.hit.as_ref() {
+            Some(super::menu::Hit::Media { key, url }) => (Some(key.clone()), Some(url.clone())),
+            _ => (None, None),
+        }
+    }
+
+    fn resolve_image_source(&self, key: Option<&str>, url: Option<String>) -> Option<String> {
+        key.and_then(|k| self.images.remembered_url(k))
+            .map(str::to_owned)
+            .or(url)
+            .filter(|source| !source.is_empty())
+    }
+
+    /// Asks for a thinned image's encoded bytes again so a later copy/save has them.
+    fn refetch_image_key(&mut self, key: String, source: String) {
+        if !source.is_empty() && !self.images.retries.is_tracked(&key) {
+            self.images.retries.sent(&key, &source);
+            let _ = self
+                .requests
+                .send(crate::net::Request::Image { key, url: source });
         }
     }
 
@@ -429,12 +482,8 @@ impl Root {
         let (Some(image), Some(url)) = (self.menu_image(), self.menu_url()) else {
             return;
         };
-        if image.bytes().is_empty() {
-            self.refetch_menu_image();
-            self.show_app_toast("Unable to save image", cx);
-            return;
-        }
-        self.save_picture(image, &url, cx);
+        let (key, _) = self.menu_media_source();
+        self.save_picture_with_source(key, &url, image, cx);
     }
 
     /// Module 115184 / 177079 `saveImage`: saves an already-cached image to disk via the native save dialog.
@@ -448,13 +497,7 @@ impl Root {
             self.show_app_toast("Unable to save image", cx);
             return;
         }
-        let name = url
-            .split(['?', '#'])
-            .next()
-            .and_then(|path| path.rsplit('/').next())
-            .filter(|name| !name.is_empty())
-            .unwrap_or("image.png")
-            .to_owned();
+        let name = image_save_name(url);
         log_effect(
             "Save Image",
             "save dialog then file write",
@@ -467,4 +510,64 @@ impl Root {
             cx,
         );
     }
+
+    /// Like [`Self::save_picture`], transparently reloading bytes from disk cache when `image` was thinned
+    /// while on screen, and triggering a background refetch if the disk entry is gone.
+    pub(super) fn save_picture_with_source(
+        &mut self,
+        key: Option<String>,
+        url: &str,
+        image: std::sync::Arc<gpui::Image>,
+        cx: &mut Context<Self>,
+    ) {
+        if !image.bytes().is_empty() {
+            self.save_picture(image, url, cx);
+            return;
+        }
+        let Some(source) = self.resolve_image_source(key.as_deref(), Some(url.to_owned())) else {
+            self.show_app_toast("Unable to save image", cx);
+            return;
+        };
+        let is_shop = key.as_deref().is_some_and(|k| k.starts_with("shop:img:"));
+        let name = image_save_name(url);
+        let source_bg = source.clone();
+        let read = cx
+            .background_executor()
+            .spawn(async move { read_cached_image_bytes(&source_bg, is_shop) });
+        cx.spawn(async move |this, cx| {
+            let bytes = read.await;
+            let _ = this.update(cx, |this, cx| match bytes {
+                Some(bytes) => {
+                    log_effect("Save Image", "save dialog then file write", bytes.len());
+                    this.save_bytes_as(bytes, &name, super::save_as::SaveKind::Image, cx);
+                }
+                None => {
+                    if let Some(key) = key {
+                        this.refetch_image_key(key, source);
+                    }
+                    this.show_app_toast("Unable to save image", cx);
+                }
+            });
+        })
+        .detach();
+    }
+}
+
+fn image_save_name(url: &str) -> String {
+    url.split(['?', '#'])
+        .next()
+        .and_then(|path| path.rsplit('/').next())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("image.png")
+        .to_owned()
+}
+
+fn read_cached_image_bytes(url: &str, is_shop: bool) -> Option<Vec<u8>> {
+    let cached = if is_shop {
+        super::shop::art_cache::read(url, None)
+            .or_else(|| super::shop::art_cache::read_raw(url))
+    } else {
+        super::shop::art_cache::read_raw(url)
+    }?;
+    (!cached.bytes.is_empty()).then_some(cached.bytes)
 }

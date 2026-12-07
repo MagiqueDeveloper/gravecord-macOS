@@ -513,12 +513,14 @@ impl Root {
                 } else {
                     None
                 };
-                let sync_off = controls.own || controls.same_user || controls.same_party;
+                let sync_off = controls.sync_disabled();
                 let sync_sub = sync_off.then(|| {
                     if controls.own {
                         dc_intl::t("AOU/CR").to_owned()
-                    } else {
+                    } else if controls.same_user || controls.same_party {
                         dc_intl::t("m8CScv").to_owned()
+                    } else {
+                        dc_intl::format("SqJBnN", &[("name", "Spotify".into())])
                     }
                 });
                 SpotifyFacts {

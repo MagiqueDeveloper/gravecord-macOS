@@ -208,6 +208,8 @@ pub(crate) enum ActivityInviteVariant {
         party_size: u32,
         max_party_size: Option<u32>,
         expired: bool,
+        host_user: Option<Id>,
+        live_activity: Option<serde_json::Value>,
     },
     StreamRequest {
         app_name: String,
@@ -287,13 +289,59 @@ impl Root {
             .to_owned();
 
         let variant = match activity_kind {
-            ACTIVITY_LISTEN => ActivityInviteVariant::Spotify {
-                track: app_name.clone(),
-                artist: requester,
-                party_size: 1,
-                max_party_size: None,
-                expired: false,
-            },
+            ACTIVITY_LISTEN => {
+                let invite_party = message.extra.activity_party_id.as_deref();
+                let party_host = invite_party
+                    .and_then(|pid| pid.strip_prefix(dc_state::spotify::PARTY_PREFIX))
+                    .and_then(|raw| raw.parse::<Id>().ok());
+                let resolved = [Some(message.author.id), party_host]
+                    .into_iter()
+                    .flatten()
+                    .find_map(|candidate| {
+                        let (_, act) = self.stores.presence.spotify_activity_merged(candidate)?;
+                        let act_party = act["party"]["id"].as_str();
+                        if invite_party.is_none_or(|pid| act_party == Some(pid)) {
+                            Some((candidate, act.clone()))
+                        } else {
+                            None
+                        }
+                    });
+                if let Some((host_id, act)) = resolved {
+                    let track = act["details"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| app_name.clone());
+                    let artist = act["state"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.replace("; ", ", "))
+                        .unwrap_or(requester);
+                    let party_size = act["party"]["id"]
+                        .as_str()
+                        .map(|pid| self.stores.presence.party_members(pid).len().max(1) as u32)
+                        .unwrap_or(1);
+                    ActivityInviteVariant::Spotify {
+                        track,
+                        artist,
+                        party_size,
+                        max_party_size: None,
+                        expired: false,
+                        host_user: Some(host_id),
+                        live_activity: Some(act),
+                    }
+                } else {
+                    ActivityInviteVariant::Spotify {
+                        track: app_name.clone(),
+                        artist: requester,
+                        party_size: 0,
+                        max_party_size: None,
+                        expired: true,
+                        host_user: None,
+                        live_activity: None,
+                    }
+                }
+            }
             ACTIVITY_STREAM_REQUEST => {
                 let in_voice = self
                     .call
@@ -382,6 +430,8 @@ impl Root {
                 party_size,
                 max_party_size,
                 expired,
+                host_user,
+                live_activity,
             } => {
                 let header =
                     dc_intl::format("/8czH4", &[("name", Arg::Str(Cow::Borrowed("Spotify")))]);
@@ -476,10 +526,19 @@ impl Root {
                                         .child(icon("activity_music", 14., "--status-positive"))
                                         .child(party),
                                 )
-                                .child(
+                                .child({
+                                    let join_host = *host_user;
+                                    let join_activity = live_activity.clone();
+                                    let me = self.stores.current_user.as_ref().map_or(0, |u| u.id);
+                                    let join_disabled = join_host
+                                        .zip(join_activity.as_ref())
+                                        .is_some_and(|(uid, act)| {
+                                            self.stores.spotify.controls(me, uid, act).sync_disabled()
+                                        });
                                     div()
                                         .id(format!("act-spotify-join-{card_id}"))
-                                        .cursor_pointer()
+                                        .when(!join_disabled, |d| d.cursor_pointer())
+                                        .when(join_disabled, |d| d.opacity(0.5).cursor_not_allowed())
                                         .px(px(14.))
                                         .h(px(30.))
                                         .rounded(px(6.))
@@ -490,14 +549,29 @@ impl Root {
                                         .font_weight(FontWeight(600.))
                                         .text_color(color("--white"))
                                         .child(dc_intl::t("VJlc0S"))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.put_app_toast(
-                                                dc_intl::t("VJlc0S").to_owned(),
-                                                true,
-                                                cx,
-                                            );
-                                        })),
-                                ),
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if join_disabled {
+                                                return;
+                                            }
+                                            if let (Some(uid), Some(act)) =
+                                                (join_host, join_activity.as_ref())
+                                            {
+                                                this.spotify_clicked(
+                                                    uid,
+                                                    act,
+                                                    true,
+                                                    super::live_activity::Surface::Popout,
+                                                    cx,
+                                                );
+                                            } else {
+                                                this.put_app_toast(
+                                                    dc_intl::t("VJlc0S").to_owned(),
+                                                    true,
+                                                    cx,
+                                                );
+                                            }
+                                        }))
+                                }),
                         )
                     })
                     .into_any_element()
@@ -960,6 +1034,8 @@ impl Root {
                             party_size: 3,
                             max_party_size: Some(6),
                             expired: false,
+                            host_user: None,
+                            live_activity: None,
                         },
                     },
                     ActivityInviteCard {
@@ -970,6 +1046,8 @@ impl Root {
                             party_size: 0,
                             max_party_size: None,
                             expired: true,
+                            host_user: None,
+                            live_activity: None,
                         },
                     },
                 ]);

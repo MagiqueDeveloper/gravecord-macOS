@@ -49,14 +49,14 @@ const FADE_MS: f64 = 600.;
 /// `.hovered_ZjcCyW`.
 const HOVER_OPACITY: f32 = 0.35;
 /// Most decoded bytes of one clip. A clip that would be larger is drawn from smaller frames.
-const CLIP_BUDGET: usize = 32 * 1024 * 1024;
+const CLIP_BUDGET: usize = 8 * 1024 * 1024;
 /// Most decoded bytes of all clips together.
-const DECODED_BUDGET: usize = 64 * 1024 * 1024;
+const DECODED_BUDGET: usize = 12 * 1024 * 1024;
 /// Most downloaded bytes kept for reuse.
-const ENCODED_BUDGET: usize = 16 * 1024 * 1024;
+const ENCODED_BUDGET: usize = 4 * 1024 * 1024;
 /// With no effect on screen for this long, the downloaded layers are let go as well; they are fetched again when an
 /// effect is shown.
-const IDLE_RELEASE: Duration = Duration::from_secs(30);
+const IDLE_RELEASE: Duration = Duration::from_secs(10);
 /// A layer is decoded this long before it starts.
 const LOOKAHEAD_MS: f64 = 1500.;
 /// A frame that claims no time is held this long, as browsers do.

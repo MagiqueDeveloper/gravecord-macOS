@@ -453,9 +453,10 @@ impl Root {
         self.unread_from = None;
         self.clear_navigation_overlays();
         self.stop_lurking_elsewhere();
+        self.quests.open = true;
+        self.trim_offscreen_on_route_change(cx);
         self.rebuild_rows();
         self.request_images();
-        self.quests.open = true;
         self.quests.tab = Tab::All;
         self.quests.menu = Menu::None;
         if let Some((q_sort, sort_method)) = super::plugin_hooks::questify::initial_sort_choice() {

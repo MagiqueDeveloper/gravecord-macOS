@@ -21,11 +21,11 @@ use std::{
 
 pub(super) const ANIMATION_PREFIX: &str = "nameplate-animation:";
 
-/// The decoded clips kept at once. A clip is every frame at the file's size (5 to 18 MB): past this the plates that
-/// would play next keep their still picture until one leaves the screen.
-const CLIP_BUDGET: usize = 64 * 1024 * 1024;
+/// The decoded clips kept at once. Past this the plates that would play next keep their still picture
+/// until one leaves the screen.
+const CLIP_BUDGET: usize = 6 * 1024 * 1024;
 /// Maximum total bytes of composed animated `RenderImage` frames kept resident across playing plates.
-const COMPOSED_BUDGET: usize = 12 * 1024 * 1024;
+const COMPOSED_BUDGET: usize = 2 * 1024 * 1024;
 
 /// The user slot ID reserved for the bottom-left account panel nameplate so its animation and
 /// composed frame cache never collide with member-list rows for the same user.
@@ -264,7 +264,9 @@ impl Cache {
             .retain(|(sku, _, _), _| self.animations.contains_key(sku));
         self.clocks.retain(|user, _| member_users.contains(user));
         self.frozen.retain(|user, _| member_users.contains(user));
-        self.decoded.retain(|sku, _| member_skus.contains(sku));
+        self.decoded.retain(|sku, _| {
+            member_skus.contains(sku) && !self.animations.get(sku).is_some_and(Option::is_some)
+        });
         self.heights.retain(|sku, _| member_skus.contains(sku));
         let mut preparation = Preparation::default();
         self.playing.clear();
@@ -781,7 +783,7 @@ impl Root {
             .guild
             .and_then(|guild| self.stores.member_lists.get(&guild))
             .into_iter()
-            .flat_map(|list| list.rows.iter())
+            .flat_map(|list| list.rows.populated_values())
             .filter_map(|row| match row {
                 dc_state::member_list::Row::Member { user, .. } => {
                     user.nameplate.as_ref().map(|plate| (user.id, plate.sku_id))
@@ -1463,8 +1465,8 @@ mod tests {
 
     #[test]
     fn clips_past_the_budget_stay_still_until_the_playing_set_changes() {
-        // 64 frames of 512 x 512: 64 MB, the whole budget, for each clip.
-        let big = clip(64, 512);
+        // 6 frames of 512 x 512: 6 MiB, the whole budget, for each clip.
+        let big = clip(6, 512);
         assert_eq!(clip_bytes(&big), CLIP_BUDGET);
         let mut cache = Cache::default();
         cache.animations.insert(10, Some(big.clone()));

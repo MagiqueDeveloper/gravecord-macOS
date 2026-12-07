@@ -160,13 +160,15 @@ pub(crate) enum ActivityKind {
 }
 
 /// Module 961272 (`UserActivityActions`): action metadata carried by a `UserActivityCardData`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct UserActivityActionsSpec {
     pub is_current_user: bool,
     pub is_rich: bool,
     pub platform_connected: bool,
     pub spotify_can_play: bool,
     pub spotify_can_sync: bool,
+    pub spotify_user_id: Option<dc_state::Id>,
+    pub spotify_activity: Option<serde_json::Value>,
     pub stage_in_channel: bool,
     pub is_watching_stream: bool,
     pub can_watch_stream: bool,
@@ -812,19 +814,43 @@ pub(crate) fn render_user_activity_actions(
                     }))
                     .into_any_element()
             }
-            UserActivityAction::SpotifyListenAlong => div()
-                .id(SharedString::from(format!("ua-spotify-sync-{idx}")))
-                .size(px(32.))
-                .rounded(px(8.))
-                .bg(color("--background-mod-subtle"))
-                .hover(|s| s.bg(color("--background-mod-normal")))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .justify_center()
-                .aria_label(SharedString::from(dc_intl::t("hR2x2Q")))
-                .child(icon("user_play", 16., "--icon-strong"))
-                .into_any_element(),
+            UserActivityAction::SpotifyListenAlong => {
+                let sync_user = data.actions.spotify_user_id;
+                let sync_activity = data.actions.spotify_activity.clone();
+                div()
+                    .id(SharedString::from(format!("ua-spotify-sync-{idx}")))
+                    .size(px(32.))
+                    .rounded(px(8.))
+                    .bg(color("--background-mod-subtle"))
+                    .hover(|s| s.bg(color("--background-mod-normal")))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .aria_label(SharedString::from(dc_intl::t("hR2x2Q")))
+                    .child(icon("user_play", 16., "--icon-strong"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let Some(uid) = sync_user else {
+                            return;
+                        };
+                        let resolved = this
+                            .stores
+                            .presence
+                            .spotify_activity_merged(uid)
+                            .map(|(_, a)| a.clone())
+                            .or_else(|| sync_activity.clone());
+                        if let Some(act) = resolved {
+                            this.spotify_clicked(
+                                uid,
+                                &act,
+                                true,
+                                super::live_activity::Surface::Popout,
+                                cx,
+                            );
+                        }
+                    }))
+                    .into_any_element()
+            }
             UserActivityAction::StageListenIn { disabled } => div()
                 .id(SharedString::from(format!("ua-stage-listen-{idx}")))
                 .h(px(32.))

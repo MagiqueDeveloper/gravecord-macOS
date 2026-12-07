@@ -9,18 +9,31 @@
 //! security policy here). The Show switches are listed one by one, where the original edits them in one multi-select.
 
 use super::super::Root;
+use super::dataset_cache::{
+    LookupLru, OptUserId, VisitOptStr, atomic_write_file, binary_search_u64, is_file_fresh,
+    read_str, read_u32, write_str,
+};
 use crate::plugins::State;
 use dc_state::Id;
+use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::fmt;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 const ID: &str = "GlobalBadges";
 pub(in crate::ui) const KEY: &str = "plugin-global-badges";
 const INVITE_LINK: &str = "https://discord.gg/kwHCJPxp8t";
 const REFRESH: Duration = Duration::from_secs(30 * 60);
+const DISK_FILE: &str = "global-badges.v1.bin";
+const DISK_MAGIC: &[u8; 8] = b"GVGBD001";
+const MAX_TEXT_STR: usize = 8192;
 
 /// `blockedMods`.
 const BLOCKED: &[&str] = &["vencord", "equicord"];
@@ -148,11 +161,546 @@ impl Badges {
     }
 }
 
+#[derive(Clone, Debug)]
+struct DiskBadges {
+    path: PathBuf,
+    source_url: String,
+    palette_count: usize,
+    palette_blob_len: u32,
+    user_count: usize,
+    entries_len: usize,
+    palette_offsets_offset: u64,
+    palette_blob_offset: u64,
+    users_offset: u64,
+    ends_offset: u64,
+    entries_offset: u64,
+}
+
+impl DiskBadges {
+    fn write_from(path: &Path, source_url: &str, badges: &Badges, seq: u64) -> io::Result<Self> {
+        let palette_count = u32::try_from(badges.palette.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many badge palette"))?;
+        let user_count = u32::try_from(badges.users.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many badge users"))?;
+        let entries_len = u32::try_from(badges.entries.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many badge entries"))?;
+        let mut palette_offsets = Vec::with_capacity(badges.palette.len());
+        let mut palette_blob = Vec::new();
+        for badge in &badges.palette {
+            let off = u32::try_from(palette_blob.len()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "badge palette too large")
+            })?;
+            palette_offsets.push(off);
+            write_str(&mut palette_blob, &badge.image)?;
+            write_str(&mut palette_blob, &badge.tooltip)?;
+            write_str(&mut palette_blob, &badge.module)?;
+        }
+        let palette_blob_len = u32::try_from(palette_blob.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "badge palette too large"))?;
+        atomic_write_file(path, seq, |writer| {
+            writer.write_all(DISK_MAGIC)?;
+            writer.write_all(&palette_count.to_le_bytes())?;
+            writer.write_all(&palette_blob_len.to_le_bytes())?;
+            writer.write_all(&user_count.to_le_bytes())?;
+            writer.write_all(&entries_len.to_le_bytes())?;
+            write_str(writer, source_url)?;
+            for &off in &palette_offsets {
+                writer.write_all(&off.to_le_bytes())?;
+            }
+            writer.write_all(&palette_blob)?;
+            for &id in badges.users.iter() {
+                writer.write_all(&id.to_le_bytes())?;
+            }
+            for &end in badges.ends.iter() {
+                writer.write_all(&end.to_le_bytes())?;
+            }
+            for &idx in badges.entries.iter() {
+                writer.write_all(&idx.to_le_bytes())?;
+            }
+            Ok(())
+        })?;
+        Self::open(path)
+    }
+
+    fn open(path: &Path) -> io::Result<Self> {
+        let mut file = File::open(path)?;
+        let file_len = file.metadata()?.len();
+        let mut magic = [0u8; 8];
+        file.read_exact(&mut magic)?;
+        if &magic != DISK_MAGIC {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "bad global-badges magic",
+            ));
+        }
+        let palette_count = read_u32(&mut file)? as usize;
+        let palette_blob_len = read_u32(&mut file)?;
+        let user_count = read_u32(&mut file)? as usize;
+        let entries_len = read_u32(&mut file)? as usize;
+        let source_url = read_str(&mut file, MAX_TEXT_STR)?;
+        let palette_offsets_offset = file.stream_position()?;
+        let pal_off_bytes = (palette_count as u64)
+            .checked_mul(4)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "badge overflow"))?;
+        let palette_blob_offset = palette_offsets_offset
+            .checked_add(pal_off_bytes)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "badge overflow"))?;
+        let users_offset = palette_blob_offset
+            .checked_add(u64::from(palette_blob_len))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "badge overflow"))?;
+        let users_bytes = (user_count as u64)
+            .checked_mul(8)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "badge overflow"))?;
+        let ends_offset = users_offset
+            .checked_add(users_bytes)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "badge overflow"))?;
+        let ends_bytes = (user_count as u64)
+            .checked_mul(4)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "badge overflow"))?;
+        let entries_offset = ends_offset
+            .checked_add(ends_bytes)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "badge overflow"))?;
+        let entries_bytes = (entries_len as u64)
+            .checked_mul(4)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "badge overflow"))?;
+        let expected_len = entries_offset
+            .checked_add(entries_bytes)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "badge overflow"))?;
+        if file_len != expected_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "global-badges file length mismatch",
+            ));
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            source_url,
+            palette_count,
+            palette_blob_len,
+            user_count,
+            entries_len,
+            palette_offsets_offset,
+            palette_blob_offset,
+            users_offset,
+            ends_offset,
+            entries_offset,
+        })
+    }
+
+    fn get(&self, user: Id) -> io::Result<Option<Arc<[GlobalBadge]>>> {
+        if self.user_count == 0 {
+            return Ok(None);
+        }
+        let mut file = File::open(&self.path)?;
+        let Some(index) = binary_search_u64(&mut file, self.users_offset, self.user_count, user)?
+        else {
+            return Ok(None);
+        };
+        let (start, end) = if let Some(prev) = index.checked_sub(1) {
+            file.seek(SeekFrom::Start(self.ends_offset + (prev as u64) * 4))?;
+            (read_u32(&mut file)? as usize, read_u32(&mut file)? as usize)
+        } else {
+            file.seek(SeekFrom::Start(self.ends_offset))?;
+            (0, read_u32(&mut file)? as usize)
+        };
+        if end < start || end > self.entries_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "corrupt badge range",
+            ));
+        }
+        let count = end - start;
+        if count == 0 {
+            return Ok(None);
+        }
+        file.seek(SeekFrom::Start(self.entries_offset + (start as u64) * 4))?;
+        let mut indices = Vec::with_capacity(count);
+        for _ in 0..count {
+            let idx = read_u32(&mut file)? as usize;
+            if idx >= self.palette_count {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "badge palette index out of range",
+                ));
+            }
+            indices.push(idx);
+        }
+        let mut out = Vec::with_capacity(count);
+        for idx in indices {
+            file.seek(SeekFrom::Start(
+                self.palette_offsets_offset + (idx as u64) * 4,
+            ))?;
+            let off = read_u32(&mut file)?;
+            if off >= self.palette_blob_len {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "badge palette offset out of range",
+                ));
+            }
+            file.seek(SeekFrom::Start(self.palette_blob_offset + u64::from(off)))?;
+            let image = read_str(&mut file, MAX_TEXT_STR)?;
+            let tooltip = read_str(&mut file, MAX_TEXT_STR)?;
+            let module = read_str(&mut file, MAX_TEXT_STR)?;
+            out.push(GlobalBadge {
+                image: image.into(),
+                tooltip: tooltip.into(),
+                module: module.into(),
+            });
+        }
+        Ok(Some(Arc::from(out)))
+    }
+}
+
+enum BadgeStore {
+    Memory(Arc<Badges>),
+    Disk(Arc<DiskBadges>),
+}
+
+static STORE: RwLock<Option<(u64, BadgeStore)>> = RwLock::new(None);
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
 thread_local! {
     /// The badge whose menu is open: its text and picture link.
     static MENU: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
-    static BADGES: RefCell<Badges> = RefCell::new(Badges::default());
+    static LRU: RefCell<LookupLru<Arc<[GlobalBadge]>>> = RefCell::new(LookupLru::default());
     static LAST: RefCell<Option<Instant>> = const { RefCell::new(None) };
+}
+
+fn finish_badges(
+    mut palette: Vec<GlobalBadge>,
+    mut spans: Vec<(Id, u32, u32)>,
+    raw_entries: &[u32],
+) -> Badges {
+    spans.sort_unstable_by_key(|(id, _, _)| *id);
+    spans.dedup_by_key(|(id, _, _)| *id);
+    let total_entries: usize = spans.iter().map(|(_, s, e)| (e - s) as usize).sum();
+    let mut users = Vec::with_capacity(spans.len());
+    let mut ends = Vec::with_capacity(spans.len());
+    let mut entries = Vec::with_capacity(total_entries);
+    for (id, start, end) in spans {
+        entries.extend_from_slice(&raw_entries[start as usize..end as usize]);
+        users.push(id);
+        ends.push(entries.len() as u32);
+    }
+    palette.shrink_to_fit();
+    Badges {
+        palette,
+        users: users.into_boxed_slice(),
+        ends: ends.into_boxed_slice(),
+        entries: entries.into_boxed_slice(),
+    }
+}
+
+/// Zero-AST streaming parser for `<apiUrl>/users`.
+fn parse_bytes(bytes: &[u8]) -> Option<Badges> {
+    struct Builder {
+        texts: std::collections::HashSet<gpui::SharedString>,
+        palette: Vec<GlobalBadge>,
+        palette_ids: HashMap<(gpui::SharedString, gpui::SharedString, gpui::SharedString), u32>,
+        spans: Vec<(Id, u32, u32)>,
+        raw_entries: Vec<u32>,
+    }
+    impl Builder {
+        fn intern(&mut self, text: &str) -> gpui::SharedString {
+            if let Some(known) = self.texts.get(text) {
+                return known.clone();
+            }
+            let shared = gpui::SharedString::from(text.to_owned());
+            self.texts.insert(shared.clone());
+            shared
+        }
+
+        fn push_badge(&mut self, image: &str, tooltip: &str, module: &str) {
+            let key = (self.intern(image), self.intern(tooltip), self.intern(module));
+            let idx = if let Some(&idx) = self.palette_ids.get(&key) {
+                idx
+            } else {
+                let Ok(idx) = u32::try_from(self.palette.len()) else {
+                    return;
+                };
+                self.palette.push(GlobalBadge {
+                    image: key.0.clone(),
+                    tooltip: key.1.clone(),
+                    module: key.2.clone(),
+                });
+                self.palette_ids.insert(key, idx);
+                idx
+            };
+            self.raw_entries.push(idx);
+        }
+    }
+
+    enum BadgeField {
+        Badge,
+        Tooltip,
+        Mod,
+        Other,
+    }
+    impl<'de> de::Deserialize<'de> for BadgeField {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct FieldVisitor;
+            impl Visitor<'_> for FieldVisitor {
+                type Value = BadgeField;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("badge field key")
+                }
+                fn visit_str<E: de::Error>(self, value: &str) -> Result<BadgeField, E> {
+                    Ok(match value {
+                        "badge" => BadgeField::Badge,
+                        "tooltip" => BadgeField::Tooltip,
+                        "mod" => BadgeField::Mod,
+                        _ => BadgeField::Other,
+                    })
+                }
+            }
+            deserializer.deserialize_str(FieldVisitor)
+        }
+    }
+
+    struct BadgeSeed<'a>(&'a mut Builder);
+    impl<'de> DeserializeSeed<'de> for BadgeSeed<'_> {
+        type Value = ();
+
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+            deserializer.deserialize_any(self)
+        }
+    }
+    impl<'de> Visitor<'de> for BadgeSeed<'_> {
+        type Value = ();
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("badge object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            let mut image: Option<gpui::SharedString> = None;
+            let mut tooltip: Option<gpui::SharedString> = None;
+            let mut module: Option<gpui::SharedString> = None;
+            while let Some(key) = map.next_key::<BadgeField>()? {
+                match key {
+                    BadgeField::Badge => {
+                        let mut set = |s: &str| image = Some(self.0.intern(s));
+                        map.next_value_seed(VisitOptStr(&mut set))?;
+                    }
+                    BadgeField::Tooltip => {
+                        let mut set = |s: &str| tooltip = Some(self.0.intern(s));
+                        map.next_value_seed(VisitOptStr(&mut set))?;
+                    }
+                    BadgeField::Mod => {
+                        let mut set = |s: &str| module = Some(self.0.intern(s));
+                        map.next_value_seed(VisitOptStr(&mut set))?;
+                    }
+                    BadgeField::Other => {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+            }
+            if let Some(image) = image {
+                let tooltip_str = tooltip.as_deref().unwrap_or_default();
+                let module_str = module.as_deref().unwrap_or_default();
+                self.0.push_badge(&image, tooltip_str, module_str);
+            }
+            Ok(())
+        }
+
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_none<E: de::Error>(self) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(())
+        }
+    }
+
+    struct UserListSeed<'a> {
+        user_id: Id,
+        builder: &'a mut Builder,
+    }
+    impl<'de> DeserializeSeed<'de> for UserListSeed<'_> {
+        type Value = ();
+
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+            deserializer.deserialize_any(self)
+        }
+    }
+    impl<'de> Visitor<'de> for UserListSeed<'_> {
+        type Value = ();
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("user badge array")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+            let Ok(start) = u32::try_from(self.builder.raw_entries.len()) else {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                return Ok(());
+            };
+            while seq.next_element_seed(BadgeSeed(self.builder))?.is_some() {}
+            let Ok(end) = u32::try_from(self.builder.raw_entries.len()) else {
+                self.builder.raw_entries.truncate(start as usize);
+                return Ok(());
+            };
+            self.builder.spans.push((self.user_id, start, end));
+            Ok(())
+        }
+
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_none<E: de::Error>(self) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(())
+        }
+    }
+
+    struct UsersMapSeed<'a>(&'a mut Builder);
+    impl<'de> DeserializeSeed<'de> for UsersMapSeed<'_> {
+        type Value = ();
+
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+            deserializer.deserialize_any(self)
+        }
+    }
+    impl<'de> Visitor<'de> for UsersMapSeed<'_> {
+        type Value = ();
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("users map")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            while let Some(OptUserId(user)) = map.next_key::<OptUserId>()? {
+                if let Some(user_id) = user {
+                    map.next_value_seed(UserListSeed {
+                        user_id,
+                        builder: self.0,
+                    })?;
+                } else {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(())
+        }
+
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_none<E: de::Error>(self) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(())
+        }
+    }
+
+    struct RootVisitor;
+    impl<'de> Visitor<'de> for RootVisitor {
+        type Value = Badges;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("global badges object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Badges, A::Error> {
+            let mut builder = Builder {
+                texts: Default::default(),
+                palette: Vec::new(),
+                palette_ids: HashMap::new(),
+                spans: Vec::new(),
+                raw_entries: Vec::new(),
+            };
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "users" {
+                    map.next_value_seed(UsersMapSeed(&mut builder))?;
+                } else {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(finish_badges(
+                builder.palette,
+                builder.spans,
+                &builder.raw_entries,
+            ))
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    de.deserialize_map(RootVisitor).ok()
+}
+
+/// Parses raw GlobalBadges HTTP bytes off the UI thread and spills directly to `cache_dir()/global-badges.v1.bin`.
+pub(crate) fn ingest_bytes(source_url: &str, bytes: &[u8]) -> bool {
+    let Some(parsed) = parse_bytes(bytes) else {
+        return false;
+    };
+    let seq = GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
+    if !cfg!(test)
+        && let Some(cache_dir) = crate::storage::cache_dir()
+    {
+        let path = cache_dir.join(DISK_FILE);
+        if let Ok(disk) = DiskBadges::write_from(&path, source_url, &parsed, seq) {
+            if let Ok(mut slot) = STORE.write() {
+                *slot = Some((seq, BadgeStore::Disk(Arc::new(disk))));
+            }
+            return true;
+        }
+    }
+    if let Ok(mut slot) = STORE.write() {
+        *slot = Some((seq, BadgeStore::Memory(Arc::new(parsed))));
+    }
+    true
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -290,18 +838,39 @@ pub(in crate::ui) fn global_badges(user: Id) -> Vec<GlobalBadge> {
     let Some(cfg) = current_cfg() else {
         return Vec::new();
     };
-    BADGES.with(|badges| {
-        badges
-            .borrow()
-            .get(user)
-            .filter(|badge| cfg.module_shown(&badge.module))
-            .cloned()
-            .collect()
-    })
+    let (generation, disk) = {
+        let Ok(guard) = STORE.read() else {
+            return Vec::new();
+        };
+        let Some((gen_id, store)) = guard.as_ref() else {
+            return Vec::new();
+        };
+        match store {
+            BadgeStore::Memory(badges) => {
+                return badges
+                    .get(user)
+                    .filter(|badge| cfg.module_shown(&badge.module))
+                    .cloned()
+                    .collect();
+            }
+            BadgeStore::Disk(disk) => (*gen_id, Arc::clone(disk)),
+        }
+    };
+    let Some(list) = LRU.with(|cache| {
+        cache
+            .borrow_mut()
+            .get_or_insert_with(generation, user, || disk.get(user).ok().flatten())
+    }) else {
+        return Vec::new();
+    };
+    list.iter()
+        .filter(|badge| cfg.module_shown(&badge.module))
+        .cloned()
+        .collect()
 }
 
 impl Root {
-    /// `start` and the 30 minute interval: the list is fetched while the plugin is on.
+    /// `start` and the 30 minute interval: reuses a fresh `global-badges.v1.bin` table on startup, else fetches.
     pub(in crate::ui) fn global_badges_prepare(&mut self) {
         let Some(cfg) = current_cfg() else {
             LAST.with(|last| *last.borrow_mut() = None);
@@ -311,11 +880,28 @@ impl Root {
             LAST.with(|last| *last.borrow_mut() = None);
             return;
         };
+        let first_check = LAST.with(|last| last.borrow().is_none());
         let due = LAST.with(|last| last.borrow().is_none_or(|at| at.elapsed() >= REFRESH));
         if !due {
             return;
         }
         LAST.with(|last| *last.borrow_mut() = Some(Instant::now()));
+        if first_check
+            && !cfg!(test)
+            && let Some(cache_dir) = crate::storage::cache_dir()
+        {
+            let path = cache_dir.join(DISK_FILE);
+            if is_file_fresh(&path, REFRESH)
+                && let Ok(disk) = DiskBadges::open(&path)
+                && disk.source_url == url
+            {
+                let seq = GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
+                if let Ok(mut slot) = STORE.write() {
+                    *slot = Some((seq, BadgeStore::Disk(Arc::new(disk))));
+                }
+                return;
+            }
+        }
         let _ = self.requests.send(crate::net::Request::FetchPublicJson {
             key: KEY.to_owned(),
             url,
@@ -334,9 +920,18 @@ impl Root {
         if key != KEY {
             return false;
         }
+        if let Some(ok) = body.get("streamed").and_then(Value::as_bool) {
+            if ok {
+                cx.notify();
+            }
+            return true;
+        }
         if body.is_object() {
             let parsed = parse(body);
-            BADGES.with(|badges| *badges.borrow_mut() = parsed);
+            let seq = GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
+            if let Ok(mut slot) = STORE.write() {
+                *slot = Some((seq, BadgeStore::Memory(Arc::new(parsed))));
+            }
             cx.notify();
         }
         true
@@ -540,5 +1135,43 @@ mod tests {
                 "https://b/1.png".to_owned()
             )
         );
+    }
+
+    #[test]
+    fn streaming_parse_and_disk_table_roundtrip_global_badges() {
+        let payload = json!({
+            "users": {
+                "9": [{"badge": "https://b/1.png", "tooltip": "One", "mod": "aero"}],
+                "5": [
+                    {"badge": "https://b/1.png", "tooltip": "One", "mod": "aero"},
+                    {"badge": "https://b/2.png", "tooltip": "Two", "mod": "other"}
+                ],
+                "bad": "skip",
+                "12": []
+            },
+            "extra": true
+        });
+        let raw = serde_json::to_vec(&payload).unwrap();
+        let streamed = parse_bytes(&raw).expect("stream parse global badges");
+        assert_eq!(streamed.palette.len(), 2);
+        let dir = std::env::temp_dir().join(format!(
+            "gravecord-global-badges-test-{}",
+            std::process::id()
+        ));
+        let path = dir.join(DISK_FILE);
+        let disk = DiskBadges::write_from(&path, "https://badges.example/users", &streamed, 1)
+            .expect("write global-badges.v1.bin");
+        assert_eq!(disk.source_url, "https://badges.example/users");
+        assert_eq!(
+            disk.get(5).unwrap().as_deref(),
+            Some(streamed.badges_of(5).as_slice())
+        );
+        assert_eq!(
+            disk.get(9).unwrap().as_deref(),
+            Some(streamed.badges_of(9).as_slice())
+        );
+        assert_eq!(disk.get(12).unwrap(), None);
+        assert_eq!(disk.get(99).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

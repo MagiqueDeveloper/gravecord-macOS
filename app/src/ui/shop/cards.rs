@@ -191,6 +191,19 @@ pub(super) fn shop_price_aria_label(
     }
 }
 
+/// Whether a Shop preview element's laid-out `bounds` intersect the active scroll/clip `mask`.
+pub(super) fn shop_bounds_visible(
+    bounds: gpui::Bounds<gpui::Pixels>,
+    mask: gpui::Bounds<gpui::Pixels>,
+) -> bool {
+    let area = f32::from(bounds.size.width) * f32::from(bounds.size.height);
+    if area <= 0. {
+        return false;
+    }
+    let shown = bounds.intersect(&mask);
+    f32::from(shown.size.width) > 0. && f32::from(shown.size.height) > 0.
+}
+
 impl Root {
     pub(in crate::ui) fn shop_product(&self, sku: &str) -> Option<Product> {
         self.shop.products.get(sku).cloned().or_else(|| {
@@ -232,7 +245,30 @@ impl Root {
             crate::ui::plugin_hooks::always_animate_enabled()
                 && !crate::ui::voice_video::is_fake_unfocused(),
         );
-        let live = animate && focused && !crate::ui::motion::reduced();
+        let wants_live = animate && focused && !crate::ui::motion::reduced();
+        let in_viewport = wants_live && self.shop.anim_visible.borrow().contains(tile_key);
+        let live = wants_live && in_viewport;
+        let probe_layer = wants_live.then(|| {
+            let visible_set = self.shop.anim_visible.clone();
+            let key = tile_key.to_owned();
+            gpui::canvas(
+                |bounds, _, _| bounds,
+                move |bounds, _, window, _| {
+                    let shown = shop_bounds_visible(bounds, window.content_mask().bounds);
+                    let mut set = visible_set.borrow_mut();
+                    if shown {
+                        if set.insert(key) {
+                            crate::ui::regions::notify_root_next_frame(window);
+                        }
+                    } else {
+                        set.remove(&key);
+                    }
+                },
+            )
+            .absolute()
+            .inset_0()
+            .size_full()
+        });
         let anim_art = if live {
             self.shop_img(animated_url)
         } else {
@@ -307,13 +343,14 @@ impl Root {
         } else {
             None
         };
-        if static_layer.is_none() && tile_layer.is_none() {
+        if static_layer.is_none() && tile_layer.is_none() && probe_layer.is_none() {
             return None;
         }
         Some(
             div()
                 .absolute()
                 .inset_0()
+                .children(probe_layer)
                 .children(static_layer)
                 .children(tile_layer)
                 .into_any_element(),
@@ -2651,5 +2688,21 @@ mod frame_label_tests {
             super::nameplate_preview_label(None),
             "Preview of your Nameplate in the member list"
         );
+    }
+
+    #[test]
+    fn shop_bounds_visible_rejects_offscreen_and_empty_cards() {
+        use gpui::{Bounds, point, px, size};
+        let mask = Bounds::new(point(px(0.), px(100.)), size(px(800.), px(600.)));
+        let inside = Bounds::new(point(px(20.), px(120.)), size(px(242.), px(242.)));
+        let below = Bounds::new(point(px(20.), px(700.)), size(px(242.), px(242.)));
+        let above = Bounds::new(point(px(20.), px(-200.)), size(px(242.), px(242.)));
+        let right = Bounds::new(point(px(850.), px(150.)), size(px(242.), px(242.)));
+        let collapsed = Bounds::new(point(px(20.), px(150.)), size(px(0.), px(242.)));
+        assert!(super::shop_bounds_visible(inside, mask));
+        assert!(!super::shop_bounds_visible(below, mask));
+        assert!(!super::shop_bounds_visible(above, mask));
+        assert!(!super::shop_bounds_visible(right, mask));
+        assert!(!super::shop_bounds_visible(collapsed, mask));
     }
 }

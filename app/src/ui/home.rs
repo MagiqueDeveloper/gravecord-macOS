@@ -166,6 +166,11 @@ impl Root {
                 library: false,
             },
         );
+        let was_elsewhere = self.guild.is_some()
+            || self.shop_active()
+            || self.discover_active()
+            || self.quests_active()
+            || self.nitro_open;
         self.favorites_view = false;
         self.discover.open = false;
         self.shop.open = false;
@@ -175,7 +180,8 @@ impl Root {
         self.nitro_open = false;
         self.guild_guide_open = false;
         self.channel_browser_open = false;
-        if channel != self.channel {
+        let channel_changed = channel != self.channel;
+        if channel_changed {
             super::motion::arrival::clear();
             super::motion::reactions::clear();
             self.picker = None;
@@ -183,6 +189,9 @@ impl Root {
         }
         self.guild = None;
         self.channel = channel;
+        if channel_changed || was_elsewhere {
+            self.trim_offscreen_encoded_on_route_change();
+        }
         if channel.is_some() {
             self.keys.pending_composer_focus = true;
         }

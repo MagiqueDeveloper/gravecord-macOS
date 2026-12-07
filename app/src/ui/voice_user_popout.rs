@@ -997,7 +997,7 @@ impl Root {
         let spotify_progress = if spotify {
             match (start_ms, end_ms) {
                 (Some(s), Some(e)) if e > s => {
-                    let now = chrono::Utc::now().timestamp_millis();
+                    let now = dc_http::spotify::server_now_ms();
                     let span = e - s;
                     let elapsed = (now - s).clamp(0, span);
                     let ratio = (elapsed as f32 / span as f32).clamp(0., 1.);
@@ -1223,6 +1223,19 @@ impl Root {
                         }))
                         .into_any_element()
                 });
+            }
+            // Spotify Play & Listen Along controls on voice user popout cards.
+            if let Some(activity) =
+                activity.filter(|a| app.is_none() && dc_state::now_playing::is_spotify(a))
+            {
+                let palette = self.profile_palette(user, Some(guild), false);
+                buttons.push(self.spotify_buttons(
+                    user,
+                    activity,
+                    super::live_activity::Surface::Popout,
+                    &palette,
+                    cx,
+                ));
             }
             // `M`: the activity's own buttons, which open their link.
             if let Some(activity) = activity.filter(|_| app.is_none()) {

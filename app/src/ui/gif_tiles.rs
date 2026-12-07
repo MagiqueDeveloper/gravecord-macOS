@@ -94,7 +94,9 @@ const TOTAL_DECODED: usize = 64 * 1024 * 1024;
 /// Maximum frames in a looping tile eligible for in-memory playback caching after round 1.
 const MAX_CACHED_LOOP_FRAMES: usize = 240;
 /// Maximum decoded RGBA bytes kept for one cached looping tile (small avatars, icons, and decorations).
-const MAX_CACHED_LOOP_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CACHED_LOOP_BYTES: usize = 2 * 1024 * 1024;
+/// Global cap on decoded RGBA bytes kept across all cached looping tiles together (LRU off-screen evicted first).
+const TOTAL_CACHED_LOOP_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum wake coalescing window between independent animation subsystems (nameplates and GIF tiles).
 const COALESCE_WINDOW: Duration = Duration::from_millis(34);
 /// Frames a playing tile's decoder may have ready ahead of the one shown.
@@ -604,19 +606,32 @@ impl Cache {
         false
     }
 
-    /// Drops every tile's cached replay loop and returns `(retired_frames, views_to_wake)`:
-    /// `Some(vec![])` when only off-screen/inactive loops were dropped, `Some(views)` for the owning views of active
-    /// loops that must restart on the next frame, or `None` when an active loop had no recorded view.
+    /// Drops cached replay loops (`only_not_drawn`: skip currently visible playing loops) and returns
+    /// `(retired_frames, views_to_wake)`: `Some(vec![])` when only off-screen/inactive loops were dropped,
+    /// `Some(views)` for the owning views of active loops that must restart on the next frame, or `None` when an
+    /// active loop had no recorded view.
     fn take_kept_loops(&mut self) -> (Vec<Arc<RenderImage>>, Option<Vec<EntityId>>) {
+        self.take_kept_loops_filtered(false)
+    }
+
+    fn take_kept_loops_not_drawn(&mut self) -> (Vec<Arc<RenderImage>>, Option<Vec<EntityId>>) {
+        self.take_kept_loops_filtered(true)
+    }
+
+    fn take_kept_loops_filtered(
+        &mut self,
+        only_not_drawn: bool,
+    ) -> (Vec<Arc<RenderImage>>, Option<Vec<EntityId>>) {
         let mut images = Vec::new();
         let mut views = Some(Vec::new());
         for (key, tile) in &mut self.entries {
             if tile.cached_loop.is_some() {
+                let is_visible = self.visible.get(key).copied().unwrap_or(false);
+                if only_not_drawn && is_visible && tile.playing_now {
+                    continue;
+                }
                 lost!(RELEASED_LOOPS);
-                let active = tile.playing_now
-                    || (tile.wanted
-                        && !tile.ended
-                        && self.visible.get(key).copied().unwrap_or(false));
+                let active = tile.playing_now || (tile.wanted && !tile.ended && is_visible);
                 if active {
                     match (&mut views, tile.view) {
                         (Some(list), Some(view)) => {
@@ -637,6 +652,50 @@ impl Cache {
             self.generation = self.generation.wrapping_add(1);
         }
         (images, views)
+    }
+
+    /// Enforces [`TOTAL_CACHED_LOOP_BYTES`] across all cached looping tiles, evicting off-screen LRU loops first,
+    /// then oldest visible loops other than `keep_key`.
+    fn enforce_cached_loop_cap(
+        &mut self,
+        keep_key: &str,
+        used: &mut usize,
+        retired: &mut Vec<Arc<RenderImage>>,
+    ) {
+        let mut total_loop_bytes: usize = self
+            .entries
+            .values()
+            .filter_map(|tile| tile.cached_loop.as_ref().map(|cached| cached.bytes))
+            .sum();
+        if total_loop_bytes <= TOTAL_CACHED_LOOP_BYTES {
+            return;
+        }
+        let mut victims: Vec<(bool, u64, String, usize)> = self
+            .entries
+            .iter()
+            .filter(|(key, _)| key.as_str() != keep_key)
+            .filter_map(|(key, tile)| {
+                let cached = tile.cached_loop.as_ref()?;
+                let visible = self.visible.get(key).copied().unwrap_or(false);
+                Some((visible, tile.shown_at, key.clone(), cached.bytes))
+            })
+            .collect();
+        // Off-screen (`visible == false`) first, then least recently shown (`shown_at` ascending).
+        victims.sort_unstable();
+        for (_, _, victim_key, loop_bytes) in victims {
+            if total_loop_bytes <= TOTAL_CACHED_LOOP_BYTES {
+                break;
+            }
+            if let Some(tile) = self.entries.get_mut(&victim_key) {
+                let before = tile.bytes();
+                Self::stop(tile, retired);
+                tile.clock = Playback::default();
+                let after = tile.bytes();
+                *used = used.saturating_sub(before.saturating_sub(after));
+                total_loop_bytes = total_loop_bytes.saturating_sub(loop_bytes);
+                lost!(RELEASED_LOOPS);
+            }
+        }
     }
 
     /// Ends a tile's playing: the decoder thread stops at its next frame (its channel is gone) and the poster shows.
@@ -1034,6 +1093,7 @@ impl Cache {
                     shortest = Some(shortest.map_or(loop_shortest, |s| s.min(loop_shortest)));
                     work.deadline = Some(work.deadline.map_or(wake, |old| old.min(wake)));
                 }
+                self.enforce_cached_loop_cap(&key, &mut used, &mut work.retired);
                 continue;
             }
             if finished {
@@ -1768,6 +1828,21 @@ impl super::Root {
     /// releases (which do not redraw every window) never freeze visible animations.
     pub(super) fn release_kept_loops(&mut self, cx: &mut gpui::App) {
         let (images, views) = self.gif_tiles.borrow_mut().take_kept_loops();
+        self.finish_release_kept_loops(images, views, cx);
+    }
+
+    /// Drops cached replay loops that are not actively playing on screen (e.g. when unfocused).
+    pub(super) fn release_not_drawn_kept_loops(&mut self, cx: &mut gpui::App) {
+        let (images, views) = self.gif_tiles.borrow_mut().take_kept_loops_not_drawn();
+        self.finish_release_kept_loops(images, views, cx);
+    }
+
+    fn finish_release_kept_loops(
+        &self,
+        images: Vec<Arc<RenderImage>>,
+        views: Option<Vec<EntityId>>,
+        cx: &mut gpui::App,
+    ) {
         let wake_needed = !matches!(&views, Some(list) if list.is_empty());
         if images.is_empty() && !wake_needed {
             return;

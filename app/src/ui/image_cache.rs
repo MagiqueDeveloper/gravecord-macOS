@@ -15,16 +15,15 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-/// Most decoded bytes kept for pictures that are not on screen. The idle budget of the whole process is 150 MB
-///; a screen of avatars, emoji and attachments decodes to about 30 MB, so 32 MiB of recently
-/// seen pictures beside it keeps the last views warm without letting the total drift past the budget.
-pub(super) const BUDGET: usize = 32 * 1024 * 1024;
+/// Most decoded bytes kept for pictures that are not on screen. Off-screen decoded frames reload quickly
+/// from encoded bytes or the SSD `img-cache` when scrolled back into view.
+pub(super) const BUDGET: usize = 10 * 1024 * 1024;
 /// A picture not painted for this long is dropped even when the cache is under its budget, so a view that was closed
 /// gives its memory back.
-pub(super) const IDLE_AFTER: Duration = Duration::from_secs(60);
+pub(super) const IDLE_AFTER: Duration = Duration::from_secs(20);
 /// While no window of the client is focused, a picture off screen goes once it was not painted for this long: nothing
 /// is looked at, and what comes back on screen later is decoded again.
-pub(super) const BACKGROUND_IDLE_AFTER: Duration = Duration::from_secs(30);
+pub(super) const BACKGROUND_IDLE_AFTER: Duration = Duration::from_secs(10);
 /// How often the cache looks at what was painted.
 const PERIOD: Duration = Duration::from_secs(2);
 
@@ -636,9 +635,10 @@ fn refill(
             return;
         }
         let renderer = cx.svg_renderer();
+        let max_decode = hollow.max_decode();
         let decode = cx.background_executor().spawn({
             let image = image.clone();
-            async move { image.to_image_data(renderer) }
+            async move { image.to_image_data_max_side(renderer, max_decode) }
         });
         cx.spawn(async move |cx| {
             let decoded = decode.await;
@@ -1087,14 +1087,14 @@ mod tests {
         let (mut cache, base) = tracker();
         cache.painted(1, [(1, 1, 10)], at(base, 0));
         cache.painted(1, [(2, 2, 10)], at(base, 1));
-        // Under the budget and short of the idle time of 60s, but not painted for the background's 30s.
+        // Under the budget and short of the idle time of 20s, but not painted for the background's 10s.
         assert!(
             cache
-                .evict_idle(at(base, 20), BACKGROUND_IDLE_AFTER)
+                .evict_idle(at(base, 5), BACKGROUND_IDLE_AFTER)
                 .is_empty()
         );
         assert_eq!(
-            cache.evict_idle(at(base, 31), BACKGROUND_IDLE_AFTER),
+            cache.evict_idle(at(base, 11), BACKGROUND_IDLE_AFTER),
             vec![1]
         );
         // What is on screen stays, however long ago it was painted.
@@ -1110,12 +1110,12 @@ mod tests {
     fn in_the_background_a_left_view_counted_on_screen_asks_for_a_reconcile() {
         let (mut cache, base) = tracker();
         // A full paint of a page, then partial paints of another page: the first page's picture still counts as on
-        // screen. Under the budget, so only the background asks to look again, once it was not painted for 30s.
+        // screen. Under the budget, so only the background asks to look again, once it was not painted for 10s.
         cache.painted(1, [(1, 1, 10)], at(base, 0));
         cache.painted_merged(1, [(2, 2, 10)], at(base, 1));
-        assert!(!cache.needs_reconcile(at(base, 40), false));
-        assert!(!cache.needs_reconcile(at(base, 20), true));
-        assert!(cache.needs_reconcile(at(base, 40), true));
+        assert!(!cache.needs_reconcile(at(base, 15), false));
+        assert!(!cache.needs_reconcile(at(base, 5), true));
+        assert!(cache.needs_reconcile(at(base, 15), true));
     }
 
     fn picture(frames: usize) -> PaintedImage {
@@ -1229,8 +1229,8 @@ mod tests {
 
     #[test]
     fn default_budget_and_idle_thresholds_match_focused_and_background_targets() {
-        assert_eq!(BUDGET, 32 * 1024 * 1024);
-        assert_eq!(IDLE_AFTER, Duration::from_secs(60));
-        assert_eq!(BACKGROUND_IDLE_AFTER, Duration::from_secs(30));
+        assert_eq!(BUDGET, 10 * 1024 * 1024);
+        assert_eq!(IDLE_AFTER, Duration::from_secs(20));
+        assert_eq!(BACKGROUND_IDLE_AFTER, Duration::from_secs(10));
     }
 }

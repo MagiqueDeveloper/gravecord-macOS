@@ -112,6 +112,10 @@ fn cache_path() -> Option<std::path::PathBuf> {
     crate::storage::data_dir().map(|dir| dir.join("detectables.json"))
 }
 
+fn part_path(field: &str) -> Option<std::path::PathBuf> {
+    crate::storage::data_dir().map(|dir| dir.join(format!("detectables.{field}.json")))
+}
+
 fn meta_path() -> Option<std::path::PathBuf> {
     crate::storage::data_dir().map(|dir| dir.join("detectables.meta.json"))
 }
@@ -122,15 +126,19 @@ fn now_ms() -> u64 {
         .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
 
-fn atomic_write_json(path: &std::path::Path, value: &Value) {
+fn atomic_write_bytes(path: &std::path::Path, bytes: &[u8]) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     let temporary = path.with_extension("json.tmp");
-    if let Ok(bytes) = serde_json::to_vec(value)
-        && std::fs::write(&temporary, bytes).is_ok()
-    {
+    if std::fs::write(&temporary, bytes).is_ok() {
         let _ = std::fs::rename(&temporary, path);
+    }
+}
+
+fn atomic_write_json(path: &std::path::Path, value: &Value) {
+    if let Ok(bytes) = serde_json::to_vec(value) {
+        atomic_write_bytes(path, &bytes);
     }
 }
 
@@ -169,7 +177,11 @@ impl CacheMeta {
     }
 
     fn read_if_cache_exists() -> Self {
-        if cache_path().is_none_or(|path| !path.exists()) {
+        let has_any = cache_path().is_some_and(|path| path.exists())
+            || ["games", "nonGames", "blocklist"]
+                .into_iter()
+                .any(|field| part_path(field).is_some_and(|path| path.exists()));
+        if !has_any {
             return Self::default();
         }
         let Some(value) = meta_path()
@@ -201,7 +213,58 @@ fn cache_field(key: &str) -> Option<&'static str> {
     }
 }
 
-/// Writes one updated list (`games`, `nonGames`, or `blocklist`) into `detectables.json` and `detectables.meta.json`.
+fn update_meta_part(field: &str, now_ms: u64, etag: Option<&str>, cdn: bool) {
+    let Some(meta_file) = meta_path() else {
+        return;
+    };
+    let mut meta = std::fs::read(&meta_file)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .map(|value| CacheMeta::from_value(&value))
+        .unwrap_or_default();
+    let slot = match field {
+        "games" => &mut meta.games,
+        "nonGames" => &mut meta.non_games,
+        "blocklist" => &mut meta.blocklist,
+        _ => return,
+    };
+    let merged_etag = etag
+        .map(str::to_owned)
+        .or_else(|| slot.as_ref().and_then(|entry| entry.etag.clone()));
+    *slot = Some(MetaEntry {
+        at: now_ms,
+        etag: merged_etag,
+        cdn,
+    });
+    atomic_write_json(&meta_file, &meta.to_value());
+}
+
+/// Persists raw bytes of one list directly to `detectables.<field>.json` without re-parsing
+/// `detectables.json` into a `serde_json::Value` tree, and updates `detectables.meta.json`.
+fn persist_cache_part_bytes(
+    key: &str,
+    now_ms: u64,
+    etag: Option<&str>,
+    cdn: bool,
+    raw_body: Option<&[u8]>,
+) {
+    if cfg!(test) {
+        return;
+    }
+    let Some(field) = cache_field(key) else {
+        return;
+    };
+    let _guard = CACHE_IO.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(bytes) = raw_body
+        && let Some(path) = part_path(field)
+    {
+        atomic_write_bytes(&path, bytes);
+    }
+    update_meta_part(field, now_ms, etag, cdn);
+}
+
+/// Writes one updated list (`games`, `nonGames`, or `blocklist`) into its per-part cache file
+/// and `detectables.meta.json` without re-parsing the entire combined `detectables.json` AST.
 /// Intended for background workers (`tokio::task::spawn_blocking`), never the UI thread.
 pub(crate) fn persist_cache_part(
     key: &str,
@@ -213,38 +276,8 @@ pub(crate) fn persist_cache_part(
     if cfg!(test) {
         return;
     }
-    let Some(field) = cache_field(key) else {
-        return;
-    };
-    let _guard = CACHE_IO.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(path) = cache_path() else {
-        return;
-    };
-    let mut doc = std::fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .filter(|value| value.is_object())
-        .unwrap_or_else(|| json!({}));
-    if let Some(body) = body {
-        doc[field] = json!({
-            "at": now_ms,
-            "etag": etag,
-            "cdn": cdn,
-            "body": body,
-        });
-        atomic_write_json(&path, &doc);
-    } else if let Some(entry) = doc.get_mut(field).and_then(Value::as_object_mut) {
-        entry.insert("at".to_owned(), json!(now_ms));
-        if let Some(etag) = etag {
-            entry.insert("etag".to_owned(), json!(etag));
-        }
-        entry.insert("cdn".to_owned(), json!(cdn));
-        atomic_write_json(&path, &doc);
-    }
-    let meta = CacheMeta::from_value(&doc);
-    if let Some(meta_file) = meta_path() {
-        atomic_write_json(&meta_file, &meta.to_value());
-    }
+    let serialized = body.and_then(|value| serde_json::to_vec(value).ok());
+    persist_cache_part_bytes(key, now_ms, etag, cdn, serialized.as_deref());
 }
 
 /// Whether a list fetched at `at` is stale (`canFetchDetectableGames` and its siblings).
@@ -536,40 +569,58 @@ struct DiskCacheDoc {
     blocklist: Option<DiskCachePart<RawBlocklist>>,
 }
 
+fn read_part_bytes(field: &str) -> Option<Vec<u8>> {
+    let _guard = CACHE_IO.lock().unwrap_or_else(|e| e.into_inner());
+    part_path(field).and_then(|path| std::fs::read(path).ok())
+}
+
 fn load_disk_cache_into(shared: &Mutex<Shared>, wake: &WakeSignal) {
-    let bytes = {
-        let _guard = CACHE_IO.lock().unwrap_or_else(|e| e.into_inner());
-        cache_path().and_then(|path| std::fs::read(path).ok())
-    };
-    let Some(bytes) = bytes else {
-        return;
-    };
-    let Ok(doc) = serde_json::from_slice::<DiskCacheDoc>(&bytes) else {
-        return;
-    };
-    drop(bytes);
-
-    let meta = CacheMeta {
-        games: doc.games.as_ref().and_then(DiskCachePart::to_meta),
-        non_games: doc.non_games.as_ref().and_then(DiskCachePart::to_meta),
-        blocklist: doc.blocklist.as_ref().and_then(DiskCachePart::to_meta),
-    };
-    if !meta_path().is_some_and(|p| p.exists()) {
-        meta.write();
-    }
-
-    let games = doc
-        .games
-        .and_then(|part| part.body)
-        .map(|raw| parse_raw_games_for_os(raw, Some(CURRENT_OS)));
-    let non_games = doc
-        .non_games
-        .and_then(|part| part.body)
-        .map(|raw| parse_raw_games_for_os(raw, Some(CURRENT_OS)));
-    let blocklist = doc
-        .blocklist
-        .and_then(|part| part.body)
+    let mut games = read_part_bytes("games")
+        .and_then(|bytes| DetectableGame::list_from_bytes_for_os(&bytes, Some(CURRENT_OS)));
+    let mut non_games = read_part_bytes("nonGames")
+        .and_then(|bytes| DetectableGame::list_from_bytes_for_os(&bytes, Some(CURRENT_OS)));
+    let mut blocklist = read_part_bytes("blocklist")
+        .and_then(|bytes| serde_json::from_slice::<RawBlocklist>(&bytes).ok())
         .map(RawBlocklist::into_blocklist);
+
+    // Fall back to legacy combined `detectables.json` for any part not yet written to its own file.
+    if games.is_none() || non_games.is_none() || blocklist.is_none() {
+        let legacy_bytes = {
+            let _guard = CACHE_IO.lock().unwrap_or_else(|e| e.into_inner());
+            cache_path().and_then(|path| std::fs::read(path).ok())
+        };
+        if let Some(bytes) = legacy_bytes
+            && let Ok(doc) = serde_json::from_slice::<DiskCacheDoc>(&bytes)
+        {
+            drop(bytes);
+            let meta = CacheMeta {
+                games: doc.games.as_ref().and_then(DiskCachePart::to_meta),
+                non_games: doc.non_games.as_ref().and_then(DiskCachePart::to_meta),
+                blocklist: doc.blocklist.as_ref().and_then(DiskCachePart::to_meta),
+            };
+            if !meta_path().is_some_and(|p| p.exists()) {
+                meta.write();
+            }
+            if games.is_none() {
+                games = doc
+                    .games
+                    .and_then(|part| part.body)
+                    .map(|raw| parse_raw_games_for_os(raw, Some(CURRENT_OS)));
+            }
+            if non_games.is_none() {
+                non_games = doc
+                    .non_games
+                    .and_then(|part| part.body)
+                    .map(|raw| parse_raw_games_for_os(raw, Some(CURRENT_OS)));
+            }
+            if blocklist.is_none() {
+                blocklist = doc
+                    .blocklist
+                    .and_then(|part| part.body)
+                    .map(RawBlocklist::into_blocklist);
+            }
+        }
+    }
 
     let mut updated = false;
     if let Ok(mut guard) = shared.lock() {
@@ -606,9 +657,11 @@ fn load_disk_cache_into(shared: &Mutex<Shared>, wake: &WakeSignal) {
     if updated {
         notify_wake(wake);
     }
+    crate::heap_trim::wake();
 }
 
-/// Converts a CDN detectables JSON response off the UI thread, persists it to disk, and returns the parsed list.
+/// Converts a CDN detectables JSON response off the UI thread, persists the raw bytes to its
+/// per-part disk file without building a `serde_json::Value` AST, and returns the parsed list.
 pub(crate) fn parse_and_cache_cdn(
     key: &str,
     etag: Option<&str>,
@@ -624,11 +677,15 @@ pub(crate) fn parse_and_cache_cdn(
         let _ = std::thread::Builder::new()
             .name("detectables-cdn-save".into())
             .spawn(move || {
-                if let Ok(value) = serde_json::from_slice::<Value>(&bytes_owned)
-                    && value.is_array()
-                {
-                    persist_cache_part(&key_owned, now, etag_owned.as_deref(), true, Some(&value));
-                }
+                persist_cache_part_bytes(
+                    &key_owned,
+                    now,
+                    etag_owned.as_deref(),
+                    true,
+                    Some(&bytes_owned),
+                );
+                drop(bytes_owned);
+                crate::heap_trim::wake();
             });
     }
     Some(games)
@@ -656,7 +713,7 @@ fn append_steam_detected_games(
             continue;
         }
         if games.iter().any(|existing| {
-            existing.id.as_deref() == Some(game.id.as_str())
+            existing.id.as_deref() == Some(game.id.as_ref())
                 || existing.name.eq_ignore_ascii_case(&game.name)
         }) {
             continue;
@@ -678,8 +735,8 @@ fn append_steam_detected_games(
             pid,
             exe_path: format!("steam://rungameid/{app_id}"),
             exe_name: format!("steam_app_{app_id}"),
-            id: Some(game.id.clone()),
-            name: game.name.clone(),
+            id: Some(game.id.to_string()),
+            name: game.name.to_string(),
             is_launcher: false,
             elevated: false,
         });

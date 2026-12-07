@@ -36,11 +36,13 @@ pub(super) const REST_MS: u64 = 10_000;
 /// How long a picture the server refused (a 404) rests before a new demand sends it again.
 pub(super) const REST_PERMANENT_MS: u64 = 300_000;
 /// Most encoded bytes kept for pictures not currently on screen.
-pub(super) const ENCODED_BUDGET: usize = 64 * 1024 * 1024;
+pub(super) const ENCODED_BUDGET: usize = 6 * 1024 * 1024;
+/// Soft target below which idle-age eviction pauses during normal periodic trims.
+pub(super) const ENCODED_SOFT_BUDGET: usize = 3 * 1024 * 1024;
 /// Off-screen encoded pictures untouched for this long are evicted even under `ENCODED_BUDGET`.
-pub(super) const ENCODED_IDLE_MS: u64 = 900_000;
+pub(super) const ENCODED_IDLE_MS: u64 = 20_000;
 /// Recently drawn or newly arrived pictures are kept across eviction ticks for at least this long.
-pub(super) const ENCODED_RECENT_MS: u64 = 15_000;
+pub(super) const ENCODED_RECENT_MS: u64 = 10_000;
 /// Minimum elapsed time before `Images::get` rewrites a key's touch timestamp.
 const TOUCH_GRANULARITY_MS: u64 = 1_000;
 
@@ -531,17 +533,35 @@ impl Images {
     /// `key` that `allowed` names keeps the same image (id and format) without its bytes, provided every key holding
     /// that same `image.id` has a remembered URL and satisfies `allowed` (so a shared non-thinnable key never loses
     /// its bytes in the decoded cache). Returns one thin image per thinned id, for the decoded cache to hold.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn thin_drawn(
         &mut self,
         hollow: &HashSet<u64>,
         allowed: impl Fn(&str, &str) -> bool,
+    ) -> Vec<Arc<Image>> {
+        self.thin_drawn_if(hollow, |key, url, _, _| allowed(key, url))
+    }
+
+    /// Like [`Self::thin_drawn`], passing `(key, url, image_id, encoded_byte_len)` to `allowed` so callers can
+    /// apply size or active-surface rules (for instance thinning large on-screen static disk-backed stills while
+    /// keeping small on-screen images warm).
+    pub(super) fn thin_drawn_if(
+        &mut self,
+        hollow: &HashSet<u64>,
+        allowed: impl Fn(&str, &str, u64, usize) -> bool,
     ) -> Vec<Arc<Image>> {
         let mut blocked: HashSet<u64> = HashSet::new();
         for (key, image) in &self.map {
             if !hollow.contains(&image.id) || blocked.contains(&image.id) {
                 continue;
             }
-            let ok = self.urls.get(key).is_some_and(|url| allowed(key, url));
+            let bytes = image.bytes();
+            let ok = image.format != gpui::ImageFormat::Gif
+                && !super::gif_tiles::animated(bytes)
+                && self
+                    .urls
+                    .get(key)
+                    .is_some_and(|url| allowed(key, url, image.id, bytes.len()));
             if !ok {
                 blocked.insert(image.id);
             }
@@ -744,15 +764,22 @@ impl Images {
             .collect();
         drop(touched);
         candidates.sort_by(|a, b| {
+            let a_age = at_ms.saturating_sub(a.1);
+            let b_age = at_ms.saturating_sub(b.1);
             let a_shop_expired = shop_idle_ms.is_some_and(|ttl| {
-                a.0.starts_with("shop:img:") && at_ms.saturating_sub(a.1) >= ttl
+                a.0.starts_with("shop:img:") && a_age >= ttl
             });
             let b_shop_expired = shop_idle_ms.is_some_and(|ttl| {
-                b.0.starts_with("shop:img:") && at_ms.saturating_sub(b.1) >= ttl
+                b.0.starts_with("shop:img:") && b_age >= ttl
             });
+            let a_chrome = is_persistent_chrome_key(&a.0);
+            let b_chrome = is_persistent_chrome_key(&b.0);
+            let a_stale = !a_chrome && a_age >= idle_ms;
+            let b_stale = !b_chrome && b_age >= idle_ms;
             b_shop_expired
                 .cmp(&a_shop_expired)
-                .then_with(|| is_persistent_chrome_key(&a.0).cmp(&is_persistent_chrome_key(&b.0)))
+                .then_with(|| b_stale.cmp(&a_stale))
+                .then_with(|| a_chrome.cmp(&b_chrome))
                 .then_with(|| a.1.cmp(&b.1))
                 .then_with(|| a.0.cmp(&b.0))
         });
@@ -764,13 +791,66 @@ impl Images {
                 shop_idle_ms.is_some_and(|ttl| key.starts_with("shop:img:") && age >= ttl);
             let stale = !is_chrome && total_bytes > soft_budget && age >= idle_ms;
             if !shop_expired && !stale && total_bytes <= budget {
-                break;
+                continue;
             }
             if let Some(image) = self.map.remove(&key) {
                 self.gone.push(image.id);
                 self.touched.borrow_mut().remove(&key);
                 self.evicted.insert(key.clone());
                 total_bytes = total_bytes.saturating_sub(bytes);
+                dropped.push(key);
+            }
+        }
+        dropped
+    }
+
+    /// Evicts oldest non-pinned, unprotected encoded pictures matching `predicate` until
+    /// their combined byte size is at most `budget`. Used on `Unfocused` / `Hidden` releases to
+    /// drop off-screen disk-backed encoded buffers immediately while keeping on-screen assets warm.
+    pub(super) fn evict_matching_to_budget(
+        &mut self,
+        protected_ids: &HashSet<u64>,
+        budget: usize,
+        predicate: impl Fn(&str, &str) -> bool,
+    ) -> Vec<String> {
+        let mut touched = self.touched.borrow_mut();
+        touched.retain(|key, _| self.map.contains_key(key));
+        let mut matching_bytes: usize = 0;
+        let mut candidates: Vec<(String, u64, usize, bool)> = Vec::new();
+        for (key, image) in &self.map {
+            let bytes = image.bytes().len();
+            if bytes == 0 || protected_ids.contains(&image.id) || is_pinned_chrome_key(key) {
+                continue;
+            }
+            let Some(url) = self.urls.get(key) else {
+                continue;
+            };
+            if !predicate(key, url) {
+                continue;
+            }
+            matching_bytes = matching_bytes.saturating_add(bytes);
+            let last = touched.get(key).copied().unwrap_or(0);
+            candidates.push((key.clone(), last, bytes, is_persistent_chrome_key(key)));
+        }
+        drop(touched);
+        if matching_bytes <= budget {
+            return Vec::new();
+        }
+        candidates.sort_by(|a, b| {
+            a.3.cmp(&b.3)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let mut dropped = Vec::new();
+        for (key, _, bytes, _) in candidates {
+            if matching_bytes <= budget {
+                break;
+            }
+            if let Some(image) = self.map.remove(&key) {
+                self.gone.push(image.id);
+                self.touched.borrow_mut().remove(&key);
+                self.evicted.insert(key.clone());
+                matching_bytes = matching_bytes.saturating_sub(bytes);
                 dropped.push(key);
             }
         }
@@ -1665,5 +1745,51 @@ mod tests {
         assert_eq!(dropped, vec!["shop:img:banner".to_owned()]);
         assert!(!images.contains_key("shop:img:banner"));
         assert!(images.contains_key("avatar:2"));
+    }
+
+    #[test]
+    fn stale_non_chrome_evicts_to_soft_budget_even_behind_older_chrome() {
+        let mut images = Images::default();
+        images.remember_url("avatar:old", "https://cdn/avatars/1/a.png");
+        images.remember_url("attachment:stale", "https://cdn/attachments/1/a.png");
+        images.remember_url("attachment:fresh", "https://cdn/attachments/2/b.png");
+        images.insert_at("avatar:old".into(), dummy_image(1, 300), 1_000);
+        images.insert_at("attachment:stale".into(), dummy_image(2, 300), 2_000);
+        images.insert_at("attachment:fresh".into(), dummy_image(3, 300), 25_000);
+
+        // Total is 900 (<= hard budget 1000, > soft budget 600); stale attachment must evict down to soft_budget.
+        let dropped = images.evict_with_shop_idle(
+            30_000,
+            &HashSet::new(),
+            1_000,
+            600,
+            20_000,
+            10_000,
+            None,
+        );
+        assert_eq!(dropped, vec!["attachment:stale".to_owned()]);
+        assert!(images.contains_key("avatar:old"));
+        assert!(images.contains_key("attachment:fresh"));
+    }
+
+    #[test]
+    fn evict_matching_to_budget_respects_protected_and_order() {
+        let mut images = Images::default();
+        images.remember_url("attachment:1", "https://cdn/attachments/1/a.png");
+        images.remember_url("attachment:2", "https://cdn/attachments/2/b.png");
+        images.remember_url("attachment:3", "https://cdn/attachments/3/c.png");
+        let kept = dummy_image(1, 300);
+        let kept_id = kept.id;
+        images.insert_at("attachment:1".into(), kept, 1_000);
+        images.insert_at("attachment:2".into(), dummy_image(2, 300), 2_000);
+        images.insert_at("attachment:3".into(), dummy_image(3, 300), 3_000);
+
+        let protected = HashSet::from([kept_id]);
+        let dropped = images.evict_matching_to_budget(&protected, 300, |k, _| {
+            k.starts_with("attachment:")
+        });
+        assert_eq!(dropped, vec!["attachment:2".to_owned()]);
+        assert!(images.contains_key("attachment:1"));
+        assert!(images.contains_key("attachment:3"));
     }
 }

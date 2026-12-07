@@ -134,9 +134,15 @@ pub(in crate::ui) fn tidal_websocket_url() -> String {
     }
 }
 
-fn live_position_ms(base_ms: i64, updated_at_ms: i64, playing: bool, duration_ms: i64) -> i64 {
+fn live_position_ms(
+    base_ms: i64,
+    updated_at_ms: i64,
+    now_ms: i64,
+    playing: bool,
+    duration_ms: i64,
+) -> i64 {
     let elapsed = if playing && updated_at_ms > 0 {
-        (chrono::Utc::now().timestamp_millis() - updated_at_ms).max(0)
+        (now_ms - updated_at_ms).max(0)
     } else {
         0
     };
@@ -410,6 +416,7 @@ impl Root {
             let pos = live_position_ms(
                 snap.position_ms,
                 snap.updated_at_ms,
+                dc_http::spotify::server_now_ms(),
                 snap.is_playing,
                 track.duration,
             );
@@ -456,11 +463,23 @@ impl Root {
                 let pct = (pos as f32 / dur as f32).clamp(0.0, 1.0);
                 let hover_only = hover_controls();
 
+                let sync_badge = self.stores.spotify.syncing_with().map(|sync| {
+                    let host = self
+                        .stores
+                        .users
+                        .get(&sync.user_id)
+                        .map(|u| u.display_name().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| sync.user_id.to_string());
+                    format!("Synced to {host}")
+                });
+
                 panels.push(self.render_player_card(
                     "mc-spotify",
                     art,
                     track.name.clone(),
                     artists_line,
+                    sync_badge,
                     pos,
                     dur,
                     pct,
@@ -492,7 +511,10 @@ impl Root {
                     }),
                     cx.listener(move |this, _, _, cx| {
                         let op = if is_playing {
-                            Operation::Pause(account_play.clone())
+                            Operation::Pause {
+                                account: account_play.clone(),
+                                device: dev_play.clone(),
+                            }
                         } else {
                             Operation::Resume {
                                 account: account_play.clone(),
@@ -594,6 +616,7 @@ impl Root {
             let pos = live_position_ms(
                 tidal.position_ms,
                 updated_ms,
+                chrono::Utc::now().timestamp_millis(),
                 tidal.is_playing,
                 tidal.duration_ms,
             );
@@ -635,6 +658,7 @@ impl Root {
                     art,
                     tidal.name.clone(),
                     tidal.artist.clone(),
+                    None,
                     pos,
                     dur,
                     pct,
@@ -741,6 +765,7 @@ impl Root {
         art: Option<std::sync::Arc<gpui::Image>>,
         title: String,
         artist: String,
+        sync_badge: Option<String>,
         pos_ms: i64,
         dur_ms: i64,
         pct: f32,
@@ -869,7 +894,21 @@ impl Root {
                                     .text_size(px(11.))
                                     .text_color(color("--text-muted"))
                                     .child(artist),
-                            ),
+                            )
+                            .children(sync_badge.map(|badge| {
+                                div()
+                                    .mt(px(2.))
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(gpui::rgba(0x1db95424))
+                                    .text_size(px(10.))
+                                    .line_height(px(12.))
+                                    .font_weight(FontWeight(600.))
+                                    .text_color(gpui::rgba(0x1db954ff))
+                                    .truncate()
+                                    .child(badge)
+                            })),
                     ),
             )
             .child(

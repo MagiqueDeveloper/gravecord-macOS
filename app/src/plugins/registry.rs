@@ -887,11 +887,6 @@ pub(crate) const IDLE_SETTINGS: &[(&str, &str, &str)] = &[
         "only the stream quality part of FakeNitro is built; nothing sends fake emojis or stickers, so there is no embed permission to check",
     ),
     (
-        "SpotifyCrack",
-        "keepSpotifyActivityOnIdle",
-        "this client does not put your Spotify listening activity into your presence yet (shouldShowActivity's          place), so there is no idle check to lift",
-    ),
-    (
         "StreamingCodecDisabler",
         "disableAv1Codec",
         "this client offers H264 only in a voice connection's codec list, so there is no AV1 entry to take out",

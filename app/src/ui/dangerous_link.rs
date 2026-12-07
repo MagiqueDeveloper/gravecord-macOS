@@ -30,6 +30,8 @@ const GRAPHIC: &str = "https://cdn.discordapp.com/assets/content/971d3a140aa11a3
 /// On-disk sorted 128-bit digest table header (`GVBDOM01` + little-endian `u32` entry count).
 const DISK_MAGIC: &[u8; 8] = b"GVBDOM01";
 const DISK_HEADER_LEN: usize = 12;
+/// How long an existing `bad-domains.bin` cache stays fresh before re-fetching on startup.
+const DISK_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
 enum HashStore {
     Memory(Arc<Hashes>),
@@ -145,6 +147,144 @@ fn blocked_domain_in_file(path: &Path, count: usize, url: &str) -> std::io::Resu
     Ok(None)
 }
 
+fn open_fresh_hashes_file(path: &Path) -> Option<usize> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    let age = std::time::SystemTime::now().duration_since(modified).ok()?;
+    if age >= DISK_CACHE_TTL {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut header = [0u8; DISK_HEADER_LEN];
+    file.read_exact(&mut header).ok()?;
+    if &header[..8] != DISK_MAGIC {
+        return None;
+    }
+    let count = u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize;
+    let expected_len = (DISK_HEADER_LEN as u64).checked_add((count as u64).checked_mul(16)?)?;
+    (count > 0 && meta.len() == expected_len).then_some(count)
+}
+
+fn parse_hex_prefix(hex: &str) -> Option<[u8; 16]> {
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (index, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(hex.get(index * 2..index * 2 + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+/// Zero-AST streaming parser for `updated_hashes.json` (array of 64-char SHA-256 hex strings).
+pub(super) fn parse_hashes_bytes(bytes: &[u8]) -> Hashes {
+    use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+
+    struct MaybeDigest(Option<[u8; 16]>);
+    impl<'de> de::Deserialize<'de> for MaybeDigest {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct DigestVisitor;
+            impl<'de> Visitor<'de> for DigestVisitor {
+                type Value = MaybeDigest;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a sha-256 hex digest string")
+                }
+
+                fn visit_str<E: de::Error>(self, value: &str) -> Result<MaybeDigest, E> {
+                    Ok(MaybeDigest(parse_hex_prefix(value)))
+                }
+
+                fn visit_string<E: de::Error>(self, value: String) -> Result<MaybeDigest, E> {
+                    Ok(MaybeDigest(parse_hex_prefix(&value)))
+                }
+
+                fn visit_bool<E: de::Error>(self, _: bool) -> Result<MaybeDigest, E> {
+                    Ok(MaybeDigest(None))
+                }
+
+                fn visit_i64<E: de::Error>(self, _: i64) -> Result<MaybeDigest, E> {
+                    Ok(MaybeDigest(None))
+                }
+
+                fn visit_u64<E: de::Error>(self, _: u64) -> Result<MaybeDigest, E> {
+                    Ok(MaybeDigest(None))
+                }
+
+                fn visit_f64<E: de::Error>(self, _: f64) -> Result<MaybeDigest, E> {
+                    Ok(MaybeDigest(None))
+                }
+
+                fn visit_unit<E: de::Error>(self) -> Result<MaybeDigest, E> {
+                    Ok(MaybeDigest(None))
+                }
+
+                fn visit_none<E: de::Error>(self) -> Result<MaybeDigest, E> {
+                    Ok(MaybeDigest(None))
+                }
+
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<MaybeDigest, A::Error> {
+                    while seq.next_element::<IgnoredAny>()?.is_some() {}
+                    Ok(MaybeDigest(None))
+                }
+
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<MaybeDigest, A::Error> {
+                    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                    Ok(MaybeDigest(None))
+                }
+            }
+            deserializer.deserialize_any(DigestVisitor)
+        }
+    }
+
+    struct ListVisitor;
+    impl<'de> Visitor<'de> for ListVisitor {
+        type Value = Vec<[u8; 16]>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an array of sha-256 hex strings")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<[u8; 16]>, A::Error> {
+            let mut hashes = Vec::new();
+            while let Some(item) = seq.next_element::<MaybeDigest>()? {
+                if let Some(prefix) = item.0 {
+                    hashes.push(prefix);
+                }
+            }
+            Ok(hashes)
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let mut hashes = de.deserialize_seq(ListVisitor).unwrap_or_default();
+    hashes.sort_unstable();
+    hashes.dedup();
+    Hashes(hashes.into_boxed_slice())
+}
+
+/// Parses raw HTTP bytes off the UI thread and spills directly to `cache_dir()/bad-domains.bin`.
+pub(crate) fn ingest_bytes(bytes: &[u8]) -> bool {
+    let hashes = parse_hashes_bytes(bytes);
+    if hashes.is_empty() {
+        return false;
+    }
+    let seq = GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
+    if let Some(cache_dir) = crate::storage::cache_dir() {
+        let path = cache_dir.join("bad-domains.bin");
+        if let Ok(count) = write_hashes_file(&path, &hashes, seq) {
+            if let Ok(mut slot) = HASHES.write() {
+                *slot = Some((seq, HashStore::Disk { path, count }));
+            }
+            return true;
+        }
+    }
+    if let Ok(mut slot) = HASHES.write() {
+        *slot = Some((seq, HashStore::Memory(Arc::new(hashes))));
+    }
+    true
+}
+
 /// The list as the CDN serves it: an array of hex digests.
 pub(super) fn parse_hashes(body: &serde_json::Value) -> Hashes {
     let mut hashes: Vec<[u8; 16]> = body
@@ -152,14 +292,7 @@ pub(super) fn parse_hashes(body: &serde_json::Value) -> Hashes {
         .into_iter()
         .flatten()
         .filter_map(serde_json::Value::as_str)
-        .filter_map(|hex| {
-            (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then_some(())?;
-            let mut out = [0u8; 16];
-            for (index, byte) in out.iter_mut().enumerate() {
-                *byte = u8::from_str_radix(hex.get(index * 2..index * 2 + 2)?, 16).ok()?;
-            }
-            Some(out)
-        })
+        .filter_map(parse_hex_prefix)
         .collect();
     hashes.sort_unstable();
     hashes.dedup();
@@ -220,10 +353,22 @@ pub(super) fn blocked_domain(url: &str) -> Option<String> {
 }
 
 impl Root {
-    /// `startFetchingBlockedDomains`: the list is asked for once.
+    /// `startFetchingBlockedDomains`: reuses a fresh on-disk table when present, else fetches once.
     pub(super) fn request_blocked_domains(&mut self) {
         if ASKED.swap(true, Ordering::Relaxed) {
             return;
+        }
+        if !cfg!(test)
+            && let Some(cache_dir) = crate::storage::cache_dir()
+        {
+            let path = cache_dir.join("bad-domains.bin");
+            if let Some(count) = open_fresh_hashes_file(&path) {
+                let seq = GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
+                if let Ok(mut slot) = HASHES.write() {
+                    *slot = Some((seq, HashStore::Disk { path, count }));
+                }
+                return;
+            }
         }
         let _ = self.requests.send(crate::net::Request::FetchPublicJson {
             key: BAD_DOMAINS_KEY.to_owned(),
@@ -231,13 +376,18 @@ impl Root {
         });
     }
 
-    /// The list arrived: installed in memory immediately and spilled to `cache_dir()/bad-domains.bin` off the UI
-    /// thread so the ~700 KiB sorted prefix table does not stay resident between link clicks.
+    /// The list arrived: streamed off-thread into `bad-domains.bin` (or parsed from `Value` in tests).
     pub(super) fn blocked_domains_fetched(
         &mut self,
         body: &serde_json::Value,
         cx: &mut Context<Self>,
     ) {
+        if let Some(ok) = body.get("streamed").and_then(serde_json::Value::as_bool) {
+            if !ok {
+                ASKED.store(false, Ordering::Relaxed);
+            }
+            return;
+        }
         let hashes = parse_hashes(body);
         if hashes.is_empty() {
             // A failed read is asked again at the next session start.
@@ -534,6 +684,8 @@ mod tests {
             12,
         ]);
         assert_eq!(parse_hashes(&body).len(), 1);
+        let raw = serde_json::to_vec(&body).unwrap();
+        assert_eq!(parse_hashes_bytes(&raw).len(), 1);
     }
 
     #[test]

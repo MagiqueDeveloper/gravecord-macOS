@@ -30,11 +30,11 @@ pub(super) const PREFIX: &str = "stickeranim:";
 
 /// Most bytes of decoded frames kept at once, all clips together. Frames inside the playing window of a clip on
 /// screen are not evicted, so a screen of playing stickers can pass it by that window.
-const TOTAL_BUDGET: usize = 8 * 1024 * 1024;
+const TOTAL_BUDGET: usize = 4 * 1024 * 1024;
 /// Most bytes of one decoded APNG or GIF clip; a larger one is decoded at a smaller size.
-const CLIP_BUDGET: usize = 16 * 1024 * 1024;
+const CLIP_BUDGET: usize = 6 * 1024 * 1024;
 /// Most bytes of downloaded animations kept for reuse (a Lottie file is kept as its JSON).
-const ENCODED_BUDGET: usize = 8 * 1024 * 1024;
+const ENCODED_BUDGET: usize = 3 * 1024 * 1024;
 /// A downloaded animation no clip has asked for in this long is dropped even under the budget; it is fetched again
 /// when a sticker needs to play.
 const ART_IDLE: Duration = Duration::from_secs(30);

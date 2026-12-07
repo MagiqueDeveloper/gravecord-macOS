@@ -4569,7 +4569,7 @@ impl Root {
             .unwrap_or_default();
         let spotify_controls = target_activities
             .iter()
-            .find(|activity| activity["type"].as_u64() == Some(2))
+            .find(|activity| dc_state::now_playing::is_spotify(activity))
             .map(|activity| self.stores.spotify.controls(me_id, user, activity));
         let can_send = guild.is_none()
             || guild.is_some_and(|g| {
@@ -7906,14 +7906,11 @@ impl Root {
                 }
             }
             (Act::CopyImage, Target::Image) => {
-                let picture = self
-                    .context
-                    .image_target
-                    .as_ref()
-                    .and_then(|(_, key)| key.as_deref())
-                    .and_then(|key| self.images.get(key).cloned());
-                if let Some(picture) = picture {
-                    self.copy_picture(picture, cx);
+                let target = self.context.image_target.clone();
+                if let Some((url, key)) = target
+                    && let Some(picture) = key.as_deref().and_then(|k| self.images.get(k).cloned())
+                {
+                    self.copy_picture_with_source(key, Some(url), picture, cx);
                 } else {
                     self.show_app_toast(dc_intl::t("PTPbjx"), cx);
                 }
@@ -7923,7 +7920,7 @@ impl Root {
                 if let Some((url, key)) = target
                     && let Some(picture) = key.as_deref().and_then(|k| self.images.get(k).cloned())
                 {
-                    self.save_picture(picture, &url, cx);
+                    self.save_picture_with_source(key, &url, picture, cx);
                 } else {
                     self.show_app_toast(dc_intl::t("8Ve/S0"), cx);
                 }
@@ -8237,7 +8234,9 @@ impl Root {
             (Act::ReportStage, Target::Channel(channel)) => self.open_report_stage(channel, cx),
             (Act::OpenChat, Target::Channel(channel)) => {
                 if let Some(guild) = self.guild_of_channel(channel) {
-                    self.vv.full_chat.remove(&channel);
+                    if self.vv.full_chat.remove(&channel) {
+                        self.save_channel_full_view();
+                    }
                     self.vv.chat_open.insert(channel);
                     self.select(guild, Some(channel));
                     if !self.stores.messages.contains_key(&channel) {
@@ -8685,12 +8684,20 @@ impl Root {
                                 action,
                                 super::live_activity::ActivityMenuAction::SpotifyListenAlong { .. }
                             );
-                            if let Some(act) =
-                                self.stores.presence.get(user_id, None).and_then(|p| {
-                                    p.visible_activities()
-                                        .into_iter()
-                                        .find(|a| a["type"].as_u64() == Some(2))
-                                        .cloned()
+                            if let Some(act) = self
+                                .stores
+                                .presence
+                                .spotify_activity_merged(user_id)
+                                .map(|(_, a)| a)
+                                .filter(|a| dc_state::now_playing::is_spotify(a))
+                                .cloned()
+                                .or_else(|| {
+                                    self.stores.presence.get(user_id, None).and_then(|p| {
+                                        p.visible_activities()
+                                            .into_iter()
+                                            .find(|a| dc_state::now_playing::is_spotify(a))
+                                            .cloned()
+                                    })
                                 })
                             {
                                 self.spotify_clicked(

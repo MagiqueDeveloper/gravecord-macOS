@@ -5,15 +5,31 @@
 //! card has "Get your own USRBG banner". Not part of the pinned client.
 
 use super::super::Root;
+use super::dataset_cache::{
+    LookupLru, OptUserId, VisitOptStr, atomic_write_file, binary_search_u64, is_file_fresh,
+    read_str, read_u32, write_str,
+};
 use crate::plugins::State;
 use dc_state::Id;
+use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
+use std::fmt;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 const ID: &str = "USRBG";
 const API_URL: &str = "https://usrbg.is-hardly.online/users";
 pub(in crate::ui) const KEY: &str = "plugin-usrbg";
 const GUIDE: &str = "https://github.com/AutumnVN/usrbg#how-to-request-your-own-usrbg-banner";
+const DISK_FILE: &str = "usrbg.v1.bin";
+const DISK_MAGIC: &[u8; 8] = b"GVUBG001";
+const DISK_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+const MAX_META_STR: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Settings {
@@ -194,9 +210,346 @@ impl Data {
     }
 }
 
+#[derive(Clone, Debug)]
+struct DiskData {
+    path: PathBuf,
+    endpoint: String,
+    bucket: String,
+    prefix: String,
+    user_count: usize,
+    block_count: usize,
+    etags_len: u32,
+    users_offset: u64,
+    blocks_offset: u64,
+    etags_offset: u64,
+}
+
+impl DiskData {
+    fn write_from(path: &Path, data: &Data, seq: u64) -> io::Result<Self> {
+        let user_count = u32::try_from(data.users.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many usrbg users"))?;
+        let block_count = u32::try_from(data.block_offsets.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many usrbg blocks"))?;
+        let etags_len = u32::try_from(data.etags.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "usrbg etags too large"))?;
+        atomic_write_file(path, seq, |writer| {
+            writer.write_all(DISK_MAGIC)?;
+            writer.write_all(&user_count.to_le_bytes())?;
+            writer.write_all(&block_count.to_le_bytes())?;
+            writer.write_all(&etags_len.to_le_bytes())?;
+            write_str(writer, &data.endpoint)?;
+            write_str(writer, &data.bucket)?;
+            write_str(writer, &data.prefix)?;
+            for &id in data.users.iter() {
+                writer.write_all(&id.to_le_bytes())?;
+            }
+            for &off in data.block_offsets.iter() {
+                writer.write_all(&off.to_le_bytes())?;
+            }
+            writer.write_all(&data.etags)
+        })?;
+        Self::open(path)
+    }
+
+    fn open(path: &Path) -> io::Result<Self> {
+        let mut file = File::open(path)?;
+        let file_len = file.metadata()?.len();
+        let mut magic = [0u8; 8];
+        file.read_exact(&mut magic)?;
+        if &magic != DISK_MAGIC {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad usrbg magic"));
+        }
+        let user_count = read_u32(&mut file)? as usize;
+        let block_count = read_u32(&mut file)? as usize;
+        let etags_len = read_u32(&mut file)?;
+        if block_count != user_count.div_ceil(ETAG_BLOCK) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "usrbg block count mismatch",
+            ));
+        }
+        let endpoint = read_str(&mut file, MAX_META_STR)?;
+        let bucket = read_str(&mut file, MAX_META_STR)?;
+        let prefix = read_str(&mut file, MAX_META_STR)?;
+        let users_offset = file.stream_position()?;
+        let users_bytes = (user_count as u64)
+            .checked_mul(8)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "usrbg overflow"))?;
+        let blocks_offset = users_offset
+            .checked_add(users_bytes)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "usrbg overflow"))?;
+        let blocks_bytes = (block_count as u64)
+            .checked_mul(4)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "usrbg overflow"))?;
+        let etags_offset = blocks_offset
+            .checked_add(blocks_bytes)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "usrbg overflow"))?;
+        let expected_len = etags_offset
+            .checked_add(u64::from(etags_len))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "usrbg overflow"))?;
+        if file_len != expected_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "usrbg file length mismatch",
+            ));
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            endpoint,
+            bucket,
+            prefix,
+            user_count,
+            block_count,
+            etags_len,
+            users_offset,
+            blocks_offset,
+            etags_offset,
+        })
+    }
+
+    fn etag(&self, user: Id) -> io::Result<Option<String>> {
+        if self.user_count == 0 {
+            return Ok(None);
+        }
+        let mut file = File::open(&self.path)?;
+        let Some(index) = binary_search_u64(&mut file, self.users_offset, self.user_count, user)?
+        else {
+            return Ok(None);
+        };
+        let block_idx = index / ETAG_BLOCK;
+        file.seek(SeekFrom::Start(self.blocks_offset + (block_idx as u64) * 4))?;
+        let start = read_u32(&mut file)?;
+        let end = if block_idx + 1 < self.block_count {
+            read_u32(&mut file)?
+        } else {
+            self.etags_len
+        };
+        if end < start || end > self.etags_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "corrupt usrbg block offsets",
+            ));
+        }
+        let mut block = vec![0u8; (end - start) as usize];
+        file.seek(SeekFrom::Start(self.etags_offset + u64::from(start)))?;
+        file.read_exact(&mut block)?;
+        let mut pos = 0usize;
+        for _ in 0..(index % ETAG_BLOCK) {
+            skip_etag(&block, &mut pos)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "corrupt usrbg etag"))?;
+        }
+        Ok(decode_etag(&block, pos))
+    }
+
+    fn image_url(&self, user: Id) -> io::Result<Option<String>> {
+        let Some(etag) = self.etag(user)? else {
+            return Ok(None);
+        };
+        Ok(Some(format!(
+            "{}/{}/{}{user}?{etag}",
+            self.endpoint, self.bucket, self.prefix
+        )))
+    }
+}
+
+enum Store {
+    Memory(Arc<Data>),
+    Disk(Arc<DiskData>),
+}
+
+static STORE: RwLock<Option<(u64, Store)>> = RwLock::new(None);
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
 thread_local! {
-    static DATA: RefCell<Option<Data>> = const { RefCell::new(None) };
+    static LRU: RefCell<LookupLru<String>> = RefCell::new(LookupLru::default());
     static ASKED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn pack_spans(
+    endpoint: String,
+    bucket: String,
+    prefix: String,
+    mut spans: Vec<(Id, u32, u32)>,
+    raw_etags: &[u8],
+) -> Option<Data> {
+    spans.sort_unstable_by_key(|(id, _, _)| *id);
+    spans.dedup_by_key(|(id, _, _)| *id);
+    let mut users = Vec::with_capacity(spans.len());
+    let mut block_offsets = Vec::with_capacity(spans.len().div_ceil(ETAG_BLOCK));
+    let mut etags = Vec::with_capacity(spans.len() * 14);
+    for (idx, (id, start, len)) in spans.into_iter().enumerate() {
+        if idx % ETAG_BLOCK == 0 {
+            block_offsets.push(u32::try_from(etags.len()).ok()?);
+        }
+        let start = start as usize;
+        let end = start.checked_add(len as usize)?;
+        let etag = std::str::from_utf8(raw_etags.get(start..end)?).ok()?;
+        encode_etag(&mut etags, etag);
+        users.push(id);
+    }
+    Some(Data {
+        endpoint,
+        bucket,
+        prefix,
+        users: users.into_boxed_slice(),
+        block_offsets: block_offsets.into_boxed_slice(),
+        etags: etags.into_boxed_slice(),
+    })
+}
+
+/// Zero-AST streaming parser for `usrbg.is-hardly.online/users`.
+fn parse_bytes(bytes: &[u8]) -> Option<Data> {
+    struct UsersSeed<'a> {
+        spans: &'a mut Vec<(Id, u32, u32)>,
+        raw_etags: &'a mut Vec<u8>,
+        seen: &'a mut bool,
+    }
+    impl<'de> DeserializeSeed<'de> for UsersSeed<'_> {
+        type Value = ();
+
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+            deserializer.deserialize_any(self)
+        }
+    }
+    impl<'de> Visitor<'de> for UsersSeed<'_> {
+        type Value = ();
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("usrbg users map")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            *self.seen = true;
+            while let Some(OptUserId(user)) = map.next_key::<OptUserId>()? {
+                if let Some(id) = user {
+                    let start = self.raw_etags.len();
+                    let mut append = |etag: &str| {
+                        self.raw_etags.extend_from_slice(etag.as_bytes());
+                    };
+                    if map.next_value_seed(VisitOptStr(&mut append))?
+                        && let (Ok(start_u32), Ok(len_u32)) = (
+                            u32::try_from(start),
+                            u32::try_from(self.raw_etags.len() - start),
+                        )
+                    {
+                        self.spans.push((id, start_u32, len_u32));
+                    } else {
+                        self.raw_etags.truncate(start);
+                    }
+                } else {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(())
+        }
+
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_none<E: de::Error>(self) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(())
+        }
+    }
+
+    struct RootVisitor;
+    impl<'de> Visitor<'de> for RootVisitor {
+        type Value = Option<Data>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("usrbg response object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Option<Data>, A::Error> {
+            let mut endpoint: Option<String> = None;
+            let mut bucket: Option<String> = None;
+            let mut prefix: Option<String> = None;
+            let mut spans = Vec::new();
+            let mut raw_etags = Vec::new();
+            let mut users_seen = false;
+            while let Some(key) = map.next_key::<String>()? {
+                match key.as_str() {
+                    "endpoint" => {
+                        let mut set = |s: &str| endpoint = Some(s.to_owned());
+                        map.next_value_seed(VisitOptStr(&mut set))?;
+                    }
+                    "bucket" => {
+                        let mut set = |s: &str| bucket = Some(s.to_owned());
+                        map.next_value_seed(VisitOptStr(&mut set))?;
+                    }
+                    "prefix" => {
+                        let mut set = |s: &str| prefix = Some(s.to_owned());
+                        map.next_value_seed(VisitOptStr(&mut set))?;
+                    }
+                    "users" => {
+                        map.next_value_seed(UsersSeed {
+                            spans: &mut spans,
+                            raw_etags: &mut raw_etags,
+                            seen: &mut users_seen,
+                        })?;
+                    }
+                    _ => {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+            }
+            if !users_seen {
+                return Ok(None);
+            }
+            let (Some(endpoint), Some(bucket), Some(prefix)) = (endpoint, bucket, prefix) else {
+                return Ok(None);
+            };
+            Ok(pack_spans(endpoint, bucket, prefix, spans, &raw_etags))
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    de.deserialize_map(RootVisitor).ok().flatten()
+}
+
+fn install_data(data: Data) {
+    let seq = GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
+    if !cfg!(test)
+        && let Some(cache_dir) = crate::storage::cache_dir()
+    {
+        let path = cache_dir.join(DISK_FILE);
+        if let Ok(disk) = DiskData::write_from(&path, &data, seq) {
+            if let Ok(mut slot) = STORE.write() {
+                *slot = Some((seq, Store::Disk(Arc::new(disk))));
+            }
+            return;
+        }
+    }
+    if let Ok(mut slot) = STORE.write() {
+        *slot = Some((seq, Store::Memory(Arc::new(data))));
+    }
+}
+
+/// Parses raw USRBG HTTP bytes off the UI thread and spills directly to `cache_dir()/usrbg.v1.bin`.
+pub(crate) fn ingest_bytes(bytes: &[u8]) -> bool {
+    let Some(data) = parse_bytes(bytes) else {
+        return false;
+    };
+    install_data(data);
+    true
 }
 
 fn parse(body: &Value) -> Option<Data> {
@@ -236,36 +589,58 @@ fn image_url(data: &Data, user: Id) -> Option<String> {
     ))
 }
 
+fn lookup_url(user: Id) -> Option<String> {
+    let (generation, store) = {
+        let guard = STORE.read().ok()?;
+        let (gen_id, store) = guard.as_ref()?;
+        match store {
+            Store::Memory(data) => return image_url(data, user),
+            Store::Disk(disk) => (*gen_id, Arc::clone(disk)),
+        }
+    };
+    LRU.with(|cache| {
+        cache
+            .borrow_mut()
+            .get_or_insert_with(generation, user, || store.image_url(user).ok().flatten())
+    })
+}
+
 /// `patchBannerUrl`: the USRBG banner to show instead, if any (`has_banner`: the profile's own banner).
 pub(in crate::ui) fn usrbg_banner(user: Id, has_banner: bool) -> Option<String> {
     let settings = current()?;
     if has_banner && settings.nitro_first {
         return None;
     }
-    DATA.with(|data| {
-        data.borrow()
-            .as_ref()
-            .and_then(|data| image_url(data, user))
-    })
+    lookup_url(user)
 }
 
 /// `getVoiceBackgroundStyles`: the banner behind a voice tile, with `voiceBackground`.
 pub(in crate::ui) fn usrbg_voice_background(user: Id) -> Option<String> {
     current().filter(|settings| settings.voice_background)?;
-    DATA.with(|data| {
-        data.borrow()
-            .as_ref()
-            .and_then(|data| image_url(data, user))
-    })
+    lookup_url(user)
 }
 
 impl Root {
-    /// `start`: the list is fetched the first time the plugin is seen on.
+    /// `start`: reuses a fresh `usrbg.v1.bin` table when available, else fetches once while the plugin is on.
     pub(in crate::ui) fn usrbg_prepare(&mut self) {
         if ASKED.with(Cell::get) || current().is_none() {
             return;
         }
         ASKED.with(|asked| asked.set(true));
+        if !cfg!(test)
+            && let Some(cache_dir) = crate::storage::cache_dir()
+        {
+            let path = cache_dir.join(DISK_FILE);
+            if is_file_fresh(&path, DISK_TTL)
+                && let Ok(disk) = DiskData::open(&path)
+            {
+                let seq = GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
+                if let Ok(mut slot) = STORE.write() {
+                    *slot = Some((seq, Store::Disk(Arc::new(disk))));
+                }
+                return;
+            }
+        }
         let _ = self.requests.send(crate::net::Request::FetchPublicJson {
             key: KEY.to_owned(),
             url: API_URL.to_owned(),
@@ -282,8 +657,15 @@ impl Root {
         if key != KEY {
             return false;
         }
-        if let Some(data) = parse(body) {
-            DATA.with(|cell| *cell.borrow_mut() = Some(data));
+        let ok = if let Some(streamed) = body.get("streamed").and_then(Value::as_bool) {
+            streamed
+        } else if let Some(data) = parse(body) {
+            install_data(data);
+            true
+        } else {
+            false
+        };
+        if ok {
             let users: Vec<Id> = self
                 .fetched
                 .keys()
@@ -394,5 +776,26 @@ mod tests {
             assert_eq!(data.etag(*id).as_deref(), Some(etag.as_str()));
         }
         assert_eq!(data.etag(1001), None);
+
+        // Streaming byte parser and versioned disk table match in-memory lookups identically.
+        let raw = serde_json::to_vec(&json!({
+            "endpoint": "https://e", "bucket": "b", "prefix": "p/",
+            "users": users, "ignored": [1, 2, 3]
+        }))
+        .unwrap();
+        let streamed = parse_bytes(&raw).expect("stream parse usrbg");
+        assert_eq!(streamed, data);
+
+        let dir = std::env::temp_dir().join(format!("gravecord-usrbg-test-{}", std::process::id()));
+        let path = dir.join(DISK_FILE);
+        let disk = DiskData::write_from(&path, &streamed, 1).expect("write usrbg.v1.bin");
+        for (id, etag) in &cases {
+            assert_eq!(
+                disk.image_url(*id).unwrap().as_deref(),
+                Some(format!("https://e/b/p/{id}?{etag}").as_str())
+            );
+        }
+        assert_eq!(disk.image_url(1001).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

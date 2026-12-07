@@ -21,6 +21,15 @@ pub(in crate::ui) fn spotify_no_auto_pause() -> bool {
         })
 }
 
+/// `keepSpotifyActivityOnIdle`: keeps sharing Spotify activity when the account is idle.
+pub(in crate::ui) fn spotify_keep_activity_on_idle() -> bool {
+    !crate::plugins::bypassed()
+        && crate::plugins::with(|state| {
+            let flag = |key: &str| state.value(ID, key) == Value::Bool(true);
+            state.is_on(ID) && flag("keepSpotifyActivityOnIdle")
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use crate::plugins::State;

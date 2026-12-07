@@ -383,6 +383,7 @@ impl Root {
             self.select(guild, Some(id));
         }
         self.forum_post_full_view = Some(true);
+        self.save_channel_full_view();
         cx.notify();
     }
 
@@ -391,6 +392,7 @@ impl Root {
             self.select(guild, Some(id));
         }
         self.forum_post_full_view = Some(false);
+        self.save_channel_full_view();
         cx.notify();
     }
 
@@ -3645,5 +3647,24 @@ mod tests {
         .unwrap();
         assert!(attachment_obscured(&explicit, false));
         assert!(!attachment_obscured(&explicit, true));
+    }
+
+    #[test]
+    fn forum_post_full_view_preference_persists_across_round_trip() {
+        let pref = super::super::voice_view::PersistedFullView {
+            forum_post_full_view: Some(true),
+            ..Default::default()
+        };
+        let encoded = pref.to_value();
+        let restored = super::super::voice_view::PersistedFullView::from_value(&encoded);
+        assert_eq!(restored.forum_post_full_view, Some(true));
+
+        let split = super::super::voice_view::PersistedFullView {
+            forum_post_full_view: Some(false),
+            ..Default::default()
+        };
+        let restored_split =
+            super::super::voice_view::PersistedFullView::from_value(&split.to_value());
+        assert_eq!(restored_split.forum_post_full_view, Some(false));
     }
 }

@@ -539,7 +539,19 @@ impl Root {
                 cx,
             );
         }
-        let picture = img(image).w(size.0).h(size.1).rounded(px(radius));
+        let dpr = pixel_ratio().clamp(1.0, 4.0);
+        let max_display = f32::from(size.0).max(f32::from(size.1));
+        let decode_cap = if max_display.is_finite() && max_display > 0.0 {
+            let target = (max_display * dpr * 2.0).ceil() as u32;
+            target.max(128).div_ceil(64) * 64
+        } else {
+            0
+        };
+        let picture = img(image)
+            .w(size.0)
+            .h(size.1)
+            .rounded(px(radius))
+            .max_decode_side(decode_cap);
         // Not in the pinned client: MessageLogger greys a deleted picture until it is hovered
         // (`plugin_hooks/message_logger.rs`).
         let picture = picture.grayscale(

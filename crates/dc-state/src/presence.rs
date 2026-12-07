@@ -139,6 +139,113 @@ impl PresenceStore {
             .unwrap_or(0)
     }
 
+    /// Returns `user`'s latest Spotify activity across all non-offline scopes (preferring a scope
+    /// carrying a `spotify:` party activity so per-guild `activity_restricted_guild_ids` updates
+    /// never mask an active session). If the unrestricted friend scope (`None`) was updated more
+    /// recently than every guild scope carrying Spotify and has no Spotify activity, returns `None`
+    /// so a genuine host pause is not masked by a stale unsubscribed guild entry.
+    pub fn spotify_activity_merged(&self, user: Id) -> Option<(Option<Id>, &Value)> {
+        self.mark_asked(user);
+        fn find_spotify(presence: &Presence) -> Option<&Value> {
+            presence.activities.iter().find(|activity| {
+                activity["party"]["id"]
+                    .as_str()
+                    .is_some_and(|party| party.starts_with("spotify:"))
+            })
+        }
+        if self.me == Some(user)
+            && let Some(own) = &self.own
+        {
+            return find_spotify(own).map(|activity| (None, activity));
+        }
+        let scopes = self.by_user.get(&user)?;
+        let friend = self
+            .entries
+            .get(&(None, user))
+            .filter(|presence| !Self::offline(&presence.status));
+        let best_guild = scopes
+            .iter()
+            .filter_map(|scope| {
+                let gid = (*scope)?;
+                Some((gid, self.entries.get(&(*scope, user))?))
+            })
+            .filter(|(_, presence)| !Self::offline(&presence.status))
+            .filter_map(|(gid, presence)| {
+                find_spotify(presence).map(|activity| (presence.revision, Some(gid), activity))
+            })
+            .max_by_key(|(rev, _, _)| *rev);
+        if let Some(friend) = friend {
+            if let Some(activity) = find_spotify(friend) {
+                return match best_guild {
+                    Some((guild_rev, guild_scope, guild_act)) if guild_rev > friend.revision => {
+                        Some((guild_scope, guild_act))
+                    }
+                    _ => Some((None, activity)),
+                };
+            }
+            if let Some((guild_rev, guild_scope, guild_act)) = best_guild {
+                return (guild_rev > friend.revision).then_some((guild_scope, guild_act));
+            }
+            return None;
+        }
+        best_guild.map(|(_, scope, activity)| (scope, activity))
+    }
+
+    /// Whether every known presence scope for `user` is offline/invisible (or absent).
+    pub fn is_user_offline(&self, user: Id) -> bool {
+        if self.me == Some(user)
+            && let Some(own) = &self.own
+        {
+            return Self::offline(&own.status);
+        }
+        let Some(scopes) = self.by_user.get(&user) else {
+            return true;
+        };
+        scopes.iter().all(|scope| {
+            self.entries
+                .get(&(*scope, user))
+                .is_none_or(|presence| Self::offline(&presence.status))
+        })
+    }
+
+    /// Every guild scope currently holding a presence entry for `user`.
+    pub fn user_scopes(&self, user: Id) -> Vec<Id> {
+        self.by_user
+            .get(&user)
+            .into_iter()
+            .flatten()
+            .filter_map(|scope| *scope)
+            .collect()
+    }
+
+    /// Deduplicated user IDs currently advertising a non-offline activity matching `party_id`.
+    /// Does not mark `asked_all`, preserving view-driven redraw filtering.
+    pub fn party_members(&self, party_id: &str) -> Vec<Id> {
+        let mut members = Vec::new();
+        let has_party = |presence: &Presence| {
+            !Self::offline(&presence.status)
+                && presence
+                    .activities
+                    .iter()
+                    .any(|activity| activity["party"]["id"].as_str() == Some(party_id))
+        };
+        if let (Some(me), Some(own)) = (self.me, self.own.as_ref())
+            && has_party(own)
+        {
+            members.push(me);
+        }
+        for (&(_, user), presence) in &self.entries {
+            if self.me == Some(user) && self.own.is_some() {
+                continue;
+            }
+            if has_party(presence) && !members.contains(&user) {
+                members.push(user);
+            }
+        }
+        members.sort_unstable();
+        members
+    }
+
     #[cfg(test)]
     pub fn asked_len(&self) -> usize {
         self.asked

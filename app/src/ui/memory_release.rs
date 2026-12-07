@@ -81,7 +81,13 @@ const TABLE: [(Stage, &[(Reason, Mode)]); 9] = [
     ),
     (
         Stage::KeptAnimationLoops,
-        &[(Moderate, All), (Critical, All)],
+        &[
+            (Unfocused, NotDrawn),
+            (Hidden, All),
+            (HiddenAgain, All),
+            (Moderate, All),
+            (Critical, All),
+        ],
     ),
     (
         Stage::AnimationFiles,
@@ -156,6 +162,9 @@ pub(crate) fn redraws(reason: Reason) -> bool {
 pub(super) fn trims_stores(reason: Reason) -> bool {
     matches!(reason, HiddenAgain | Moderate | Critical)
 }
+
+/// Tighter cap on off-screen disk-backed encoded images kept when unfocused or hidden.
+const BACKGROUND_DISK_ENCODED_BUDGET: usize = 2 * 1024 * 1024;
 
 /// Grace delay before a hidden window trims GPUI buffers and detaches its hidden swap chain.
 /// Quick minimize/restore cycles cancel this cleanly; sustained hides still release GPU memory.
@@ -476,12 +485,28 @@ fn stop_occlusion_poll() {
 }
 
 #[cfg(windows)]
+fn sync_main_window_occluded(occluded: bool, cx: &mut App) {
+    let occluded = occluded && !crate::storage::is_capture_run();
+    let main_id = MAIN_WINDOW_ID.get();
+    if main_id == 0 {
+        return;
+    }
+    for handle in cx.windows() {
+        if handle.window_id().as_u64() == main_id {
+            let _ = handle.update(cx, |_, window, _| window.set_occluded(occluded));
+            break;
+        }
+    }
+}
+
+#[cfg(windows)]
 fn apply_occlusion_transition(root: &Entity<Root>, occluded: bool, cx: &mut App) {
     if OCCLUDED.replace(occluded) == occluded {
         return;
     }
     tracing::debug!(occluded, "main window occlusion changed");
     super::motion::set_window_visible(effective_shown());
+    sync_main_window_occluded(occluded, cx);
     root.update(cx, |root, cx| {
         root.update_power_mode(cx);
         if !occluded && SHOWN.get() {
@@ -492,10 +517,13 @@ fn apply_occlusion_transition(root: &Entity<Root>, occluded: bool, cx: &mut App)
 
 /// Clears occlusion state and cancels any background poll when the main window regains focus.
 /// Returns `true` if the window was previously occluded so the caller can trigger a resume redraw.
-pub(crate) fn on_window_focused() -> bool {
+pub(crate) fn on_window_focused(window: &Window) -> bool {
     stop_occlusion_poll();
     let was_occluded = OCCLUDED.replace(false);
     super::motion::set_window_visible(effective_shown());
+    if !crate::storage::is_capture_run() {
+        window.set_occluded(false);
+    }
     was_occluded
 }
 
@@ -503,11 +531,14 @@ pub(crate) fn on_window_focused() -> bool {
 /// single generation-guarded 500 ms poll that exits as soon as focus returns or the window becomes `Hidden`.
 /// Returns `true` if occlusion cleared (`true -> false`) so the caller can schedule a redraw without
 /// re-entrantly updating `Root`.
-pub(crate) fn on_window_unfocused(weak: WeakEntity<Root>, cx: &mut App) -> bool {
+pub(crate) fn on_window_unfocused(weak: WeakEntity<Root>, window: &Window, cx: &mut App) -> bool {
     if !SHOWN.get() || !client_unfocused(cx) {
         stop_occlusion_poll();
         let was_occluded = OCCLUDED.replace(false);
         super::motion::set_window_visible(effective_shown());
+        if !crate::storage::is_capture_run() {
+            window.set_occluded(false);
+        }
         return was_occluded && SHOWN.get();
     }
     let occluded = probe_main_window_occluded();
@@ -516,6 +547,9 @@ pub(crate) fn on_window_unfocused(weak: WeakEntity<Root>, cx: &mut App) -> bool 
         tracing::debug!(occluded, "main window occlusion changed");
     }
     super::motion::set_window_visible(effective_shown());
+    if !crate::storage::is_capture_run() {
+        window.set_occluded(occluded);
+    }
     let poll_gen = OCCLUSION_POLL_GEN.get().wrapping_add(1);
     OCCLUSION_POLL_GEN.set(poll_gen);
     #[cfg(windows)]
@@ -534,6 +568,7 @@ pub(crate) fn on_window_unfocused(weak: WeakEntity<Root>, cx: &mut App) -> bool 
                     ) {
                         if !client_unfocused(cx) && OCCLUDED.replace(false) {
                             super::motion::set_window_visible(effective_shown());
+                            sync_main_window_occluded(false, cx);
                             if let Some(root) = weak.upgrade() {
                                 root.update(cx, |root, cx| {
                                     root.update_power_mode(cx);
@@ -645,7 +680,7 @@ pub(crate) fn watch_window(root: &Entity<Root>, window: &mut Window) {
     OCCLUDED.set(false);
     let weak = root.downgrade();
     window
-        .observe_window_visibility(move |visibility, _, cx| {
+        .observe_window_visibility(move |visibility, window, cx| {
             let Some(root) = weak.upgrade() else {
                 return;
             };
@@ -657,11 +692,14 @@ pub(crate) fn watch_window(root: &Entity<Root>, window: &mut Window) {
                 stop_occlusion_poll();
                 OCCLUDED.set(false);
                 super::motion::set_window_visible(false);
+                if !crate::storage::is_capture_run() {
+                    window.set_occluded(false);
+                }
                 false
             } else if client_unfocused(cx) {
-                on_window_unfocused(root.downgrade(), cx)
+                on_window_unfocused(root.downgrade(), window, cx)
             } else {
-                on_window_focused()
+                on_window_focused(window)
             };
             root.update(cx, |root, cx| {
                 root.update_power_mode(cx);
@@ -765,7 +803,8 @@ impl Root {
                         self.release_member_avatars(cx);
                     }
                 }
-                (Stage::KeptAnimationLoops, _) => self.release_kept_loops(cx),
+                (Stage::KeptAnimationLoops, NotDrawn) => self.release_not_drawn_kept_loops(cx),
+                (Stage::KeptAnimationLoops, All) => self.release_kept_loops(cx),
                 (Stage::AnimationFiles, _) => {
                     super::lottie_icon::release_unused(cx);
                     if releases_prepared_lottie(reason) {
@@ -787,16 +826,42 @@ impl Root {
         }
         if trims_stores(reason) {
             self.trim_memory_under_pressure(&pre_release_protected, cx);
-        } else if reason == Hidden {
+        } else if matches!(reason, Unfocused | Hidden) {
             super::image_cache::sync_painted();
             let protected = self.protected_image_ids();
             let tracked = super::image_cache::tracked_ids();
-            self.evict_closed_surface_encoded(
-                super::image_retry::now_ms(),
-                0,
-                &protected,
-                &tracked,
-            );
+            if reason == Hidden {
+                self.evict_closed_surface_encoded(
+                    super::image_retry::now_ms(),
+                    0,
+                    &protected,
+                    &tracked,
+                );
+            }
+            if crate::ui::start_cache::enabled() {
+                let dropped = self.images.evict_matching_to_budget(
+                    &protected,
+                    BACKGROUND_DISK_ENCODED_BUDGET,
+                    crate::net::disk_cacheable_raw_image_kind,
+                );
+                for key in dropped {
+                    self.requested.remove(&key);
+                }
+            } else {
+                let shop_idle = (!self.shop_active()).then_some(0);
+                let dropped = self.images.evict_with_shop_idle(
+                    super::image_retry::now_ms(),
+                    &protected,
+                    BACKGROUND_DISK_ENCODED_BUDGET,
+                    BACKGROUND_DISK_ENCODED_BUDGET / 2,
+                    0,
+                    0,
+                    shop_idle,
+                );
+                for key in dropped {
+                    self.requested.remove(&key);
+                }
+            }
             let gone = self.images.take_gone_ids();
             if !gone.is_empty() {
                 super::image_cache::forget_unpainted(&gone, cx);

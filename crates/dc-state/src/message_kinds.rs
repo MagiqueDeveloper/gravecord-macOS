@@ -238,6 +238,8 @@ pub struct MessageExtra {
     pub poll: Option<Poll>,
     /// `activity.type`: an activity invite carried by the message.
     pub activity: Option<u64>,
+    /// `activity.party_id`: party identifier of an activity invite (e.g. `spotify:<host_id>`).
+    pub activity_party_id: Option<String>,
     /// Whether `components` is not empty.
     pub has_components: bool,
     /// `components`: the controls and layout parts under the message (`components` module).
@@ -411,6 +413,7 @@ impl MessageExtra {
                 .is_object()
                 .then(|| Poll::from_value(&value["poll"])),
             activity: value["activity"]["type"].as_u64(),
+            activity_party_id: text(&value["activity"]["party_id"]),
             reference_deleted: value.get("referenced_message").is_some_and(Value::is_null),
             has_components: value["components"]
                 .as_array()

@@ -176,6 +176,7 @@ impl Root {
         self.clear_navigation_overlays();
         self.discover.open = true;
         self.stop_lurking_elsewhere();
+        self.trim_offscreen_on_route_change(cx);
         self.discover.place = place;
         self.discover.scroll.set_offset(point(px(0.), px(0.)));
         self.discover.notice = None;

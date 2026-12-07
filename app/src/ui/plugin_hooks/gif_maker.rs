@@ -373,13 +373,14 @@ impl Root {
         cx.notify();
     }
 
-    /// The bytes to make the GIF from: the full file once loaded, else the picture already shown.
+    /// The bytes to make the GIF from: the full file once loaded, else the picture already shown (when not thinned).
     fn gif_maker_source(&self, opened: &Opened) -> Option<(String, Arc<gpui::Image>)> {
         std::iter::once(&opened.full)
             .chain(opened.shown.as_ref())
             .find_map(|key| {
                 self.images
                     .get(key)
+                    .filter(|image| !image.bytes().is_empty())
                     .map(|image| (key.clone(), image.clone()))
             })
     }

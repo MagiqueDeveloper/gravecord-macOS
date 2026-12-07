@@ -7,7 +7,114 @@ use crate::processes::Process;
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+
+/// Returns a static slice for common detectable OS tags so parsing does not allocate `"win32"`
+/// tens of thousands of times.
+pub fn intern_os(raw: &str) -> Cow<'static, str> {
+    match raw {
+        "win32" => Cow::Borrowed("win32"),
+        "darwin" => Cow::Borrowed("darwin"),
+        "linux" => Cow::Borrowed("linux"),
+        other => Cow::Owned(other.to_owned()),
+    }
+}
+
+fn intern_distributor(raw: &str) -> Cow<'static, str> {
+    if raw.eq_ignore_ascii_case("steam") {
+        Cow::Borrowed("steam")
+    } else if raw.eq_ignore_ascii_case("epic") {
+        Cow::Borrowed("epic")
+    } else if raw.eq_ignore_ascii_case("discord") {
+        Cow::Borrowed("discord")
+    } else if raw.eq_ignore_ascii_case("xbox") {
+        Cow::Borrowed("xbox")
+    } else if raw.eq_ignore_ascii_case("playstation") {
+        Cow::Borrowed("playstation")
+    } else if raw.eq_ignore_ascii_case("battlenet") {
+        Cow::Borrowed("battlenet")
+    } else if raw.eq_ignore_ascii_case("gog") {
+        Cow::Borrowed("gog")
+    } else if raw.eq_ignore_ascii_case("origin") {
+        Cow::Borrowed("origin")
+    } else if raw.eq_ignore_ascii_case("uplay") {
+        Cow::Borrowed("uplay")
+    } else if raw.eq_ignore_ascii_case("twitch") {
+        Cow::Borrowed("twitch")
+    } else if raw.eq_ignore_ascii_case("google_play") {
+        Cow::Borrowed("google_play")
+    } else if raw.eq_ignore_ascii_case("apple") {
+        Cow::Borrowed("apple")
+    } else {
+        Cow::Owned(raw.to_ascii_lowercase())
+    }
+}
+
+fn de_opt_intern_os<'de, D>(deserializer: D) -> Result<Option<Cow<'static, str>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct Visitor;
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+        type Value = Option<Cow<'static, str>>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an optional os string")
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_some<D2: serde::Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+            d.deserialize_str(self)
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(intern_os(v)))
+        }
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(match v.as_str() {
+                "win32" => Cow::Borrowed("win32"),
+                "darwin" => Cow::Borrowed("darwin"),
+                "linux" => Cow::Borrowed("linux"),
+                _ => Cow::Owned(v),
+            }))
+        }
+    }
+    deserializer.deserialize_option(Visitor)
+}
+
+fn de_opt_intern_distributor<'de, D>(deserializer: D) -> Result<Option<Cow<'static, str>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct Visitor;
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+        type Value = Option<Cow<'static, str>>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an optional distributor string")
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_some<D2: serde::Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+            d.deserialize_str(self)
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            let trimmed = v.trim();
+            Ok((!trimmed.is_empty()).then(|| intern_distributor(trimmed)))
+        }
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+            let trimmed = v.trim();
+            Ok((!trimmed.is_empty()).then(|| intern_distributor(trimmed)))
+        }
+    }
+    deserializer.deserialize_option(Visitor)
+}
 
 /// The OS name the detectable list uses for Windows (`os: "win32"`).
 pub const WINDOWS: &str = "win32";
@@ -25,45 +132,45 @@ pub const CURRENT_OS: &str = if cfg!(windows) {
 /// side lower-cases it for every comparison.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Executable {
-    pub os: String,
-    pub name: String,
+    pub os: Cow<'static, str>,
+    pub name: Box<str>,
     pub is_launcher: bool,
-    pub arguments: Option<String>,
+    pub arguments: Option<Box<str>>,
 }
 
 /// Third-party storefront reference (`third_party_skus` in `GET /games/detectable`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThirdPartySku {
-    pub distributor: String,
-    pub id: String,
+    pub distributor: Cow<'static, str>,
+    pub id: Box<str>,
 }
 
 /// An entry of `GET /games/detectable` (or of the non-games list, which has the same shape).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DetectableGame {
-    pub id: String,
-    pub name: String,
+    pub id: Box<str>,
+    pub name: Box<str>,
     pub executables: Vec<Executable>,
-    pub aliases: Vec<String>,
+    pub aliases: Vec<Box<str>>,
     pub third_party_skus: Vec<ThirdPartySku>,
 }
 
 impl DetectableGame {
     /// Reads one server entry; `None` without an id and a name.
     pub fn from_json(value: &Value) -> Option<Self> {
-        let id = value["id"]
+        let id: Box<str> = value["id"]
             .as_str()
-            .map(str::to_owned)
-            .or_else(|| value["id"].as_u64().map(|id| id.to_string()))?;
-        let name = value["name"].as_str()?.to_owned();
-        let executables = value["executables"]
+            .map(Box::from)
+            .or_else(|| value["id"].as_u64().map(|id| id.to_string().into_boxed_str()))?;
+        let name: Box<str> = Box::from(value["name"].as_str()?);
+        let mut executables: Vec<Executable> = value["executables"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|entry| {
                 Some(Executable {
-                    os: entry["os"].as_str()?.to_owned(),
-                    name: normalize_exe_name(entry["name"].as_str()?),
+                    os: intern_os(entry["os"].as_str()?),
+                    name: normalize_exe_name(entry["name"].as_str()?).into_boxed_str(),
                     is_launcher: entry["is_launcher"]
                         .as_bool()
                         .or_else(|| entry["isLauncher"].as_bool())
@@ -72,17 +179,19 @@ impl DetectableGame {
                         .as_str()
                         .map(str::trim)
                         .filter(|arguments| !arguments.is_empty())
-                        .map(str::to_owned),
+                        .map(Box::from),
                 })
             })
             .collect();
-        let aliases = value["aliases"]
+        executables.shrink_to_fit();
+        let mut aliases: Vec<Box<str>> = value["aliases"]
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|alias| alias.as_str().map(str::to_owned))
+            .filter_map(|alias| alias.as_str().map(Box::from))
             .collect();
-        let third_party_skus = value["third_party_skus"]
+        aliases.shrink_to_fit();
+        let mut third_party_skus: Vec<ThirdPartySku> = value["third_party_skus"]
             .as_array()
             .into_iter()
             .flatten()
@@ -90,21 +199,22 @@ impl DetectableGame {
                 let distributor = entry["distributor"]
                     .as_str()
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())?
-                    .to_ascii_lowercase();
-                let sku_id = entry["id"]
+                    .filter(|s| !s.is_empty())
+                    .map(intern_distributor)?;
+                let sku_id: Box<str> = entry["id"]
                     .as_str()
                     .or_else(|| entry["sku"].as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .or_else(|| entry["id"].as_u64().map(|v| v.to_string()))?;
+                    .map(Box::from)
+                    .or_else(|| entry["id"].as_u64().map(|v| v.to_string().into_boxed_str()))?;
                 Some(ThirdPartySku {
                     distributor,
                     id: sku_id,
                 })
             })
             .collect();
+        third_party_skus.shrink_to_fit();
         Some(Self {
             id,
             name,
@@ -169,7 +279,8 @@ impl StringOrU64 {
 
 #[derive(Deserialize)]
 struct RawExecutable {
-    os: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_intern_os")]
+    os: Option<Cow<'static, str>>,
     name: Option<String>,
     #[serde(default, alias = "isLauncher")]
     is_launcher: Option<bool>,
@@ -179,7 +290,8 @@ struct RawExecutable {
 
 #[derive(Deserialize)]
 struct RawThirdPartySku {
-    distributor: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_intern_distributor")]
+    distributor: Option<Cow<'static, str>>,
     id: Option<StringOrU64>,
     sku: Option<String>,
 }
@@ -224,9 +336,9 @@ impl Default for Maybe<Vec<Maybe<RawThirdPartySku>>> {
 
 impl RawDetectableGame {
     fn into_game(self, target_os: Option<&str>) -> Option<DetectableGame> {
-        let id = self.id?.into_raw_id()?;
-        let name = self.name?;
-        let executables = match self.executables {
+        let id = self.id?.into_raw_id()?.into_boxed_str();
+        let name = self.name?.into_boxed_str();
+        let mut executables: Vec<Executable> = match self.executables {
             Maybe::Valid(list) => list
                 .into_iter()
                 .filter_map(|item| {
@@ -235,61 +347,58 @@ impl RawDetectableGame {
                     };
                     let os = exe.os?;
                     if let Some(wanted) = target_os
-                        && os != wanted
+                        && os.as_ref() != wanted
                     {
                         return None;
                     }
                     let raw_name = exe.name?;
                     Some(Executable {
                         os,
-                        name: normalize_exe_name(&raw_name),
+                        name: normalize_exe_name(&raw_name).into_boxed_str(),
                         is_launcher: exe.is_launcher.unwrap_or(false),
                         arguments: exe
                             .arguments
                             .as_deref()
                             .map(str::trim)
                             .filter(|args| !args.is_empty())
-                            .map(str::to_owned),
+                            .map(Box::from),
                     })
                 })
                 .collect(),
             Maybe::Invalid(_) => Vec::new(),
         };
-        let aliases = match self.aliases {
+        executables.shrink_to_fit();
+        let mut aliases: Vec<Box<str>> = match self.aliases {
             Maybe::Valid(list) => list
                 .into_iter()
                 .filter_map(|item| match item {
-                    Maybe::Valid(alias) => Some(alias),
+                    Maybe::Valid(alias) => Some(alias.into_boxed_str()),
                     Maybe::Invalid(_) => None,
                 })
                 .collect(),
             Maybe::Invalid(_) => Vec::new(),
         };
-        let third_party_skus = match self.third_party_skus {
+        aliases.shrink_to_fit();
+        let mut third_party_skus: Vec<ThirdPartySku> = match self.third_party_skus {
             Maybe::Valid(list) => list
                 .into_iter()
                 .filter_map(|item| {
                     let Maybe::Valid(sku) = item else {
                         return None;
                     };
-                    let distributor = sku
-                        .distributor
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())?
-                        .to_ascii_lowercase();
+                    let distributor = sku.distributor?;
                     let raw_id = sku.id;
-                    let sku_id = match raw_id {
+                    let sku_id: Box<str> = match raw_id {
                         Some(StringOrU64::Str(s)) => {
                             let trimmed = s.trim();
                             if !trimmed.is_empty() {
-                                trimmed.to_owned()
+                                Box::from(trimmed)
                             } else {
                                 sku.sku
                                     .as_deref()
                                     .map(str::trim)
-                                    .filter(|v| !v.is_empty())?
-                                    .to_owned()
+                                    .filter(|v| !v.is_empty())
+                                    .map(Box::from)?
                             }
                         }
                         Some(other) => {
@@ -299,17 +408,17 @@ impl RawDetectableGame {
                                 .map(str::trim)
                                 .filter(|v| !v.is_empty())
                             {
-                                fallback.to_owned()
+                                Box::from(fallback)
                             } else {
-                                other.into_non_empty_string()?
+                                other.into_non_empty_string()?.into_boxed_str()
                             }
                         }
                         None => sku
                             .sku
                             .as_deref()
                             .map(str::trim)
-                            .filter(|v| !v.is_empty())?
-                            .to_owned(),
+                            .filter(|v| !v.is_empty())
+                            .map(Box::from)?,
                     };
                     Some(ThirdPartySku {
                         distributor,
@@ -319,6 +428,7 @@ impl RawDetectableGame {
                 .collect(),
             Maybe::Invalid(_) => Vec::new(),
         };
+        third_party_skus.shrink_to_fit();
         Some(DetectableGame {
             id,
             name,
@@ -334,13 +444,15 @@ pub fn parse_raw_games_for_os(
     entries: Vec<RawDetectableEntry>,
     target_os: Option<&str>,
 ) -> Vec<DetectableGame> {
-    entries
+    let mut games: Vec<DetectableGame> = entries
         .into_iter()
         .filter_map(|entry| match entry {
             RawDetectableEntry::Valid(game) => game.into_game(target_os),
             RawDetectableEntry::Invalid(_) => None,
         })
-        .collect()
+        .collect();
+    games.shrink_to_fit();
+    games
 }
 
 /// Typed representation of `GET /games/detectable/exclusions`.
@@ -607,11 +719,11 @@ impl Detectables {
         }
         let path = normalize_path(exe_path);
         if let Some(id) = id
-            && let Some(game) = self.games.iter().find(|game| game.id == id)
+            && let Some(game) = self.games.iter().find(|game| game.id.as_ref() == id)
             && game
                 .executables
                 .iter()
-                .any(|executable| executable.os == os && ends_with_name(&path, &executable.name))
+                .any(|executable| executable.os.as_ref() == os && ends_with_name(&path, &executable.name))
         {
             return false;
         }
@@ -701,10 +813,10 @@ impl Detectables {
                 process.cmdline.as_deref(),
                 index,
             );
-            let id = found.as_ref().map(|found| found.game.id.clone());
+            let id = found.as_ref().map(|found| found.game.id.to_string());
             let name = found
                 .as_ref()
-                .map_or_else(|| process.name.clone(), |found| found.game.name.clone());
+                .map_or_else(|| process.name.clone(), |found| found.game.name.to_string());
             let detected = Detected {
                 pid: process.pid,
                 exe_path: exe_path.clone(),
@@ -812,26 +924,28 @@ fn is_system_path(path: &str) -> bool {
 /// Executable file name to the games listing it, so a scan does not compare every process with every game.
 #[derive(Clone, Debug, Default)]
 pub struct Index {
-    by_file: HashMap<String, Vec<(bool, usize)>>,
-    launchers: HashSet<String>,
-    by_steam_app_id: HashMap<String, usize>,
+    by_file: HashMap<Box<str>, Vec<(bool, usize)>>,
+    launchers: HashSet<Box<str>>,
+    by_steam_app_id: HashMap<u32, usize>,
 }
 
 impl Index {
     pub fn build(lists: &Detectables, os: &str) -> Self {
-        let mut by_file: HashMap<String, Vec<(bool, usize)>> = HashMap::new();
-        let mut launchers = HashSet::new();
-        let mut by_steam_app_id = HashMap::new();
+        let mut by_file: HashMap<Box<str>, Vec<(bool, usize)>> = HashMap::new();
+        let mut launchers: HashSet<Box<str>> = HashSet::new();
+        let mut by_steam_app_id: HashMap<u32, usize> = HashMap::new();
         for (non_game, games) in [(false, &lists.games), (true, &lists.non_games)] {
             for (position, game) in games.iter().enumerate() {
                 if !non_game {
                     for sku in &game.third_party_skus {
-                        if sku.distributor == "steam" && !sku.id.is_empty() {
-                            by_steam_app_id.entry(sku.id.clone()).or_insert(position);
+                        if sku.distributor.as_ref() == "steam"
+                            && let Ok(app_id) = sku.id.parse::<u32>()
+                        {
+                            by_steam_app_id.entry(app_id).or_insert(position);
                         }
                     }
                 }
-                for executable in game.executables.iter().filter(|e| e.os == os) {
+                for executable in game.executables.iter().filter(|e| e.os.as_ref() == os) {
                     if !non_game && executable.is_launcher {
                         launchers.insert(executable.name.clone());
                     }
@@ -839,13 +953,22 @@ impl Index {
                     if file.is_empty() {
                         continue;
                     }
-                    let bucket = by_file.entry(file.to_owned()).or_default();
+                    let bucket = match by_file.get_mut(file) {
+                        Some(existing) => existing,
+                        None => by_file.entry(Box::from(file)).or_default(),
+                    };
                     if bucket.last() != Some(&(non_game, position)) {
                         bucket.push((non_game, position));
                     }
                 }
             }
         }
+        for bucket in by_file.values_mut() {
+            bucket.shrink_to_fit();
+        }
+        by_file.shrink_to_fit();
+        launchers.shrink_to_fit();
+        by_steam_app_id.shrink_to_fit();
         Self {
             by_file,
             launchers,
@@ -858,7 +981,7 @@ impl Index {
         app_id: u32,
         lists: &'a Detectables,
     ) -> Option<&'a DetectableGame> {
-        let idx = self.by_steam_app_id.get(&app_id.to_string()).copied()?;
+        let idx = self.by_steam_app_id.get(&app_id).copied()?;
         lists.games.get(idx)
     }
 }
@@ -938,9 +1061,9 @@ mod tests {
         let list = lists();
         assert_eq!(list.games.len(), 5);
         let league = &list.games[1];
-        assert_eq!(league.aliases, ["LoL"]);
+        assert_eq!(league.aliases.as_slice(), [Box::<str>::from("LoL")]);
         assert!(league.executables[1].is_launcher);
-        assert_eq!(league.executables[0].name, "league of legends.exe");
+        assert_eq!(league.executables[0].name.as_ref(), "league of legends.exe");
         assert!(DetectableGame::from_json(&json!({"name": "no id"})).is_none());
     }
 
@@ -1106,9 +1229,9 @@ mod tests {
                 "patterns": []
             })),
         };
-        assert_eq!(list.games[0].executables[0].name, "hytaleclient.exe");
+        assert_eq!(list.games[0].executables[0].name.as_ref(), "hytaleclient.exe");
         assert_eq!(
-            list.games[0].executables[1].name,
+            list.games[0].executables[1].name.as_ref(),
             "win64/hytalelauncher.exe"
         );
 
@@ -1163,8 +1286,8 @@ mod tests {
         let matched = index
             .match_steam_app_id(3219630, &lists)
             .expect("Steam app id resolves detectable game");
-        assert_eq!(matched.id, "1547094342005686332");
-        assert_eq!(matched.name, "Halloween: The Game");
+        assert_eq!(matched.id.as_ref(), "1547094342005686332");
+        assert_eq!(matched.name.as_ref(), "Halloween: The Game");
         assert!(index.match_steam_app_id(999999, &lists).is_none());
     }
 
@@ -1199,7 +1322,7 @@ mod tests {
         assert_eq!(typed_win.len(), 1);
         assert_eq!(typed_win[0].executables.len(), 1);
         assert_eq!(typed_win[0].executables[0].os, WINDOWS);
-        assert_eq!(typed_win[0].executables[0].name, "bin/game.exe");
+        assert_eq!(typed_win[0].executables[0].name.as_ref(), "bin/game.exe");
         assert!(typed_win[0].executables[0].is_launcher);
 
         let block_raw = br#"{"executables":["Crash\\Dump.exe", 9],"patterns":["foo"]}"#;
