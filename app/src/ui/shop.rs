@@ -143,6 +143,8 @@ pub(super) struct State {
     pub notice: Option<String>,
     pub checkout: Option<modal::Checkout>,
     pub(crate) fiat_checkout: Option<checkout::FiatCheckout>,
+    /// Animated `STANDARD_BOX` Wumpus Lottie player shared across `Send a gift` modals.
+    pub(in crate::ui) gift_box: std::rc::Rc<std::cell::RefCell<super::gift_box_player::Player>>,
     /// The sort of the "Find your style" feed, its select being open, and how many times Shuffle was pressed.
     /// The feed's chosen sort; `None` is the block's default ("For You" when it has recommendations).
     pub feed_sort: Option<Sort>,
@@ -1016,7 +1018,16 @@ impl Root {
         recipient_id: Option<dc_state::Id>,
         cx: &mut Context<Self>,
     ) {
-        self.shop_buy_for(sku, true, recipient_id, cx);
+        self.shop_buy_for(sku, true, recipient_id, false, cx);
+    }
+
+    pub(super) fn shop_open_wishlist_gift(
+        &mut self,
+        sku: &str,
+        recipient_id: dc_state::Id,
+        cx: &mut Context<Self>,
+    ) {
+        self.shop_buy_for(sku, true, Some(recipient_id), true, cx);
     }
 
     /// Asks for a read again after an error.

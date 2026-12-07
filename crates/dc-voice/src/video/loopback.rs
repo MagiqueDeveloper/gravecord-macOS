@@ -228,7 +228,8 @@ fn a_camera_picture_survives_dave_loss_reordering_and_repair() {
     assert_eq!((shown.picture.width, shown.picture.height), (640, 480));
     assert_eq!(shown.picture.layout, reference.layout);
     assert_eq!(
-        shown.picture.data, reference.data,
+        shown.picture.materialize().unwrap().as_ref(),
+        reference.materialize().unwrap().as_ref(),
         "same pixels as a decode of the sender's picture"
     );
 

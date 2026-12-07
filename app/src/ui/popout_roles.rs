@@ -9,8 +9,8 @@ use crate::editor::{Editor, EditorEvent};
 use crate::parity::Parity;
 use dc_state::{Id, permissions};
 use gpui::{
-    Anchor, AnyElement, Context, Entity, Focusable, IntoElement, Subscription, Window, anchored,
-    deferred, div, point, prelude::*, px, rgb,
+    Anchor, AnyElement, Context, Entity, Focusable, IntoElement, ScrollHandle, Subscription,
+    Window, anchored, deferred, div, point, prelude::*, px, rgb,
 };
 use serde_json::json;
 
@@ -19,6 +19,7 @@ pub(super) struct Picker {
     guild: Id,
     user: Id,
     input: Entity<Editor>,
+    scroll: ScrollHandle,
     _events: Subscription,
     _blur: Subscription,
 }
@@ -407,7 +408,11 @@ impl Root {
                 return;
             }
             match event {
-                EditorEvent::Edited => {}
+                EditorEvent::Edited => {
+                    if let Some(open) = this.role_picker.as_ref() {
+                        open.scroll.set_offset(point(px(0.), px(0.)));
+                    }
+                }
                 // Enter takes the first role of the list.
                 EditorEvent::Submit(_) => {
                     let typed = editor.read(cx).text().to_owned();
@@ -430,6 +435,7 @@ impl Root {
             guild,
             user,
             input,
+            scroll: ScrollHandle::new(),
             _events: events,
             _blur: blur,
         });
@@ -510,6 +516,8 @@ impl Root {
             ],
             height,
         );
+        let scrollable = entries.len() > PICKER_VISIBLE_ROWS;
+        let scroll = open.scroll.clone();
         let rows = entries.into_iter().enumerate().map(|(index, entry)| {
             let role = entry.id;
             div()
@@ -547,6 +555,8 @@ impl Root {
                 .child(
                     div()
                         .ml(px(4.))
+                        .min_w_0()
+                        .truncate()
                         .text_size(px(16.))
                         .line_height(px(20.))
                         .text_color(color("--text-default"))
@@ -584,15 +594,28 @@ impl Root {
                     .child(open.input.clone()),
             )
             .child(
-                // `listBox_b5PEJH` and its scroller: the rows past the fifth scroll inside, clipped.
+                // `listBox_b5PEJH` (`941030`, `E.Ei` `auto_tqapBM`): rows past the fifth scroll inside with an 8px thumb
+                // in a 16px gutter; hidden when `entries.len() <= PICKER_VISIBLE_ROWS` (`:not(.scrollable_b5PEJH)`).
                 div().flex_none().h(px(list_height)).p(px(4.)).child(
                     div()
-                        .id("role-picker-list")
+                        .relative()
                         .size_full()
-                        .flex()
-                        .flex_col()
-                        .overflow_y_scroll()
-                        .children(rows),
+                        .child(
+                            div()
+                                .id("role-picker-list")
+                                .size_full()
+                                .when(scrollable, |list| {
+                                    list.pr(px(super::scrollbar::AUTO.gutter))
+                                })
+                                .flex()
+                                .flex_col()
+                                .overflow_y_scroll()
+                                .track_scroll(&scroll)
+                                .children(rows),
+                        )
+                        .when(scrollable, |box_| {
+                            box_.child(super::scrollbar::auto_vertical(scroll))
+                        }),
                 ),
             );
         Some(

@@ -230,9 +230,10 @@ fn as_i420(picture: &Picture, width: usize, height: usize) -> Option<Vec<u8>> {
     if pw < width || ph < height {
         return None;
     }
+    let data = picture.materialize()?;
     let i420 = match picture.layout {
-        Layout::I420 => picture.data.clone(),
-        Layout::Nv12 => nv12_to_i420(&picture.data, pw, ph).ok()?,
+        Layout::I420 => data.to_vec(),
+        Layout::Nv12 => nv12_to_i420(&data, pw, ph).ok()?,
         Layout::Rgba => return None,
     };
     if (pw, ph) == (width, height) {
@@ -352,14 +353,9 @@ fn save_pair(
 }
 
 fn rgba_of_i420(i420: &[u8], width: usize, height: usize) -> Vec<u8> {
-    Picture {
-        width: width as u32,
-        height: height as u32,
-        layout: Layout::I420,
-        data: i420.to_vec(),
-    }
-    .to_rgba()
-    .expect("a valid I420 picture")
+    Picture::from_bytes(width as u32, height as u32, Layout::I420, i420.to_vec())
+        .to_rgba()
+        .expect("a valid I420 picture")
 }
 
 /// Encodes `case` from `desktop` with the hardware or software encoder, decodes every unit with the viewer's default
@@ -747,12 +743,7 @@ fn quality_of_a_source_stream_drawn_into_smaller_tiles() {
         let ideal = area(&original, w, h, out_w, out_h);
         let bilinear = gpu_bilinear(&shown, w, h, out_w, out_h);
         // What the tile does now: the whole picture converted, then the BGRA shrunk (`render_image_fitted`).
-        let planes = Picture {
-            width: w as u32,
-            height: h as u32,
-            layout: Layout::I420,
-            data: decoded.clone(),
-        };
+        let planes = Picture::from_bytes(w as u32, h as u32, Layout::I420, decoded.clone());
         let started = std::time::Instant::now();
         let whole = planes.to_bgra().expect("the picture converts");
         let whole_ms = started.elapsed().as_secs_f64() * 1000.0;

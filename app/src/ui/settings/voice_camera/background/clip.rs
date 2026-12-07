@@ -226,13 +226,16 @@ mod tests {
         let (first, picture) = gif.next_frame().unwrap();
         assert_eq!(first, Duration::from_millis(50));
         assert_eq!((picture.width, picture.height), (4, 2));
-        assert_eq!(&picture.data[..4], &[255, 0, 0, 255]);
+        assert_eq!(&picture.cpu_bytes().unwrap()[..4], &[255, 0, 0, 255]);
         let (second, picture) = gif.next_frame().unwrap();
         assert_eq!(second, GIF_DEFAULT_DELAY, "a frame without a delay");
-        assert_eq!(&picture.data[..4], &[0, 0, 255, 255]);
+        assert_eq!(&picture.cpu_bytes().unwrap()[..4], &[0, 0, 255, 255]);
         assert!(gif.next_frame().is_none(), "the end of the clip");
         assert!(gif.rewind());
-        assert_eq!(&gif.next_frame().unwrap().1.data[..4], &[255, 0, 0, 255]);
+        assert_eq!(
+            &gif.next_frame().unwrap().1.cpu_bytes().unwrap()[..4],
+            &[255, 0, 0, 255]
+        );
         assert!(first_frame(&two_frame_gif(), true).is_some());
     }
 
@@ -290,13 +293,13 @@ mod tests {
                 (duration.as_secs_f64() - 1.0 / 30.0).abs() < 0.002,
                 "{duration:?}"
             );
-            seen.push(picture.data[(24 * 64 + 32) * 4]);
+            seen.push(picture.cpu_bytes().unwrap()[(24 * 64 + 32) * 4]);
         }
         assert_eq!(seen.len(), 3);
         assert!(seen[0] < seen[1] && seen[1] < seen[2], "{seen:?}");
         assert!(clip.rewind());
         let again = clip.next_frame().unwrap().1;
-        assert_eq!(again.data[(24 * 64 + 32) * 4], seen[0]);
+        assert_eq!(again.cpu_bytes().unwrap()[(24 * 64 + 32) * 4], seen[0]);
         assert!(first_frame(&bytes, false).is_some());
     }
 

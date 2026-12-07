@@ -212,6 +212,7 @@ impl Root {
         if let Some(Some(old)) = self.clips.engine.ui.pictures.borrow_mut().remove(&id) {
             cx.drop_image(old, None);
         }
+        self.clips.engine.ui.thumb_fallback.borrow_mut().forget(&id);
         cx.notify();
     }
 

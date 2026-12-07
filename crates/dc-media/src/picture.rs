@@ -6,7 +6,7 @@
 //! Apache-2.0), with the matrix and range fixed instead of carried per picture. The encoders here write no VUI colour
 //! description, so a viewer makes the same assumption.
 
-/// Plane layout of [`Picture::data`]; every plane is tightly packed, row after row.
+/// Plane layout of [`Picture`]; every plane is tightly packed, row after row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layout {
     /// One plane of 4-byte RGBA pixels; alpha is opaque.
@@ -30,14 +30,93 @@ impl Layout {
     }
 }
 
-/// One picture. `data` holds the planes described by `layout`, with no row padding.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Tightly packed plane bytes of a [`Picture`], either borrowed directly from CPU storage or backed by a cached
+/// GPU readback without an extra copy.
+#[derive(Clone, Debug)]
+pub enum PictureData<'a> {
+    Borrowed(&'a [u8]),
+    Shared(std::sync::Arc<[u8]>),
+}
+
+impl std::ops::Deref for PictureData<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Shared(bytes) => bytes,
+        }
+    }
+}
+
+impl AsRef<[u8]> for PictureData<'_> {
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
+impl PartialEq<[u8]> for PictureData<'_> {
+    fn eq(&self, other: &[u8]) -> bool {
+        &**self == other
+    }
+}
+
+impl<const N: usize> PartialEq<[u8; N]> for PictureData<'_> {
+    fn eq(&self, other: &[u8; N]) -> bool {
+        &**self == other.as_slice()
+    }
+}
+
+#[derive(Clone)]
+enum PictureStorage {
+    Cpu(Vec<u8>),
+    #[cfg(windows)]
+    GpuNv12(crate::decode::SharedNv12Handle),
+}
+
+/// One picture in either tightly packed CPU storage or (on Windows) a zero-copy shared D3D11 NV12 texture slot.
+#[derive(Clone)]
 pub struct Picture {
     pub width: u32,
     pub height: u32,
     pub layout: Layout,
-    pub data: Vec<u8>,
+    storage: PictureStorage,
 }
+
+impl std::fmt::Debug for Picture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("Picture");
+        s.field("width", &self.width)
+            .field("height", &self.height)
+            .field("layout", &self.layout);
+        match &self.storage {
+            PictureStorage::Cpu(data) => s.field("cpu_bytes", &data.len()),
+            #[cfg(windows)]
+            PictureStorage::GpuNv12(handle) => s.field("gpu_nv12", handle),
+        };
+        s.finish()
+    }
+}
+
+impl PartialEq for Picture {
+    fn eq(&self, other: &Self) -> bool {
+        if self.width != other.width || self.height != other.height || self.layout != other.layout {
+            return false;
+        }
+        match (&self.storage, &other.storage) {
+            (PictureStorage::Cpu(a), PictureStorage::Cpu(b)) => a == b,
+            #[cfg(windows)]
+            (PictureStorage::GpuNv12(a), PictureStorage::GpuNv12(b)) if a.same_frame(b) => true,
+            #[cfg(windows)]
+            _ => match (self.materialize(), other.materialize()) {
+                (Some(a), Some(b)) => *a == *b,
+                _ => false,
+            },
+        }
+    }
+}
+
+impl Eq for Picture {}
 
 /// BT.601 limited range, as `rgb = row.xyz . [y, cb, cr] + row.w` over 0-1 samples.
 const COEFFICIENTS: [[f32; 4]; 3] = {
@@ -75,22 +154,109 @@ const COEFFICIENTS: [[f32; 4]; 3] = {
 };
 
 impl Picture {
-    /// An RGBA picture, or `None` when `data` is not exactly `width * height * 4` bytes.
-    pub fn rgba(width: u32, height: u32, data: Vec<u8>) -> Option<Self> {
-        let picture = Self {
+    /// Builds a CPU-backed picture from raw plane bytes without validating length (use [`Picture::is_valid`] or
+    /// typed constructors such as [`Picture::rgba`] / [`Picture::nv12`] / [`Picture::i420`] when validating).
+    pub fn from_bytes(width: u32, height: u32, layout: Layout, data: Vec<u8>) -> Self {
+        Self {
             width,
             height,
-            layout: Layout::Rgba,
-            data,
-        };
+            layout,
+            storage: PictureStorage::Cpu(data),
+        }
+    }
+
+    /// An RGBA picture, or `None` when `data` is not exactly `width * height * 4` bytes.
+    pub fn rgba(width: u32, height: u32, data: Vec<u8>) -> Option<Self> {
+        let picture = Self::from_bytes(width, height, Layout::Rgba, data);
         picture.is_valid().then_some(picture)
     }
 
-    /// Dimensions and plane length agree with each other.
+    /// A tightly packed NV12 picture, or `None` when `data` does not match `width` x `height`.
+    pub fn nv12(width: u32, height: u32, data: Vec<u8>) -> Option<Self> {
+        let picture = Self::from_bytes(width, height, Layout::Nv12, data);
+        picture.is_valid().then_some(picture)
+    }
+
+    /// A tightly packed I420 picture, or `None` when `data` does not match `width` x `height`.
+    pub fn i420(width: u32, height: u32, data: Vec<u8>) -> Option<Self> {
+        let picture = Self::from_bytes(width, height, Layout::I420, data);
+        picture.is_valid().then_some(picture)
+    }
+
+    /// A zero-copy shared D3D11 NV12 picture referencing an active slot lease.
+    #[cfg(windows)]
+    pub(crate) fn gpu_nv12(handle: crate::decode::SharedNv12Handle) -> Self {
+        Self {
+            width: handle.width(),
+            height: handle.height(),
+            layout: Layout::Nv12,
+            storage: PictureStorage::GpuNv12(handle),
+        }
+    }
+
+    /// Whether this picture is backed by a GPU texture handle rather than CPU RAM.
+    pub fn is_gpu(&self) -> bool {
+        match &self.storage {
+            PictureStorage::Cpu(_) => false,
+            #[cfg(windows)]
+            PictureStorage::GpuNv12(_) => true,
+        }
+    }
+
+    /// The underlying shared D3D11 NV12 handle when this picture is GPU-backed. Never triggers CPU readback.
+    #[cfg(windows)]
+    pub fn shared_nv12(&self) -> Option<&crate::decode::SharedNv12Handle> {
+        match &self.storage {
+            PictureStorage::Cpu(_) => None,
+            PictureStorage::GpuNv12(handle) => Some(handle),
+        }
+    }
+
+    /// Borrows tightly packed CPU plane bytes directly when already in CPU memory (`None` for GPU-backed pictures;
+    /// never triggers a GPU readback).
+    pub fn cpu_bytes(&self) -> Option<&[u8]> {
+        match &self.storage {
+            PictureStorage::Cpu(data) => Some(data),
+            #[cfg(windows)]
+            PictureStorage::GpuNv12(_) => None,
+        }
+    }
+
+    /// Returns tightly packed plane bytes, lazily reading back and caching GPU-backed NV12 pictures on first call.
+    pub fn materialize(&self) -> Option<PictureData<'_>> {
+        match &self.storage {
+            PictureStorage::Cpu(data) => Some(PictureData::Borrowed(data)),
+            #[cfg(windows)]
+            PictureStorage::GpuNv12(handle) => handle.to_cpu_nv12().map(PictureData::Shared),
+        }
+    }
+
+    /// Returns tightly packed NV12 plane bytes when `layout == Layout::Nv12`, lazily reading back GPU-backed frames.
+    pub fn nv12_bytes(&self) -> Option<PictureData<'_>> {
+        (self.layout == Layout::Nv12)
+            .then(|| self.materialize())
+            .flatten()
+    }
+
+    /// Dimensions and plane storage agree with each other. Does not trigger a GPU readback.
     pub fn is_valid(&self) -> bool {
-        self.width > 0
-            && self.height > 0
-            && self.layout.len(self.width, self.height) == Some(self.data.len())
+        if self.width == 0 || self.height == 0 {
+            return false;
+        }
+        let Some(expected) = self.layout.len(self.width, self.height) else {
+            return false;
+        };
+        match &self.storage {
+            PictureStorage::Cpu(data) => data.len() == expected,
+            #[cfg(windows)]
+            PictureStorage::GpuNv12(handle) => {
+                self.layout == Layout::Nv12
+                    && self.width.is_multiple_of(2)
+                    && self.height.is_multiple_of(2)
+                    && handle.width() == self.width
+                    && handle.height() == self.height
+            }
+        }
     }
 
     /// Packed RGBA pixels, or `None` for an invalid picture.
@@ -101,12 +267,16 @@ impl Picture {
         if !self.is_valid() {
             return None;
         }
+        let data = self.materialize()?;
+        if data.len() != self.layout.len(self.width, self.height)? {
+            return None;
+        }
         let (width, height) = (self.width as usize, self.height as usize);
         if self.layout == Layout::Rgba {
-            return Some(self.data.clone());
+            return Some(data.to_vec());
         }
         let (chroma_width, chroma_height) = (width.div_ceil(2), height.div_ceil(2));
-        let (luma, chroma) = self.data.split_at(width * height);
+        let (luma, chroma) = data.split_at(width * height);
         let (first, second) = chroma.split_at(chroma_width * chroma_height);
         let fetch = |x: usize, y: usize| {
             let at = y * chroma_width + x;
@@ -153,6 +323,12 @@ impl Picture {
         }
         Some(rgba)
     }
+}
+
+/// Whether a frame height uses HD BT.709 colorimetry (`height >= 720`); smaller frames keep BT.601.
+#[inline]
+pub const fn is_hd_bt709(height: u32) -> bool {
+    height >= 720
 }
 
 /// What a decoded picture's samples mean, as its SPS declares it (`h264::video_signal`): the matrix and the range.
@@ -365,11 +541,12 @@ impl Picture {
             return None;
         }
         if self.layout == Layout::Rgba {
+            let data = self.materialize()?;
             for (to, from) in out
                 .as_chunks_mut::<4>()
                 .0
                 .iter_mut()
-                .zip(self.data.as_chunks::<4>().0)
+                .zip(data.as_chunks::<4>().0)
             {
                 *to = [from[2], from[1], from[0], from[3]];
             }
@@ -417,9 +594,13 @@ impl Picture {
             }
             first += count;
         }
+        let data = self.materialize()?;
+        if data.len() != self.layout.len(self.width, self.height)? {
+            return None;
+        }
         let (caller_first, caller_band) = caller?;
         crate::band_pool::dispatch(
-            crate::band_pool::Input::Slice(&self.data),
+            crate::band_pool::Input::Slice(&data),
             worker_tasks,
             |source, scratch| {
                 Planes {
@@ -608,12 +789,7 @@ mod tests {
                 data.extend(std::iter::repeat_n(cr, chroma));
             }
         }
-        Picture {
-            width,
-            height,
-            layout,
-            data,
-        }
+        Picture::from_bytes(width, height, layout, data)
     }
 
     fn first_pixel(picture: &Picture) -> [u8; 4] {
@@ -661,30 +837,18 @@ mod tests {
             &[255, 255, 255]
         );
         let rgba = Picture::rgba(1, 2, vec![1, 2, 3, 255, 4, 5, 6, 255]).unwrap();
-        assert_eq!(rgba.to_rgba().unwrap(), rgba.data);
+        assert_eq!(rgba.to_rgba().unwrap(), rgba.cpu_bytes().unwrap());
     }
 
     #[test]
     fn nv12_and_i420_agree_and_odd_sizes_are_sized_right() {
         // 3x1: two chroma columns, one chroma row.
-        let nv12 = Picture {
-            width: 3,
-            height: 1,
-            layout: Layout::Nv12,
-            data: vec![16, 126, 235, 128, 128, 90, 240],
-        };
-        let i420 = Picture {
-            layout: Layout::I420,
-            data: vec![16, 126, 235, 128, 90, 128, 240],
-            ..nv12.clone()
-        };
+        let nv12 = Picture::from_bytes(3, 1, Layout::Nv12, vec![16, 126, 235, 128, 128, 90, 240]);
+        let i420 = Picture::from_bytes(3, 1, Layout::I420, vec![16, 126, 235, 128, 90, 128, 240]);
         assert!(nv12.is_valid() && i420.is_valid());
         assert_eq!(nv12.to_rgba().unwrap(), i420.to_rgba().unwrap());
         assert_eq!(&nv12.to_rgba().unwrap()[..4], &[0, 0, 0, 255]);
-        let short = Picture {
-            data: vec![0; 6],
-            ..nv12
-        };
+        let short = Picture::from_bytes(nv12.width, nv12.height, nv12.layout, vec![0; 6]);
         assert!(!short.is_valid());
         assert_eq!(Layout::Rgba.len(u32::MAX, u32::MAX), None);
         assert!(Picture::rgba(2, 2, vec![0; 15]).is_none());
@@ -703,12 +867,12 @@ mod tests {
             chroma_taps(4, 2, 0.0),
             vec![(0, 1, 0.0), (0, 1, 0.5), (1, 1, 0.0), (1, 1, 0.5)]
         );
-        let picture = Picture {
-            width: 4,
-            height: 1,
-            layout: Layout::I420,
-            data: vec![128, 128, 128, 128, 64, 192, 128, 128],
-        };
+        let picture = Picture::from_bytes(
+            4,
+            1,
+            Layout::I420,
+            vec![128, 128, 128, 128, 64, 192, 128, 128],
+        );
         let blue: Vec<u8> = picture
             .to_rgba()
             .unwrap()
@@ -736,12 +900,7 @@ mod tests {
             let len = Layout::I420.len(width, height).unwrap();
             let data: Vec<u8> = (0..len).map(|_| next()).collect();
             for layout in [Layout::Nv12, Layout::I420] {
-                let picture = Picture {
-                    width,
-                    height,
-                    layout,
-                    data: data.clone(),
-                };
+                let picture = Picture::from_bytes(width, height, layout, data.clone());
                 let rgba = picture.to_rgba().unwrap();
                 let bgra = picture.to_bgra().unwrap();
                 for (index, (a, b)) in rgba
@@ -887,12 +1046,7 @@ mod tests {
         let mut data = Vec::with_capacity(width * height * 3 / 2);
         data.extend((0..width * height).map(|i| (16 + (i * 37) % 220) as u8));
         data.extend((0..width * height / 2).map(|i| (16 + (i * 53 + i / 7 * 29) % 225) as u8));
-        let picture = Picture {
-            width: width as u32,
-            height: height as u32,
-            layout: Layout::Nv12,
-            data: data.clone(),
-        };
+        let picture = Picture::from_bytes(width as u32, height as u32, Layout::Nv12, data.clone());
         for (bt709, full_range, chroma_centred) in [
             (false, false, false),
             (false, false, true),

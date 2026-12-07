@@ -251,15 +251,15 @@ struct PoolProfile {
 const API_POOL: PoolProfile = PoolProfile {
     keep_alive_interval: Duration::from_secs(20),
     keep_alive_timeout: Duration::from_secs(10),
-    idle_timeout: Duration::from_secs(30),
-    max_idle_per_host: 32,
+    idle_timeout: Duration::from_secs(15),
+    max_idle_per_host: 6,
 };
 
 const CDN_POOL: PoolProfile = PoolProfile {
     keep_alive_interval: Duration::from_secs(30),
     keep_alive_timeout: Duration::from_secs(15),
-    idle_timeout: Duration::from_secs(30),
-    max_idle_per_host: 16,
+    idle_timeout: Duration::from_secs(15),
+    max_idle_per_host: 8,
 };
 
 const COMPACT_PROBE_HEDGE_AFTER: Duration = Duration::from_millis(1000);

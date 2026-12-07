@@ -58,7 +58,9 @@ pub(in crate::ui) mod voice_camera;
 pub(super) use actions::State as ActionsState;
 pub(super) use clips::ClipsState;
 pub(super) use keybinds::Source as KeybindSource;
-pub(super) use voice::{Profile, VoiceState, set_soundboard_volume, soundboard_volume};
+pub(super) use voice::{
+    Profile, RawModifierTrack, VoiceState, set_soundboard_volume, soundboard_volume,
+};
 
 use super::motion::Transitions as _;
 use super::{Root, SANS, avatar_source, color, kerning, motion, scrollbar};
@@ -378,6 +380,8 @@ pub(super) struct Open {
     linked: bool,
     /// The Accessibility preview's own scroller.
     preview_scroll: ScrollHandle,
+    /// Shared scroll handle for the currently open settings select dropdown (`listBox_b5PEJH`).
+    pub(super) select_scroll: ScrollHandle,
     /// When the preview's messages were made, and with which `renderReactions`: `createMessage` stamps them when the
     /// decoration mounts and again when that setting changes (`useMemo` on it).
     preview_made: Cell<Option<(i64, bool)>>,
@@ -407,6 +411,7 @@ impl Open {
             spy: Rc::default(),
             linked: true,
             preview_scroll: ScrollHandle::new(),
+            select_scroll: ScrollHandle::new(),
             preview_made: Cell::new(None),
         }
     }
@@ -426,6 +431,7 @@ impl Open {
             spy: Rc::default(),
             linked: false,
             preview_scroll: ScrollHandle::new(),
+            select_scroll: ScrollHandle::new(),
             preview_made: Cell::new(None),
         }
     }

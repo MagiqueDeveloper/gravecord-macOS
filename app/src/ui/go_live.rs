@@ -648,6 +648,7 @@ pub(super) struct State {
     pub pick_cancel: Arc<AtomicBool>,
     /// The chosen source's latest picture.
     pub preview: Option<Arc<RenderImage>>,
+    pub scroll: gpui::ScrollHandle,
 }
 
 impl State {
@@ -668,6 +669,7 @@ impl State {
             step: Step::Choose,
             pick_cancel: Arc::new(AtomicBool::new(false)),
             preview: None,
+            scroll: gpui::ScrollHandle::new(),
         }
     }
 
@@ -995,12 +997,23 @@ fn list_thumbnail(id: &SourceId) -> Option<dc_media::Picture> {
 /// place of a real one, and the next refresh asks again.
 pub(super) fn is_blank(picture: &dc_media::Picture) -> bool {
     matches!(picture.layout, dc_media::Layout::Rgba)
-        && picture
-            .data
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .all(|pixel| pixel[0] < 3 && pixel[1] < 3 && pixel[2] < 3)
+        && picture.materialize().is_some_and(|data| {
+            data.as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel[0] < 3 && pixel[1] < 3 && pixel[2] < 3)
+        })
+}
+
+/// Drains cached source-picker thumbnails and releases the map's backing allocation.
+fn drain_listing_thumbs() -> Vec<Arc<RenderImage>> {
+    LISTING.with(|listing| {
+        let mut listing = listing.borrow_mut();
+        let drained: Vec<Arc<RenderImage>> =
+            listing.thumbs.drain().map(|(_, image)| image).collect();
+        listing.thumbs.shrink_to_fit();
+        drained
+    })
 }
 
 /// The listed sources of the last listing, for the picker's refresh order.
@@ -1047,7 +1060,17 @@ impl Root {
         cx.notify();
     }
 
-    /// Closes the picker. The listing and its pictures stay for the next open.
+    /// Drops cached Go Live source-picker thumbnails when the picker modal is closed.
+    pub(super) fn clear_go_live_thumbnails(&self, cx: &mut gpui::App) {
+        if self.go_live.is_some() {
+            return;
+        }
+        for image in drain_listing_thumbs() {
+            cx.drop_image(image, None);
+        }
+    }
+
+    /// Closes the picker and releases its cached preview and thumbnail images.
     pub(super) fn close_go_live(&mut self, cx: &mut Context<Self>) {
         if let Some(state) = self.go_live.take() {
             state.pick_cancel.store(true, Ordering::Release);
@@ -1057,7 +1080,11 @@ impl Root {
             if let Some(preview) = state.preview {
                 cx.drop_image(preview, None);
             }
+            if let Some(preview) = state.game.and_then(|game| game.preview) {
+                cx.drop_image(preview, None);
+            }
         }
+        self.clear_go_live_thumbnails(cx);
         cx.notify();
     }
 
@@ -1183,6 +1210,7 @@ impl Root {
                 screen::forget_pick();
             }
             state.step = Step::Choose;
+            state.scroll.set_offset(gpui::point(px(0.), px(0.)));
             if let Some(preview) = state.preview.take() {
                 cx.drop_image(preview, None);
             }
@@ -1397,10 +1425,21 @@ impl Root {
         audio_apps: Vec<AudioApp>,
         cx: &mut Context<Self>,
     ) -> Option<Tab> {
-        let state = self
+        let alive = self
             .go_live
-            .as_mut()
-            .filter(|state| state.generation == generation)?;
+            .as_ref()
+            .is_some_and(|state| state.generation == generation);
+        if !alive {
+            for (_, image) in icons {
+                cx.drop_image(image, None);
+            }
+            for app in audio_apps {
+                if let Some(icon) = app.icon {
+                    cx.drop_image(icon, None);
+                }
+            }
+            return None;
+        }
         let (sources, error) = match sources {
             Ok(sources) => (sources, None),
             Err(error) => (Vec::new(), Some(error)),
@@ -1436,6 +1475,10 @@ impl Root {
         for image in dropped {
             cx.drop_image(image, None);
         }
+        let state = self
+            .go_live
+            .as_mut()
+            .filter(|state| state.generation == generation)?;
         state.fetching = false;
         state.listing_error = error;
         cx.notify();
@@ -1463,10 +1506,11 @@ impl Root {
             .as_ref()
             .is_some_and(|state| state.generation == generation);
         if let Some(image) = image {
-            let listed = LISTING.with(|listing| {
-                let listing = listing.borrow();
-                listing.sources.iter().any(|source| source.id == id)
-            });
+            let listed = alive
+                && LISTING.with(|listing| {
+                    let listing = listing.borrow();
+                    listing.sources.iter().any(|source| source.id == id)
+                });
             if listed {
                 if let Some(old) =
                     LISTING.with(|listing| listing.borrow_mut().thumbs.insert(id, image))
@@ -1642,6 +1686,7 @@ impl Root {
                         state.tab = tab;
                         state.hover = None;
                         state.selected_device = None;
+                        state.scroll.set_offset(gpui::point(px(0.), px(0.)));
                         // `set_source_type` to the camera: Screenshare becomes Gaming, Source becomes 720p.
                         if tab == Tab::Devices {
                             if state.prefs.preset == Preset::Documents {
@@ -2092,15 +2137,28 @@ impl Root {
             })
             .child(
                 div()
-                    .id("golive-content")
+                    .relative()
                     .flex_1()
                     .min_h(px(0.))
+                    .child(
+                        div()
+                            .id("golive-content")
+                            .size_full()
+                            .when(!is_game, |this| {
+                                // `content_oszuaw`: 24px padding, plus the `auto` scroller's stable 16px gutter at the end.
+                                this.overflow_y_scroll()
+                                    .track_scroll(&state.scroll)
+                                    .pl(px(24.))
+                                    .pr(px(40.))
+                                    .py(px(8.))
+                            })
+                            .when(choose_channel, |this| this.px(px(16.)).pt(px(16.)))
+                            .child(body),
+                    )
+                    // `content_oszuaw` (`95362.Ar`, `auto_tqapBM`).
                     .when(!is_game, |this| {
-                        // `content_oszuaw`: 24px padding, plus the `auto` scroller's stable 16px gutter at the end.
-                        this.overflow_y_scroll().pl(px(24.)).pr(px(40.)).py(px(8.))
-                    })
-                    .when(choose_channel, |this| this.px(px(16.)).pt(px(16.)))
-                    .child(body),
+                        this.child(super::scrollbar::auto_vertical(state.scroll.clone()))
+                    }),
             )
             .child(footer)
             .children(menu);
@@ -4204,5 +4262,27 @@ mod tests {
                 30
             ));
         }
+    }
+
+    #[test]
+    fn drain_listing_thumbs_returns_all_images_and_shrinks_map() {
+        let make_img = || {
+            let buf = image::RgbaImage::from_pixel(4, 4, image::Rgba([10, 20, 30, 255]));
+            Arc::new(RenderImage::new(vec![image::Frame::new(buf)]).transient())
+        };
+        LISTING.with(|listing| {
+            let mut listing = listing.borrow_mut();
+            listing.thumbs.clear();
+            listing.thumbs.insert(SourceId::Display(1), make_img());
+            listing.thumbs.insert(SourceId::Window(2), make_img());
+        });
+        let drained = drain_listing_thumbs();
+        assert_eq!(drained.len(), 2);
+        LISTING.with(|listing| {
+            let listing = listing.borrow();
+            assert!(listing.thumbs.is_empty());
+            assert_eq!(listing.thumbs.capacity(), 0);
+        });
+        assert!(drain_listing_thumbs().is_empty());
     }
 }

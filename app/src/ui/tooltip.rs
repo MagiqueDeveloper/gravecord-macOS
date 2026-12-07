@@ -612,13 +612,18 @@ pub(super) fn badge_image(guild: &Guild) -> Option<Arc<Image>> {
     badge_image_sized(guild, 18)
 }
 
-/// The guild badge at `side` pixels (module 714991 `tr.A` takes a size).
-pub(super) fn badge_image_sized(guild: &Guild, side: u32) -> Option<Arc<Image>> {
-    let svg = badge_svg(guild.badge(), guild.premium(), side)?;
+/// The guild badge at `side` pixels for explicit badge kind and boost state (module 554783 table `V`).
+pub(super) fn badge_image_for(badge: Badge, premium: bool, side: u32) -> Option<Arc<Image>> {
+    let svg = badge_svg(badge, premium, side)?;
     Some(Arc::new(Image::from_bytes(
         ImageFormat::Svg,
         svg.into_bytes(),
     )))
+}
+
+/// The guild badge at `side` pixels (module 714991 `tr.A` takes a size).
+pub(super) fn badge_image_sized(guild: &Guild, side: u32) -> Option<Arc<Image>> {
+    badge_image_for(guild.badge(), guild.premium(), side)
 }
 
 impl Root {

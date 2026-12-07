@@ -47,6 +47,8 @@ pub(crate) struct AppChannelState {
     pub closed_channels: HashSet<Id>,
     /// Module 241606 (`VoiceChannelAppStore`): voice channels currently showing the embedded Channel App surface.
     pub voice_app_visible: HashSet<Id>,
+    /// Module 964167 (`?view=chat`): `GUILD_APP` channels currently showing full-width chat instead of the app split.
+    pub full_chat_channels: HashSet<Id>,
     /// Capture/preview override modal or inline state.
     pub preview: Option<AppChannelPreview>,
 }
@@ -364,12 +366,98 @@ impl Root {
             }
         };
 
+        let channel_name = view.channel_name.clone();
         div()
             .flex_1()
             .min_h(px(0.))
             .min_w(px(0.))
             .overflow_hidden()
-            .child(body)
+            .flex()
+            .child(div().flex_1().min_w(px(0.)).h_full().child(body))
+            .when(chat_sidebar_open, |row| {
+                row.child(
+                    div()
+                        .w(px(280.))
+                        .h_full()
+                        .border_l_1()
+                        .border_color(color("--border-subtle"))
+                        .bg(color("--background-base-lower"))
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .flex_none()
+                                .h(px(49.))
+                                .pl(px(14.))
+                                .pr(px(8.))
+                                .border_b_1()
+                                .border_color(color("--border-subtle"))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(icon("voice_view_chat", 18., "--channels-default"))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .truncate()
+                                        .text_size(px(15.))
+                                        .font_weight(FontWeight(500.))
+                                        .text_color(color("--text-strong"))
+                                        .child(channel_name),
+                                )
+                                .child(
+                                    div()
+                                        .id("app-channel-chat-overflow")
+                                        .size(px(32.))
+                                        .rounded(px(4.))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(color("--background-mod-subtle")))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_click(cx.listener(
+                                            move |this, event: &gpui::ClickEvent, _, cx| {
+                                                this.tip = None;
+                                                this.open_context_menu(
+                                                    super::context_menu::Target::ChannelChatPanelOverflow(
+                                                        channel_id,
+                                                    ),
+                                                    event.position(),
+                                                    cx,
+                                                );
+                                                cx.stop_propagation();
+                                            },
+                                        ))
+                                        .child(icon(
+                                            "more_horizontal",
+                                            20.,
+                                            "--interactive-icon-default",
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .id("app-channel-chat-close")
+                                        .size(px(32.))
+                                        .rounded(px(4.))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(color("--background-mod-subtle")))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(p) = this.app_channels.preview.as_mut()
+                                                && p.channel_id == channel_id
+                                            {
+                                                p.chat_sidebar_open = false;
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(icon("close", 16., "--interactive-icon-default")),
+                                ),
+                        ),
+                )
+            })
             .into_any_element()
     }
 
@@ -642,5 +730,16 @@ mod tests {
         );
         assert_eq!(voice_channel_app_toggle_icon(false, false), "apps");
         assert_eq!(voice_channel_app_toggle_icon(true, false), "grid_square");
+    }
+
+    #[test]
+    fn app_channel_full_chat_state_tracks_view_chat_channels() {
+        let mut state = AppChannelState::default();
+        assert!(state.full_chat_channels.is_empty());
+        state.full_chat_channels.insert(9849201);
+        assert!(state.full_chat_channels.contains(&9849201));
+        assert!(state.full_chat_channels.remove(&9849201));
+        assert!(state.full_chat_channels.is_empty());
+        assert_eq!(dc_intl::t("IxVmZi"), "Open in Full View");
     }
 }

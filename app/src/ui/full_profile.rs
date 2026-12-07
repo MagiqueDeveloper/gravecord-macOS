@@ -207,6 +207,8 @@ pub(super) struct FullProfile {
     pub(super) bot_tab: super::profile_bot::BotTab,
     /// Restricted blocked/ignored profile gate dismissed for this open (`ip` of module 148540).
     pub(super) restricted_revealed: bool,
+    pub(super) body_scroll: gpui::ScrollHandle,
+    pub(super) panel_scroll: gpui::ScrollHandle,
     _events: Subscription,
 }
 
@@ -1272,6 +1274,8 @@ impl Root {
             board_expanded: std::collections::HashSet::new(),
             bot_tab: super::profile_bot::BotTab::Info,
             restricted_revealed: false,
+            body_scroll: gpui::ScrollHandle::new(),
+            panel_scroll: gpui::ScrollHandle::new(),
             _events: events,
         });
         // The bot modal (`e8` of module 148540) has no activity tab, so an app's outbox is not read.
@@ -1672,19 +1676,12 @@ impl Root {
             } else {
                 format!("custom-animated:{eid}")
             };
-            return Some(
-                if let Some(pic) = self
-                    .images
-                    .get(&key)
-                    .or_else(|| self.images.get(&fallback))
-                    .cloned()
-                {
-                    img(pic).size(px(size)).flex_none().into_any_element()
-                } else {
-                    self.images.want(key, url);
-                    div().size(px(size)).flex_none().into_any_element()
-                },
-            );
+            let pic = resolve_status_emoji(&self.images, key, url, &fallback);
+            return Some(if let Some(pic) = pic {
+                img(pic).size(px(size)).flex_none().into_any_element()
+            } else {
+                div().size(px(size)).flex_none().into_any_element()
+            });
         }
         let name = name?;
         let ename = dc_tokens::emoji_by_name(name).map_or(name, |emoji| emoji.surrogates);
@@ -2628,7 +2625,7 @@ impl Root {
         }
 
         let is_private = me && wishlist_is_private(profile_body.as_ref(), list.as_ref());
-        let card_bg = palette.token("--user-profile-overlay-background");
+        let card_bg = palette.wishlist_tile_background("--background-surface-highest");
         let heart_bg = palette.token("--background-surface-highest");
         let shop_loaded = self.shop.wishlist_id.is_some() || !self.shop.wishlist.is_empty();
         let mut cards = Vec::with_capacity(entries.len());
@@ -2636,105 +2633,98 @@ impl Root {
             let sku = sku.clone();
             let is_owned = *is_owned;
             let preview = self.editor_wishlist_preview(&sku, 133., window, cx);
-            let wishlisted = if shop_loaded {
-                self.shop_is_wishlisted(&sku)
-            } else {
-                me
-            };
             let group_name = SharedString::from(format!("full-profile-wl-grp-{sku}"));
-            let heart_tip = if wishlisted {
-                dc_intl::t!("19b82d")
-            } else {
-                dc_intl::t!("Hcgz2S")
-            };
-            let sku_heart = sku.clone();
-            let heart_btn = self.with_tip(
-                format!("full-profile-wl-heart-tip-{sku}"),
-                super::tooltip::Tip::text(heart_tip, super::tooltip::Side::Top).after(300),
+            let heart_overlay = me.then(|| {
+                let wishlisted = if shop_loaded {
+                    self.shop_is_wishlisted(&sku)
+                } else {
+                    true
+                };
+                let heart_tip = if wishlisted {
+                    dc_intl::t!("19b82d")
+                } else {
+                    dc_intl::t!("Hcgz2S")
+                };
+                let sku_heart = sku.clone();
+                let heart_btn = self.with_tip(
+                    format!("full-profile-wl-heart-tip-{sku}"),
+                    super::tooltip::Tip::text(heart_tip, super::tooltip::Side::Top).after(300),
+                    div()
+                        .id(SharedString::from(format!("full-profile-wl-heart-{sku}")))
+                        .size(px(32.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(border)
+                        .bg(heart_bg)
+                        .hover(move |s| s.bg(secondary_hover))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            svg()
+                                .path(if wishlisted {
+                                    "icons/shop_heart_card.svg"
+                                } else {
+                                    "icons/shop_heart.svg"
+                                })
+                                .size(px(16.))
+                                .text_color(if wishlisted {
+                                    color("--status-danger")
+                                } else {
+                                    secondary_fg
+                                }),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.shop_wishlist_toggle(&sku_heart, cx);
+                        })),
+                    cx,
+                );
                 div()
-                    .id(SharedString::from(format!("full-profile-wl-heart-{sku}")))
-                    .size(px(32.))
+                    .absolute()
+                    .top(px(8.))
+                    .right(px(8.))
+                    .opacity(0.)
+                    .group_hover(group_name.clone(), |s| s.opacity(1.))
+                    .child(heart_btn)
+            });
+            let show_details_cta = me || is_owned;
+            let cta_btn = show_details_cta.then(|| {
+                let sku_cta = sku.clone();
+                div()
+                    .id(SharedString::from(format!("full-profile-wl-cta-{sku}")))
+                    .absolute()
+                    .left(px(8.))
+                    .right(px(8.))
+                    .bottom(px(8.))
+                    .h(px(32.))
                     .rounded(px(8.))
-                    .border_1()
-                    .border_color(border)
-                    .bg(heart_bg)
-                    .hover(move |s| s.bg(secondary_hover))
+                    .bg(primary_bg)
+                    .hover(move |s| s.bg(primary_hover))
+                    .active(move |s| s.bg(primary_active))
                     .cursor_pointer()
+                    .opacity(0.)
+                    .group_hover(group_name.clone(), |s| s.opacity(1.))
                     .flex()
                     .items_center()
                     .justify_center()
                     .child(
-                        svg()
-                            .path(if wishlisted {
-                                "icons/shop_heart_card.svg"
-                            } else {
-                                "icons/shop_heart.svg"
-                            })
-                            .size(px(16.))
-                            .text_color(if wishlisted {
-                                color("--status-danger")
-                            } else {
-                                secondary_fg
-                            }),
+                        div()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .font_weight(FontWeight(500.))
+                            .text_color(primary_fg)
+                            .child(dc_intl::t!("FdGl5A")),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        this.shop_wishlist_toggle(&sku_heart, cx);
-                    })),
-                cx,
-            );
-            let gift_cta = !me && !is_owned;
-            let sku_cta = sku.clone();
-            let cta_btn = div()
-                .id(SharedString::from(format!("full-profile-wl-cta-{sku}")))
-                .absolute()
-                .left(px(8.))
-                .right(px(8.))
-                .bottom(px(8.))
-                .h(px(32.))
-                .rounded(px(8.))
-                .bg(primary_bg)
-                .hover(move |s| s.bg(primary_hover))
-                .active(move |s| s.bg(primary_active))
-                .cursor_pointer()
-                .opacity(0.)
-                .group_hover(group_name.clone(), |s| s.opacity(1.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(4.))
-                .when(gift_cta, |d| {
-                    d.child(
-                        svg()
-                            .path("icons/shop_gift.svg")
-                            .size(px(14.))
-                            .flex_none()
-                            .text_color(primary_fg),
-                    )
-                })
-                .child(
-                    div()
-                        .min_w(px(0.))
-                        .truncate()
-                        .text_size(px(12.))
-                        .line_height(px(16.))
-                        .font_weight(FontWeight(500.))
-                        .text_color(primary_fg)
-                        .child(if gift_cta {
-                            dc_intl::t!("ilhtIa")
-                        } else {
-                            dc_intl::t!("FdGl5A")
-                        }),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.full_profile = None;
-                    if gift_cta {
-                        this.shop_open_gift(&sku_cta, Some(user), cx);
-                    } else {
+                        this.full_profile = None;
                         this.shop_open_product(&sku_cta, cx);
-                    }
-                }));
+                    }))
+            });
             let sku_card = sku.clone();
             cards.push(
                 div()
@@ -2762,7 +2752,7 @@ impl Root {
                             div()
                                 .absolute()
                                 .inset_0()
-                                .group_hover(group_name.clone(), |s| s.opacity(0.))
+                                .group_hover(group_name, |s| s.opacity(0.))
                                 .flex()
                                 .flex_col()
                                 .items_center()
@@ -2793,18 +2783,15 @@ impl Root {
                                 ),
                         )
                     })
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(8.))
-                            .right(px(8.))
-                            .opacity(0.)
-                            .group_hover(group_name, |s| s.opacity(1.))
-                            .child(heart_btn),
-                    )
-                    .child(cta_btn)
+                    .children(heart_overlay)
+                    .children(cta_btn)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.shop_open_product(&sku_card, cx);
+                        if show_details_cta {
+                            this.shop_open_product(&sku_card, cx);
+                        } else {
+                            this.full_profile = None;
+                            this.shop_open_wishlist_gift(&sku_card, user, cx);
+                        }
                     }))
                     .into_any_element(),
             );
@@ -3106,6 +3093,8 @@ impl Root {
         let wishlist_panel = (tab == Tab::Wishlist)
             .then(|| self.full_profile_wishlist(open_user, me, &palette, window, cx));
         let open = self.full_profile.as_ref()?;
+        let body_scroll = open.body_scroll.clone();
+        let panel_scroll = open.panel_scroll.clone();
         let user = resolved_user;
         let id = user.id;
         let body = self.fetched.get(&format!("profile:{id}"));
@@ -3634,20 +3623,25 @@ impl Root {
                     .child(header)
                     .child(
                         div()
-                            .id("full-profile-body")
+                            .relative()
                             .flex_1()
                             .min_h(px(0.))
-                            .overflow_y_scroll()
                             .mt(px(-4.))
-                            .pt(px(4.))
-                            .pl(px(32.))
-                            // `profileBody` pads 24 and keeps a stable 8px gutter for its thin scrollbar.
-                            .pr(px(32.))
-                            .pb(px(32.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(24.))
-                            .child(names)
+                            .child(
+                                div()
+                                    .id("full-profile-body")
+                                    .size_full()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&body_scroll)
+                                    .pt(px(4.))
+                                    .pl(px(32.))
+                                    // `profileBody` pads 24 and keeps a stable 8px gutter for its thin scrollbar.
+                                    .pr(px(32.))
+                                    .pb(px(32.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(24.))
+                                    .child(names)
                             .when(private_profile, |this| {
                                 this.child(super::profile_board::private_notice(
                                     &private_name,
@@ -3709,6 +3703,9 @@ impl Root {
                                 strong.into(),
                                 cx,
                             )),
+                            )
+                            // `profileBody_s3DB6Y` (`95362.Ip` with `fade: true`, `thin_tqapBM fade_tqapBM`).
+                            .child(super::scrollbar::thin_vertical_fade(body_scroll)),
                     ),
             )
             .children(effect);
@@ -3741,6 +3738,7 @@ impl Root {
                     if let Some(open) = this.full_profile.as_mut() {
                         open.tab = which;
                         open.explicit = true;
+                        open.panel_scroll.set_offset(gpui::point(px(0.), px(0.)));
                     }
                     cx.notify();
                 }))
@@ -3992,13 +3990,21 @@ impl Root {
             .child(
                 // `tabBarPanel_y4ZEM5` starts 2px above the tab line's bottom.
                 div()
-                    .id("full-profile-panel")
+                    .relative()
                     .mt(px(-2.))
                     .flex_1()
                     .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .pb(px(16.))
-                    .child(panel),
+                    .child(
+                        div()
+                            .id("full-profile-panel")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&panel_scroll)
+                            .pb(px(16.))
+                            .child(panel),
+                    )
+                    // `tabPanelScroller_y4ZEM5` (`95362.Ip` with `fade: true`, `thin_tqapBM fade_tqapBM`).
+                    .child(super::scrollbar::thin_vertical_fade(panel_scroll)),
             );
         let modal_bg = palette
             .theme
@@ -4251,6 +4257,22 @@ fn full_profile_modal_geometry(vw: f32, vh: f32) -> ModalGeometry {
         close_top,
         radius,
     }
+}
+
+/// Returns the primary custom status emoji if cached; otherwise queues a `want` request for it and falls back to
+/// the alternate static/animated key while it loads (so a cached static `custom:{id}` never suppresses eviction
+/// recovery for `custom-animated:{id}`).
+pub(super) fn resolve_status_emoji(
+    images: &super::image_retry::Images,
+    key: String,
+    url: String,
+    fallback: &str,
+) -> Option<std::sync::Arc<gpui::Image>> {
+    if let Some(primary) = images.get(&key).cloned() {
+        return Some(primary);
+    }
+    images.want(key, url);
+    images.get(fallback).cloned()
 }
 
 #[cfg(test)]

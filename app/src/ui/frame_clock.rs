@@ -18,12 +18,18 @@ thread_local! {
 }
 
 /// The frame of `data` to draw, looping; asks for the view to be drawn again when the frame changes, when the picture
-/// has more than one. Nothing plays in a window that is not focused (module 565645: the animated file is asked for
-/// only while the window is focused).
+/// has more than one. Without `AlwaysAnimate`, nothing plays in a window that is not focused (module 565645: the
+/// animated file is asked for only while the window is focused); with `AlwaysAnimate`, visible unfocused windows keep
+/// advancing and pause only when hidden.
 pub(crate) fn frame_index(data: &RenderImage, window: &mut Window, cx: &mut App) -> usize {
     static START: OnceLock<Instant> = OnceLock::new();
     let count = data.frame_count();
-    if count <= 1 || !window.is_window_active() {
+    let focused = super::motion::effective_focus(
+        window.is_window_active(),
+        super::memory_release::window_effectively_visible(window),
+        super::plugin_hooks::always_animate_enabled() && !super::voice_video::is_fake_unfocused(),
+    );
+    if count <= 1 || !focused {
         return 0;
     }
     let delays: Vec<Duration> = (0..count)

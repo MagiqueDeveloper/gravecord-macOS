@@ -60,6 +60,7 @@ pub(super) struct GuildEvents {
     confirm: Option<menu::Confirm>,
     /// Creators the member request was already sent for.
     asked: HashSet<Id>,
+    scroll: gpui::ScrollHandle,
 }
 
 /// The dim layer behind a modal; a click on it closes the modal. `top_pad` nudges a modal that is taller than the
@@ -250,6 +251,7 @@ impl Root {
             menu: None,
             confirm: None,
             asked: HashSet::new(),
+            scroll: gpui::ScrollHandle::new(),
         });
         let _ = self.requests.send(Request::Fetch {
             key: format!("{LIST_KEY}{guild}"),
@@ -425,7 +427,7 @@ impl Root {
             .and_then(|detail| self.event_detail_layer(detail, now, cx))
         {
             Some(detail) => layers.push(detail),
-            None => layers.push(self.events_modal(open.guild, now, cx)),
+            None => layers.push(self.events_modal(open.guild, open.scroll.clone(), now, cx)),
         }
         layers.extend(self.event_menu_layers(window, cx));
         layers
@@ -434,6 +436,7 @@ impl Root {
     fn events_modal(
         &self,
         guild: Id,
+        scroll: gpui::ScrollHandle,
         now: chrono::NaiveDateTime,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -620,11 +623,23 @@ impl Root {
                     .when(!none, |this| {
                         this.child(
                             div()
-                                .id("events-scroll")
+                                .relative()
                                 .flex_1()
                                 .min_h(px(0.))
-                                .overflow_y_scroll()
-                                .child(div().flex().flex_col().gap(px(16.)).children(cards)),
+                                .mr(px(-24.))
+                                .child(
+                                    div()
+                                        .id("events-scroll")
+                                        .size_full()
+                                        .pr(px(24.))
+                                        .overflow_y_scroll()
+                                        .track_scroll(&scroll)
+                                        .child(
+                                            div().flex().flex_col().gap(px(16.)).children(cards),
+                                        ),
+                                )
+                                // `content__KoJTP contentScrollbarGutter__KoJTP` (`516521.Ch`, `thin_tqapBM`).
+                                .child(super::scrollbar::thin_vertical(scroll)),
                         )
                     }),
             );

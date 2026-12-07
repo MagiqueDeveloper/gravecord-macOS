@@ -66,6 +66,115 @@ fn clamp8(value: i32) -> u8 {
     value.clamp(0, 255) as u8
 }
 
+#[inline]
+fn write_yuv_pixel<const SWAP_RB: bool>(out: &mut [u8], luma: i32, cb: i32, cr: i32) {
+    // BT.601 limited range in 8.8 fixed point.
+    let c = (luma - 16) * 298;
+    let d = cb - 128;
+    let e = cr - 128;
+    let r = clamp8((c + 409 * e + 128) >> 8);
+    let g = clamp8((c - 100 * d - 208 * e + 128) >> 8);
+    let b = clamp8((c + 516 * d + 128) >> 8);
+    if SWAP_RB {
+        out[0] = b;
+        out[1] = g;
+        out[2] = r;
+    } else {
+        out[0] = r;
+        out[1] = g;
+        out[2] = b;
+    }
+    out[3] = 255;
+}
+
+fn scaled_nearest<const SWAP_RB: bool>(
+    picture: &Picture,
+    max_width: u32,
+    max_height: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if picture.width == 0 || picture.height == 0 {
+        return None;
+    }
+    let expected = picture.layout.len(picture.width, picture.height)?;
+    let data = picture.materialize()?;
+    if data.len() != expected {
+        return None;
+    }
+    let scale = (f64::from(max_width) / f64::from(picture.width))
+        .min(f64::from(max_height) / f64::from(picture.height))
+        .min(1.0);
+    let out_width = ((f64::from(picture.width) * scale) as u32).max(1) as usize;
+    let out_height = ((f64::from(picture.height) * scale) as u32).max(1) as usize;
+    let (width, height) = (picture.width as usize, picture.height as usize);
+    let (chroma_width, chroma_height) = (width.div_ceil(2), height.div_ceil(2));
+    let plane = width * height;
+    let mut out = vec![0u8; out_width * out_height * 4];
+    let columns: Vec<usize> = (0..out_width)
+        .map(|x| ((x * width) / out_width).min(width - 1))
+        .collect();
+    match picture.layout {
+        Layout::Rgba => {
+            for y in 0..out_height {
+                let source_y = ((y * height) / out_height).min(height - 1);
+                let src_row = source_y * width;
+                let dst_row = &mut out[y * out_width * 4..(y + 1) * out_width * 4];
+                for (x, &source_x) in columns.iter().enumerate() {
+                    let from = (src_row + source_x) * 4;
+                    let dst = &mut dst_row[x * 4..x * 4 + 4];
+                    if SWAP_RB {
+                        dst[0] = data[from + 2];
+                        dst[1] = data[from + 1];
+                        dst[2] = data[from];
+                        dst[3] = data[from + 3];
+                    } else {
+                        dst.copy_from_slice(&data[from..from + 4]);
+                    }
+                }
+            }
+        }
+        Layout::Nv12 => {
+            for y in 0..out_height {
+                let source_y = ((y * height) / out_height).min(height - 1);
+                let y_row = &data[source_y * width..source_y * width + width];
+                let uv_start = plane + (source_y >> 1) * chroma_width * 2;
+                let uv_row = &data[uv_start..uv_start + chroma_width * 2];
+                let dst_row = &mut out[y * out_width * 4..(y + 1) * out_width * 4];
+                for (x, &source_x) in columns.iter().enumerate() {
+                    let luma = i32::from(y_row[source_x]);
+                    let pair = (source_x >> 1) * 2;
+                    write_yuv_pixel::<SWAP_RB>(
+                        &mut dst_row[x * 4..x * 4 + 4],
+                        luma,
+                        i32::from(uv_row[pair]),
+                        i32::from(uv_row[pair + 1]),
+                    );
+                }
+            }
+        }
+        Layout::I420 => {
+            let v_plane = plane + chroma_width * chroma_height;
+            for y in 0..out_height {
+                let source_y = ((y * height) / out_height).min(height - 1);
+                let y_row = &data[source_y * width..source_y * width + width];
+                let cy = source_y >> 1;
+                let u_row = &data[plane + cy * chroma_width..plane + (cy + 1) * chroma_width];
+                let v_row = &data[v_plane + cy * chroma_width..v_plane + (cy + 1) * chroma_width];
+                let dst_row = &mut out[y * out_width * 4..(y + 1) * out_width * 4];
+                for (x, &source_x) in columns.iter().enumerate() {
+                    let cx = source_x >> 1;
+                    write_yuv_pixel::<SWAP_RB>(
+                        &mut dst_row[x * 4..x * 4 + 4],
+                        i32::from(y_row[source_x]),
+                        i32::from(u_row[cx]),
+                        i32::from(v_row[cx]),
+                    );
+                }
+            }
+        }
+    }
+    Some((out_width as u32, out_height as u32, out))
+}
+
 /// `(width, height, RGBA)` of `picture` scaled down (never up) to fit `max_width` x `max_height`. `None` for a
 /// malformed picture.
 pub fn scaled_rgba(
@@ -73,76 +182,32 @@ pub fn scaled_rgba(
     max_width: u32,
     max_height: u32,
 ) -> Option<(u32, u32, Vec<u8>)> {
-    if picture.width == 0
-        || picture.height == 0
-        || picture.data.len() != picture.layout.len(picture.width, picture.height)?
-    {
-        return None;
-    }
-    let scale = (f64::from(max_width) / f64::from(picture.width))
-        .min(f64::from(max_height) / f64::from(picture.height))
-        .min(1.0);
-    let out_width = ((f64::from(picture.width) * scale) as u32).max(1);
-    let out_height = ((f64::from(picture.height) * scale) as u32).max(1);
-    let (width, height) = (picture.width as usize, picture.height as usize);
-    let (chroma_width, chroma_height) = (width.div_ceil(2), height.div_ceil(2));
-    let mut out = vec![255u8; out_width as usize * out_height as usize * 4];
-    let columns: Vec<usize> = (0..out_width as usize)
-        .map(|x| ((x * width) / out_width as usize).min(width - 1))
-        .collect();
-    for y in 0..out_height as usize {
-        let source_y = ((y * height) / out_height as usize).min(height - 1);
-        for (x, source_x) in columns.iter().enumerate() {
-            let at = (y * out_width as usize + x) * 4;
-            if picture.layout == Layout::Rgba {
-                let from = (source_y * width + source_x) * 4;
-                out[at..at + 4].copy_from_slice(&picture.data[from..from + 4]);
-                continue;
-            }
-            let luma = i32::from(picture.data[source_y * width + source_x]);
-            let (cx, cy) = (source_x / 2, source_y / 2);
-            let plane = width * height;
-            let (cb, cr) = match picture.layout {
-                Layout::Nv12 => {
-                    let pair = plane + (cy * chroma_width + cx) * 2;
-                    (picture.data[pair], picture.data[pair + 1])
-                }
-                _ => {
-                    let cb = plane + cy * chroma_width + cx;
-                    (
-                        picture.data[cb],
-                        picture.data[cb + chroma_width * chroma_height],
-                    )
-                }
-            };
-            // BT.601 limited range in 8.8 fixed point.
-            let c = (luma - 16) * 298;
-            let d = i32::from(cb) - 128;
-            let e = i32::from(cr) - 128;
-            out[at] = clamp8((c + 409 * e + 128) >> 8);
-            out[at + 1] = clamp8((c - 100 * d - 208 * e + 128) >> 8);
-            out[at + 2] = clamp8((c + 516 * d + 128) >> 8);
-        }
-    }
-    Some((out_width, out_height, out))
+    scaled_nearest::<false>(picture, max_width, max_height)
 }
 
-/// Like [`scaled_rgba`], but every output pixel averages the source pixels it covers (area sampling), so a 1080p
-/// picture shown at a third of its size keeps thin lines and text instead of dropping to nearest samples. Luma is
-/// averaged over its box and each chroma plane over the matching box of the half-size plane; the colour conversion is
-/// the same BT.601 limited range. RGBA sources fall back to [`scaled_rgba`].
-pub fn scaled_rgba_area(
+/// Like [`scaled_rgba`], emitting BGRA directly for the renderer without a second swap pass.
+pub fn scaled_bgra(
+    picture: &Picture,
+    max_width: u32,
+    max_height: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    scaled_nearest::<true>(picture, max_width, max_height)
+}
+
+fn scaled_area<const SWAP_RB: bool>(
     picture: &Picture,
     max_width: u32,
     max_height: u32,
 ) -> Option<(u32, u32, Vec<u8>)> {
     if picture.layout == Layout::Rgba {
-        return scaled_rgba(picture, max_width, max_height);
+        return scaled_nearest::<SWAP_RB>(picture, max_width, max_height);
     }
-    if picture.width == 0
-        || picture.height == 0
-        || picture.data.len() != picture.layout.len(picture.width, picture.height)?
-    {
+    if picture.width == 0 || picture.height == 0 {
+        return None;
+    }
+    let expected = picture.layout.len(picture.width, picture.height)?;
+    let data = picture.materialize()?;
+    if data.len() != expected {
         return None;
     }
     let scale = (f64::from(max_width) / f64::from(picture.width))
@@ -164,50 +229,95 @@ pub fn scaled_rgba_area(
     };
     let columns = edges(out_width, width);
     let rows = edges(out_height, height);
-    let chroma_at = |x: usize, y: usize| -> (usize, usize) {
-        match picture.layout {
-            Layout::Nv12 => {
-                let pair = plane + (y * chroma_width + x) * 2;
-                (pair, pair + 1)
-            }
-            _ => {
-                let cb = plane + y * chroma_width + x;
-                (cb, cb + chroma_width * chroma_height)
-            }
-        }
-    };
-    let mut out = vec![255u8; out_width * out_height * 4];
-    for (y, (y0, y1)) in rows.iter().enumerate() {
-        for (x, (x0, x1)) in columns.iter().enumerate() {
-            let mut luma_sum = 0u32;
-            for row in *y0..*y1 {
-                let line = &picture.data[row * width + x0..row * width + x1];
-                luma_sum += line.iter().map(|value| u32::from(*value)).sum::<u32>();
-            }
-            let luma = (luma_sum / ((y1 - y0) * (x1 - x0)) as u32) as i32;
-            let (cx0, cx1) = (x0 / 2, x1.div_ceil(2).min(chroma_width).max(x0 / 2 + 1));
-            let (cy0, cy1) = (y0 / 2, y1.div_ceil(2).min(chroma_height).max(y0 / 2 + 1));
-            let (mut cb_sum, mut cr_sum, mut count) = (0u32, 0u32, 0u32);
-            for cy in cy0..cy1 {
-                for cx in cx0..cx1 {
-                    let (cb, cr) = chroma_at(cx, cy);
-                    cb_sum += u32::from(picture.data[cb]);
-                    cr_sum += u32::from(picture.data[cr]);
-                    count += 1;
+    let mut out = vec![0u8; out_width * out_height * 4];
+    let is_nv12 = picture.layout == Layout::Nv12;
+    let v_plane = plane + chroma_width * chroma_height;
+    for (y, &(y0, y1)) in rows.iter().enumerate() {
+        let row_count = y1 - y0;
+        let (cy0, cy1) = (y0 / 2, y1.div_ceil(2).min(chroma_height).max(y0 / 2 + 1));
+        let chroma_rows = cy1 - cy0;
+        let dst_row = &mut out[y * out_width * 4..(y + 1) * out_width * 4];
+        if is_nv12 {
+            for (x, &(x0, x1)) in columns.iter().enumerate() {
+                let mut luma_sum = 0u32;
+                for row in y0..y1 {
+                    let start = row * width;
+                    for &value in &data[start + x0..start + x1] {
+                        luma_sum += u32::from(value);
+                    }
                 }
+                let luma = (luma_sum / (row_count * (x1 - x0)) as u32) as i32;
+                let (cx0, cx1) = (x0 / 2, x1.div_ceil(2).min(chroma_width).max(x0 / 2 + 1));
+                let (mut cb_sum, mut cr_sum) = (0u32, 0u32);
+                for cy in cy0..cy1 {
+                    let base = plane + cy * chroma_width * 2;
+                    for pair in data[base + cx0 * 2..base + cx1 * 2].as_chunks::<2>().0 {
+                        cb_sum += u32::from(pair[0]);
+                        cr_sum += u32::from(pair[1]);
+                    }
+                }
+                let count = (chroma_rows * (cx1 - cx0)) as u32;
+                write_yuv_pixel::<SWAP_RB>(
+                    &mut dst_row[x * 4..x * 4 + 4],
+                    luma,
+                    (cb_sum / count) as i32,
+                    (cr_sum / count) as i32,
+                );
             }
-            let cb = (cb_sum / count) as i32;
-            let cr = (cr_sum / count) as i32;
-            let c = (luma - 16) * 298;
-            let d = cb - 128;
-            let e = cr - 128;
-            let at = (y * out_width + x) * 4;
-            out[at] = clamp8((c + 409 * e + 128) >> 8);
-            out[at + 1] = clamp8((c - 100 * d - 208 * e + 128) >> 8);
-            out[at + 2] = clamp8((c + 516 * d + 128) >> 8);
+        } else {
+            for (x, &(x0, x1)) in columns.iter().enumerate() {
+                let mut luma_sum = 0u32;
+                for row in y0..y1 {
+                    let start = row * width;
+                    for &value in &data[start + x0..start + x1] {
+                        luma_sum += u32::from(value);
+                    }
+                }
+                let luma = (luma_sum / (row_count * (x1 - x0)) as u32) as i32;
+                let (cx0, cx1) = (x0 / 2, x1.div_ceil(2).min(chroma_width).max(x0 / 2 + 1));
+                let (mut cb_sum, mut cr_sum) = (0u32, 0u32);
+                for cy in cy0..cy1 {
+                    let u_base = plane + cy * chroma_width;
+                    let v_base = v_plane + cy * chroma_width;
+                    for &value in &data[u_base + cx0..u_base + cx1] {
+                        cb_sum += u32::from(value);
+                    }
+                    for &value in &data[v_base + cx0..v_base + cx1] {
+                        cr_sum += u32::from(value);
+                    }
+                }
+                let count = (chroma_rows * (cx1 - cx0)) as u32;
+                write_yuv_pixel::<SWAP_RB>(
+                    &mut dst_row[x * 4..x * 4 + 4],
+                    luma,
+                    (cb_sum / count) as i32,
+                    (cr_sum / count) as i32,
+                );
+            }
         }
     }
     Some((out_width as u32, out_height as u32, out))
+}
+
+/// Like [`scaled_rgba`], but every output pixel averages the source pixels it covers (area sampling), so a 1080p
+/// picture shown at a third of its size keeps thin lines and text instead of dropping to nearest samples. Luma is
+/// averaged over its box and each chroma plane over the matching box of the half-size plane; the colour conversion is
+/// the same BT.601 limited range. RGBA sources fall back to [`scaled_rgba`].
+pub fn scaled_rgba_area(
+    picture: &Picture,
+    max_width: u32,
+    max_height: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    scaled_area::<false>(picture, max_width, max_height)
+}
+
+/// Like [`scaled_rgba_area`], emitting BGRA directly for the renderer without a second swap pass.
+pub fn scaled_bgra_area(
+    picture: &Picture,
+    max_width: u32,
+    max_height: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    scaled_area::<true>(picture, max_width, max_height)
 }
 
 #[cfg(test)]
@@ -225,12 +335,7 @@ mod tests {
                 data.extend(vec![cr; chroma]);
             }
         }
-        Picture {
-            width,
-            height,
-            layout,
-            data,
-        }
+        Picture::from_bytes(width, height, layout, data)
     }
 
     #[test]
@@ -268,13 +373,17 @@ mod tests {
     fn area_sampling_averages_the_pixels_it_covers() {
         // Alternating black and white rows of luma: area sampling gives the mean, nearest sampling gives an extreme.
         let (width, height) = (8u32, 8u32);
-        let mut picture = flat(Layout::I420, width, height, 16, 128, 128);
+        let mut raw = flat(Layout::I420, width, height, 16, 128, 128)
+            .cpu_bytes()
+            .unwrap()
+            .to_vec();
         for row in 0..height as usize {
             let value = if row % 2 == 0 { 16 } else { 235 };
             for column in 0..width as usize {
-                picture.data[row * width as usize + column] = value;
+                raw[row * width as usize + column] = value;
             }
         }
+        let picture = Picture::from_bytes(width, height, Layout::I420, raw);
         let area = scaled_rgba_area(&picture, 4, 4).unwrap();
         assert_eq!((area.0, area.1), (4, 4));
         let mid = i32::from(area.2[0]);
@@ -293,8 +402,12 @@ mod tests {
 
     #[test]
     fn a_malformed_picture_gives_nothing() {
-        let mut picture = flat(Layout::I420, 8, 4, 16, 128, 128);
-        picture.data.pop();
+        let mut raw = flat(Layout::I420, 8, 4, 16, 128, 128)
+            .cpu_bytes()
+            .unwrap()
+            .to_vec();
+        raw.pop();
+        let picture = Picture::from_bytes(8, 4, Layout::I420, raw);
         assert!(scaled_rgba(&picture, 8, 4).is_none());
     }
 
@@ -317,5 +430,37 @@ mod tests {
         assert_eq!(unit_at(&all, 250), 2);
         assert_eq!(unit_at(&all, 99), 0);
         assert_eq!(unit_at(&all, 10_000), 3);
+    }
+
+    #[test]
+    fn bgra_variants_swap_red_and_blue_channels_identically() {
+        for layout in [Layout::I420, Layout::Nv12] {
+            let picture = flat(layout, 16, 8, 81, 90, 240);
+            let (w1, h1, rgba) = scaled_rgba(&picture, 8, 4).unwrap();
+            let (w2, h2, bgra) = scaled_bgra(&picture, 8, 4).unwrap();
+            assert_eq!((w1, h1), (w2, h2));
+            for (r, b) in rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(bgra.as_chunks::<4>().0.iter())
+            {
+                assert_eq!([r[2], r[1], r[0], r[3]], *b);
+            }
+            let (wa, ha, rgba_area) = scaled_rgba_area(&picture, 8, 4).unwrap();
+            let (wb, hb, bgra_area) = scaled_bgra_area(&picture, 8, 4).unwrap();
+            assert_eq!((wa, ha), (wb, hb));
+            for (r, b) in rgba_area
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(bgra_area.as_chunks::<4>().0.iter())
+            {
+                assert_eq!([r[2], r[1], r[0], r[3]], *b);
+            }
+        }
+        let rgba_pic = Picture::from_bytes(2, 2, Layout::Rgba, [10, 20, 30, 200].repeat(4));
+        let bgra = scaled_bgra(&rgba_pic, 2, 2).unwrap().2;
+        assert_eq!(&bgra[..4], &[30, 20, 10, 200]);
     }
 }

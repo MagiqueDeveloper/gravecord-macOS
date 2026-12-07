@@ -170,6 +170,7 @@ impl Root {
         };
         self.close_competing_popouts(super::keyboard::Layer::Pins);
         self.pins_open = Some(anchor);
+        self.pins_scroll.set_offset(gpui::point(px(0.), px(0.)));
         self.ack_open_pins();
         let _ = self.requests.send(Request::Fetch {
             key: pins_key(channel),
@@ -556,54 +557,67 @@ impl Root {
                 .into_any_element()
         } else {
             div()
-                .id("pins-list")
-                .max_h(px(list_max_height(f32::from(viewport.height))))
-                .overflow_y_scroll()
-                .pt(px(8.))
-                .pl(px(8.))
-                // `scrollbarGutterStable`: the thin scrollbar's 8px are kept whether or not it shows.
-                .pr(px(8.))
-                .children(
-                    pins.iter()
-                        .enumerate()
-                        .map(|(card_index, message)| self.pinned_card(message, card_index, cx)),
-                )
-                .when(self.pins_has_more(channel), |list| {
-                    let loading = self.pins_loading_more;
-                    list.child(
-                        div()
-                            .id("pins-load-more")
-                            .mt(px(4.))
-                            .mb(px(8.))
-                            .mr(px(4.))
-                            .h(px(36.))
-                            .rounded(px(8.))
-                            .border_1()
-                            .border_color(color("--control-secondary-border-default"))
-                            .bg(color("--control-secondary-background-default"))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(14.))
-                            .font_weight(FontWeight(500.))
-                            .text_color(color("--control-secondary-text-default"))
-                            .when(loading, |this| this.opacity(0.6))
-                            .when(!loading, |this| {
-                                this.cursor_pointer()
-                                    .hover(|style| {
-                                        style.bg(color("--control-secondary-background-hover"))
+                .relative()
+                .w_full()
+                .child(
+                    div()
+                        .id("pins-list")
+                        .w_full()
+                        .max_h(px(list_max_height(f32::from(viewport.height))))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.pins_scroll)
+                        .pt(px(8.))
+                        .pl(px(8.))
+                        // `scrollbarGutterStable`: the thin scrollbar's 8px are kept whether or not it shows.
+                        .pr(px(8.))
+                        .children(
+                            pins.iter()
+                                .enumerate()
+                                .map(|(card_index, message)| {
+                                    self.pinned_card(message, card_index, cx)
+                                }),
+                        )
+                        .when(self.pins_has_more(channel), |list| {
+                            let loading = self.pins_loading_more;
+                            list.child(
+                                div()
+                                    .id("pins-load-more")
+                                    .mt(px(4.))
+                                    .mb(px(8.))
+                                    .mr(px(4.))
+                                    .h(px(36.))
+                                    .rounded(px(8.))
+                                    .border_1()
+                                    .border_color(color("--control-secondary-border-default"))
+                                    .bg(color("--control-secondary-background-default"))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight(500.))
+                                    .text_color(color("--control-secondary-text-default"))
+                                    .when(loading, |this| this.opacity(0.6))
+                                    .when(!loading, |this| {
+                                        this.cursor_pointer()
+                                            .hover(|style| {
+                                                style.bg(color(
+                                                    "--control-secondary-background-hover",
+                                                ))
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.load_more_pins(cx);
+                                            }))
                                     })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.load_more_pins(cx);
-                                    }))
-                            })
-                            .child(if loading {
-                                crate::ui::login::wandering_cubes().into_any_element()
-                            } else {
-                                dc_intl::t("XBlaiC").into_any_element()
-                            }),
-                    )
-                })
+                                    .child(if loading {
+                                        crate::ui::login::wandering_cubes().into_any_element()
+                                    } else {
+                                        dc_intl::t("XBlaiC").into_any_element()
+                                    }),
+                            )
+                        }),
+                )
+                // `messagesPopout_6bgemo` (`516521.Ch`, `thin_tqapBM`).
+                .child(super::scrollbar::thin_vertical(self.pins_scroll.clone()))
                 .into_any_element()
         };
         Some(

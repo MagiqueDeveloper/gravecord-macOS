@@ -267,7 +267,7 @@ mod tests {
             }
         }
         assert!(pictures.len() >= 4);
-        assert_ne!(pictures[0].data, pictures[3].data);
+        assert_ne!(pictures[0], pictures[3]);
     }
 
     #[test]

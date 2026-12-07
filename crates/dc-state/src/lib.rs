@@ -522,6 +522,77 @@ pub const IS_GUILD_RESOURCE_CHANNEL: u64 = 1 << 7;
 pub const IS_OBFUSCATED: u64 = 1 << 17;
 /// `ChannelFlags.IS_MODERATOR_REPORT_CHANNEL` (module 746080 `lx`, `1 << 19`).
 pub const IS_MODERATOR_REPORT_CHANNEL: u64 = 1 << 19;
+/// `SWP_CHANNEL_SUMMARIES_EXCLUDED` (module 279116, `1 << 24`).
+pub const SWP_CHANNEL_SUMMARIES_EXCLUDED: u64 = 1 << 24;
+/// `SWP_CHANNEL_MESSAGES_EXCLUDED` (module 279116, `1 << 25`).
+pub const SWP_CHANNEL_MESSAGES_EXCLUDED: u64 = 1 << 25;
+
+/// Whether the channel header displays the `• Discoverable` label (modules 96787, 885902, 278296, 279116, 677166).
+pub fn is_channel_discoverable_header(
+    guild: &Guild,
+    channel_id: Id,
+    experiments: &experiments::Assignments,
+) -> bool {
+    if experiments.guild_apex_variant("2026-10-pinot-admin", guild.id) != Some(1)
+        || experiments.guild_apex_variant("2026-10-pinot-member-notice", guild.id) != Some(1)
+    {
+        return false;
+    }
+    let base = if let Some(thread) = guild.threads.iter().find(|t| t.id == channel_id) {
+        // `PRIVATE_THREAD` (12) is never discoverable; unwrap announcement (10) / public (11) threads to parent.
+        if thread.kind == 12 || !matches!(thread.kind, 10 | 11) {
+            return false;
+        }
+        let Some(parent) = guild.channels.iter().find(|c| c.id == thread.parent_id) else {
+            return false;
+        };
+        parent
+    } else if let Some(channel) = guild.channels.iter().find(|c| c.id == channel_id) {
+        match channel.kind {
+            ChannelKind::Other(12) => return false,
+            ChannelKind::Other(10 | 11) => {
+                let Some(parent_id) = channel.parent_id else {
+                    return false;
+                };
+                let Some(parent) = guild.channels.iter().find(|c| c.id == parent_id) else {
+                    return false;
+                };
+                parent
+            }
+            _ => channel,
+        }
+    } else {
+        return false;
+    };
+    // Only Text (0), Announcement (5), and Forum (15) channels qualify.
+    if !matches!(
+        base.kind,
+        ChannelKind::Text | ChannelKind::Other(5) | ChannelKind::Other(15)
+    ) || base.nsfw
+    {
+        return false;
+    }
+    // `@everyone` (role id == guild.id) must retain `VIEW_CHANNEL | READ_MESSAGE_HISTORY` after its overwrite.
+    let mut perms = guild.role_permissions.get(&guild.id).copied().unwrap_or(0);
+    if (perms & permissions::ADMINISTRATOR) != 0 {
+        perms = permissions::ALL;
+    } else if let Some(ow) = base
+        .overwrites
+        .iter()
+        .find(|ow| ow.id == guild.id && ow.kind == 0)
+    {
+        perms = (perms & !ow.deny) | ow.allow;
+    }
+    let required = permissions::VIEW_CHANNEL | permissions::READ_MESSAGE_HISTORY;
+    if (perms & required) != required {
+        return false;
+    }
+    let summaries_ok = !guild.has_feature("SWP_CHANNEL_SUMMARIES_DISABLED")
+        && (base.flags & SWP_CHANNEL_SUMMARIES_EXCLUDED) == 0;
+    let messages_ok = !guild.has_feature("SWP_CHANNEL_MESSAGES_DISABLED")
+        && (base.flags & SWP_CHANNEL_MESSAGES_EXCLUDED) == 0;
+    summaries_ok || messages_ok
+}
 
 /// Default reaction emoji configured on a forum or media channel (`default_reaction_emoji`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -634,6 +705,8 @@ pub struct Guild {
     pub banner: Option<String>,
     /// The server invite splash hash (`splash`), for module 140354 (`GuildOnboardingBlockedPage`).
     pub splash: Option<String>,
+    /// The server discovery splash hash (`discovery_splash`), used as the discoverable card banner (module 649640 `_3`).
+    pub discovery_splash: Option<String>,
     /// `description`, `preferred_locale` and `verification_level`, for ServerInfo.
     pub description: Option<String>,
     pub preferred_locale: Option<String>,
@@ -990,6 +1063,25 @@ pub enum Badge {
     None,
 }
 
+impl Badge {
+    /// `K` in module 426983 over guild feature strings from module 176128.
+    pub fn from_features(features: &[String]) -> Self {
+        let has = |feature: &str| features.iter().any(|known| known == feature);
+        let verified = has("VERIFIED");
+        let partnered = has("PARTNERED");
+        let community = has("COMMUNITY");
+        match (verified, partnered) {
+            _ if has("INTERNAL_EMPLOYEE_ONLY") => Self::Staff,
+            (true, true) => Self::VerifiedAndPartnered,
+            (true, false) => Self::Verified,
+            (false, true) => Self::Partnered,
+            _ if community && has("DISCOVERABLE") => Self::Discoverable,
+            _ if community => Self::Community,
+            _ => Self::None,
+        }
+    }
+}
+
 impl Guild {
     /// GuildMemberStore's color role (696451, `Y`), ranked by 7864's role comparator.
     pub fn role_color(&self, roles: &[Id]) -> Option<u32> {
@@ -1044,6 +1136,7 @@ impl Guild {
             icon: text(&properties["icon"]),
             banner: text(&properties["banner"]),
             splash: text(&properties["splash"]),
+            discovery_splash: text(&properties["discovery_splash"]),
             description: text(&properties["description"]),
             preferred_locale: text(&properties["preferred_locale"]),
             verification_level: properties["verification_level"].as_u64(),
@@ -1142,6 +1235,9 @@ impl Guild {
         }
         if value.get("splash").is_some() {
             self.splash = text(&value["splash"]);
+        }
+        if value.get("discovery_splash").is_some() {
+            self.discovery_splash = text(&value["discovery_splash"]);
         }
         self.owner_id = id(&value["owner_id"]).or(self.owner_id);
         // GuildVerificationStore runs its check again on GUILD_UPDATE: the level and the role come with it.
@@ -1269,18 +1365,7 @@ impl Guild {
 
     /// `K` in module 426983 over the traits from 176128.
     pub fn badge(&self) -> Badge {
-        let verified = self.has_feature("VERIFIED");
-        let partnered = self.has_feature("PARTNERED");
-        let community = self.has_feature("COMMUNITY");
-        match (verified, partnered) {
-            _ if self.has_feature("INTERNAL_EMPLOYEE_ONLY") => Badge::Staff,
-            (true, true) => Badge::VerifiedAndPartnered,
-            (true, false) => Badge::Verified,
-            (false, true) => Badge::Partnered,
-            _ if community && self.has_feature("DISCOVERABLE") => Badge::Discoverable,
-            _ if community => Badge::Community,
-            _ => Badge::None,
-        }
+        Badge::from_features(&self.features)
     }
 
     pub fn premium(&self) -> bool {
@@ -3012,6 +3097,10 @@ impl Stores {
             }
             "GUILD_CREATE" => {
                 self.note_afk_channel(data);
+                if let Some(guild_id) = id(&data["id"]) {
+                    self.experiments
+                        .set_guild_assignments(guild_id, &data["experiments"]);
+                }
                 if let Some(mut guild) = Guild::from_value(data) {
                     if let Some(cached) = self.my_members_by_guild.get(&guild.id) {
                         guild.set_my_member(cached);
@@ -4114,6 +4203,7 @@ impl Stores {
             data["user"]["id"].as_str().unwrap_or_default(),
         )
         .with_legacy(&data["experiments"])
+        .with_guild_experiments(&data["guilds"])
         .keep_overrides(&self.experiments);
         self.guild_experiments =
             experiments::GuildExperiments::from_ready(&data["guild_experiments"])
@@ -6195,6 +6285,7 @@ mod tests {
             icon: None,
             banner: None,
             splash: None,
+            discovery_splash: None,
             description: None,
             preferred_locale: None,
             verification_level: None,
@@ -8276,5 +8367,179 @@ mod tests {
         assert!(stores.users.contains_key(&500));
         assert!(stores.users.contains_key(&9000));
         assert!(stores.users.contains_key(&9001));
+    }
+
+    #[test]
+    fn channel_discoverable_header_follows_kind_thread_nsfw_perms_swp_and_apex() {
+        let admin = "2026-10-pinot-admin";
+        let notice = "2026-10-pinot-member-notice";
+        let make_ch = |id: Id, kind: u64, nsfw: bool, flags: u64, deny_everyone: u64| {
+            let mut ch = Channel::from_value(&json!({
+                "id": id.to_string(),
+                "name": format!("ch-{id}"),
+                "type": kind,
+                "nsfw": nsfw,
+                "flags": flags,
+            }))
+            .unwrap();
+            if deny_everyone != 0 {
+                ch.overwrites.push(permissions::Overwrite {
+                    id: 10,
+                    kind: 0,
+                    allow: 0,
+                    deny: deny_everyone,
+                });
+            }
+            ch
+        };
+        let guild_base = || Guild {
+            id: 10,
+            role_permissions: HashMap::from([(
+                10,
+                permissions::VIEW_CHANNEL | permissions::READ_MESSAGE_HISTORY,
+            )]),
+            channels: vec![
+                make_ch(1, 0, false, 0, 0),  // Text
+                make_ch(2, 5, false, 0, 0),  // Announcement
+                make_ch(3, 15, false, 0, 0), // Forum
+                make_ch(4, 2, false, 0, 0),  // Voice
+                make_ch(5, 0, true, 0, 0),   // NSFW text
+                make_ch(6, 0, false, 0, permissions::VIEW_CHANNEL),
+                make_ch(7, 0, false, 0, permissions::READ_MESSAGE_HISTORY),
+                make_ch(8, 0, false, SWP_CHANNEL_SUMMARIES_EXCLUDED, 0),
+                make_ch(9, 0, false, SWP_CHANNEL_MESSAGES_EXCLUDED, 0),
+                make_ch(
+                    100,
+                    0,
+                    false,
+                    SWP_CHANNEL_SUMMARIES_EXCLUDED | SWP_CHANNEL_MESSAGES_EXCLUDED,
+                    0,
+                ),
+            ],
+            threads: vec![
+                Thread {
+                    id: 201,
+                    parent_id: 1,
+                    kind: 11, // PUBLIC_THREAD -> unwraps to Text 1
+                    ..Default::default()
+                },
+                Thread {
+                    id: 202,
+                    parent_id: 2,
+                    kind: 10, // ANNOUNCEMENT_THREAD -> unwraps to Announcement 2
+                    ..Default::default()
+                },
+                Thread {
+                    id: 203,
+                    parent_id: 1,
+                    kind: 12, // PRIVATE_THREAD -> never discoverable
+                    ..Default::default()
+                },
+                Thread {
+                    id: 204,
+                    parent_id: 5,
+                    kind: 11, // PUBLIC_THREAD under NSFW parent -> false
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let ready = json!({
+            "user": {"id": "42", "username": "me"},
+            "apex_experiments": {
+                "assignments": {
+                    "1": {
+                        "42": {
+                            "assignments": [
+                                [experiments::hash(admin), 0, 8, 1],
+                                [experiments::hash(notice), 0, 8, 1]
+                            ]
+                        }
+                    }
+                }
+            },
+            "guilds": [{
+                "id": "10",
+                "properties": {"name": "G", "features": []},
+                "channels": [],
+                "roles": [],
+                "experiments": {
+                    "evaluation_id": "e1",
+                    "assignments": [
+                        [experiments::hash(admin), 1, 0, 1],
+                        [experiments::hash(notice), 1, 0, 1]
+                    ]
+                }
+            }]
+        });
+        let mut stores = Stores::default();
+        stores.dispatch("READY", &ready);
+
+        let mut guild = guild_base();
+        assert!(is_channel_discoverable_header(&guild, 1, &stores.experiments));
+        assert!(is_channel_discoverable_header(&guild, 2, &stores.experiments));
+        assert!(is_channel_discoverable_header(&guild, 3, &stores.experiments));
+        assert!(!is_channel_discoverable_header(&guild, 4, &stores.experiments));
+        assert!(!is_channel_discoverable_header(&guild, 5, &stores.experiments));
+        assert!(!is_channel_discoverable_header(&guild, 6, &stores.experiments));
+        assert!(!is_channel_discoverable_header(&guild, 7, &stores.experiments));
+        // Only one SWP flag excluded still leaves the other path eligible.
+        assert!(is_channel_discoverable_header(&guild, 8, &stores.experiments));
+        assert!(is_channel_discoverable_header(&guild, 9, &stores.experiments));
+        // Both SWP flags excluded -> false.
+        assert!(!is_channel_discoverable_header(&guild, 100, &stores.experiments));
+        // Threads: public & announcement unwrap to parent; private & NSFW parent are false.
+        assert!(is_channel_discoverable_header(&guild, 201, &stores.experiments));
+        assert!(is_channel_discoverable_header(&guild, 202, &stores.experiments));
+        assert!(!is_channel_discoverable_header(&guild, 203, &stores.experiments));
+        assert!(!is_channel_discoverable_header(&guild, 204, &stores.experiments));
+
+        // Guild feature disabling messages combines with channel summaries exclusion -> false.
+        guild
+            .features
+            .push("SWP_CHANNEL_MESSAGES_DISABLED".to_owned());
+        assert!(!is_channel_discoverable_header(&guild, 8, &stores.experiments));
+        assert!(is_channel_discoverable_header(&guild, 9, &stores.experiments));
+        guild
+            .features
+            .push("SWP_CHANNEL_SUMMARIES_DISABLED".to_owned());
+        assert!(!is_channel_discoverable_header(&guild, 1, &stores.experiments));
+
+        // GUILD_CREATE turning off notice experiment disables header.
+        guild.features.clear();
+        stores.dispatch(
+            "GUILD_CREATE",
+            &json!({
+                "id": "10",
+                "name": "G",
+                "channels": [],
+                "roles": [],
+                "experiments": {
+                    "assignments": [
+                        [experiments::hash(admin), 1, 0, 2],
+                        [experiments::hash(notice), 0, 0, 2]
+                    ]
+                }
+            }),
+        );
+        assert!(!is_channel_discoverable_header(&guild, 1, &stores.experiments));
+    }
+
+    #[test]
+    fn guild_parses_and_updates_discovery_splash() {
+        let mut guild = Guild::from_value(&json!({
+            "id": "10",
+            "properties": {"name": "G", "discovery_splash": "sp1"},
+            "channels": []
+        }))
+        .unwrap();
+        assert_eq!(guild.discovery_splash.as_deref(), Some("sp1"));
+        // Omitting `discovery_splash` in GUILD_UPDATE leaves it intact.
+        guild.apply_update(&json!({"name": "G2"}));
+        assert_eq!(guild.discovery_splash.as_deref(), Some("sp1"));
+        guild.apply_update(&json!({"discovery_splash": "sp2"}));
+        assert_eq!(guild.discovery_splash.as_deref(), Some("sp2"));
+        guild.apply_update(&json!({"discovery_splash": null}));
+        assert_eq!(guild.discovery_splash, None);
     }
 }

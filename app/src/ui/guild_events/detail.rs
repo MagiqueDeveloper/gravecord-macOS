@@ -27,6 +27,8 @@ impl Root {
                 recurrence: None,
                 series,
                 series_more,
+                panel_scroll: gpui::ScrollHandle::new(),
+                interested_scroll: gpui::ScrollHandle::new(),
             });
             open.menu = None;
         }
@@ -69,6 +71,7 @@ impl Root {
             return;
         };
         detail.tab = tab;
+        detail.panel_scroll.set_offset(gpui::point(px(0.), px(0.)));
         let event = detail.event;
         if tab == Tab::Interested {
             self.event_fetch_users(guild, event);
@@ -518,31 +521,49 @@ impl Root {
                     .into_any_element()
             })
             .collect();
+        let interested_scroll = self
+            .guild_events
+            .as_ref()
+            .and_then(|open| open.detail.as_ref())
+            .map(|detail| detail.interested_scroll.clone());
         let empty = rows.is_empty();
         div()
             .pt(px(16.))
             .child(
                 div()
-                    .id("event-interested-list")
-                    .max_h(px(300.))
-                    .overflow_y_scroll()
-                    .pt(px(8.))
-                    .pb(px(9.))
-                    .pr(px(8.))
-                    .flex()
-                    .flex_col()
-                    .children(rows)
-                    .when(empty, |this| {
-                        this.child(
-                            div()
-                                .h(px(40.))
-                                .flex()
-                                .items_center()
-                                .text_size(px(14.))
-                                .line_height(px(18.))
-                                .text_color(color("--text-muted"))
-                                .child("No one's interested in this event yet."),
-                        )
+                    .relative()
+                    .w_full()
+                    .child(
+                        div()
+                            .id("event-interested-list")
+                            .w_full()
+                            .max_h(px(300.))
+                            .overflow_y_scroll()
+                            .when_some(interested_scroll.as_ref(), |this, scroll| {
+                                this.track_scroll(scroll)
+                            })
+                            .pt(px(8.))
+                            .pb(px(9.))
+                            .pr(px(8.))
+                            .flex()
+                            .flex_col()
+                            .children(rows)
+                            .when(empty, |this| {
+                                this.child(
+                                    div()
+                                        .h(px(40.))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(14.))
+                                        .line_height(px(18.))
+                                        .text_color(color("--text-muted"))
+                                        .child("No one's interested in this event yet."),
+                                )
+                            }),
+                    )
+                    // `listScroller_aUV4Th` (`thin_tqapBM`).
+                    .when_some(interested_scroll, |this, scroll| {
+                        this.child(crate::ui::scrollbar::thin_vertical(scroll))
                     }),
             )
             .into_any_element()
@@ -649,11 +670,23 @@ impl Root {
                         // A long series scrolls inside the dialog rather than pushing it past the window.
                         .child(
                             div()
-                                .parity("event-detail-panel")
-                                .id("event-detail-panel")
-                                .max_h(px((self.viewport.1 - 300.).max(200.)))
-                                .overflow_y_scroll()
-                                .child(panel),
+                                .relative()
+                                .mr(px(-24.))
+                                .child(
+                                    div()
+                                        .parity("event-detail-panel")
+                                        .id("event-detail-panel")
+                                        .w_full()
+                                        .pr(px(24.))
+                                        .max_h(px((self.viewport.1 - 300.).max(200.)))
+                                        .overflow_y_scroll()
+                                        .track_scroll(&detail.panel_scroll)
+                                        .child(panel),
+                                )
+                                // `body_dvN-MP` (`404938.a` `516521.Gt`, `auto_tqapBM`).
+                                .child(crate::ui::scrollbar::auto_vertical(
+                                    detail.panel_scroll.clone(),
+                                )),
                         ),
                 ),
             )

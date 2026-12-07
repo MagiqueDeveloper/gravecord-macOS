@@ -130,6 +130,16 @@ pub(super) fn application_denied_alert(
     }
 }
 
+/// Responsive Membership Screening modal dimensions matching `live-1204`.
+pub(super) fn screening_modal_size(viewport: (f32, f32)) -> (f32, f32) {
+    let modal_w = (viewport.0 * 0.80)
+        .min(1280.)
+        .min(viewport.0 - 48.)
+        .max(320.);
+    let max_modal_h = (viewport.1 - 112.).min(viewport.1 * 0.95).max(400.);
+    (modal_w, max_modal_h)
+}
+
 fn scroll_fader(root: &Root, distance: gpui::Pixels, top: bool) -> Option<gpui::Div> {
     if distance <= px(0.) {
         return None;
@@ -167,14 +177,14 @@ fn scroll_fader(root: &Root, distance: gpui::Pixels, top: bool) -> Option<gpui::
         picture
     } else {
         let [red, green, blue, _] = token.to_be_bytes();
-        let mut pixels = image::RgbaImage::new(534, 180);
+        let mut pixels = image::RgbaImage::new(4, 180);
         for y in 0..180 {
             let at = (y as f32 + 0.5) / 180.;
             let pair = stops.windows(2).find(|pair| at <= pair[1].0)?;
             let fraction = (at - pair[0].0) / (pair[1].0 - pair[0].0);
             let mask = pair[0].1 + fraction * (pair[1].1 - pair[0].1);
             let alpha = ((1. - mask) * 255.).round() as u8;
-            for x in 0..534 {
+            for x in 0..4 {
                 pixels.put_pixel(x, y, image::Rgba([red, green, blue, alpha]));
             }
         }
@@ -194,12 +204,17 @@ fn scroll_fader(root: &Root, distance: gpui::Pixels, top: bool) -> Option<gpui::
     Some(
         div()
             .absolute()
-            .left(px(456.))
-            .top(px(if top { 60. } else { 334. }))
-            .w(px(534.))
+            .left_0()
+            .right_0()
+            .when(top, |d| d.top_0())
+            .when(!top, |d| d.bottom_0())
             .h(px(180.))
             .opacity(strength)
-            .child(gpui::img(picture).size_full()),
+            .child(
+                gpui::img(picture)
+                    .size_full()
+                    .object_fit(gpui::ObjectFit::Fill),
+            ),
     )
 }
 
@@ -234,6 +249,14 @@ impl Root {
                 body: None,
             });
         }
+        let prof_key = super::message_header::profile_key(guild);
+        if !self.fetched.contains_key(&prof_key) && self.requested.insert(prof_key.clone()) {
+            let _ = self.requests.send(Request::Fetch {
+                key: prof_key,
+                route: format!("/guilds/{guild}/profile"),
+            });
+        }
+        self.request_guild_profile_images(guild);
         cx.notify();
     }
 
@@ -246,6 +269,7 @@ impl Root {
         if !key.starts_with("screening-") {
             return false;
         }
+        let mut profile_to_prefetch = None;
         if key.starts_with("screening-preview:") {
             // A failed preview is not a preview: the card keeps what the guild list already knows.
             if report["ok"].as_bool() == Some(true) {
@@ -254,11 +278,19 @@ impl Root {
         } else if let Some(open) = self.screening.as_mut()
             && key.rsplit(':').next().and_then(|id| id.parse::<Id>().ok()) == Some(open.guild)
         {
+            let guild = open.guild;
             open.sending = false;
             if report["ok"].as_bool() == Some(true) {
                 if key.starts_with("screening-submit:") {
                     self.screening = None;
                 } else {
+                    if key.starts_with("screening-form:") && report["body"]["profile"].is_object() {
+                        self.fetched.insert(
+                            super::message_header::profile_key(guild),
+                            report["body"]["profile"].clone(),
+                        );
+                        profile_to_prefetch = Some(guild);
+                    }
                     open.form = Some(report["body"].clone());
                     open.measure_scroll.set(true);
                 }
@@ -271,12 +303,15 @@ impl Root {
                 );
             }
         }
+        if let Some(guild) = profile_to_prefetch {
+            self.request_guild_profile_images(guild);
+        }
         cx.notify();
         true
     }
 
     /// The account's own join request in the open server, if any (`UserGuildJoinRequestStore.getRequest`).
-    fn own_join_status(&self) -> Option<String> {
+    pub(super) fn own_join_status(&self) -> Option<String> {
         let guild = self.guild?;
         self.stores
             .join_requests
@@ -286,7 +321,7 @@ impl Root {
 
     /// Withdraw Application (`handleCancelApplication` of module 678655): "Are you sure?" on the alert of module
     /// 732159, Cancel and Confirm.
-    fn ask_withdraw_application(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn ask_withdraw_application(&mut self, cx: &mut Context<Self>) {
         let Some(guild) = self.guild else { return };
         self.chat_extra.alert = Some(super::chat_notices::Alert::show(
             "withdraw-application",
@@ -536,39 +571,75 @@ impl Root {
             window.request_animation_frame();
         }
         let guild = open.guild;
-        let card = self.invite_preview_sized(guild, None, None, None, 282., cx);
-        let mut palette = self
-            .images
-            .get(&format!("guild:{guild}"))
-            .and_then(|picture| image::load_from_memory(picture.bytes()).ok())
-            .map(|picture| {
-                crate::palette::avatar_palette(
-                    picture
-                        .resize_exact(40, 40, image::imageops::FilterType::Triangle)
-                        .to_rgba8()
-                        .as_raw(),
-                )
-            })
-            .unwrap_or_default();
-        if let Some(primary) = palette.first().copied() {
-            palette.truncate(2);
-            palette.extend(crate::palette::complementary_colors(primary));
-        }
-        let palette_color = |at, fallback| {
-            palette.get(at).map_or_else(
-                || color(fallback),
-                |rgb: &[u8; 3]| {
-                    gpui::rgb(
-                        (u32::from(rgb[0]) << 16) | (u32::from(rgb[1]) << 8) | u32::from(rgb[2]),
+        let card = self.invite_preview_sized(guild, None, None, None, 280., cx);
+        let brand_rgb = self
+            .fetched
+            .get(&super::message_header::profile_key(guild))
+            .and_then(|body| body["brand_color_primary"].as_str())
+            .and_then(super::discover::profile::parse_hex);
+        let sidebar_gradient = if let Some(rgb) = brand_rgb {
+            let brand = gpui::rgb(
+                (u32::from(rgb[0]) << 16) | (u32::from(rgb[1]) << 8) | u32::from(rgb[2]),
+            );
+            gpui::linear_gradient(
+                -45.,
+                gpui::linear_color_stop(color("--border-subtle"), 0.),
+                gpui::linear_color_stop(brand, 1.),
+            )
+        } else {
+            let mut palette = self
+                .images
+                .get(&format!("guild:{guild}"))
+                .and_then(|picture| image::load_from_memory(picture.bytes()).ok())
+                .map(|picture| {
+                    crate::palette::avatar_palette(
+                        picture
+                            .resize_exact(40, 40, image::imageops::FilterType::Triangle)
+                            .to_rgba8()
+                            .as_raw(),
                     )
-                },
+                })
+                .unwrap_or_default();
+            if let Some(primary) = palette.first().copied() {
+                palette.truncate(2);
+                palette.extend(crate::palette::complementary_colors(primary));
+            }
+            let palette_color = |at, fallback| {
+                palette.get(at).map_or_else(
+                    || color(fallback),
+                    |rgb: &[u8; 3]| {
+                        gpui::rgb(
+                            (u32::from(rgb[0]) << 16)
+                                | (u32::from(rgb[1]) << 8)
+                                | u32::from(rgb[2]),
+                        )
+                    },
+                )
+            };
+            gpui::linear_gradient(
+                -45.,
+                gpui::linear_color_stop(palette_color(0, "--background-base-lower"), 0.),
+                gpui::linear_color_stop(palette_color(2, "--background-base-lowest"), 1.),
             )
         };
-        let sidebar_gradient = gpui::linear_gradient(
-            -45.,
-            gpui::linear_color_stop(palette_color(0, "--background-base-lower"), 0.),
-            gpui::linear_color_stop(palette_color(2, "--background-base-lowest"), 1.),
-        );
+        let known = self.stores.guild(guild);
+        let manual_approval = known.is_some_and(|g| {
+            g.features
+                .iter()
+                .any(|f| f == "MEMBER_VERIFICATION_MANUAL_APPROVAL")
+        });
+        let (heading, subtitle) = if manual_approval {
+            let guild_name = known.map(|g| g.name.as_str()).unwrap_or_default();
+            (
+                dc_intl::t!("cgX47Z", guildName = guild_name),
+                dc_intl::t("3smSPP").to_owned(),
+            )
+        } else {
+            (
+                dc_intl::t("DrEEC8").to_owned(),
+                dc_intl::t("7D3C5p").to_owned(),
+            )
+        };
         let form = open.form.as_ref();
         let fields = form.and_then(|form| form["form_fields"].as_array());
         let enabled = !open.sending
@@ -582,59 +653,64 @@ impl Root {
             .map(|(index, field)| {
                 let terms = field["field_type"] == "TERMS";
                 let checked = open.accepted.contains(&index);
-                let rows = field["values"]
+                let values: Vec<&str> = field["values"]
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .enumerate()
-                    .filter_map(|(at, value)| {
-                        let text = value.as_str()?;
-                        Some(
+                    .filter_map(Value::as_str)
+                    .collect();
+                let row_count = values.len();
+                let rows = values.into_iter().enumerate().map(|(at, text)| {
+                    div()
+                        .flex()
+                        .pt(px(if at == 0 { 8. } else { 16. }))
+                        .pb(px(if at + 1 == row_count { 8. } else { 16. }))
+                        .px(px(4.))
+                        .when(at > 0, |row| {
+                            row.border_t_1().border_color(color("--border-subtle"))
+                        })
+                        .child(
                             div()
-                                .flex()
-                                .pt(px(if at == 0 { 8. } else { 16. }))
-                                .pb(px(16.))
-                                .px(px(4.))
-                                .when(at > 0, |row| {
-                                    row.border_t_1().border_color(color("--border-subtle"))
-                                })
-                                .child(
-                                    div()
-                                        .text_color(color("--text-muted"))
-                                        .child(format!("{}.", at + 1)),
-                                )
-                                .child(
-                                    div().pl(px(12.)).flex_1().min_w(px(0.)).child(
-                                        crate::inline::inline(
-                                            super::first_spans(text)
-                                                .iter()
-                                                .map(|span| {
-                                                    self.piece(
-                                                        span,
-                                                        super::hsla("--text-default"),
-                                                        16.,
-                                                        400.,
-                                                        16.,
-                                                    )
-                                                })
-                                                .collect(),
-                                            px(20.),
-                                        ),
-                                    ),
-                                ),
+                                .text_color(color("--text-muted"))
+                                .child(format!("{}.", at + 1)),
                         )
-                    });
+                        .child(
+                            div().pl(px(12.)).flex_1().min_w(px(0.)).child(
+                                crate::inline::inline(
+                                    super::first_spans(text)
+                                        .iter()
+                                        .map(|span| {
+                                            self.piece(
+                                                span,
+                                                super::hsla("--text-default"),
+                                                16.,
+                                                400.,
+                                                16.,
+                                            )
+                                        })
+                                        .collect(),
+                                    px(20.),
+                                ),
+                            ),
+                        )
+                });
                 div()
                     .mt(px(40.))
                     .p(px(1.))
                     .text_size(px(16.))
                     .line_height(px(20.))
                     .text_color(color("--text-default"))
-                    .child(div().mb(px(12.)).child(if terms {
-                        "Agree to rules".to_owned()
-                    } else {
-                        field["label"].as_str().unwrap_or_default().to_owned()
-                    }))
+                    .child(
+                        div()
+                            .mb(px(12.))
+                            .font_weight(FontWeight(500.))
+                            .text_color(color("--text-strong"))
+                            .child(if terms {
+                                dc_intl::t("Q8OFN+").to_owned()
+                            } else {
+                                field["label"].as_str().unwrap_or_default().to_owned()
+                            }),
+                    )
                     .child(
                         div()
                             .px(px(17.))
@@ -652,6 +728,7 @@ impl Root {
                                 .items_center()
                                 .gap(px(12.))
                                 .cursor_pointer()
+                                .text_color(color("--text-strong"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(open) = this.screening.as_mut()
                                         && !open.sending
@@ -677,63 +754,229 @@ impl Root {
                                             box_.child(icon("checkbox_check", 18., "--white"))
                                         }),
                                 )
-                                .child("I have read and agree to the rules"),
+                                .child(dc_intl::t("2EXfGJ")),
                         )
                     })
             });
-        let modal_w = (self.viewport.0 - 48.).clamp(320., 1024.);
-        let modal_h = (self.viewport.1 - 80.).clamp(320., 608.);
-        let sidebar_w = (modal_w * 0.39).clamp(240., 400.);
-        let form_left = sidebar_w + 48.;
-        let form_w = (modal_w - form_left - 34.).max(240.);
-        let form_h = (modal_h - 154.).max(180.);
+        let (modal_w, max_modal_h) = screening_modal_size(self.viewport);
+        let sidebar_w = (modal_w * 0.33).max(400.).min(modal_w * 0.48);
         let pose = crate::ui::motion::modal_pose("screening");
-        Some(gpui::deferred(div().id("screening-layer").absolute().inset_0().occlude()
-            .bg(pose.dim(color("--background-scrim"))).flex().items_center().justify_center()
-            .on_click(cx.listener(|this, _, _, cx| { this.screening = None; cx.notify(); }))
-            .child(div().id("screening-modal").posed(pose).parity_with_border("screening-modal", 1.)
-                .relative().w(px(modal_w)).h(px(modal_h)).rounded(px(16.)).border_1()
-                .border_color(color("--border-subtle")).bg(color("--background-surface-high"))
-                .on_click(|_, _, cx| cx.stop_propagation())
-                .child(div().absolute().left(px(16.)).top(px(8.)).w(px(sidebar_w)).h(px(modal_h - 18.))
-                    .rounded(px(8.)).flex().items_center().justify_center()
-                    .child(div().absolute().inset_0().rounded(px(8.)).opacity(0.33).bg(sidebar_gradient))
-                    .child(div().parity("screening-guild-card").children(card)))
-                .child(div().parity("screening-form-scroll")
-                    .absolute().left(px(form_left)).top(px(60.)).w(px(form_w)).h(px(form_h))
-                    .child(div().id("screening-form-scroll").size_full().overflow_y_scroll().track_scroll(&open.scroll)
-                    .child(div().pt(px(8.)).pb(px(20.))
-                        .child(div().text_size(px(32.)).line_height(px(40.)).font_weight(FontWeight(500.))
-                            .text_color(color("--text-strong")).child("Before you can talk here..."))
-                        .child(div().mt(px(8.)).text_size(px(14.)).line_height(px(18.))
-                            .text_color(color("--text-default")).child("You’ll need to complete the required steps below."))
-                        .children(questions))))
-                .children(scroll_fader(self, -open.scroll.offset().y, true))
-                .children(scroll_fader(self, open.scroll.max_offset().y + open.scroll.offset().y, false))
-                .children(open.error.as_ref().map(|error| div().absolute().left(px(form_left)).bottom(px(76.))
-                    .text_size(px(14.)).text_color(color("--text-feedback-critical")).child(error.clone())))
-                .child(div().id("screening-submit").parity("screening-submit").absolute().right(px(32.)).bottom(px(44.))
-                    .h(px(40.)).w(px(100.)).rounded(px(8.)).bg(color("--control-connected-background-default"))
-                    .when(!enabled, |button| button.opacity(0.5)).when(enabled, |button| button.cursor_pointer())
-                    .flex().items_center().justify_center().text_size(px(16.)).line_height(px(20.))
-                    .font_weight(FontWeight(500.)).text_color(color("--white")).child("Submit")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if !enabled { return }
-                        if let Some(open) = this.screening.as_mut()
-                            && !open.sending
-                            && let Some(body) = open.form.as_ref().and_then(|form| submission(form, &open.accepted, &open.responses))
-                        {
-                            open.sending = true;
-                            open.error = None;
-                            let _ = this.requests.send(Request::Rest { key:Some(format!("screening-submit:{guild}")),
-                                method:reqwest::Method::PUT, route:format!("/guilds/{guild}/requests/@me"), body:Some(body) });
-                        }
+        let left_column = div()
+            .relative()
+            .flex_none()
+            .w(px(sidebar_w))
+            .my(px(8.))
+            .mx(px(16.))
+            .p(px(12.))
+            .rounded(px(8.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(8.))
+                    .opacity(0.33)
+                    .bg(sidebar_gradient),
+            )
+            .child(div().parity("screening-guild-card").children(card));
+        let scroll_wrapper = div()
+            .parity("screening-form-scroll")
+            .flex_1()
+            .min_h(px(0.))
+            .w_full()
+            .relative()
+            .child(
+                div()
+                    .id("screening-form-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&open.scroll)
+                    .child(
+                        div()
+                            .w_full()
+                            .min_h_full()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .max_w(px(640.))
+                                    .w_full()
+                                    .pt(px(8.))
+                                    .pb(px(20.))
+                                    .child(
+                                        div()
+                                            .text_size(px(32.))
+                                            .line_height(px(40.))
+                                            .font_weight(FontWeight(500.))
+                                            .text_color(color("--text-strong"))
+                                            .child(heading),
+                                    )
+                                    .child(
+                                        div()
+                                            .mt(px(8.))
+                                            .text_size(px(14.))
+                                            .line_height(px(18.))
+                                            .text_color(color("--text-default"))
+                                            .child(subtitle),
+                                    )
+                                    .children(questions),
+                            ),
+                    ),
+            )
+            .children(scroll_fader(self, -open.scroll.offset().y, true))
+            .children(scroll_fader(
+                self,
+                open.scroll.max_offset().y + open.scroll.offset().y,
+                false,
+            ));
+        let submit = div()
+            .id("screening-submit")
+            .parity("screening-submit")
+            .ml_auto()
+            .flex_none()
+            .min_w(px(100.))
+            .h(px(40.))
+            .px(px(15.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(color("--control-connected-border-default"))
+            .bg(color("--control-connected-background-default"))
+            .when(!enabled, |button| button.opacity(0.5))
+            .when(enabled, |button| {
+                button
+                    .cursor_pointer()
+                    .hover(|s| s.bg(color("--control-connected-background-hover")))
+                    .active(|s| s.bg(color("--control-connected-background-active")))
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(16.))
+            .line_height(px(20.))
+            .font_weight(FontWeight(500.))
+            .text_color(color("--control-connected-text-default"))
+            .child(dc_intl::t("geKm7t"))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !enabled {
+                    return;
+                }
+                if let Some(open) = this.screening.as_mut()
+                    && !open.sending
+                    && let Some(body) = open
+                        .form
+                        .as_ref()
+                        .and_then(|form| submission(form, &open.accepted, &open.responses))
+                {
+                    open.sending = true;
+                    open.error = None;
+                    let _ = this.requests.send(Request::Rest {
+                        key: Some(format!("screening-submit:{guild}")),
+                        method: reqwest::Method::PUT,
+                        route: format!("/guilds/{guild}/requests/@me"),
+                        body: Some(body),
+                    });
+                }
+                cx.notify();
+            }));
+        let footer = div()
+            .flex_none()
+            .w_full()
+            .max_w(px(640.))
+            .pt(px(16.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .children(open.error.as_ref().map(|error| {
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_size(px(14.))
+                    .text_color(color("--text-feedback-critical"))
+                    .child(error.clone())
+            }))
+            .child(submit);
+        let right_column = div()
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .max_w(px(720.))
+                    .w_full()
+                    .h_full()
+                    .pt(px(60.))
+                    .px(px(24.))
+                    .pb(px(36.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .child(scroll_wrapper)
+                    .child(footer),
+            );
+        Some(
+            gpui::deferred(
+                div()
+                    .id("screening-layer")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .bg(pose.dim(color("--background-scrim")))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.screening = None;
                         cx.notify();
-                    })))
-                .child(div().id("screening-close").parity("screening-close").absolute().top(px(32.)).right(px(32.)).size(px(40.))
-                    .cursor_pointer().flex().items_center().justify_center().child(icon("screening_close", 20., "--interactive-text-default"))
-                    .on_click(cx.listener(|this, _, _, cx| { this.screening = None; cx.notify(); }))))
-        ).into_any_element())
+                    }))
+                    .child(
+                        div()
+                            .id("screening-modal")
+                            .posed(pose)
+                            .parity_with_border("screening-modal", 1.)
+                            .relative()
+                            .w(px(modal_w))
+                            .h(px(max_modal_h))
+                            .rounded(px(12.))
+                            .border_1()
+                            .border_color(color("--border-subtle"))
+                            .bg(color("--background-surface-high"))
+                            .shadow(vec![super::shadow_high()])
+                            .flex()
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .child(left_column)
+                            .child(right_column)
+                            .child(
+                                div()
+                                    .id("screening-close")
+                                    .parity("screening-close")
+                                    .absolute()
+                                    .top(px(32.))
+                                    .right(px(32.))
+                                    .size(px(40.))
+                                    .rounded(px(8.))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(color("--control-icon-only-background-hover")))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon("screening_close", 20., "--interactive-text-default"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.screening = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .into_any_element(),
+        )
     }
 }
 
@@ -817,5 +1060,17 @@ mod tests {
         .unwrap();
         assert_eq!(sent["form_fields"][0]["response"], true);
         assert_eq!(sent["form_fields"][1]["response"], "x");
+    }
+
+    #[test]
+    fn screening_modal_size_scales_with_viewport() {
+        assert_eq!(screening_modal_size((1920., 1080.)), (1280., 968.));
+        assert_eq!(screening_modal_size((1280., 720.)), (1024., 608.));
+        assert_eq!(screening_modal_size((2560., 1440.)), (1280., 1328.));
+        for k in [
+            "DrEEC8", "7D3C5p", "cgX47Z", "3smSPP", "Q8OFN+", "2EXfGJ", "geKm7t",
+        ] {
+            assert!(dc_intl::has_key(k), "missing screening intl key {k}");
+        }
     }
 }

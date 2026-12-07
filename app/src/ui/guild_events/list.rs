@@ -109,6 +109,8 @@ pub(in super::super) struct Detail {
     /// view opens and on each View future events, and whether another follows within four years.
     pub series: Vec<chrono::DateTime<chrono::Utc>>,
     pub series_more: bool,
+    pub panel_scroll: gpui::ScrollHandle,
+    pub interested_scroll: gpui::ScrollHandle,
 }
 
 /// Which of the two sizes of the design system button.

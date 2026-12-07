@@ -123,10 +123,13 @@ fn with_caller_scratch(f: impl FnOnce(&mut Scratch)) {
     });
 }
 
-struct WorkerRequest {
-    input: Arc<Vec<u8>>,
-    out: Vec<u8>,
-    task: Task,
+enum WorkerRequest {
+    Run {
+        input: Arc<Vec<u8>>,
+        out: Vec<u8>,
+        task: Task,
+    },
+    Trim,
 }
 
 struct WorkerSlot {
@@ -169,23 +172,66 @@ impl Pool {
 fn worker_loop(req_rx: &mpsc::Receiver<WorkerRequest>, resp_tx: &mpsc::SyncSender<Vec<u8>>) {
     let _guard = crate::throttle::BackgroundPriority::acquire();
     let mut scratch = Scratch::default();
-    while let Ok(mut req) = req_rx.recv() {
-        let needed = req.task.out_len();
-        if req.out.len() != needed {
-            req.out.resize(needed, 0);
-        }
-        req.task.run(&req.input, &mut req.out, &mut scratch);
-        // Drop the shared input handle before signalling completion so the caller can reclaim ownership cleanly.
-        drop(req.input);
-        if resp_tx.send(req.out).is_err() {
-            break;
+    while let Ok(req) = req_rx.recv() {
+        match req {
+            WorkerRequest::Run {
+                input,
+                mut out,
+                task,
+            } => {
+                let needed = task.out_len();
+                if out.len() != needed {
+                    out.resize(needed, 0);
+                }
+                task.run(&input, &mut out, &mut scratch);
+                // Drop the shared input handle before signalling completion so the caller can reclaim ownership cleanly.
+                drop(input);
+                if resp_tx.send(out).is_err() {
+                    break;
+                }
+            }
+            WorkerRequest::Trim => {
+                scratch = Scratch::default();
+                if resp_tx.send(Vec::new()).is_err() {
+                    break;
+                }
+            }
         }
     }
 }
 
+static POOL: OnceLock<Mutex<Pool>> = OnceLock::new();
+
 fn pool() -> &'static Mutex<Pool> {
-    static POOL: OnceLock<Mutex<Pool>> = OnceLock::new();
     POOL.get_or_init(|| Mutex::new(Pool::new()))
+}
+
+fn trim_pool(pool_cell: &OnceLock<Mutex<Pool>>) {
+    CALLER_SCRATCH.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            *scratch = Scratch::default();
+        }
+    });
+    let Some(pool_mutex) = pool_cell.get() else {
+        return;
+    };
+    let mut guard = pool_mutex.lock().unwrap_or_else(|e| e.into_inner());
+    guard.staging = Some(Arc::new(Vec::new()));
+    let mut sent = Vec::with_capacity(guard.workers.len());
+    for (index, slot) in guard.workers.iter_mut().enumerate() {
+        slot.out = Vec::new();
+        if slot.req.send(WorkerRequest::Trim).is_ok() {
+            sent.push(index);
+        }
+    }
+    for index in sent {
+        let _ = guard.workers[index].resp.recv();
+    }
+}
+
+/// Drops pooled staging, worker output, and scratch buffers without lazily spawning worker threads.
+pub(crate) fn trim() {
+    trim_pool(&POOL);
 }
 
 fn run_inline(
@@ -216,7 +262,7 @@ pub(crate) fn dispatch(
     input: Input<'_>,
     worker_tasks: Vec<Task>,
     run_caller: impl FnOnce(&[u8], &mut Scratch),
-    mut collect: impl FnMut(usize, &[u8]),
+    collect: impl FnMut(usize, &[u8]),
 ) {
     if worker_tasks.is_empty() {
         match input {
@@ -227,8 +273,17 @@ pub(crate) fn dispatch(
     }
 
     let mut guard = pool().lock().unwrap_or_else(|e| e.into_inner());
+    dispatch_in(&mut guard, input, worker_tasks, run_caller, collect);
+}
+
+fn dispatch_in(
+    guard: &mut Pool,
+    input: Input<'_>,
+    worker_tasks: Vec<Task>,
+    run_caller: impl FnOnce(&[u8], &mut Scratch),
+    mut collect: impl FnMut(usize, &[u8]),
+) {
     if guard.workers.len() < worker_tasks.len() {
-        drop(guard);
         let slice = match &input {
             Input::Slice(slice) => *slice,
             Input::Vec(vec) => vec.as_slice(),
@@ -260,15 +315,16 @@ pub(crate) fn dispatch(
     let mut unsent = Vec::new();
     for (index, task) in worker_tasks.into_iter().enumerate() {
         let out = std::mem::take(&mut guard.workers[index].out);
-        let req = WorkerRequest {
+        let req = WorkerRequest::Run {
             input: Arc::clone(&shared_arc),
             out,
             task,
         };
         if let Err(err) = guard.workers[index].req.send(req) {
-            let rejected = err.0;
-            guard.workers[index].out = rejected.out;
-            unsent.push((index, rejected.task));
+            if let WorkerRequest::Run { out, task, .. } = err.0 {
+                guard.workers[index].out = out;
+                unsent.push((index, task));
+            }
         } else {
             dispatched.push(index);
         }
@@ -372,5 +428,92 @@ mod tests {
             assert_eq!(owned.capacity(), orig_cap);
             assert!(out.chunks_exact(4).all(|px| px[3] == 255));
         }
+    }
+
+    #[test]
+    fn trim_does_not_spawn_workers_before_first_dispatch() {
+        let cell: OnceLock<Mutex<Pool>> = OnceLock::new();
+        trim_pool(&cell);
+        assert!(cell.get().is_none());
+    }
+
+    #[test]
+    fn trim_releases_staging_and_worker_buffers_and_allows_subsequent_dispatch() {
+        let cell: OnceLock<Mutex<Pool>> = OnceLock::new();
+        let width = 256;
+        let height = 256;
+        let bands = band_count(height);
+        let src = vec![128u8; width * height * 3 / 2];
+
+        let run_once = |cell: &OnceLock<Mutex<Pool>>| -> Vec<u8> {
+            let mut out = vec![0u8; width * height * 4];
+            if bands > 1 {
+                let band_rows = height.div_ceil(bands);
+                let workers: Vec<Task> = (0..bands - 1)
+                    .map(|i| {
+                        Task::Bgra(BgraBand {
+                            width,
+                            height,
+                            interleaved: true,
+                            first: i * band_rows,
+                            rows: band_rows,
+                            fixed: crate::picture::Colour::default().fixed(),
+                        })
+                    })
+                    .collect();
+                let last_first = (bands - 1) * band_rows;
+                let last_rows = height - last_first;
+                let (worker_out, caller_out) = out.split_at_mut(last_first * width * 4);
+                let mut worker_slices: Vec<&mut [u8]> =
+                    worker_out.chunks_exact_mut(band_rows * width * 4).collect();
+                let mutex = cell.get_or_init(|| Mutex::new(Pool::new()));
+                let mut guard = mutex.lock().unwrap();
+                dispatch_in(
+                    &mut guard,
+                    Input::Slice(&src),
+                    workers,
+                    |slice, scratch| {
+                        crate::picture::run_band(
+                            slice,
+                            caller_out,
+                            scratch,
+                            &BgraBand {
+                                width,
+                                height,
+                                interleaved: true,
+                                first: last_first,
+                                rows: last_rows,
+                                fixed: crate::picture::Colour::default().fixed(),
+                            },
+                        );
+                    },
+                    |index, bytes| worker_slices[index].copy_from_slice(bytes),
+                );
+            }
+            out
+        };
+
+        let first = run_once(&cell);
+        if bands > 1 {
+            assert!(first.chunks_exact(4).all(|px| px[3] == 255));
+            {
+                let guard = cell.get().unwrap().lock().unwrap();
+                assert!(guard.staging.as_ref().unwrap().capacity() >= src.len());
+                assert!(guard.workers.iter().any(|slot| slot.out.capacity() > 0));
+            }
+            trim_pool(&cell);
+            {
+                let guard = cell.get().unwrap().lock().unwrap();
+                assert_eq!(guard.staging.as_ref().unwrap().capacity(), 0);
+                for slot in &guard.workers {
+                    assert_eq!(slot.out.capacity(), 0);
+                }
+            }
+            let second = run_once(&cell);
+            assert_eq!(first, second);
+            trim_pool(&cell);
+        }
+        // Global entry point also succeeds cleanly when invoked directly.
+        crate::trim_scratch();
     }
 }

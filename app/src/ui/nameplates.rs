@@ -40,15 +40,15 @@ pub(super) enum Placement {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct Spec {
-    width: u32,
-    height: u32,
-    mask_start: u32,
-    scale: u32,
-    tint: Option<u32>,
-    hovered: bool,
-    selected: bool,
-    placement: Placement,
+pub(super) struct Spec {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) mask_start: u32,
+    pub(super) scale: u32,
+    pub(super) tint: Option<u32>,
+    pub(super) hovered: bool,
+    pub(super) selected: bool,
+    pub(super) placement: Placement,
 }
 
 /// Composed animated `RenderImage` frames for one playing user nameplate at a fixed `Spec`.
@@ -136,12 +136,12 @@ struct Frame {
     newly_seen: bool,
 }
 #[derive(Default)]
-struct Preparation {
-    decode: Vec<(Id, Arc<Vec<u8>>, u32)>,
-    fetch: Vec<Id>,
-    retired: Vec<Arc<RenderImage>>,
-    forgotten: Vec<Id>,
-    deadline: Option<Instant>,
+pub(super) struct Preparation {
+    pub(super) decode: Vec<(Id, Arc<Vec<u8>>, u32)>,
+    pub(super) fetch: Vec<Id>,
+    pub(super) retired: Vec<Arc<RenderImage>>,
+    pub(super) forgotten: Vec<Id>,
+    pub(super) deadline: Option<Instant>,
 }
 
 impl Cache {
@@ -150,7 +150,10 @@ impl Cache {
     }
 
     pub(super) fn active_skus(&self) -> impl Iterator<Item = Id> + '_ {
-        self.frames.values().map(|frame| frame.sku)
+        self.frames
+            .values()
+            .map(|frame| frame.sku)
+            .chain(self.composed.values().map(|plate| plate.sku))
     }
 
     fn composed_bytes(&self) -> usize {
@@ -165,8 +168,17 @@ impl Cache {
         members: &[(Id, Id)],
         reused: &HashSet<EntityId>,
     ) -> Preparation {
+        self.prepare_at(active, members, reused, Instant::now())
+    }
+
+    pub(super) fn prepare_at(
+        &mut self,
+        active: &[(Id, Id, bool)],
+        members: &[(Id, Id)],
+        reused: &HashSet<EntityId>,
+        now_instant: Instant,
+    ) -> Preparation {
         let mut visible = std::mem::take(&mut self.seen);
-        let now_instant = Instant::now();
         for user in &self.visible {
             if let Some(Some(view)) = self.drawn_in.get(user)
                 && reused.contains(view)
@@ -234,7 +246,7 @@ impl Cache {
         let active_users: HashSet<_> = active.iter().map(|(user, _, _)| *user).collect();
         let member_users: HashSet<_> = members.iter().map(|(user, _)| *user).collect();
         let member_skus: HashSet<_> = members.iter().map(|(_, sku)| *sku).collect();
-        let now = self.epoch.elapsed();
+        let now = now_instant.saturating_duration_since(self.epoch);
         for (user, (sku, clock)) in &mut self.clocks {
             if !active_users.contains(user)
                 && let Some(Some(clip)) = self.animations.get(sku)
@@ -290,8 +302,8 @@ impl Cache {
         let grid = shortest.map_or(GRID, |shortest| shortest.max(GRID));
         preparation.deadline = preparation
             .deadline
-            .map(|wake| shared_tick(wake, self.epoch, grid, Instant::now()));
-        let idle: HashSet<_> = super::member_avatars::idle_keys(&self.touched, Instant::now())
+            .map(|wake| shared_tick(wake, self.epoch, grid, now_instant));
+        let idle: HashSet<_> = super::member_avatars::idle_keys(&self.touched, now_instant)
             .into_iter()
             .collect();
         self.frames.retain(|user, frame| {
@@ -359,7 +371,18 @@ impl Cache {
     }
 
     fn frame(&mut self, user: Id, sku: Id, encoded: &[u8], spec: Spec) -> Option<Frame> {
-        self.touched.insert(user, Instant::now());
+        self.frame_at(user, sku, encoded, spec, Instant::now())
+    }
+
+    fn frame_at(
+        &mut self,
+        user: Id,
+        sku: Id,
+        encoded: &[u8],
+        spec: Spec,
+        now_instant: Instant,
+    ) -> Option<Frame> {
+        self.touched.insert(user, now_instant);
         self.seen.insert(user);
         self.heights.insert(sku, spec.height);
         let newly_seen = !self.visible.contains(&user);
@@ -488,17 +511,33 @@ pub(super) fn shared_tick(
     now: Instant,
 ) -> Instant {
     let step = grid.as_nanos().max(1);
-    let tick = |nanos: u128| epoch + std::time::Duration::from_nanos(nanos as u64);
+    let nanos_to_duration = |nanos: u128| {
+        std::time::Duration::new(
+            u64::try_from(nanos / 1_000_000_000).unwrap_or(u64::MAX),
+            (nanos % 1_000_000_000) as u32,
+        )
+    };
+    if now < epoch {
+        // Clock rewound before `epoch`: snap relative to `now` instead of sleeping until `epoch`.
+        let ahead = wake.saturating_duration_since(now).as_nanos();
+        let slots = ahead.div_ceil(step).max(1);
+        return now + nanos_to_duration(slots.saturating_mul(step));
+    }
+    let tick = |nanos: u128| epoch + nanos_to_duration(nanos);
     let at = tick(
         wake.saturating_duration_since(epoch)
             .as_nanos()
             .div_ceil(step)
-            * step,
+            .saturating_mul(step),
     );
     if at > now {
         return at;
     }
-    tick((now.saturating_duration_since(epoch).as_nanos() / step + 1) * step)
+    tick(
+        (now.saturating_duration_since(epoch).as_nanos() / step)
+            .saturating_add(1)
+            .saturating_mul(step),
+    )
 }
 
 /// The memory a decoded clip holds: every frame's pixels.
@@ -592,27 +631,33 @@ fn compose_scaled(picture: &RgbaImage, spec: Spec) -> RgbaImage {
     })
 }
 
-/// Matches `avatar_play::should_animate` and `member_avatars::should_animate_decoration`: focus is always required,
-/// and `AlwaysAnimate::Nameplates` plays while focused even when reduced motion is enabled.
-fn should_animate_nameplate(
+/// Matches `avatar_play::should_animate_guild_icon` and `member_avatars::should_animate_decoration`:
+/// without `AlwaysAnimate::Nameplates`, focus is required alongside hover/selection and no reduced motion;
+/// with `AlwaysAnimate::Nameplates`, plates keep animating whenever the window is visible (pausing only when hidden).
+pub(super) fn should_animate_nameplate(
     window_active: bool,
+    window_visible: bool,
     reduced_motion: bool,
     hovered: bool,
     selected: bool,
     always_animate: bool,
 ) -> bool {
-    window_active && (always_animate || (!reduced_motion && (hovered || selected)))
+    super::motion::effective_focus(window_active, window_visible, always_animate)
+        && (always_animate || (!reduced_motion && (hovered || selected)))
 }
 
 /// The download key of `sku`'s animation.
-fn animation_key(sku: Id) -> String {
+pub(super) fn animation_key(sku: Id) -> String {
     format!("{ANIMATION_PREFIX}{sku}")
 }
 
 /// Lets go of every clip, painted frame and downloaded animation `cache` holds. The animations it forgets are asked for
 /// again when their plates play next, so their keys leave `requested`: a key left there would make that download look
 /// already asked for, and the plate would keep its still picture for good.
-fn release_all(cache: &mut Cache, requested: &mut HashSet<String>) -> Vec<Arc<RenderImage>> {
+pub(super) fn release_all(
+    cache: &mut Cache,
+    requested: &mut HashSet<String>,
+) -> Vec<Arc<RenderImage>> {
     let preparation = cache.prepare(&[], &[], &HashSet::new());
     tracing::debug!(
         animations = preparation.forgotten.len(),
@@ -627,7 +672,7 @@ fn release_all(cache: &mut Cache, requested: &mut HashSet<String>) -> Vec<Arc<Re
 
 /// An animation arrived: it is kept for decoding, and its download is no longer tracked as in flight, so asking for it
 /// again after it is let go sends a new request.
-fn animation_arrived(
+pub(super) fn animation_arrived(
     cache: &mut Cache,
     retries: &mut super::image_retry::Retries,
     key: &str,
@@ -798,6 +843,8 @@ impl Root {
             members.push((ACCOUNT_PANEL_SLOT, plate.sku_id));
         }
         let window_active = window.is_window_active();
+        let window_visible = super::memory_release::window_effectively_visible(window)
+            && !super::voice_video::is_fake_unfocused();
         let reduced = crate::ui::motion::reduced();
         // Not in the pinned client: AlwaysAnimate's `nameplates` (`animate:true,loop:true`, `plugin_hooks/always_animate.rs`).
         let always =
@@ -812,8 +859,15 @@ impl Root {
                 };
                 let selected = *user != ACCOUNT_PANEL_SLOT
                     && (selected_profile == Some(*user) || dm_selected_user == Some(*user));
-                should_animate_nameplate(window_active, reduced, hovered, selected, always)
-                    .then_some((*user, *sku, hovered || always))
+                should_animate_nameplate(
+                    window_active,
+                    window_visible,
+                    reduced,
+                    hovered,
+                    selected,
+                    always,
+                )
+                .then_some((*user, *sku, hovered || always))
             })
             .collect();
         let reused = super::regions::reused();
@@ -1127,6 +1181,66 @@ impl Cache {
             size.add(1, frame.as_raw().len());
         }
         size
+    }
+}
+
+#[cfg(test)]
+impl Cache {
+    pub(super) fn with_epoch(epoch: Instant) -> Self {
+        Self {
+            epoch,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn mark_seen(&mut self, user: Id, view: Option<EntityId>) {
+        self.seen.insert(user);
+        if view.is_some() {
+            self.drawn_in.insert(user, view);
+        }
+    }
+
+    pub(super) fn paint_at(
+        &mut self,
+        user: Id,
+        sku: Id,
+        encoded: &[u8],
+        spec: Spec,
+        now: Instant,
+    ) -> Option<bool> {
+        self.frame_at(user, sku, encoded, spec, now)
+            .map(|frame| frame.newly_seen)
+    }
+
+    pub(super) fn finish_decode(&mut self, sku: Id, bytes: &[u8], height: u32) {
+        self.decoding.remove(&sku);
+        self.animations
+            .insert(sku, nameplate_animation::decode_for_height(bytes, height));
+    }
+
+    pub(super) fn playing_users(&self) -> &[Id] {
+        &self.playing
+    }
+
+    pub(super) fn frozen_index(&self, user: Id) -> Option<usize> {
+        self.frozen.get(&user).map(|(_, idx, _)| *idx)
+    }
+
+    pub(super) fn composed_count(&self) -> usize {
+        self.composed.len()
+    }
+
+    pub(super) fn static_frame_count(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub(super) fn is_empty_after_release(&self) -> bool {
+        self.encoded.is_empty()
+            && self.animations.is_empty()
+            && self.frames.is_empty()
+            && self.composed.is_empty()
+            && self.playing.is_empty()
+            && self.scaled.is_empty()
     }
 }
 
@@ -1696,21 +1810,52 @@ mod tests {
     }
 
     #[test]
-    fn nameplate_animation_stops_when_window_loses_focus_even_with_always_animate() {
-        // Unfocused / minimized / hidden: never animate, even with AlwaysAnimate and hover/selection.
-        assert!(!should_animate_nameplate(false, false, false, false, true));
-        assert!(!should_animate_nameplate(false, false, true, true, true));
-        assert!(!should_animate_nameplate(false, true, true, false, true));
-        assert!(!should_animate_nameplate(false, false, true, false, false));
+    fn nameplate_animation_follows_focus_visibility_and_always_animate() {
+        // Hidden / minimized: never animate, even with AlwaysAnimate and hover/selection.
+        assert!(!should_animate_nameplate(
+            false, false, false, false, false, true
+        ));
+        assert!(!should_animate_nameplate(
+            false, false, false, true, true, true
+        ));
+        assert!(!should_animate_nameplate(
+            false, false, true, true, false, true
+        ));
+        assert!(!should_animate_nameplate(
+            false, false, false, true, false, false
+        ));
+
+        // Visible & unfocused: AlwaysAnimate keeps playing; official mode pauses.
+        assert!(should_animate_nameplate(
+            false, true, false, false, false, true
+        ));
+        assert!(should_animate_nameplate(
+            false, true, true, false, false, true
+        ));
+        assert!(!should_animate_nameplate(
+            false, true, false, true, true, false
+        ));
 
         // Focused: AlwaysAnimate plays regardless of hover/selection or reduced motion.
-        assert!(should_animate_nameplate(true, false, false, false, true));
-        assert!(should_animate_nameplate(true, true, false, false, true));
+        assert!(should_animate_nameplate(
+            true, true, false, false, false, true
+        ));
+        assert!(should_animate_nameplate(
+            true, true, true, false, false, true
+        ));
 
         // Focused without AlwaysAnimate: requires hover or selection and no reduced motion.
-        assert!(!should_animate_nameplate(true, false, false, false, false));
-        assert!(should_animate_nameplate(true, false, true, false, false));
-        assert!(should_animate_nameplate(true, false, false, true, false));
-        assert!(!should_animate_nameplate(true, true, true, true, false));
+        assert!(!should_animate_nameplate(
+            true, true, false, false, false, false
+        ));
+        assert!(should_animate_nameplate(
+            true, true, false, true, false, false
+        ));
+        assert!(should_animate_nameplate(
+            true, true, false, false, true, false
+        ));
+        assert!(!should_animate_nameplate(
+            true, true, true, true, true, false
+        ));
     }
 }

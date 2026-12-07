@@ -58,10 +58,9 @@ fn plays(state: &State, part: Part) -> bool {
         }
 }
 
-/// Whether `part` plays without the pointer on it.
-pub(in crate::ui) fn always_animate(part: Part) -> bool {
+fn cached_config() -> Option<CachedAlwaysAnimate> {
     if crate::plugins::bypassed() {
-        return false;
+        return None;
     }
     thread_local! {
         static CACHE: RefCell<Option<(u64, CachedAlwaysAnimate)>> = const { RefCell::new(None) };
@@ -79,9 +78,22 @@ pub(in crate::ui) fn always_animate(part: Part) -> bool {
         cfg
     });
     if !cfg.on {
-        return false;
+        return None;
     }
     crate::plugins::note(ID);
+    Some(cfg)
+}
+
+/// Whether `AlwaysAnimate` is enabled (master switch on, plugin enabled, and not bypassed).
+pub(in crate::ui) fn always_animate_enabled() -> bool {
+    cached_config().is_some()
+}
+
+/// Whether `part` plays without the pointer on it.
+pub(in crate::ui) fn always_animate(part: Part) -> bool {
+    let Some(cfg) = cached_config() else {
+        return false;
+    };
     match part {
         Part::Icons => cfg.icons,
         Part::Nameplates => cfg.nameplates,

@@ -419,7 +419,32 @@ pub(super) fn render_small_stacked(spec: Spec, cx: &mut Context<Root>) -> AnyEle
 
 /// The dialog above a layer that is still open under it (User Settings).
 pub(super) fn render_over_layers(spec: Spec, cx: &mut Context<Root>) -> AnyElement {
-    render_sized_at(spec, 480., false, None, None, 4, cx)
+    render_sized_at(spec, 480., false, None, BodyLayout::Padded, 4, cx)
+}
+
+/// Centered edge-to-edge height-filled dialog above an open layer (`Select an Image` / `User Settings`,
+/// module 491981 `gifPickerContainer_-KEDVj`).
+pub(super) fn render_tall_over_layers(
+    spec: Spec,
+    viewport_height: f32,
+    cx: &mut Context<Root>,
+) -> AnyElement {
+    let height = tall_modal_height(viewport_height);
+    render_sized_at(spec, 480., false, None, BodyLayout::Tall { height }, 4, cx)
+}
+
+fn tall_modal_height(viewport_height: f32) -> f32 {
+    (viewport_height - 112.).clamp(320., 800.)
+}
+
+#[derive(Clone, Copy)]
+enum BodyLayout {
+    /// Standard padded scrollable body, centered with `56px` vertical margin.
+    Padded,
+    /// Pinned `top` pixels from the top edge with fixed `height` and edge-to-edge body.
+    Pinned { top: f32, height: f32 },
+    /// Centered with `56px` vertical margin, fixed `height`, `pb(16.)`, and edge-to-edge flex body.
+    Tall { height: f32 },
 }
 
 /// The dialog with an input in its action bar above a layer that is still open under it (Edit Image over the
@@ -429,12 +454,12 @@ pub(super) fn render_with_input_over_layers(
     input: AnyElement,
     cx: &mut Context<Root>,
 ) -> AnyElement {
-    render_sized_at(spec, 480., false, Some(input), None, 4, cx)
+    render_sized_at(spec, 480., false, Some(input), BodyLayout::Padded, 4, cx)
 }
 
 /// The small dialog above a popout that is still open under it (the inbox's Mark All as Read question).
 pub(super) fn render_small_over_popouts(spec: Spec, cx: &mut Context<Root>) -> AnyElement {
-    render_sized_at(spec, 400., false, None, None, 4, cx)
+    render_sized_at(spec, 400., false, None, BodyLayout::Padded, 4, cx)
 }
 
 fn render_sized(
@@ -445,7 +470,11 @@ fn render_sized(
     pinned: Option<(f32, f32)>,
     cx: &mut Context<Root>,
 ) -> AnyElement {
-    render_sized_at(spec, width, stacked, input, pinned, 1, cx)
+    let layout = match pinned {
+        Some((top, height)) => BodyLayout::Pinned { top, height },
+        None => BodyLayout::Padded,
+    };
+    render_sized_at(spec, width, stacked, input, layout, 1, cx)
 }
 
 fn render_sized_at(
@@ -453,13 +482,21 @@ fn render_sized_at(
     width: f32,
     stacked: bool,
     input: Option<AnyElement>,
-    pinned: Option<(f32, f32)>,
+    layout: BodyLayout,
     priority: usize,
     cx: &mut Context<Root>,
 ) -> AnyElement {
     let fill = input.is_none();
     let voice_switch = spec.id == "voice-switch-channel";
-    let pinned_bar = pinned.is_some() && input.is_some();
+    let pinned_bar = matches!(layout, BodyLayout::Pinned { .. }) && input.is_some();
+    let fixed_height = match layout {
+        BodyLayout::Padded => None,
+        BodyLayout::Pinned { height, .. } | BodyLayout::Tall { height } => Some(height),
+    };
+    let pinned_top = match layout {
+        BodyLayout::Pinned { top, .. } => Some(top),
+        BodyLayout::Padded | BodyLayout::Tall { .. } => None,
+    };
     let close: std::rc::Rc<Handler> = std::rc::Rc::new(spec.close);
     let close_button = close.clone();
     let close_scrim = close.clone();
@@ -490,12 +527,14 @@ fn render_sized_at(
         .max_w(px(width))
         .max_h_full()
         .pt(px(8.))
-        .pb(px(if pinned.is_some() && !pinned_bar {
-            0.
-        } else {
-            16.
-        }))
-        .when_some(pinned, |this, (_, height)| {
+        .pb(px(
+            if matches!(layout, BodyLayout::Pinned { .. }) && !pinned_bar {
+                0.
+            } else {
+                16.
+            },
+        ))
+        .when_some(fixed_height, |this, height| {
             this.h(px(height)).overflow_hidden()
         })
         .rounded(px(12.))
@@ -562,21 +601,29 @@ fn render_sized_at(
                         .child(subtitle)
                 })),
         )
-        .children(spec.body.map(|body| {
-            if pinned.is_some() {
+        .children(spec.body.map(|body| match layout {
+            BodyLayout::Pinned { .. } => {
                 div().flex_1().min_h(px(0.)).child(body).into_any_element()
-            } else {
-                div()
-                    .id(SharedString::from(format!("{}-body", spec.id)))
-                    .flex_shrink_1()
-                    .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .pt(px(16.))
-                    .pl(px(24.))
-                    .pr(px(24.))
-                    .child(body)
-                    .into_any_element()
             }
+            BodyLayout::Tall { .. } => div()
+                .flex_1()
+                .min_h(px(0.))
+                .w_full()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(body)
+                .into_any_element(),
+            BodyLayout::Padded => div()
+                .id(SharedString::from(format!("{}-body", spec.id)))
+                .flex_shrink_1()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .pt(px(16.))
+                .pl(px(24.))
+                .pr(px(24.))
+                .child(body)
+                .into_any_element(),
         }))
         // A dialog without buttons (Invite) ends with its body.
         .when(!buttons.is_empty(), |this| {
@@ -629,8 +676,10 @@ fn render_sized_at(
             .bg(pose.dim(color("--background-scrim")))
             .px(px(24.))
             .flex()
-            .when(pinned.is_none(), |this| this.py(px(56.)).items_center())
-            .when_some(pinned, |this, (top, _)| {
+            .when(pinned_top.is_none(), |this| {
+                this.py(px(56.)).items_center()
+            })
+            .when_some(pinned_top, |this, top| {
                 this.pt(px(top)).pb(px(24.)).items_start()
             })
             .justify_center()
@@ -884,5 +933,12 @@ mod tests {
         assert_eq!(system_bar_mode(3, false), SystemBar::Drag);
         assert_eq!(system_bar_mode(0, true), SystemBar::Hidden);
         assert_eq!(system_bar_mode(1, true), SystemBar::ButtonsOnly);
+    }
+
+    #[test]
+    fn tall_modal_height_clamps_between_320_and_800_with_56px_margins() {
+        assert_eq!(super::tall_modal_height(380.), 320.);
+        assert_eq!(super::tall_modal_height(720.), 608.);
+        assert_eq!(super::tall_modal_height(1080.), 800.);
     }
 }

@@ -868,11 +868,18 @@ fn should_animate_window(
     shown: Shown,
     effect_animates: bool,
     window_active: bool,
+    window_visible: bool,
+    always_animate: bool,
     frozen: bool,
 ) -> bool {
+    let active = super::motion::effective_focus(
+        window_active,
+        window_visible,
+        shown == Shown::Animated && always_animate,
+    );
     matches!(shown, Shown::Animated | Shown::AnimatedOnce)
         && effect_animates
-        && (window_active || frozen)
+        && (active || frozen)
 }
 
 impl IntoElement for NameText {
@@ -1122,10 +1129,17 @@ impl Element for NameText {
             let snapped_y = (want_y * scale).round() / scale;
             spec.shift_x = want_x - snapped_x;
             let key = fingerprint(&spec, &self.text, &face.family);
+            let visible = super::memory_release::window_effectively_visible(window);
+            let always = (super::plugin_hooks::always_animate(
+                super::plugin_hooks::AnimatePart::ChatAndMemberGradients,
+            ) || super::plugin_hooks::show_me_your_name::always_animate_effects())
+                && !super::voice_video::is_fake_unfocused();
             let wants_animation = should_animate_window(
                 shown,
                 raster::animates(effect),
                 window.is_window_active() || cfg!(feature = "capture"),
+                visible,
+                always,
                 frozen_time().is_some(),
             );
             let held = frozen_time().filter(|&seconds| {
@@ -1491,17 +1505,82 @@ mod tests {
     }
 
     #[test]
-    fn unfocused_window_pauses_name_style_animation() {
-        assert!(!should_animate_window(Shown::Animated, true, false, false));
+    fn unfocused_window_pauses_name_style_animation_unless_visible_with_always_animate() {
+        // AlwaysAnimate OFF: pauses whenever unfocused.
         assert!(!should_animate_window(
-            Shown::AnimatedOnce,
+            Shown::Animated,
+            true,
+            false,
             true,
             false,
             false
         ));
-        assert!(should_animate_window(Shown::Animated, true, true, false));
-        assert!(should_animate_window(Shown::Animated, true, false, true));
-        assert!(!should_animate_window(Shown::Resting, true, true, false));
-        assert!(!should_animate_window(Shown::Animated, false, true, false));
+        assert!(!should_animate_window(
+            Shown::AnimatedOnce,
+            true,
+            false,
+            true,
+            false,
+            false
+        ));
+        // AlwaysAnimate ON + visible: continuous Shown::Animated keeps playing; Shown::AnimatedOnce stays paused.
+        assert!(should_animate_window(
+            Shown::Animated,
+            true,
+            false,
+            true,
+            true,
+            false
+        ));
+        assert!(!should_animate_window(
+            Shown::AnimatedOnce,
+            true,
+            false,
+            true,
+            true,
+            false
+        ));
+        // AlwaysAnimate ON + hidden: pauses cleanly.
+        assert!(!should_animate_window(
+            Shown::Animated,
+            true,
+            false,
+            false,
+            true,
+            false
+        ));
+        // Focused or frozen.
+        assert!(should_animate_window(
+            Shown::Animated,
+            true,
+            true,
+            true,
+            false,
+            false
+        ));
+        assert!(should_animate_window(
+            Shown::Animated,
+            true,
+            false,
+            false,
+            false,
+            true
+        ));
+        assert!(!should_animate_window(
+            Shown::Resting,
+            true,
+            true,
+            true,
+            true,
+            false
+        ));
+        assert!(!should_animate_window(
+            Shown::Animated,
+            false,
+            true,
+            true,
+            true,
+            false
+        ));
     }
 }

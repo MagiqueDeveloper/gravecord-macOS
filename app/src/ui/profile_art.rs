@@ -91,8 +91,14 @@ impl Root {
         let scale = self.ui_scale.get();
         let side = super::avatar_play::file_side(width, scale);
         let (key, url) = live_banner_source(user, guild, body, side)?;
-        if !super::avatar_play::should_animate(
+        let always = super::plugin_hooks::always_animate(super::plugin_hooks::AnimatePart::Icons);
+        let focused = super::motion::effective_focus(
             super::motion::window_active(),
+            super::motion::window_visible(),
+            always && !super::voice_video::is_fake_unfocused(),
+        );
+        if !super::avatar_play::should_animate(
+            focused,
             true,
             super::motion::reduced(),
             true,

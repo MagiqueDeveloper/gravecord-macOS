@@ -2479,17 +2479,24 @@ impl Root {
                 .into_any_element()
         } else {
             div()
-                .id("switcher-results")
-                .track_scroll(&switcher.scroll)
+                .relative()
                 .h(px(236.))
                 .mr(px(-17.))
-                .pr(px(16.))
                 .mt(px(16.))
                 .mb(px(10.))
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .children(row_elements)
+                .child(
+                    div()
+                        .id("switcher-results")
+                        .size_full()
+                        .track_scroll(&switcher.scroll)
+                        .pr(px(16.))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .children(row_elements),
+                )
+                // `scroller_a1DYes` (`475825.Ei`, `auto_tqapBM`).
+                .child(super::scrollbar::auto_vertical(switcher.scroll.clone()))
                 .into_any_element()
         };
 

@@ -22,9 +22,9 @@ pub mod sim;
 pub mod synthetic;
 pub mod throttle;
 
+mod band_pool;
 #[cfg(all(test, windows))]
 mod bench;
-mod band_pool;
 mod convert;
 mod encode;
 #[cfg(windows)]
@@ -34,8 +34,10 @@ mod picture;
 mod quality;
 
 pub use convert::fit_size;
+#[cfg(windows)]
+pub use decode::SharedNv12Handle;
 pub use encode::Backend;
-pub use picture::{Colour, Layout, Picture, shrink_packed, shrink_packed_into};
+pub use picture::{Colour, Layout, Picture, PictureData, shrink_packed, shrink_packed_into};
 
 #[cfg(target_os = "macos")]
 mod apple;
@@ -96,6 +98,13 @@ impl Error {
 /// 90 kHz RTP ticks for a duration, wrapping at 32 bits.
 pub fn rtp_ticks(elapsed: std::time::Duration) -> u32 {
     (elapsed.as_micros() * 90 / 1000) as u32
+}
+
+/// Releases pooled row-band conversion staging, worker output, scratch, and axis-cache buffers without spawning
+/// worker threads if the pool has not been used yet.
+pub fn trim_scratch() {
+    band_pool::trim();
+    convert::clear_axis_cache();
 }
 
 #[cfg(test)]

@@ -1403,10 +1403,7 @@ impl Root {
             .filter(|dm| gift && dm.kind == 1)
             .and_then(|dm| dm.recipients.first().copied());
         if gift {
-            self.request_image(
-                super::nitro::art_key("gift-box-lottie"),
-                GIFT_BOX_ART.to_owned(),
-            );
+            self.gift_box_begin_open(cx);
             // The Gifting badge progress banner reads the signed-in user's badge catalog (module 806677 `z`).
             if let Some(me) = self.stores.current_user.as_ref().map(|me| me.id) {
                 self.request_badge_catalog(me);
@@ -1529,6 +1526,7 @@ impl Root {
     pub(super) fn close_purchase(&mut self) {
         self.cancel_rest_captcha_if(&super::rest_captcha::CaptchaContext::NitroPurchase);
         self.nitro.purchase = None;
+        self.release_gift_box_now();
         self.soundboard.gift_picker = None;
         if self
             .picker
@@ -2731,7 +2729,12 @@ impl Root {
                 .absolute()
                 .top(px(-29.3))
                 .left_0()
-                .child(self.nitro_art("gift-box-lottie", 435., 338.3)),
+                .child(if crate::storage::is_capture_run() {
+                    self.nitro_art("gift-box-lottie", 435., 338.3)
+                        .into_any_element()
+                } else {
+                    self.gift_box_animation(435., 338.3, window, cx)
+                }),
         );
         let left = div()
             .flex_none()

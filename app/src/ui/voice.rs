@@ -624,6 +624,7 @@ impl Root {
         self.leave_activity_on_call_end(cx);
         // Out of voice, Voice Activity is allowed again (`wA` with no channel).
         self.vad = super::vad_permission::VadState::default();
+        let had_call = self.call.is_some();
         if let Some(call) = self.call.take() {
             if call.connected
                 && let Some(sound) =
@@ -631,11 +632,18 @@ impl Root {
             {
                 crate::sounds::play_event(sound);
             }
+            call.controls.set_video_sink(None);
             call.controls.disconnect();
             if tell {
                 self.send_voice_state(call.guild, None);
             }
             self.voice_call_ended();
+        }
+        self.video_stop_frames();
+        self.video_release(cx);
+        self.clear_go_live_thumbnails(cx);
+        if had_call {
+            self.schedule_media_memory_reclaim(true, cx);
         }
         self.status_while_active_sync(cx);
         // The layout chosen in a call is that call's: the next one starts with its chat, its people and the grid.

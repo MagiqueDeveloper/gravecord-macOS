@@ -730,6 +730,58 @@ pub(super) fn release_recorded_part(held: &mut Vec<[u32; 2]>, kind: u32, code: u
     before > 0 && held.is_empty()
 }
 
+/// Tracks whether the native side-specific modifier tap has delivered a press during the active
+/// shortcut recording session, and which side-specific modifier codes it currently owns.
+///
+/// Until the tap delivers a press, focused-window `ModifiersChanged` events stay active so blocked
+/// or evicted global hooks cannot prevent recording Shift, Ctrl, Alt, or Meta. Any modifier added by
+/// the window before the first raw press stays releasable by `ModifiersChanged` unless the tap also
+/// observed its press.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::ui) struct RawModifierTrack {
+    seen: bool,
+    down_mask: u8,
+}
+
+impl RawModifierTrack {
+    fn bit(code: u32) -> u8 {
+        match code {
+            91 => 1 << 0,
+            92 => 1 << 1,
+            160 => 1 << 2,
+            161 => 1 << 3,
+            162 => 1 << 4,
+            163 => 1 << 5,
+            164 => 1 << 6,
+            165 => 1 << 7,
+            _ => 0,
+        }
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.seen = false;
+        self.down_mask = 0;
+    }
+
+    pub(super) fn observe(&mut self, code: u32, down: bool) {
+        let bit = Self::bit(code);
+        if down {
+            self.seen = true;
+            self.down_mask |= bit;
+        } else {
+            self.down_mask &= !bit;
+        }
+    }
+
+    pub(super) fn is_active(self) -> bool {
+        self.seen
+    }
+
+    pub(super) fn owns(self, code: u32) -> bool {
+        self.seen && (self.down_mask & Self::bit(code)) != 0
+    }
+}
+
 /// A slider being dragged: its key, its bounds in the window, and where it is (0 to 1).
 struct Drag {
     key: &'static str,
@@ -788,6 +840,7 @@ pub(in crate::ui) struct VoiceState {
     slider_focus: std::cell::RefCell<std::collections::HashMap<&'static str, gpui::FocusHandle>>,
     hovered_slider: Option<&'static str>,
     device_open: Option<Side>,
+    device_scroll: gpui::ScrollHandle,
     devices: Devices,
     /// The Camera section: its select and Test Video.
     pub(super) camera: super::voice_camera::CameraPage,
@@ -798,6 +851,7 @@ pub(in crate::ui) struct VoiceState {
     pub(super) soundboard_server_search:
         Option<(gpui::Entity<crate::editor::Editor>, gpui::Subscription)>,
     pub(super) soundboard_server_query: String,
+    pub(super) soundboard_server_scroll: gpui::ScrollHandle,
 }
 
 impl VoiceState {
@@ -820,12 +874,14 @@ impl VoiceState {
             slider_focus: Default::default(),
             hovered_slider: None,
             device_open: None,
+            device_scroll: gpui::ScrollHandle::new(),
             devices: Devices::default(),
             camera: Default::default(),
             page_shown: false,
             extra: extra::Extra::restore(),
             soundboard_server_search: None,
             soundboard_server_query: String::new(),
+            soundboard_server_scroll: gpui::ScrollHandle::new(),
         }
     }
 
@@ -870,14 +926,14 @@ impl VoiceState {
         &mut self,
         modifiers: Modifiers,
         after: &[u32],
-        raw_tap: bool,
+        raw: RawModifierTrack,
     ) -> (Vec<u32>, bool, bool) {
         let before = std::mem::replace(&mut self.held_modifiers, after.to_vec());
         self.modifiers = modifiers;
         let mut ended = false;
         for code in &before {
             if !after.contains(code) {
-                if !raw_tap && self.apply_recorded_release(KEYBOARD_KEY, *code) {
+                if !raw.owns(*code) && self.apply_recorded_release(KEYBOARD_KEY, *code) {
                     ended = true;
                 }
                 self.held.retain(|held| held != code);
@@ -887,7 +943,7 @@ impl VoiceState {
         for &code in after {
             if !before.contains(&code) {
                 if self.recording {
-                    if !raw_tap && self.apply_recorded_part(KEYBOARD_KEY, code) {
+                    if !raw.is_active() && self.apply_recorded_part(KEYBOARD_KEY, code) {
                         saved = true;
                     }
                 } else if !self.held.contains(&code) {
@@ -1471,7 +1527,7 @@ impl Root {
                 self.kb_sync_hooks();
                 self.sync_mouse_record_tap();
             } else if let Some(code) = code {
-                if self.modifier_record_tap.is_some() {
+                if self.has_modifier_record_tap() {
                     for modifier in current_mods {
                         self.record_part(KEYBOARD_KEY, modifier);
                     }
@@ -1524,19 +1580,20 @@ impl Root {
 
     /// gpui reports modifier keys only as a change of the set held; on Windows we resolve exact sides.
     pub(in crate::ui) fn voice_modifiers(&mut self, modifiers: Modifiers, cx: &mut Context<Self>) {
-        let raw_tap = self.modifier_record_tap.is_some();
+        let raw = self.active_raw_modifiers();
         let after = resolved_modifier_codes(&modifiers);
-        self.clips_modifiers_codes(&after, raw_tap, cx);
-        let (before, saved, ended) = self.voice.apply_modifier_codes(modifiers, &after, raw_tap);
-        if !raw_tap {
-            self.kb_modifiers_codes(&before, &after, cx);
-        }
+        self.clips_modifiers_codes(&after, raw, cx);
+        let (before, saved, ended) = self.voice.apply_modifier_codes(modifiers, &after, raw);
+        self.kb_modifiers_codes(&before, &after, raw, cx);
         if ended {
+            self.sync_ptt_hook();
             self.kb_sync_hooks();
             self.sync_mouse_record_tap();
         }
         if saved {
             self.voice_commit();
+            cx.notify();
+        } else if ended {
             cx.notify();
         }
         self.update_push_to_talk();
@@ -1551,8 +1608,17 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         if self.clips_raw_modifier(code, down, cx) || self.kb_raw_modifier(code, down, cx) {
+            if self.is_recording_shortcut() {
+                self.raw_modifiers.observe(code, down);
+            } else {
+                self.raw_modifiers.reset();
+            }
             return;
         }
+        if !self.voice.recording {
+            return;
+        }
+        self.raw_modifiers.observe(code, down);
         let (saved, ended) = self.voice.apply_raw_modifier(code, down);
         if saved {
             self.voice_commit();
@@ -1582,9 +1648,18 @@ impl Root {
         &self.voice.held_modifiers
     }
 
-    /// Whether the native side-specific modifier tap is currently feeding active shortcut recorders.
+    /// Native modifier-tap state for the current shortcut recording session.
+    pub(in crate::ui) fn active_raw_modifiers(&self) -> RawModifierTrack {
+        if self.modifier_record_tap.is_some() {
+            self.raw_modifiers
+        } else {
+            RawModifierTrack::default()
+        }
+    }
+
+    /// Whether the native side-specific modifier tap has delivered a press for the active recording.
     pub(in crate::ui) fn has_modifier_record_tap(&self) -> bool {
-        self.modifier_record_tap.is_some()
+        self.active_raw_modifiers().is_active()
     }
 
     /// The codes of the keys down in the window.
@@ -1594,8 +1669,12 @@ impl Root {
 
     /// Another keybind recorder took over: this one stops.
     pub(in crate::ui) fn voice_stop_recording(&mut self) {
+        if !self.voice.recording && self.voice.recording_held.is_empty() {
+            return;
+        }
         self.voice.recording = false;
         self.voice.recording_held.clear();
+        self.sync_ptt_hook();
         self.sync_mouse_record_tap();
     }
 
@@ -1788,6 +1867,7 @@ impl Root {
             if let Some(tap) = self.modifier_record_tap.take() {
                 tap.stop();
             }
+            self.raw_modifiers.reset();
             return;
         }
         if self.mouse_record_tap.is_none() {
@@ -2491,6 +2571,9 @@ impl Root {
                 } else {
                     this.voice.devices = Devices::read();
                     this.voice.device_open = Some(side);
+                    this.voice
+                        .device_scroll
+                        .set_offset(gpui::point(px(0.), px(0.)));
                 }
                 this.voice_sync_select_flag();
                 cx.notify();
@@ -2644,9 +2727,30 @@ impl Root {
                                 .border_color(color("--border-subtle"))
                                 .bg(color("--background-surface-higher"))
                                 .shadow(vec![super::super::shadow_high()])
-                                .max_h(px(320.))
-                                .overflow_y_scroll()
-                                .child(div().flex().flex_col().children(rows)),
+                                .overflow_hidden()
+                                // `listBox_b5PEJH` (`475825.Ei`, `auto_tqapBM`).
+                                .child({
+                                    let scroll = self.voice.device_scroll.clone();
+                                    let scrollable = scroll.max_offset().y > px(0.5);
+                                    div()
+                                        .relative()
+                                        .w_full()
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "voice-device-rows-{side:?}"
+                                                )))
+                                                .w_full()
+                                                .when(scrollable, |list| {
+                                                    list.pr(px(crate::ui::scrollbar::AUTO.gutter))
+                                                })
+                                                .max_h(px(320.))
+                                                .overflow_y_scroll()
+                                                .track_scroll(&scroll)
+                                                .child(div().flex().flex_col().children(rows)),
+                                        )
+                                        .child(super::auto_scrollbar(scroll))
+                                }),
                             )
                             .with_priority(2),
                         )
@@ -2898,6 +3002,9 @@ impl Root {
                     .hover(|style| style.border_color(color("--border-strong")))
             })
             .on_click(cx.listener(|this, _, _, cx| {
+                this.kb_stop_recording();
+                this.clips_stop_recording();
+                this.raw_modifiers.reset();
                 this.voice.recording = !this.voice.recording;
                 this.voice.recording_held.clear();
                 this.voice.held.clear();
@@ -3346,19 +3453,72 @@ mod tests {
     fn voice_recorder_captures_right_modifiers_and_both_sides_simultaneously() {
         let mut voice = VoiceState::restore();
         voice.recording = true;
-        // Single right modifier PTT (Right Ctrl).
+        // Single right modifier PTT (Right Ctrl); a lone release must never activate raw-tap suppression.
+        let mut raw = RawModifierTrack::default();
+        raw.observe(163, false);
+        assert!(!raw.is_active());
+        assert!(!raw.owns(163));
+        raw.observe(163, true);
+        assert!(raw.is_active());
+        assert!(raw.owns(163));
         assert_eq!(voice.apply_raw_modifier(163, true), (true, false));
-        // Duplicate repeat down is ignored; GPUI ModifiersChanged is ignored while raw tap is active.
+        // Duplicate repeat down is ignored; GPUI ModifiersChanged additions are ignored once raw tap delivered a press.
         assert_eq!(voice.apply_raw_modifier(163, true), (false, false));
         let ctrl_mod = Modifiers {
             control: true,
             ..Modifiers::default()
         };
         assert_eq!(
-            voice.apply_modifier_codes(ctrl_mod, &[162], true),
+            voice.apply_modifier_codes(ctrl_mod, &[162], raw),
             (Vec::new(), false, false)
         );
         assert_eq!(voice.stored.shortcut, vec![[KEYBOARD_KEY, 163, WINDOWS]]);
+        raw.observe(163, false);
+        assert_eq!(voice.apply_raw_modifier(163, false), (false, true));
+        assert!(!voice.recording);
+
+        // Silent tap (installed, zero raw events received yet): window ModifiersChanged records & releases
+        // exact left/right modifiers instead of dropping all Shift/Ctrl/Alt keys.
+        let silent = RawModifierTrack::default();
+        voice.recording = true;
+        voice.recording_held.clear();
+        voice.held_modifiers.clear();
+        let shift_mod = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(
+            voice.apply_modifier_codes(shift_mod, &[161], silent),
+            (Vec::new(), true, false)
+        );
+        assert_eq!(voice.stored.shortcut, vec![[KEYBOARD_KEY, 161, WINDOWS]]);
+        assert_eq!(
+            voice.apply_modifier_codes(Modifiers::default(), &[], silent),
+            (vec![161], false, true)
+        );
+        assert!(!voice.recording);
+
+        // Window modifier recorded before a different key arrived via the raw tap still releases via ModifiersChanged.
+        let mut mixed = RawModifierTrack::default();
+        voice.recording = true;
+        voice.recording_held.clear();
+        voice.held_modifiers.clear();
+        assert_eq!(
+            voice.apply_modifier_codes(shift_mod, &[160], mixed),
+            (Vec::new(), true, false)
+        );
+        mixed.observe(163, true);
+        assert_eq!(voice.apply_raw_modifier(163, true), (true, false));
+        assert_eq!(
+            voice.stored.shortcut,
+            vec![[KEYBOARD_KEY, 160, WINDOWS], [KEYBOARD_KEY, 163, WINDOWS]]
+        );
+        assert_eq!(
+            voice.apply_modifier_codes(ctrl_mod, &[163], mixed),
+            (vec![160], false, false)
+        );
+        assert!(voice.recording);
+        mixed.observe(163, false);
         assert_eq!(voice.apply_raw_modifier(163, false), (false, true));
         assert!(!voice.recording);
 
@@ -3382,11 +3542,13 @@ mod tests {
             alt: true,
             ..Modifiers::default()
         };
-        voice.apply_modifier_codes(alt_mod, &[164], false);
+        let idle = RawModifierTrack::default();
+        voice.held_modifiers.clear();
+        voice.apply_modifier_codes(alt_mod, &[164], idle);
         assert_eq!(voice.held, vec![164]);
-        voice.apply_modifier_codes(alt_mod, &[165], false);
+        voice.apply_modifier_codes(alt_mod, &[165], idle);
         assert_eq!(voice.held, vec![165]);
-        voice.apply_modifier_codes(Modifiers::default(), &[], false);
+        voice.apply_modifier_codes(Modifiers::default(), &[], idle);
         assert!(voice.held.is_empty());
 
         // Stored round-trip preserves side-specific right modifier codes.

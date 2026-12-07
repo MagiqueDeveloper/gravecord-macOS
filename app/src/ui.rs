@@ -37,6 +37,8 @@ mod activity_sync;
 mod add_server;
 mod age_verification_modal;
 mod alt_text;
+#[cfg(test)]
+mod anim_soak;
 mod announcements;
 mod app_channel;
 mod app_dm;
@@ -155,6 +157,7 @@ mod inventory_feed;
 mod inventory_popout;
 mod integration_apps;
 mod invite;
+mod gift_box_player;
 mod gift_embed;
 mod invite_embed;
 mod join_request_page;
@@ -1146,6 +1149,7 @@ pub struct Root {
     shop_collections_overlay: Option<shop::collections::ShopCollectionsOverlay>,
     /// What's New changelog modal (module 837601, `changelog`).
     changelog_modal: Option<changelog::ChangelogModal>,
+    changelog_scroll: gpui::ScrollHandle,
     /// Quest dismiss survey 2-slide modal (modules 321538 + 798899, `quest_survey`).
     quest_survey_modal: Option<quest_survey::QuestSurveyModal>,
     /// Application Test Mode modal (module 868511, `app_test_mode`).
@@ -1467,9 +1471,11 @@ pub struct Root {
     thread_browser: Option<threads::ThreadBrowser>,
     /// "All Active Threads" (`threads.rs`, from the server menu).
     thread_modal: bool,
+    thread_modal_scroll: gpui::ScrollHandle,
     new_thread: Option<threads::NewThread>,
     pending_thread_message: Option<String>,
     inbox: Option<inbox::InboxTab>,
+    inbox_scroll: gpui::ScrollHandle,
     /// App Title Bar Friends List Popout (module 824042).
     friends_popout: friends_popout::FriendsPopoutState,
     inbox_read: HashSet<Id>,
@@ -1504,6 +1510,8 @@ pub struct Root {
     notify_submenu: Option<Bounds<Pixels>>,
     /// The open Pinned Messages popout, by the anchor key of the button that opened it.
     pins_open: Option<&'static str>,
+    pins_scroll: gpui::ScrollHandle,
+    active_now_scroll: gpui::ScrollHandle,
     pins_loading_more: bool,
     confirm_unpin: Option<Message>,
     forward: Option<forward::Forward>,
@@ -1515,6 +1523,7 @@ pub struct Root {
     profile_editor: Option<profile_editor::Open>,
     /// Invite codes already resolved or on their way.
     requested_invites: HashSet<String>,
+    expanded_invites: HashSet<String>,
     /// The command mentions of the loaded messages that are links here (module 990474), by id and name; worked out
     /// when the messages or the command index change, never while painting.
     command_mentions: Vec<(u64, String)>,
@@ -1663,6 +1672,8 @@ pub struct Root {
     mouse_record_tap: Option<dc_hotkey::MouseTap>,
     /// Global side-specific modifier listener while recording a voice, keybind, or clip shortcut.
     modifier_record_tap: Option<dc_hotkey::ModifierTap>,
+    /// Tracks whether `modifier_record_tap` has delivered a press in the current recording session.
+    raw_modifiers: settings::RawModifierTrack,
     /// Push to talk is down, as far as the sounds know.
     ptt_down: bool,
     /// Users the voice connection reports as speaking.
@@ -2009,6 +2020,7 @@ impl Root {
             nitro_mgmt_overlay: None,
             shop_collections_overlay: None,
             changelog_modal: None,
+            changelog_scroll: gpui::ScrollHandle::new(),
             quest_survey_modal: None,
             app_test_mode_modal: None,
             app_test_mode_active: Default::default(),
@@ -2210,9 +2222,11 @@ impl Root {
             mod_view: None,
             thread_browser: None,
             thread_modal: false,
+            thread_modal_scroll: gpui::ScrollHandle::new(),
             new_thread: None,
             pending_thread_message: None,
             inbox: None,
+            inbox_scroll: gpui::ScrollHandle::new(),
             friends_popout: friends_popout::FriendsPopoutState::default(),
             inbox_read: HashSet::new(),
             inbox_collapsed: HashSet::new(),
@@ -2240,6 +2254,8 @@ impl Root {
             notify_anchor: None,
             notify_submenu: None,
             pins_open: None,
+            pins_scroll: gpui::ScrollHandle::new(),
+            active_now_scroll: gpui::ScrollHandle::new(),
             pins_loading_more: false,
             confirm_unpin: None,
             forward: None,
@@ -2250,6 +2266,7 @@ impl Root {
             full_profile: None,
             profile_editor: None,
             requested_invites: HashSet::new(),
+            expanded_invites: HashSet::new(),
             command_mentions: Vec::new(),
             generated_images: std::cell::RefCell::new(HashMap::new()),
             voice_backdrops: std::cell::RefCell::new(HashMap::new()),
@@ -2343,6 +2360,7 @@ impl Root {
             ptt_hook: None,
             mouse_record_tap: None,
             modifier_record_tap: None,
+            raw_modifiers: settings::RawModifierTrack::default(),
             ptt_down: false,
             self_mute: false,
             self_deaf: false,
@@ -2531,11 +2549,7 @@ impl Root {
             .map_or(0., |lines| {
                 8. + lines.len() as f32 * 16. + lines.len().saturating_sub(1) as f32 * 2.
             });
-        let notice_h = if self.notice_bar(cx).is_some() {
-            36.
-        } else {
-            0.
-        };
+        let notice_h = self.notice_bar_height(cx);
         (f32::from(window.viewport_size().height) - title_h - dev_h - notice_h).max(1.)
     }
 
@@ -3284,6 +3298,9 @@ impl Root {
                 {
                     self.sync_guild_icon(gid);
                     self.request_role_icon_images();
+                    if name == "GUILD_UPDATE" {
+                        self.sync_community_overview(gid, &data, cx);
+                    }
                 }
                 if name == "GUILD_CREATE"
                     && let Some(joined) = self.pending_join
@@ -4410,6 +4427,12 @@ impl Root {
                     self.invite_fetched(&key);
                     self.invite_click_resolved(&key, cx);
                 }
+                if let Some(gid) = key
+                    .strip_prefix("guildprof:")
+                    .and_then(|guild| guild.parse::<Id>().ok())
+                {
+                    self.request_guild_profile_images(gid);
+                }
                 if key.starts_with("command-index:") {
                     self.refresh_command_mentions();
                 }
@@ -4569,6 +4592,8 @@ impl Root {
                     self.profile_effect_art_failed(&key, failure, cx);
                 } else if key.starts_with(sticker_player::PREFIX) {
                     self.sticker_art_failed(&key);
+                } else if key.starts_with(gift_box_player::PREFIX) {
+                    self.gift_box_art_failed(&key, cx);
                 } else if key.starts_with(inline_video::PREFIX) {
                     self.inline_video_failed(&key);
                     cx.notify();
@@ -4591,6 +4616,9 @@ impl Root {
             }
             Update::Image { key, bytes, .. } if key.starts_with(sticker_player::PREFIX) => {
                 self.sticker_art_fetched(&key, bytes, cx);
+            }
+            Update::Image { key, bytes, .. } if key.starts_with(gift_box_player::PREFIX) => {
+                self.gift_box_art_fetched(&key, bytes, cx);
             }
             Update::Image { key, bytes, .. } if key.starts_with(inline_video::PREFIX) => {
                 self.inline_video_fetched(&key, bytes);
@@ -4934,6 +4962,8 @@ impl Root {
         if !same_channel {
             self.thread_side = None;
             self.forum_post_full_view = None;
+            self.vv.full_chat.clear();
+            self.app_channels.full_chat_channels.clear();
             motion::arrival::clear();
             motion::reactions::clear();
         }
@@ -7079,7 +7109,10 @@ impl Root {
                 || self.current_channel().is_some_and(|channel| {
                     matches!(channel.kind, ChannelKind::Text | ChannelKind::Other(5))
                 }));
-        if complete && (self.current_dm().is_some() || self.voice_view_open() || text_start) {
+        let is_voice_channel = self
+            .current_channel()
+            .is_some_and(|channel| channel.kind == ChannelKind::Voice);
+        if complete && (self.current_dm().is_some() || is_voice_channel || text_start) {
             self.rows.push(Row::Welcome);
         }
         if complete && in_post {
@@ -9259,6 +9292,7 @@ impl Root {
                     } else {
                         let guild = this.guild;
                         if let Some(guild) = guild {
+                            this.vv.full_chat.remove(&target);
                             this.select(guild, Some(target));
                             this.request_images();
                             if this.composer_reachable() {
@@ -9441,6 +9475,7 @@ impl Root {
                                                         move |this, _, window, cx| {
                                                             cx.stop_propagation();
                                                             if let Some(guild) = this.guild {
+                                                                this.vv.full_chat.remove(&target);
                                                                 this.vv.chat_open.insert(target);
                                                                 this.select(guild, Some(target));
                                                                 if this.composer_reachable() {
@@ -10876,7 +10911,53 @@ impl Root {
     /// A topic with markup goes through the markdown text (`parseTruncatedTopic` of module 46054).
     /// A click opens Channel Topic (module 181094, `handleOpenTopic`), unless it was on a link, a mention or an emoji
     /// of the topic. Renders the linked lobby badge when `linked_lobby_application_id` is set.
-    fn header_topic(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// Modules 96787 / 885902 / 278296: `• Discoverable` header indicator with rich bottom tooltip.
+    fn header_discoverable(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.in_favorites() {
+            return None;
+        }
+        let guild = self.current_guild()?;
+        let channel_id = self.channel?;
+        if !dc_state::is_channel_discoverable_header(guild, channel_id, &self.stores.experiments) {
+            return None;
+        }
+        let label = div()
+            .flex_none()
+            .cursor_default()
+            .text_size(px(14.))
+            .line_height(px(18.))
+            .font_weight(FontWeight(500.))
+            .text_color(color("--text-muted"))
+            .child(dc_intl::t("uneDIi"));
+        let tipped = self.with_tip(
+            SharedString::from(format!("header-discoverable-{channel_id}")),
+            tooltip::Tip::body(
+                tooltip::Body::Rich(dc_intl::t("uneDIi").into(), dc_intl::t("01KOls").into()),
+                tooltip::Side::Bottom,
+            ),
+            label,
+            cx,
+        );
+        Some(
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(4.))
+                        .ml(px(4.))
+                        .mr(px(12.))
+                        .rounded_full()
+                        .bg(color("--background-mod-strong")),
+                )
+                .child(tipped)
+                .into_any_element(),
+        )
+    }
+
+    fn header_topic(&self, leading_bar: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
         self.guild?;
         // `showTopic: !h && !u` of module 289287: no topic beside the Favorites breadcrumb.
         if self.in_favorites() {
@@ -10965,20 +11046,28 @@ impl Root {
                     }
                 })
         });
+        let divider = if leading_bar {
+            div()
+                .flex_none()
+                .w(px(1.))
+                .h(px(16.))
+                .ml(px(8.))
+                .bg(color("--border-subtle"))
+        } else {
+            div()
+                .flex_none()
+                .size(px(4.))
+                .mx(px(4.))
+                .rounded_full()
+                .bg(color("--background-mod-strong"))
+        };
         Some(
             div()
                 .flex()
                 .items_center()
                 .min_w(px(0.))
                 .flex_1()
-                .child(
-                    div()
-                        .flex_none()
-                        .size(px(4.))
-                        .mx(px(4.))
-                        .rounded_full()
-                        .bg(color("--background-mod-strong")),
-                )
+                .child(divider)
                 .children(lobby_el)
                 .children(topic_el)
                 .into_any_element(),
@@ -11012,7 +11101,8 @@ impl Root {
                 (forum.id, forum.name.clone(), channel_icon::name(&facts))
             });
         let dm_channel = self.current_dm().map(|channel| channel.id);
-        let topic = self.header_topic(cx);
+        let discoverable = self.header_discoverable(cx);
+        let topic = self.header_topic(discoverable.is_some(), cx);
         let has_topic = topic.is_some();
         let dm_user = self
             .current_dm()
@@ -11450,6 +11540,7 @@ impl Root {
                         )
                     }),
             )
+            .children(discoverable)
             .children(topic)
             // With a topic the topic takes the free space (`children_ybUK7Z` is `flex: 1 1 0`), so it is cut before the
             // toolbar gives up any width.
@@ -11815,6 +11906,39 @@ impl Root {
                                     .justify_center()
                                     .child(icon("more_horizontal", 20., "--text-muted")),
                             )
+                        }))
+                        // Full-view Voice / Stage chat (`IxVmZi`): return back to split view (`bX7EaG`).
+                        .children(self.voice_or_stage_full_chat_channel().map(|channel| {
+                            self.header_stop(
+                                self.with_tip(
+                                    "voice-chat-split-view",
+                                    Tip::text(dc_intl::t("bX7EaG"), Side::Bottom),
+                                    div()
+                                        .group("header-voice-chat-split")
+                                        .size(px(32.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            icon("grid_square", 20., "--text-muted").group_hover(
+                                                "header-voice-chat-split",
+                                                |style| {
+                                                    style.text_color(color(
+                                                        "--interactive-text-default",
+                                                    ))
+                                                },
+                                            ),
+                                        ),
+                                    cx,
+                                ),
+                                "voice-chat-split-view",
+                                cx,
+                            )
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.tip = None;
+                                this.open_channel_split_view(channel, cx);
+                            }))
                         })),
                 )
             })
@@ -14175,7 +14299,10 @@ impl Root {
             Row::PostIntro => self.forum_post_intro(),
             Row::PostActions => self.forum_post_actions(cx),
             Row::Blocked { first, count, kind } => self.blocked_row(*first, *count, *kind, cx),
-            Row::Welcome => if self.voice_view_open() {
+            Row::Welcome => if self
+                .current_channel()
+                .is_some_and(|channel| channel.kind == ChannelKind::Voice)
+            {
                 self.voice_welcome(cx)
             } else if let Some(thread) = self.current_thread() {
                 Some(self.thread_welcome(&thread))
@@ -15842,8 +15969,10 @@ impl Root {
         let placeholder = if self.current_thread().is_some() {
             dc_intl::t!("8lzR/R", channel = format!("\"{}\"", self.channel_title()))
         } else {
-            // A voice channel's chat names it without the hash.
-            let prefix = if self.voice_view_open() {
+            // A voice or stage channel's chat names it without the hash (docked or full view).
+            let prefix = if self.current_channel().is_some_and(|channel| {
+                channel.kind == ChannelKind::Voice || Self::is_stage_channel(channel)
+            }) {
                 ""
             } else if self.guild.is_some() {
                 "#"
@@ -17429,7 +17558,9 @@ impl Render for Root {
             self.pref_on("reduced_motion", false),
             motion::cached_system_preference(),
         ));
+        let window_visible = memory_release::window_effectively_visible(window);
         motion::set_window_active(window.is_window_active());
+        motion::set_window_visible(window_visible);
         dc_http::set_focused(window.is_window_active());
         self.video_note_window(window, cx);
         // Not in the pinned client: VoiceStats follows its own switch (`plugin_hooks/voice_stats.rs`).
@@ -17579,6 +17710,7 @@ impl Render for Root {
         self.message_peek_prepare();
         // Not in the pinned client: CustomRPC's activity (`plugin_hooks/custom_rpc.rs`).
         self.custom_rpc_prepare();
+        self.schedule_presence_retry(cx);
         // Not in the pinned client: Experiments' bucket overrides (`plugin_hooks/experiments.rs`).
         self.experiments_prepare();
         // Not in the pinned client: ClipUpload's participant pictures (`plugin_hooks/clip_upload.rs`).
@@ -17648,6 +17780,7 @@ impl Render for Root {
                     self.zoom_factor().to_bits(),
                     motion::reduced(),
                     window.is_window_active(),
+                    window_visible,
                     self.pref_on("high_contrast_mode", false),
                 ),
                 (
@@ -19006,7 +19139,6 @@ impl Render for Root {
                             ))
                         }),
                 )
-                .children(self.notice_bar(cx))
                 .child({
                     let rail = self
                         .regions
@@ -19554,7 +19686,7 @@ impl Render for Root {
             .children(self.camera_error_modal(cx))
             .children(self.incoming_call_layer(window, cx))
             .children(self.search_filters_modal(cx))
-            .children(self.add_server_modal(cx))
+            .children(self.add_server_modal(window, cx))
             .children(
                 (!self.invite_over_events())
                     .then(|| self.invite_modal(cx))
@@ -19967,6 +20099,7 @@ pub fn bind_focus(root: &gpui::Entity<Root>, window: &mut Window, cx: &mut App) 
     // Without the system-wide hook, push to talk is only seen while the window is active.
     root.update(cx, |this, cx| {
         let initial_active = window.is_window_active();
+        motion::set_window_visible(memory_release::window_effectively_visible(window));
         this.notification_focused = initial_active;
         this.start_inventory_idle_timer(cx);
         this.notification_runtime.attach(window, cx);
@@ -19975,6 +20108,7 @@ pub fn bind_focus(root: &gpui::Entity<Root>, window: &mut Window, cx: &mut App) 
         let mut activation = ActivationTracker::new(initial_active, Instant::now());
         cx.observe_window_activation(window, move |this, window, cx| {
             let active = window.is_window_active();
+            motion::set_window_active(active);
             this.notification_focus_changed(active, cx);
             // `APP_STATE_UPDATE` to active: the gateway and the call reset their backoff.
             if activation.observe(active, Instant::now()) {
@@ -19982,21 +20116,35 @@ pub fn bind_focus(root: &gpui::Entity<Root>, window: &mut Window, cx: &mut App) 
             }
             this.schedule_inventory(cx);
             if active {
+                // Clear occlusion and restore priority class / EcoQoS synchronously before flushing
+                // held updates so the focus-restore frame never runs throttled on efficiency cores.
+                let was_occluded = memory_release::on_window_focused();
+                this.update_power_mode(cx);
                 this.flush_held_updates(cx);
+                if was_occluded {
+                    cx.notify();
+                }
             } else {
                 // Pictures off screen go sooner while the client is in the background.
                 image_cache::start(cx);
                 this.kb_window_blur(cx);
                 this.release_push_to_talk_on_blur();
                 this.dismiss_transient_on_blur(cx);
+                // Once focus has settled: it may only have moved to another window of the client.
+                cx.defer_in(window, move |this, _, cx| {
+                    if memory_release::client_unfocused(cx) {
+                        let became_unoccluded =
+                            memory_release::on_window_unfocused(this.weak.clone(), cx);
+                        this.update_power_mode(cx);
+                        if became_unoccluded {
+                            cx.notify();
+                        }
+                        this.release_memory(memory_release::Reason::Unfocused, cx);
+                    } else {
+                        this.update_power_mode(cx);
+                    }
+                });
             }
-            // Once focus has settled: it may only have moved to another window of the client.
-            cx.defer_in(window, move |this, _, cx| {
-                this.update_power_mode(cx);
-                if !active && memory_release::client_unfocused(cx) {
-                    this.release_memory(memory_release::Reason::Unfocused, cx);
-                }
-            });
         })
         .detach();
     });

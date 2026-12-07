@@ -689,7 +689,7 @@ static IMAGE_FETCHES_BG: tokio::sync::Semaphore = tokio::sync::Semaphore::const_
 static IMAGE_FETCHES_CHROME: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(6);
 /// The GIF picker's own lane: a picker opening or scrolling asks for its tiles by the dozen, and on the shared
 /// background lane they queued behind the Shop's and every other bulk picture.
-static IMAGE_FETCHES_PICKER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+static IMAGE_FETCHES_PICKER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(12);
 /// The Shop's own lane. The official client asks for a Shop page's pictures all at once over one HTTP/2 connection;
 /// six at a time on the shared background lane, behind avatars and other bulk pictures, a page of fifty filled in for
 /// seconds.
@@ -752,6 +752,7 @@ pub(crate) fn is_high_priority_image(key: &str) -> bool {
         || key.starts_with("lightbox:")
         || key.starts_with("sticker:")
         || key.starts_with("stickeranim:")
+        || key.starts_with("giftboxanim:")
         || key.starts_with("custom:")
         || key.starts_with("custom-animated:")
         || key.starts_with("emoji-id:")
@@ -782,6 +783,16 @@ pub(crate) fn is_chrome_priority_image(key: &str) -> bool {
 const PAGE_HEDGE_AFTER: std::time::Duration = std::time::Duration::from_millis(1500);
 const IMAGE_HEADER_HEDGE: std::time::Duration = std::time::Duration::from_secs(2);
 const IMAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// Shorter per-tile timeout for GIF picker fetches so stalled third-party CDNs do not pin picker slots for a minute.
+const IMAGE_PICKER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+pub(crate) fn image_fetch_timeout(key: &str) -> std::time::Duration {
+    if is_picker_image(key) {
+        IMAGE_PICKER_TIMEOUT
+    } else {
+        IMAGE_TIMEOUT
+    }
+}
 /// Download slots not in use, for the harness's `badge state` line.
 #[cfg(feature = "capture")]
 pub(crate) fn image_permits_free() -> usize {
@@ -1038,6 +1049,7 @@ pub(crate) fn disk_cacheable_raw_image_kind(key: &str, url: &str) -> bool {
         || key.starts_with("badge:")
         || key.starts_with("badge-art:")
         || key.starts_with("nitro")
+        || key.starts_with("giftboxanim:")
         || key.starts_with("profile-game:")
         || url.contains("/collectibles-shop/")
         || url.contains("/avatar-decoration-presets/")
@@ -1055,6 +1067,7 @@ pub(crate) fn disk_cacheable_raw_image_kind(key: &str, url: &str) -> bool {
         || url.contains("/home-headers/")
         || url.contains("/promotions/premium-marketing/")
         || url.contains("/discovery-splashes/")
+        || url.contains("/splashes/")
         || url.contains("/icons/")
 }
 
@@ -1093,6 +1106,8 @@ pub(crate) fn is_immutable_cdn_url(url: &str) -> bool {
         "/collectibles-shop/",
         "/icons/",
         "/banners/",
+        "/splashes/",
+        "/discovery-splashes/",
         "/avatar-decoration-presets/",
         "/assets/content/",
         "/badge-icons/",
@@ -1376,21 +1391,8 @@ impl Drop for SettingsWrite {
 /// longer side. The renderer has no merge paths (`mm`, the "Zipper" layer): they are left out, which keeps the
 /// shapes' own fills and strokes.
 pub(crate) fn gift_box_png(json: &[u8], side: u32, frame: f32) -> Option<Vec<u8>> {
-    fn strip(value: &mut Value) {
-        match value {
-            Value::Object(map) => {
-                if let Some(Value::Array(items)) = map.get_mut("it") {
-                    items.retain(|item| item["ty"] != "mm");
-                }
-                map.values_mut().for_each(strip);
-            }
-            Value::Array(list) => list.iter_mut().for_each(strip),
-            _ => {}
-        }
-    }
-    let mut document: Value = serde_json::from_slice(json).ok()?;
-    strip(&mut document);
-    crate::lottie::frame_png(&serde_json::to_vec(&document).ok()?, side, Some(frame))
+    let cleaned = crate::lottie::strip_merge_paths(json)?;
+    crate::lottie::frame_png(&cleaned, side, Some(frame))
 }
 
 fn account_route(route: &str) -> bool {
@@ -5031,10 +5033,29 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                     } else if cache_raw {
                         let at = url.clone();
                         let lottie_still = is_lottie_still(&key, &at);
-                        let cached =
+                        let mut served_lottie_still = false;
+                        if lottie_still {
+                            let still_at = at.clone();
+                            let still = disk_cache_io(move || {
+                                crate::ui::shop::art_cache::read_lottie_still(&still_at)
+                            })
+                            .await
+                            .flatten();
+                            if let Some(still) = still {
+                                let _ = updates.send(image(key.clone(), still.bytes));
+                                if disk_copy_is_final(&key, &url, still.stale) {
+                                    return;
+                                }
+                                served_lottie_still = true;
+                            }
+                        }
+                        let cached = if served_lottie_still {
+                            None
+                        } else {
                             disk_cache_io(move || crate::ui::shop::art_cache::read_raw(&at))
                                 .await
-                                .flatten();
+                                .flatten()
+                        };
                         if let Some(cached) = cached {
                             let needs_mp4_decode =
                                 is_picker_image(&key) && cached.bytes.get(4..8) == Some(b"ftyp");
@@ -5056,6 +5077,16 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                                 cached_image_bytes(&key, false, cached.bytes)
                             };
                             if let Some(bytes) = decoded {
+                                if lottie_still {
+                                    let still_at = url.clone();
+                                    let png_for_cache = bytes.clone();
+                                    save_to_disk_cache(move || {
+                                        crate::ui::shop::art_cache::write_lottie_still(
+                                            &still_at,
+                                            &png_for_cache,
+                                        );
+                                    });
+                                }
                                 let _ = updates.send(image(key.clone(), bytes));
                                 if disk_copy_is_final(&key, &url, cached.stale) {
                                     return;
@@ -5120,10 +5151,11 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                             #[cfg(feature = "capture")]
                             let started = std::time::Instant::now();
                             // The client has no timeout of its own: a request that stalls would hold its slot for ever
-                            // and its picture would never arrive. It fails after `IMAGE_TIMEOUT` instead, and the UI
-                            // asks again.
+                            // and its picture would never arrive. It fails after `timeout` instead (`IMAGE_PICKER_TIMEOUT`
+                            // for picker tiles, `IMAGE_TIMEOUT` elsewhere), and the UI asks again.
+                            let timeout = image_fetch_timeout(&key);
                             let answer = tokio::time::timeout(
-                                IMAGE_TIMEOUT,
+                                timeout,
                                 client.fetch_public_hedged(&url, IMAGE_HEADER_HEDGE),
                             )
                             .await;
@@ -5139,7 +5171,7 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                                     if dc_http::plain::is_discord_url(&url) {
                                         client.reset_host_pool(&url);
                                     }
-                                    Err((format!("no answer in {} s", IMAGE_TIMEOUT.as_secs()), 0))
+                                    Err((format!("no answer in {} s", timeout.as_secs()), 0))
                                 }
                             };
                             // A body cut short (a connection dropped mid-transfer) would be stored and fail to decode for
@@ -5230,8 +5262,13 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                                 Ok(Some(bytes)) => {
                                     if let Some(raw) = raw_for_cache {
                                         let at = url.clone();
+                                        let png_for_cache = bytes.clone();
                                         save_to_disk_cache(move || {
                                             crate::ui::shop::art_cache::write_raw(&at, &raw);
+                                            crate::ui::shop::art_cache::write_lottie_still(
+                                                &at,
+                                                &png_for_cache,
+                                            );
                                         });
                                     }
                                     let _ = updates.send(image(key, bytes));
@@ -5610,6 +5647,7 @@ pub(crate) fn in_flight() -> usize {
 
 pub(crate) fn is_lottie_still(key: &str, url: &str) -> bool {
     !key.starts_with("stickeranim:")
+        && !key.starts_with("giftboxanim:")
         && url
             .split('?')
             .next()
@@ -8030,5 +8068,24 @@ mod sheet_tests {
         assert!(!is_shop_animated_url(
             "https://cdn.discordapp.com/media/v1/collectibles-shop/12345/static"
         ));
+    }
+
+    #[test]
+    fn picker_images_use_shorter_timeout_and_stay_disk_cacheable() {
+        use crate::net::{
+            IMAGE_PICKER_TIMEOUT, IMAGE_TIMEOUT, disk_cacheable_raw_image_kind,
+            image_fetch_timeout, is_picker_image,
+        };
+        for key in ["gif:123", "gif-category:happy", "gif-col:Favorites"] {
+            assert!(is_picker_image(key));
+            assert_eq!(image_fetch_timeout(key), IMAGE_PICKER_TIMEOUT);
+            assert!(disk_cacheable_raw_image_kind(
+                key,
+                "https://static.klipy.com/ii/abc/tiny.webp"
+            ));
+        }
+        assert_eq!(image_fetch_timeout("attachment:1"), IMAGE_TIMEOUT);
+        assert_eq!(image_fetch_timeout("avatar:1"), IMAGE_TIMEOUT);
+        assert_eq!(image_fetch_timeout("shop:img:1"), IMAGE_TIMEOUT);
     }
 }

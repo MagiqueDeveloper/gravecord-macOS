@@ -923,6 +923,33 @@ pub(crate) enum Offer {
     Dropped,
 }
 
+/// Evaluates the live zero-copy D3D11VA decode gate from raw environment values.
+///
+/// Disabled when `GRAVECORD_VIDEO_RGB` is set (CPU BGRA comparison mode) or when `GRAVECORD_LIVE_HW_DECODE` is
+/// explicitly turned off (`0`, `false`, `off`).
+fn live_hw_decode_allowed(
+    hw_decode: Option<&std::ffi::OsStr>,
+    video_rgb: Option<&std::ffi::OsStr>,
+) -> bool {
+    if !cfg!(windows) || video_rgb.is_some() {
+        return false;
+    }
+    let Some(raw) = hw_decode.and_then(|v| v.to_str()) else {
+        return true;
+    };
+    !matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "off"
+    )
+}
+
+fn live_hw_decode_enabled() -> bool {
+    live_hw_decode_allowed(
+        std::env::var_os("GRAVECORD_LIVE_HW_DECODE").as_deref(),
+        std::env::var_os("GRAVECORD_VIDEO_RGB").as_deref(),
+    )
+}
+
 /// One decoder thread per source. A `Decoder` is `!Send`, so each is created on its own thread.
 pub(crate) struct Decoders {
     hub: VideoHub,
@@ -1057,7 +1084,14 @@ impl Decoders {
             .spawn(move || {
                 let _unthrottled = dc_media::throttle::Guard::acquire();
                 let waiter = dc_media::throttle::Waiter::new();
-                let mut decoder = match Decoder::new() {
+                let use_live_gpu = live_hw_decode_enabled();
+                let adapter_luid = hub.gpu_adapter_luid();
+                let opened = if use_live_gpu {
+                    Decoder::new_live_gpu(adapter_luid)
+                } else {
+                    Decoder::new()
+                };
+                let mut decoder = match opened {
                     Ok(decoder) => {
                         *decoder_stats
                             .backend
@@ -1073,13 +1107,19 @@ impl Decoders {
                         return;
                     }
                 };
-                tracing::debug!(backend = ?decoder.backend(), "video decoder started");
+                tracing::debug!(
+                    backend = ?decoder.backend(),
+                    d3d11 = decoder.uses_d3d11(),
+                    adapter_luid = ?adapter_luid,
+                    "video decoder started"
+                );
                 // Access units wait here for their playout time, less what a decode takes, using a high-resolution
                 // waitable timer so waits don't round up to Windows' 15.6 ms system clock tick.
                 let mut held: std::collections::VecDeque<Job> = std::collections::VecDeque::new();
                 let mut cost = Duration::from_millis(5);
                 // The colour the latest SPS of the stream declared.
                 let mut colour = dc_media::Colour::default();
+                let mut eviction_pli_sent = false;
                 loop {
                     loop {
                         match receive.try_recv() {
@@ -1141,6 +1181,14 @@ impl Decoders {
                     cost = (cost * 7 + decoding.elapsed()) / 8;
                     if decoder.needs_keyframe() {
                         flag.store(true, Ordering::Release);
+                    }
+                    if decoder.eviction_pending() {
+                        if !eviction_pli_sent {
+                            flag.store(true, Ordering::Release);
+                            eviction_pli_sent = true;
+                        }
+                    } else {
+                        eviction_pli_sent = false;
                     }
                 }
             })
@@ -1729,5 +1777,32 @@ mod tests {
             "stale hold releases at 5 s"
         );
         let _ = seq;
+    }
+
+    #[test]
+    fn live_hw_decode_kill_switch_and_adapter_luid_hub() {
+        use std::ffi::OsStr;
+        assert_eq!(live_hw_decode_allowed(None, None), cfg!(windows));
+        assert_eq!(
+            live_hw_decode_allowed(Some(OsStr::new("1")), None),
+            cfg!(windows)
+        );
+        assert!(!live_hw_decode_allowed(Some(OsStr::new("0")), None));
+        assert!(!live_hw_decode_allowed(Some(OsStr::new("false")), None));
+        assert!(!live_hw_decode_allowed(Some(OsStr::new("OFF")), None));
+        assert!(!live_hw_decode_allowed(None, Some(OsStr::new("1"))));
+        assert!(!live_hw_decode_allowed(
+            Some(OsStr::new("1")),
+            Some(OsStr::new(""))
+        ));
+
+        let hub = VideoHub::new();
+        assert_eq!(hub.gpu_adapter_luid(), None);
+        hub.set_gpu_adapter_luid(Some(0));
+        assert_eq!(hub.gpu_adapter_luid(), Some(0));
+        hub.set_gpu_adapter_luid(Some(0x0000_0001_0000_F123));
+        assert_eq!(hub.gpu_adapter_luid(), Some(0x0000_0001_0000_F123));
+        hub.set_gpu_adapter_luid(None);
+        assert_eq!(hub.gpu_adapter_luid(), None);
     }
 }

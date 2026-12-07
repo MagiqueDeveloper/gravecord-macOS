@@ -672,6 +672,7 @@ impl VideoSender {
             if due <= now + MAX_EARLY_PROBE {
                 let result = self.probe(now, transport, &mut send);
                 transport.sent.probe = None;
+                self.set_in_flight(transport.sent.in_flight());
                 result?;
             }
             if self.probe_due().is_some() {
@@ -1107,5 +1108,32 @@ mod tests {
         sender.feedback(&late, &mut wire, first + Duration::from_secs(5));
         assert!(!sender.estimation(None).fallback);
         assert!(sender.estimation(None).transport_cc);
+    }
+
+    #[test]
+    fn probe_burst_updates_congestion_window_in_flight_before_early_return() {
+        let mut wire = Transport::new(Mode::Aes256GcmRtpSize, &[6u8; 32]);
+        let start = Instant::now();
+        let mut sender = VideoSender::new(10, 11, 500_000, CALL_START_BITRATE, 9_000_000);
+        sender.set_screen_share(true);
+        sender.set_congestion_window(true);
+        let mut keyframe = vec![0x55u8; 40_000];
+        keyframe[..5].copy_from_slice(&[0, 0, 0, 1, 0x65]);
+        assert!(sender.offer_plain(&keyframe, 0, true, start).unwrap());
+        assert!(sender.probe_due().is_some());
+        let mut bytes_sent = 0usize;
+        sender
+            .flush(start, &mut wire, |data| {
+                bytes_sent += data.len();
+                Ok(())
+            })
+            .unwrap();
+        assert!(bytes_sent > 0);
+        assert!(
+            sender.probe_due().is_some(),
+            "first probe burst leaves the cluster active and returns early"
+        );
+        assert_eq!(sender.cwnd.outstanding(), wire.sent.in_flight());
+        assert_eq!(sender.cwnd.outstanding(), bytes_sent);
     }
 }

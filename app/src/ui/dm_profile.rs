@@ -113,6 +113,16 @@ impl Palette {
         }
     }
 
+    /// Wishlist tile fill: `unthemed_token` when unthemed, `--background-mod-normal` on dark custom profile themes,
+    /// and `--opacity-white-24` on light custom profile themes.
+    pub(super) fn wishlist_tile_background(&self, unthemed_token: &str) -> Rgba {
+        match &self.theme {
+            Some(theme) if theme.light() => rgba(theme.tokens.color("--opacity-white-24")),
+            Some(theme) => theme.token("--background-mod-normal"),
+            None => color(unthemed_token),
+        }
+    }
+
     /// Widget add tile fill (`addButtonContainer_ECBSq8`).
     pub(super) fn tile_background(&self, hover: bool) -> Rgba {
         match &self.theme {
@@ -1703,53 +1713,87 @@ impl Root {
             return None;
         }
         let me = self.stores.current_user.as_ref().map(|u| u.id);
-        let can_gift = Some(user) != me;
+        let is_self = Some(user) == me;
+        let redesign = self.sidebar_redesign();
+        let (card_size, pad, row_width) = if redesign {
+            (WISHLIST_CARD, 8., 252.)
+        } else {
+            (90., 12., 284.)
+        };
+        let tile = palette.wishlist_tile_background("--background-mod-subtle");
+        let tile_border = palette.token("--border-muted");
+        let primary_bg = palette.token("--control-primary-background-default");
+        let primary_hover = palette.token("--control-primary-background-hover");
+        let primary_fg = palette.token("--control-primary-text-default");
         let more = items.len() > BREADCRUMB_ITEMS;
         let mut cards = Vec::new();
         for sku in items.into_iter().take(BREADCRUMB_ITEMS) {
-            let preview = self.editor_wishlist_preview(&sku, WISHLIST_CARD, window, cx);
-            let tile = palette.token("--user-profile-overlay-background");
-            let gift_sku = sku.clone();
+            let preview = self.editor_wishlist_preview(&sku, card_size, window, cx);
             let group_id = SharedString::from(format!("{place}-wishlist-grp-{sku}"));
+            let click_sku = sku.clone();
+            let details_sku = sku.clone();
             cards.push(
                 div()
                     .id(SharedString::from(format!("{place}-wishlist-{sku}")))
                     .group(group_id.clone())
                     .relative()
-                    .size(px(WISHLIST_CARD))
+                    .size(px(card_size))
                     .flex_none()
                     .rounded(px(8.))
                     .overflow_hidden()
                     .bg(tile)
+                    .shadow(vec![gpui::BoxShadow {
+                        color: hsla(0., 0., 0., 0.08),
+                        offset: gpui::point(px(0.), px(0.)),
+                        blur_radius: px(16.),
+                        spread_radius: px(0.),
+                        inset: false,
+                    }])
                     .cursor_pointer()
                     .children(preview)
-                    .when(can_gift, |card| {
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(tile_border),
+                    )
+                    .when(is_self, |card| {
                         card.child(
                             div()
-                                .id(SharedString::from(format!("{place}-wishlist-gift-{sku}")))
-                                .aria_label(dc_intl::t("JCFN/y"))
+                                .id(SharedString::from(format!("{place}-wishlist-details-{sku}")))
                                 .absolute()
+                                .left(px(4.))
                                 .right(px(4.))
                                 .bottom(px(4.))
-                                .size(px(24.))
+                                .h(px(28.))
                                 .rounded(px(6.))
-                                .bg(color("--background-brand"))
-                                .hover(|s| s.bg(color("--brand-560")))
+                                .bg(primary_bg)
+                                .hover(move |s| s.bg(primary_hover))
                                 .opacity(0.)
                                 .group_hover(group_id, |s| s.opacity(1.))
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .cursor_pointer()
+                                .text_size(px(12.))
+                                .line_height(px(16.))
+                                .font_weight(FontWeight(500.))
+                                .text_color(primary_fg)
+                                .child(dc_intl::t!("99GFiS"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.shop_open_gift(&gift_sku, Some(user), cx);
-                                }))
-                                .child(icon("shop_gift", 14., "--white")),
+                                    this.shop_open_product(&details_sku, cx);
+                                })),
                         )
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.shop_open_product(&sku, cx);
+                        if is_self {
+                            this.shop_open_product(&click_sku, cx);
+                        } else {
+                            this.shop_open_wishlist_gift(&click_sku, user, cx);
+                        }
                     }))
                     .into_any_element(),
             );
@@ -1779,13 +1823,13 @@ impl Root {
                     );
                 }))
         });
-        // `cardsContainer_78NJ3W`: `gap: calc(50% - size * 3 / 2)` of the 252px row.
-        let gap = (252. / 2. - WISHLIST_CARD * 3. / 2.).max(0.);
+        // `cardsContainer_78NJ3W`: `gap: calc(50% - size * 3 / 2)` of the row (252px redesigned, 284px classic).
+        let gap = (row_width / 2. - card_size * 3. / 2.).max(0.);
         Some(
             div()
                 .id(SharedString::from(format!("{place}-wishlist")))
                 .parity("dm-profile-wishlist")
-                .p(px(8.))
+                .p(px(pad))
                 .rounded(px(8.))
                 .bg(palette.token("--user-profile-overlay-background"))
                 .flex()

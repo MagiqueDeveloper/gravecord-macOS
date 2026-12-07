@@ -91,12 +91,7 @@ fn bench_go_live_1440p60_picture_path() {
         "local full-size NV12 handoff: {:.2} ms per picture",
         per(started.elapsed(), PICTURES)
     );
-    let local = Picture {
-        width: WIDTH as u32,
-        height: HEIGHT as u32,
-        layout: Layout::Nv12,
-        data: nv12.clone(),
-    };
+    let local = Picture::from_bytes(WIDTH as u32, HEIGHT as u32, Layout::Nv12, nv12.clone());
     let started = Instant::now();
     for _ in 0..30 {
         std::hint::black_box(local.to_bgra().unwrap());
@@ -205,7 +200,7 @@ fn bench_go_live_1440p60_picture_path() {
             last.width,
             last.height,
             last.layout,
-            last.data.len() as f64 / 1e6
+            last.layout.len(last.width, last.height).unwrap_or(0) as f64 / 1e6
         );
         // Picture quality: luma PSNR of every decoded picture against what was encoded.
         if pictures.len() == PICTURES {
@@ -213,7 +208,8 @@ fn bench_go_live_1440p60_picture_path() {
             let mut total = 0.0;
             for (index, picture) in pictures.iter().enumerate() {
                 let source = &inputs[index % inputs.len()][..luma];
-                let error: f64 = picture.data[..luma]
+                let data = picture.materialize().expect("picture bytes");
+                let error: f64 = data[..luma]
                     .iter()
                     .zip(source)
                     .map(|(a, b)| (f64::from(*a) - f64::from(*b)).powi(2))

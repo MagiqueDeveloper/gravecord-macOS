@@ -1001,7 +1001,13 @@ impl Root {
     pub(super) fn sticker_player_sweep(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut cache = self.sticker_ui.player.borrow_mut();
         cache.scale = window.scale_factor();
-        cache.focused = window.is_window_active() || cache.frozen_ms.is_some();
+        let focused = super::motion::effective_focus(
+            window.is_window_active(),
+            super::memory_release::window_effectively_visible(window),
+            super::plugin_hooks::always_animate_enabled()
+                && !super::voice_video::is_fake_unfocused(),
+        );
+        cache.focused = focused || cache.frozen_ms.is_some();
         if cache.clips.is_empty() && cache.arts.is_empty() && cache.retired.is_empty() {
             cache.pass += 1;
             return;

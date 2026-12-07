@@ -9,7 +9,7 @@ use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
 use crate::parity::Parity;
 use crate::ui::nitro_purchase::{
-    DEFAULT_GIFT_MESSAGE, GIFT_MESSAGE_LIMIT, GiftConfetti, GiftSound, characters_left,
+    GIFT_MESSAGE_LIMIT, GiftConfetti, GiftSound, characters_left,
 };
 use crate::ui::settings::billing::purchase_token;
 use crate::ui::settings::payment_sources::{PaymentSource, kind as ps_kind, sources_of};
@@ -63,6 +63,7 @@ pub(crate) struct FiatCheckout {
     pub recipient_validity: RecipientValidity,
     pub recipient_dropdown_open: bool,
     pub locked_recipient: bool,
+    pub from_wishlist: bool,
     pub recipient_list_scroll: ScrollHandle,
     pub recipient_filter: Option<Entity<Editor>>,
     pub recipient_filter_sub: Option<Subscription>,
@@ -103,6 +104,7 @@ impl FiatCheckout {
             recipient_validity: RecipientValidity::Idle,
             recipient_dropdown_open: false,
             locked_recipient: false,
+            from_wishlist: false,
             recipient_list_scroll: ScrollHandle::new(),
             recipient_filter: None,
             recipient_filter_sub: None,
@@ -219,6 +221,7 @@ impl Root {
         sku: &str,
         gift: bool,
         recipient_id: Option<dc_state::Id>,
+        from_wishlist: bool,
         cx: &mut Context<Self>,
     ) {
         self.request_billing();
@@ -229,6 +232,7 @@ impl Root {
         let selected_source = default_payment_source_id(&sources);
         let mut checkout = FiatCheckout::new(sku.to_owned(), gift, selected_source);
         checkout.locked_recipient = recipient_id.is_some();
+        checkout.from_wishlist = from_wishlist;
 
         if gift {
             let filter_editor = cx.new(|cx| {
@@ -253,7 +257,7 @@ impl Root {
                 let mut editor = Editor::new(style, cx);
                 editor.set_max_utf16(GIFT_MESSAGE_LIMIT);
                 editor.set_reports_all_edits(true);
-                editor.set_text(DEFAULT_GIFT_MESSAGE);
+                editor.set_text(dc_intl::t("ZkOo1U"));
                 editor
             });
             let msg_sub = cx.subscribe(&msg_editor, |this, _, event: &EditorEvent, cx| {
@@ -273,6 +277,11 @@ impl Root {
 
         self.shop.fiat_checkout = Some(checkout);
         if gift {
+            if let Some(me) = self.stores.current_user.as_ref().map(|u| u.id) {
+                self.request_badge_catalog(me);
+            }
+            self.request_gifting_art();
+            self.gift_box_begin_open(cx);
             if let Some(uid) = recipient_id {
                 self.shop_checkout_select_recipient(uid, cx);
             }
@@ -699,19 +708,37 @@ impl Root {
         }
         self.cancel_rest_captcha_if(&super::super::rest_captcha::CaptchaContext::ShopPurchase);
         self.shop.fiat_checkout = None;
+        self.release_gift_box_if_unused(cx);
         cx.notify();
         true
     }
 
-    /// Renders the active Shop fiat Buy / Send a Gift modal over the product detail view.
+    /// Renders the active Shop fiat Buy / Send a Gift modal (over the product detail view or standalone).
     pub(super) fn shop_fiat_checkout_modal(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let step = self.shop.fiat_checkout.as_ref()?.step;
-        let sku = self.shop.fiat_checkout.as_ref()?.sku.clone();
-        let product = self.shop_product(&sku)?;
+        let (step, sku, gift) = {
+            let c = self.shop.fiat_checkout.as_ref()?;
+            (c.step, c.sku.clone(), c.gift)
+        };
+        let Some(product) = self.shop_product(&sku) else {
+            let title = if gift {
+                dc_intl::t("JCFN/y").to_owned()
+            } else {
+                dc_intl::tr("Loading...").to_owned()
+            };
+            let body = div()
+                .px(px(24.))
+                .py(px(48.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(text(14., 18., 500., "--text-muted").child(dc_intl::tr("Loading...")))
+                .into_any_element();
+            return Some(self.checkout_shell(480., title, body, div().into_any_element(), cx));
+        };
 
         match step {
             FiatStep::GiftCustomization => {
@@ -777,6 +804,7 @@ impl Root {
                                 cx.stop_propagation();
                                 this.shop_checkout_close_pickers();
                                 this.shop.fiat_checkout = None;
+                                this.release_gift_box_if_unused(cx);
                                 cx.notify();
                             }))
                             .child(icon("close", 18., "--interactive-icon-default")),
@@ -1008,10 +1036,11 @@ impl Root {
     }
 
     fn recipient_avatar_badge(&mut self, user: &User, size: f32) -> AnyElement {
+        let cdn_side = if size > 32. { 128 } else { 64 };
         let art = user
             .avatar
             .as_deref()
-            .map(|hash| cdn::user_avatar(user.id, hash, 64, false))
+            .map(|hash| cdn::user_avatar(user.id, hash, cdn_side, false))
             .and_then(|url| self.shop_img(&url));
         let initial = user_display(user)
             .chars()
@@ -1041,21 +1070,126 @@ impl Root {
             .into_any_element()
     }
 
+    fn gift_summary_thumbnail(
+        &mut self,
+        product: &Product,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let resolved = product.resolved_variant(self.shop_active_variant_index(product));
+        let item = resolved.items.first();
+        match resolved.kind {
+            data::KIND_NAMEPLATE => self.shop_nameplate_mini_preview(&resolved, 42.),
+            data::KIND_AVATAR_DECORATION => {
+                let id = item.map_or(resolved.sku_id.as_str(), |it| it.sku_id.as_str());
+                let art = self.shop_img_box(&super::cards::item_static(id), 42., 42.);
+                div()
+                    .flex_none()
+                    .size(px(42.))
+                    .rounded(px(4.))
+                    .overflow_hidden()
+                    .bg(color("--background-mod-subtle"))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .children(art.map(|pic| {
+                        img(pic)
+                            .size_full()
+                            .rounded(px(4.))
+                            .object_fit(gpui::ObjectFit::Contain)
+                    }))
+                    .into_any_element()
+            }
+            data::KIND_PROFILE_EFFECT | data::KIND_PROFILE_FRAME => {
+                let thumb_url = item
+                    .and_then(|it| it.thumbnail.clone())
+                    .or_else(|| {
+                        item.and_then(|it| {
+                            it.layers.first().map(|layer| {
+                                format!(
+                                    "https://cdn.discordapp.com/media/v1/collectibles-shop/{}/{layer}/static",
+                                    it.sku_id
+                                )
+                            })
+                        })
+                    })
+                    .unwrap_or_else(|| super::cards::item_static(&resolved.sku_id));
+                let art = self.shop_img_box(&thumb_url, 42., 52.);
+                div()
+                    .flex_none()
+                    .w(px(42.))
+                    .h(px(52.))
+                    .rounded(px(4.))
+                    .overflow_hidden()
+                    .bg(color("--background-mod-subtle"))
+                    .children(art.map(|pic| {
+                        img(pic)
+                            .size_full()
+                            .rounded(px(4.))
+                            .object_fit(gpui::ObjectFit::Cover)
+                    }))
+                    .into_any_element()
+            }
+            data::KIND_BUNDLE => {
+                let art = resolved
+                    .fg_static
+                    .as_deref()
+                    .and_then(|url| self.shop_img_box(url, 52., 52.));
+                let fallback = if art.is_none() {
+                    Some(self.shop_preview(&resolved, "checkout-gift-thumb", 52., false, false, window, cx))
+                } else {
+                    None
+                };
+                div()
+                    .flex_none()
+                    .size(px(52.))
+                    .rounded(px(4.))
+                    .overflow_hidden()
+                    .bg(color("--background-mod-subtle"))
+                    .children(art.map(|pic| {
+                        img(pic)
+                            .size_full()
+                            .rounded(px(4.))
+                            .object_fit(gpui::ObjectFit::Cover)
+                    }))
+                    .children(fallback)
+                    .into_any_element()
+            }
+            _ => div()
+                .flex_none()
+                .size(px(42.))
+                .rounded(px(4.))
+                .overflow_hidden()
+                .bg(color("--background-mod-subtle"))
+                .child(self.shop_preview(
+                    &resolved,
+                    "checkout-gift-thumb",
+                    42.,
+                    false,
+                    false,
+                    window,
+                    cx,
+                ))
+                .into_any_element(),
+        }
+    }
+
     fn shop_checkout_gift_step(
         &mut self,
         product: &Product,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        use crate::ui::motion::Posed as _;
         let (
             recipient_id,
             validity,
             dropdown_open,
             locked_recipient,
+            from_wishlist,
             recipient_list_scroll,
             filter_editor,
             msg_editor,
-            gift_style,
             sound,
             confetti,
         ) = {
@@ -1067,10 +1201,10 @@ impl Root {
                 c.recipient_validity,
                 c.recipient_dropdown_open,
                 c.locked_recipient,
+                c.from_wishlist,
                 c.recipient_list_scroll.clone(),
                 c.recipient_filter.clone(),
                 c.gift_message.clone(),
-                c.gift_style,
                 c.sound.clone(),
                 c.confetti.clone(),
             )
@@ -1114,47 +1248,68 @@ impl Root {
             })
             .collect();
 
-        let selected_badge = selected_friend.as_ref().map(|user| {
-            let avatar = self.recipient_avatar_badge(user, 22.);
-            let name = user_display(user);
-            (avatar, name)
-        });
-        let friend_rows: Vec<(dc_state::Id, AnyElement, String, String)> = if dropdown_open && !locked_recipient {
-            filtered_friends
-                .iter()
-                .map(|user| {
-                    (
-                        user.id,
-                        self.recipient_avatar_badge(user, 28.),
-                        user_display(user),
-                        format!("@{}", user.username),
-                    )
+        let static_recipient = (from_wishlist)
+            .then(|| {
+                selected_friend.as_ref().map(|user| {
+                    let avatar = self.recipient_avatar_badge(user, 44.);
+                    let display = user_display(user);
+                    let handle = user.username.clone();
+                    (avatar, display, handle)
                 })
-                .collect()
-        } else {
-            Vec::new()
-        };
+            })
+            .flatten();
+        let selected_badge = (!from_wishlist)
+            .then(|| {
+                selected_friend.as_ref().map(|user| {
+                    let avatar = self.recipient_avatar_badge(user, 22.);
+                    let name = user_display(user);
+                    (avatar, name)
+                })
+            })
+            .flatten();
+        let friend_rows: Vec<(dc_state::Id, AnyElement, String, String)> =
+            if !from_wishlist && dropdown_open && !locked_recipient {
+                filtered_friends
+                    .iter()
+                    .map(|user| {
+                        (
+                            user.id,
+                            self.recipient_avatar_badge(user, 28.),
+                            user_display(user),
+                            format!("@{}", user.username),
+                        )
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
 
         let msg_text = msg_editor
             .as_ref()
             .map(|ed| ed.read(cx).text().to_owned())
             .unwrap_or_default();
+        let msg_focused = msg_editor
+            .as_ref()
+            .is_some_and(|ed| gpui::Focusable::focus_handle(ed.read(cx), cx).is_focused(window));
         let chars_left = characters_left(&msg_text);
         let nitro = self.shop_has_nitro();
-        let price_text = product
+        let resolved = product.resolved_variant(self.shop_active_variant_index(product));
+        let price_text = resolved
             .fiat_price(nitro)
+            .or_else(|| product.fiat_price(nitro))
             .map(|p| p.text())
             .unwrap_or_default();
-        let preview_art = self.shop_checkout_gift_preview(
-            product,
-            selected_friend.as_ref(),
-            210.,
-            "checkout-gift",
-            window,
-            cx,
-        );
+        let subtitle = match resolved.kind {
+            data::KIND_NAMEPLATE => Some(dc_intl::t("x5CoXR")),
+            data::KIND_AVATAR_DECORATION => Some(dc_intl::t("7v0T9P")),
+            data::KIND_PROFILE_EFFECT => Some(dc_intl::t("wR5wOo")),
+            data::KIND_PROFILE_FRAME => Some(dc_intl::t("GWrZOd")),
+            _ => None,
+        };
+        let gift_thumb = self.gift_summary_thumbnail(product, window, cx);
+        let recipient_owns = validity == RecipientValidity::Invalid;
 
-        let dropdown_overlay = (dropdown_open && !locked_recipient).then(|| {
+        let dropdown_overlay = (!from_wishlist && dropdown_open && !locked_recipient).then(|| {
             gpui::deferred(
                 div()
                     .id("shop-gift-recipient-menu")
@@ -1264,13 +1419,41 @@ impl Root {
             .with_priority(99)
         });
 
-        let recipient_selector = div()
+        let recipient_section = div()
             .relative()
             .flex()
             .flex_col()
-            .gap(px(6.))
-            .child(text(12., 16., 700., "--text-subtle").child(dc_intl::t("xFn72s")))
-            .child(
+            .gap(px(8.))
+            .child(text(16., 20., 500., "--text-strong").child(dc_intl::t("xFn72s")))
+            .child(if from_wishlist {
+                match static_recipient {
+                    Some((avatar, display, handle)) => div()
+                        .id("shop-gift-recipient-static")
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(avatar)
+                        .child(
+                            text(16., 20., 500., "--text-strong")
+                                .max_w(px(200.))
+                                .truncate()
+                                .child(display),
+                        )
+                        .child(
+                            text(16., 20., 400., "--text-muted")
+                                .max_w(px(200.))
+                                .truncate()
+                                .child(handle),
+                        )
+                        .into_any_element(),
+                    None => div()
+                        .h(px(44.))
+                        .flex()
+                        .items_center()
+                        .child(text(14., 18., 400., "--text-muted").child(dc_intl::t("R0vK0N")))
+                        .into_any_element(),
+                }
+            } else {
                 div()
                     .id("shop-gift-recipient-select")
                     .relative()
@@ -1283,7 +1466,7 @@ impl Root {
                     } else {
                         "--border-subtle"
                     }))
-                    .bg(color("--input-background-default"))
+                    .bg(color("--background-base-lowest"))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1300,7 +1483,10 @@ impl Root {
                                 }
                             }
                             if let Some(editor) = focus_filter {
-                                window.focus(&gpui::Focusable::focus_handle(editor.read(cx), cx), cx);
+                                window.focus(
+                                    &gpui::Focusable::focus_handle(editor.read(cx), cx),
+                                    cx,
+                                );
                             }
                             cx.notify();
                         }))
@@ -1314,7 +1500,7 @@ impl Root {
                             .items_center()
                             .gap(px(8.))
                             .child(avatar)
-                            .child(text(14., 18., 500., "--text-strong").child(name))
+                            .child(text(14., 18., 500., "--text-strong").truncate().child(name))
                             .into_any_element(),
                         None => text(14., 18., 400., "--text-muted")
                             .child(dc_intl::t("R0vK0N"))
@@ -1331,34 +1517,14 @@ impl Root {
                             "--interactive-icon-default",
                         ))
                     })
-                    .children(dropdown_overlay),
-            )
-            .children(match validity {
-                RecipientValidity::Checking => Some(
-                    div()
-                        .pt(px(2.))
-                        .child(
-                            text(12., 16., 500., "--text-muted")
-                                .child("Checking recipient eligibility..."),
-                        )
-                        .into_any_element(),
-                ),
-                RecipientValidity::Invalid => Some(
-                    div()
-                        .pt(px(4.))
-                        .px(px(10.))
-                        .py(px(8.))
-                        .rounded(px(6.))
-                        .bg(color("--background-feedback-critical"))
-                        .border_1()
-                        .border_color(color("--status-danger"))
-                        .child(
-                            text(12., 16., 500., "--text-feedback-critical")
-                                .child(dc_intl::t("4kgVqQ")),
-                        )
-                        .into_any_element(),
-                ),
-                _ => None,
+                    .children(dropdown_overlay)
+                    .into_any_element()
+            })
+            .when(validity == RecipientValidity::Checking, |col| {
+                col.child(
+                    text(12., 16., 500., "--text-muted")
+                        .child("Checking recipient eligibility..."),
+                )
             });
 
         let effect_button = |id: &'static str,
@@ -1369,11 +1535,14 @@ impl Root {
             div()
                 .id(id)
                 .relative()
-                .flex_1()
-                .h(px(34.))
+                .flex_none()
+                .w(px(172.))
+                .h(px(32.))
                 .px(px(10.))
                 .rounded(px(8.))
-                .bg(color("--control-secondary-background-default"))
+                .border_1()
+                .border_color(color("--border-muted"))
+                .bg(color("--background-mod-subtle"))
                 .hover(|s| s.bg(color("--control-secondary-background-hover")))
                 .cursor_pointer()
                 .flex()
@@ -1382,7 +1551,9 @@ impl Root {
                 .gap(px(6.))
                 .child(icon(glyph, 14., "--icon-strong"))
                 .child(
-                    text(13., 18., 600., "--text-strong")
+                    text(14., 18., 600., "--text-strong")
+                        .min_w(px(0.))
+                        .truncate()
                         .child(chosen.unwrap_or(label)),
                 )
                 .child(self.anchor_probe(id))
@@ -1418,97 +1589,35 @@ impl Root {
                 c.name
             )
         });
-        const GIFT_STYLES: [(u32, &str); 5] = [
-            (4, "Standard"),
-            (1, "Snowglobe"),
-            (2, "Box"),
-            (3, "Cup"),
-            (5, "Cake"),
-        ];
-        let style_row = div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .child(text(12., 16., 700., "--text-subtle").child("Gift Style"))
-            .child(div().flex().flex_wrap().gap(px(6.)).children(GIFT_STYLES.into_iter().map(
-                |(style_id, label)| {
-                    let active = gift_style == style_id;
-                    div()
-                        .id(SharedString::from(format!("shop-gift-style-{style_id}")))
-                        .h(px(26.))
-                        .px(px(10.))
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(color(if active {
-                            "--border-focus"
-                        } else {
-                            "--border-subtle"
-                        }))
-                        .bg(color(if active {
-                            "--background-mod-subtle"
-                        } else {
-                            "--control-secondary-background-default"
-                        }))
-                        .hover(|s| s.bg(color("--control-secondary-background-hover")))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            if let Some(c) = this.shop.fiat_checkout.as_mut() {
-                                c.gift_style = style_id;
-                            }
-                            cx.notify();
-                        }))
-                        .child(text(12., 16., 600., "--text-strong").child(label))
-                },
-            )));
-        let gifting_banner = self.gifting_banner_row();
-
+        let wumpus = self.gift_box_animation(435., 338.3, window, cx);
         let left_col = div()
             .flex_1()
             .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(12.))
-            .child(recipient_selector)
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
+                    .relative()
+                    .flex_none()
+                    .h(px(312.))
                     .child(
                         div()
+                            .absolute()
+                            .top(px(-29.3))
+                            .left_0()
+                            .right_0()
                             .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                text(12., 16., 700., "--text-subtle")
-                                    .child(dc_intl::t("B3miE8")),
-                            )
-                            .child(
-                                text(12., 16., 500., "--text-muted")
-                                    .child(format!("{chars_left}")),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .min_h(px(64.))
-                            .px(px(10.))
-                            .py(px(8.))
-                            .rounded(px(8.))
-                            .border_1()
-                            .border_color(color("--border-subtle"))
-                            .bg(color("--input-background-default"))
-                            .children(msg_editor),
+                            .justify_center()
+                            .child(wumpus),
                     ),
             )
-            .child(style_row)
             .child(
                 div()
+                    .mt(px(12.))
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .justify_center()
+                    .gap(px(12.))
                     .child(effect_button(
                         "shop-gift-sound-btn",
                         "gift_sound_effect",
@@ -1527,9 +1636,11 @@ impl Root {
             .when(sound.is_some() || confetti.is_some(), |col| {
                 col.child(
                     div()
+                        .mt(px(6.))
                         .flex()
                         .items_center()
-                        .gap(px(8.))
+                        .justify_center()
+                        .gap(px(12.))
                         .when(sound.is_some(), |row| {
                             row.child(
                                 div()
@@ -1542,8 +1653,7 @@ impl Root {
                                         cx.notify();
                                     }))
                                     .child(
-                                        text(12., 16., 500., "--text-link")
-                                            .child("Clear sound"),
+                                        text(12., 16., 500., "--text-link").child("Clear sound"),
                                     ),
                             )
                         })
@@ -1559,109 +1669,309 @@ impl Root {
                                         cx.notify();
                                     }))
                                     .child(
-                                        text(12., 16., 500., "--text-link")
-                                            .child("Clear confetti"),
+                                        text(12., 16., 500., "--text-link").child("Clear confetti"),
                                     ),
                             )
                         }),
                 )
-            })
-            .children(gifting_banner);
+            });
 
-        let right_col = div()
-            .flex_none()
-            .w(px(270.))
-            .p(px(16.))
-            .rounded(px(10.))
-            .border_1()
-            .border_color(color("--border-subtle"))
-            .bg(color("--background-base-lower"))
+        let message_section = div()
             .flex()
             .flex_col()
-            .items_center()
-            .gap(px(10.))
+            .gap(px(8.))
+            .child(text(16., 20., 500., "--text-strong").child(dc_intl::t("B3miE8")))
             .child(
                 div()
-                    .size(px(210.))
+                    .id("shop-gift-message-box")
+                    .relative()
+                    .h(px(136.))
                     .rounded(px(8.))
-                    .overflow_hidden()
+                    .border_1()
+                    .border_color(color(if msg_focused {
+                        "--text-link"
+                    } else {
+                        "--border-subtle"
+                    }))
                     .bg(color("--background-base-lowest"))
+                    .overflow_hidden()
+                    .cursor_text()
+                    .when_some(msg_editor, |box_div, editor| {
+                        let focus_target = editor.clone();
+                        box_div
+                            .on_click(cx.listener(move |_, _, window, cx| {
+                                window.focus(
+                                    &gpui::Focusable::focus_handle(focus_target.read(cx), cx),
+                                    cx,
+                                );
+                            }))
+                            .child(
+                                div()
+                                    .px(px(14.))
+                                    .pt(px(12.))
+                                    .pb(px(30.))
+                                    .size_full()
+                                    .child(editor),
+                            )
+                    })
+                    .child(
+                        div()
+                            .absolute()
+                            .right(px(14.))
+                            .bottom(px(10.))
+                            .child(
+                                text(
+                                    14.,
+                                    18.,
+                                    600.,
+                                    if chars_left >= 0 {
+                                        "--text-default"
+                                    } else {
+                                        "--text-feedback-critical"
+                                    },
+                                )
+                                .child(format!("{chars_left}")),
+                            ),
+                    ),
+            );
+
+        let shop_sku = product.sku_id.clone();
+        let your_gift_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(text(16., 20., 500., "--text-strong").child(dc_intl::t("PpoJzt")))
+            .child(
+                div()
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(color(if recipient_owns {
+                        "--status-danger"
+                    } else {
+                        "--checkbox-border-default"
+                    }))
+                    .bg(color(if recipient_owns {
+                        "--background-feedback-mod-critical"
+                    } else {
+                        "--opacity-blurple-8"
+                    }))
+                    .overflow_hidden()
                     .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(preview_art),
+                    .flex_col()
+                    .child(
+                        div()
+                            .px(px(16.))
+                            .py(px(12.))
+                            .flex()
+                            .items_center()
+                            .child(gift_thumb)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .pl(px(10.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        text(16., 20., 600., "--text-strong")
+                                            .truncate()
+                                            .child(product.name.clone()),
+                                    )
+                                    .when_some(subtitle, |col, sub| {
+                                        col.child(
+                                            text(12., 16., 500., "--text-default")
+                                                .truncate()
+                                                .child(sub),
+                                        )
+                                    }),
+                            )
+                            .when(!price_text.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .flex_none()
+                                        .pl(px(12.))
+                                        .child(
+                                            text(16., 20., 600., "--text-strong").child(price_text),
+                                        ),
+                                )
+                            }),
+                    )
+                    .when(recipient_owns, |card| {
+                        card.child(
+                            div()
+                                .px(px(16.))
+                                .py(px(8.))
+                                .border_t_1()
+                                .border_color(color("--status-danger"))
+                                .bg(color("--background-feedback-mod-critical"))
+                                .child(
+                                    text(12., 16., 500., "--text-feedback-critical")
+                                        .child(dc_intl::t("4kgVqQ")),
+                                ),
+                        )
+                    }),
             )
-            .child(text(15., 20., 700., "--text-strong").child(product.name.clone()))
-            .when(!price_text.is_empty(), |card| {
-                card.child(text(14., 18., 600., "--text-default").child(price_text))
-            })
-            .when(!msg_text.trim().is_empty(), |card| {
-                card.child(
+            .when(from_wishlist, |col| {
+                col.child(
                     div()
-                        .w_full()
-                        .p(px(10.))
-                        .rounded(px(8.))
-                        .bg(color("--background-surface-higher"))
-                        .child(text(12., 16., 400., "--text-muted").child(msg_text)),
+                        .id("shop-gift-view-in-shop")
+                        .mt(px(8.))
+                        .mb(px(4.))
+                        .self_start()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.shop_checkout_close_pickers();
+                            this.shop.fiat_checkout = None;
+                            this.release_gift_box_if_unused(cx);
+                            this.shop_open_product(&shop_sku, cx);
+                        }))
+                        .child(
+                            text(14., 18., 500., "--text-brand")
+                                .hover(|s| s.underline())
+                                .child(dc_intl::t("J82mpK")),
+                        ),
                 )
             });
 
-        let body = div()
-            .px(px(24.))
-            .pb(px(20.))
+        let right_col = div()
+            .flex_1()
+            .min_w_0()
             .flex()
-            .gap(px(20.))
-            .child(left_col)
-            .child(right_col)
-            .into_any_element();
+            .flex_col()
+            .gap(px(16.))
+            .child(recipient_section)
+            .child(message_section)
+            .child(your_gift_section);
 
+        let gifting_banner = self.gifting_banner_row();
         let can_continue = recipient_id.is_some()
             && recipient_id != me_id
             && validity == RecipientValidity::Valid
             && chars_left >= 0;
-        let back_btn = small_button(
-            "shop-gift-back",
-            dc_intl::t("13/7kX").to_owned(),
-            false,
-            false,
-            cx,
-            |this, _, cx| {
-                this.shop_checkout_close_pickers();
-                this.shop.fiat_checkout = None;
-                cx.notify();
-            },
-        );
-        let next_btn = small_button(
-            "shop-gift-next",
-            dc_intl::t("XiOHRX").to_owned(),
-            true,
-            !can_continue,
-            cx,
-            |this, _, cx| {
-                this.shop_checkout_close_pickers();
-                if let Some(c) = this.shop.fiat_checkout.as_mut() {
-                    c.step = FiatStep::Review;
-                    c.error = None;
-                }
-                this.shop_checkout_fetch_preview(cx);
-            },
-        );
-        let footer = div()
-            .w_full()
+        let mut next_btn = div()
+            .id("shop-gift-next")
+            .h(px(40.))
+            .px(px(24.))
+            .rounded(px(8.))
+            .bg(color("--background-brand"))
             .flex()
             .items_center()
-            .justify_between()
-            .child(back_btn)
-            .child(next_btn)
-            .into_any_element();
+            .justify_center()
+            .child(text(14., 18., 600., "--white").child(dc_intl::t("XiOHRX")));
+        if can_continue {
+            next_btn = next_btn
+                .cursor_pointer()
+                .hover(|s| s.bg(color("--brand-560")))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.shop_checkout_close_pickers();
+                    if let Some(c) = this.shop.fiat_checkout.as_mut() {
+                        c.step = FiatStep::Review;
+                        c.error = None;
+                    }
+                    this.release_gift_box_if_unused(cx);
+                    this.shop_checkout_fetch_preview(cx);
+                }));
+        } else {
+            next_btn = next_btn.opacity(0.5);
+        }
 
-        self.checkout_shell(
-            740.,
-            dc_intl::t("JCFN/y").to_owned(),
-            body,
-            footer,
-            cx,
-        )
+        let viewport = window.viewport_size();
+        let modal_w = (f32::from(viewport.width) - 48.).clamp(320., 960.);
+        let pose = crate::ui::motion::modal_pose("shop-checkout");
+        let panel = div()
+            .id("shop-checkout")
+            .parity("shop-checkout")
+            .occlude()
+            .w(px(modal_w))
+            .rounded(px(12.))
+            .border_1()
+            .border_color(color("--border-subtle"))
+            .bg(color("--modal-background"))
+            .shadow(vec![super::super::shadow_high()])
+            .flex()
+            .flex_col()
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .h(px(48.))
+                    .flex_none()
+                    .px(px(24.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(text(20., 24., 600., "--text-strong").child(dc_intl::t("JCFN/y")))
+                    .child(
+                        div()
+                            .id("shop-checkout-close")
+                            .size(px(28.))
+                            .rounded(px(6.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(color("--background-mod-subtle")))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.shop_checkout_close_pickers();
+                                this.shop.fiat_checkout = None;
+                                this.release_gift_box_if_unused(cx);
+                                cx.notify();
+                            }))
+                            .child(icon("close", 18., "--interactive-icon-default")),
+                    ),
+            )
+            .child(
+                div()
+                    .px(px(24.))
+                    .pt(px(12.))
+                    .pb(px(16.))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(30.))
+                            .child(left_col)
+                            .child(right_col),
+                    )
+                    .when_some(gifting_banner, |body, banner| {
+                        body.child(div().mt(px(12.)).w_full().flex().flex_col().child(banner))
+                    }),
+            )
+            .child(
+                div()
+                    .h(px(64.))
+                    .flex_none()
+                    .px(px(24.))
+                    .rounded_b(px(12.))
+                    .border_t_1()
+                    .border_color(color("--border-subtle"))
+                    .bg(color("--background-base-low"))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .child(next_btn),
+            );
+        div()
+            .id("shop-checkout-layer")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .bg(pose.dim(color("--background-scrim")))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.shop_escape_checkout(cx);
+            }))
+            .child(panel.posed(pose))
+            .into_any_element()
     }
 
     fn shop_checkout_review_step(
@@ -2233,6 +2543,7 @@ impl Root {
                         c.step = FiatStep::GiftCustomization;
                         c.error = None;
                     }
+                    this.gift_box_begin_open(cx);
                     cx.notify();
                 },
             )

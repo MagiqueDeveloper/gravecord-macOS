@@ -658,33 +658,35 @@ impl Root {
         let hide_sidebar = crate::ui::plugin_hooks::collapsible_ui::channel_list_collapsed();
         let top_tabs = self.channel_tabs_bar(true, cx);
         let bottom_tabs = self.channel_tabs_bar(false, cx);
-        let inner = match self.voice_notice(cx) {
-            None => div()
+        let top_notice = self.notice_bar(cx);
+        let voice_notice = self.voice_notice(cx);
+        let inner = if top_notice.is_none() && voice_notice.is_none() {
+            div()
                 .flex()
                 .flex_1()
                 .min_h(px(0.))
                 .when(!hide_rail, |r| r.child(rail))
                 .when(!hide_sidebar, |r| r.child(sidebar))
                 .child(content)
-                .into_any_element(),
-            Some(notice) => {
-                let row = div().flex().flex_1().min_h(px(0.)).min_w(px(0.));
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .when(!hide_rail, |r| r.child(rail))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .child(notice)
-                            .child(row.when(!hide_sidebar, |r| r.child(sidebar)).child(content)),
-                    )
-                    .into_any_element()
-            }
+                .into_any_element()
+        } else {
+            let row = div().flex().flex_1().min_h(px(0.)).min_w(px(0.));
+            div()
+                .flex()
+                .flex_1()
+                .min_h(px(0.))
+                .when(!hide_rail, |r| r.child(rail))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .children(top_notice)
+                        .children(voice_notice)
+                        .child(row.when(!hide_sidebar, |r| r.child(sidebar)).child(content)),
+                )
+                .into_any_element()
         };
         if top_tabs.is_none() && bottom_tabs.is_none() {
             return inner;

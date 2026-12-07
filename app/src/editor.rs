@@ -1226,9 +1226,10 @@ impl Editor {
                         .as_deref()
                         .filter(|s| !s.is_empty() && !s.chars().all(char::is_control))
                 {
+                    let prev = before.unwrap_or_else(|| buffer.text().to_owned());
                     buffer.insert(text);
                     self.settle();
-                    if before.is_some_and(|before| before != self.buffer.text()) {
+                    if prev != self.buffer.text() {
                         cx.emit(EditorEvent::Edited);
                     }
                     window.refresh();
@@ -2592,6 +2593,242 @@ mod navigation_tests {
             })
             .unwrap();
         assert_eq!(*events.borrow(), vec!["submit"]);
+    }
+
+    #[gpui::test]
+    fn fallback_typing_without_text_input_emits_edited_by_default(cx: &mut gpui::TestAppContext) {
+        let window = cx.add_window(|_, cx| {
+            let mut editor = Editor::new(style(), cx);
+            editor.set_single_line(true);
+            editor
+        });
+        let editor = window.root(cx).unwrap();
+        let events: std::rc::Rc<std::cell::RefCell<Vec<&'static str>>> = Default::default();
+        let recorded = events.clone();
+        let _sub = window
+            .update(cx, |_, _, cx| {
+                cx.subscribe(&editor, move |_, _, event, _| {
+                    if matches!(event, EditorEvent::Edited) {
+                        recorded.borrow_mut().push("edited");
+                    }
+                })
+            })
+            .unwrap();
+        window
+            .update(cx, |editor, window, cx| {
+                window.focus(&editor.focus, cx);
+                assert!(!window.has_focused_text_input(&editor.focus));
+                editor.on_key(
+                    &KeyDownEvent {
+                        keystroke: gpui::Keystroke {
+                            modifiers: gpui::Modifiers::default(),
+                            key: "a".to_owned(),
+                            key_char: Some("a".to_owned()),
+                        },
+                        is_held: false,
+                        prefer_character_input: true,
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(editor.text(), "a");
+            })
+            .unwrap();
+        assert_eq!(*events.borrow(), vec!["edited"]);
+    }
+
+    #[gpui::test]
+    fn paste_and_backspace_emit_edited_when_reports_all_edits_is_on(cx: &mut gpui::TestAppContext) {
+        let window = cx.add_window(|_, cx| {
+            let mut editor = Editor::new(style(), cx);
+            editor.set_single_line(true);
+            editor.set_reports_all_edits(true);
+            editor
+        });
+        let editor = window.root(cx).unwrap();
+        let events: std::rc::Rc<std::cell::RefCell<Vec<String>>> = Default::default();
+        let recorded = events.clone();
+        let _sub = window
+            .update(cx, |_, _, cx| {
+                cx.subscribe(&editor, move |this, _, event, _| {
+                    if matches!(event, EditorEvent::Edited) {
+                        recorded.borrow_mut().push(this.text().to_owned());
+                    }
+                })
+            })
+            .unwrap();
+        cx.write_to_clipboard(ClipboardItem::new_string("1578977575617699973".to_owned()));
+        window
+            .update(cx, |editor, window, cx| {
+                editor.on_key(
+                    &KeyDownEvent {
+                        keystroke: gpui::Keystroke::parse("ctrl-v").unwrap(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    },
+                    window,
+                    cx,
+                );
+            })
+            .unwrap();
+        window
+            .update(cx, |editor, window, cx| {
+                editor.on_key(
+                    &KeyDownEvent {
+                        keystroke: gpui::Keystroke::parse("backspace").unwrap(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    },
+                    window,
+                    cx,
+                );
+            })
+            .unwrap();
+        assert_eq!(
+            *events.borrow(),
+            vec!["1578977575617699973", "157897757561769997"]
+        );
+    }
+
+    #[gpui::test]
+    fn editor_in_deferred_cached_list_registers_text_input_and_emits(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{AnyView, ListAlignment, ListState, StyleRefinement, deferred, list};
+
+        struct Inner {
+            root: gpui::WeakEntity<Outer>,
+            _obs: gpui::Subscription,
+        }
+
+        impl gpui::Render for Inner {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let Some(root) = self.root.upgrade() else {
+                    return div().into_any_element();
+                };
+                root.update(cx, |outer, cx| {
+                    div()
+                        .size_full()
+                        .child(
+                            list(
+                                outer.list.clone(),
+                                cx.processor(|outer, _, _, cx| {
+                                    if outer.editors.is_empty() {
+                                        for idx in 0..2 {
+                                            let ed = cx.new(|cx| {
+                                                let mut e = Editor::new(style(), cx);
+                                                e.set_single_line(true);
+                                                e.set_reports_all_edits(true);
+                                                e
+                                            });
+                                            let seen = outer.seen.clone();
+                                            let sub = cx.subscribe(
+                                                &ed,
+                                                move |_, ed, ev: &EditorEvent, cx| {
+                                                    if matches!(ev, EditorEvent::Edited) {
+                                                        seen.borrow_mut().push((
+                                                            idx,
+                                                            ed.read(cx).text().to_owned(),
+                                                        ));
+                                                    }
+                                                    cx.notify();
+                                                },
+                                            );
+                                            outer.editors.push(ed);
+                                            outer._subs.push(sub);
+                                        }
+                                    }
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .children(outer.editors.iter().cloned())
+                                        .into_any_element()
+                                }),
+                            )
+                            .size_full(),
+                        )
+                        .into_any_element()
+                })
+            }
+        }
+
+        struct Outer {
+            inner: Option<Entity<Inner>>,
+            list: ListState,
+            editors: Vec<Entity<Editor>>,
+            _subs: Vec<gpui::Subscription>,
+            seen: std::rc::Rc<std::cell::RefCell<Vec<(usize, String)>>>,
+        }
+
+        impl gpui::Render for Outer {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let root = cx.entity();
+                let inner = self
+                    .inner
+                    .get_or_insert_with(|| {
+                        cx.new(|cx| Inner {
+                            root: root.downgrade(),
+                            _obs: cx.observe(&root, |_, _, cx| cx.notify()),
+                        })
+                    })
+                    .clone();
+                div().size_full().child(
+                    deferred(
+                        div().size_full().child(
+                            AnyView::from(inner).cached(StyleRefinement::default().size_full()),
+                        ),
+                    )
+                    .with_priority(1),
+                )
+            }
+        }
+
+        let seen: std::rc::Rc<std::cell::RefCell<Vec<(usize, String)>>> = Default::default();
+        let seen_clone = seen.clone();
+        let window = cx.add_window(|_, _| Outer {
+            inner: None,
+            list: ListState::new(1, ListAlignment::Top, px(200.)),
+            editors: Vec::new(),
+            _subs: Vec::new(),
+            seen: seen_clone,
+        });
+        cx.run_until_parked();
+        let (first, second) = window
+            .read_with(cx, |outer, _| {
+                (outer.editors[0].clone(), outer.editors[1].clone())
+            })
+            .unwrap();
+        window
+            .update(cx, |_, window, cx| {
+                let focus = first.read(cx).focus.clone();
+                window.focus(&focus, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, cx| {
+                let focus = second.read(cx).focus.clone();
+                window.focus(&focus, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, cx| {
+                let focus = second.read(cx).focus.clone();
+                assert!(
+                    window.has_focused_text_input(&focus),
+                    "focused editor inside deferred cached list must own text input handler"
+                );
+            })
+            .unwrap();
+        window
+            .update(cx, |_, window, cx| {
+                second.update(cx, |ed, cx| {
+                    ed.replace_text_in_range(None, "sdasdasd", window, cx);
+                });
+            })
+            .unwrap();
+        assert_eq!(*seen.borrow(), vec![(1, "sdasdasd".to_owned())]);
     }
 }
 

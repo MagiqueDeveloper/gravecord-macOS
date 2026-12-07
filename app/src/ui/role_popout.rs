@@ -36,6 +36,7 @@ pub(super) struct RolePopout {
     /// The role; the guild's own id for `@everyone`.
     role: Id,
     anchor: Bounds<Pixels>,
+    scroll: gpui::ScrollHandle,
 }
 
 /// `n === x ? all : members.filter(m => m.roles.includes(n))` sorted by `nick ?? name` (lodash `sortBy` compares
@@ -142,6 +143,7 @@ impl Root {
             guild,
             role,
             anchor,
+            scroll: gpui::ScrollHandle::new(),
         });
         self.link_popout(super::keyboard::Layer::RolePopout);
         self.request_role_popout_images();
@@ -330,27 +332,37 @@ impl Root {
             .occlude()
             .child(
                 div()
-                    .id("role-popout-scroller")
-                    // `display: flex` on `rolePopout` lets the scroller take the card's height, capped by its
-                    // `max-height`, and scroll the rest.
+                    .relative()
                     .min_h(px(0.))
                     .mb(px(8.))
                     .mt(px(4.))
                     .flex()
                     .flex_col()
-                    .overflow_y_scroll()
-                    .child(header)
-                    .children(rows)
-                    .children(more.map(|label| {
-                        // `N.A` with `className: roleHeader`: the same 40px line as the header.
-                        text(14., 18., 500., "--channels-default")
-                            .flex_none()
-                            .h(px(40.))
-                            .pl(px(16.))
-                            .pr(px(8.))
-                            .pt(px(12.))
-                            .child(SharedString::from(label))
-                    })),
+                    .child(
+                        div()
+                            .id("role-popout-scroller")
+                            // `display: flex` on `rolePopout` lets the scroller take the card's height, capped by its
+                            // `max-height`, and scroll the rest.
+                            .min_h(px(0.))
+                            .flex()
+                            .flex_col()
+                            .overflow_y_scroll()
+                            .track_scroll(&open.scroll)
+                            .child(header)
+                            .children(rows)
+                            .children(more.map(|label| {
+                                // `N.A` with `className: roleHeader`: the same 40px line as the header.
+                                text(14., 18., 500., "--channels-default")
+                                    .flex_none()
+                                    .h(px(40.))
+                                    .pl(px(16.))
+                                    .pr(px(8.))
+                                    .pt(px(12.))
+                                    .child(SharedString::from(label))
+                            })),
+                    )
+                    // `roleScroller_ku1OHH` (module 593284 `c.Ip`, `thin_tqapBM`).
+                    .child(super::scrollbar::thin_vertical(open.scroll.clone())),
             );
         // `position: "right"` (module 593284 `A` through `Popout`, module 265872: `align: "top"`, `spacing: 8`,
         // `autoInvert`, `nudgeAlignIntoViewport`): beside the mention with its top at the mention's top, or on the

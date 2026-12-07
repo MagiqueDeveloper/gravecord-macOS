@@ -1454,6 +1454,7 @@ pub fn keyframes(stops: &[(f32, f32)], ease: Ease, t: f32) -> f32 {
 
 thread_local! {
     static WINDOW_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static WINDOW_VISIBLE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
 /// Whether the window has focus, as the root last saw it when it began a frame (`app-focused`).
@@ -1463,6 +1464,21 @@ pub fn window_active() -> bool {
 
 pub fn set_window_active(active: bool) {
     WINDOW_ACTIVE.with(|cell| cell.set(active));
+}
+
+/// Whether the window is visible (not `WindowVisibility::Hidden`), as last seen on visibility change or root render.
+pub fn window_visible() -> bool {
+    WINDOW_VISIBLE.with(|visible| visible.get())
+}
+
+pub fn set_window_visible(visible: bool) {
+    WINDOW_VISIBLE.with(|cell| cell.set(visible));
+}
+
+/// Effective focus for media and profile animations: focused windows always animate, while visible unfocused windows
+/// keep animating only when `always` is true (e.g. `AlwaysAnimate`, gated on `!voice_video::is_fake_unfocused()`).
+pub(in crate::ui) fn effective_focus(focused: bool, visible: bool, always: bool) -> bool {
+    focused || (visible && always)
 }
 
 /// Asks for a frame after this one: something that never settles (a looping animation) is on screen.
@@ -1948,6 +1964,10 @@ fn ghosts_step(window: &mut gpui::Window) {
             if ghosts.iter().any(|ghost| ghost.key == key) {
                 continue;
             }
+            let name = format!("{id:?}");
+            if skip_ghost_layer(&name) {
+                continue;
+            }
             let Some(snapshot) = window.snapshot_layer(key) else {
                 continue;
             };
@@ -1962,7 +1982,6 @@ fn ghosts_step(window: &mut gpui::Window) {
                 continue;
             }
             let viewport = window.viewport_size();
-            let name = format!("{id:?}");
             // Server Settings and Channel Settings are layers of the layer stack; User Settings is a modal whose
             // dialog is centred in the window (the window controls painted with it are not part of the dialog).
             let layer = name.contains("server-settings") || name.contains("channel-settings");
@@ -2037,6 +2056,13 @@ fn ghost_leave(dialog_key: u64, scrim_key: u64) -> (f32, f32) {
         spring_from(dialog_key, 1., 0., MODAL_EXIT),
         spring_from(scrim_key, 1., 0., MODAL_ENTER),
     )
+}
+
+/// Whether the closed layer named `name` (its element id, as the layer system prints it) exits immediately without a
+/// closing ghost snapshot. Fullscreen stream and video layers skip ghosts so exit is instant and zero-copy NV12
+/// surfaces are never pinned past exit.
+fn skip_ghost_layer(name: &str) -> bool {
+    name.contains("\"call-fullscreen\"") || name.contains("\"video-fullscreen-layer\"")
 }
 
 /// Whether the closed layer named `name` (its element id, as the layer system prints it) is a `SUBTLE` modal, which

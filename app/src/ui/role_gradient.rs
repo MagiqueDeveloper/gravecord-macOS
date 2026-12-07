@@ -202,12 +202,35 @@ fn schedule_gradient_tick(cx: &mut App) {
     .detach();
 }
 
+pub(super) fn should_animate_gradient(
+    animate: bool,
+    focused: bool,
+    visible: bool,
+    always: bool,
+    capture: bool,
+) -> bool {
+    animate && (capture || super::motion::effective_focus(focused, visible, always))
+}
+
 impl RenderOnce for GradientName {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let style = window.text_style();
         let whole = style.to_run(self.text.len());
         let centers = char_centers(&self.text, &style, window);
-        let active_anim = self.animate && (window.is_window_active() || cfg!(feature = "capture"));
+        let visible = super::memory_release::window_effectively_visible(window);
+        let always = (super::plugin_hooks::always_animate(
+            super::plugin_hooks::AnimatePart::RoleGradients,
+        ) || super::plugin_hooks::always_animate(
+            super::plugin_hooks::AnimatePart::ChatAndMemberGradients,
+        ) || super::plugin_hooks::show_me_your_name::always_animate_effects())
+            && !super::voice_video::is_fake_unfocused();
+        let active_anim = should_animate_gradient(
+            self.animate,
+            window.is_window_active(),
+            visible,
+            always,
+            cfg!(feature = "capture"),
+        );
         let offset = if active_anim {
             schedule_gradient_tick(cx);
             slide(started().elapsed().as_secs_f32())
@@ -358,5 +381,15 @@ mod tests {
         assert_eq!(len3, 4);
         assert_eq!(s3[2], rgb(0x00ff00));
         assert_eq!(s3[3], rgb(0xff0000));
+    }
+
+    #[test]
+    fn gradient_animation_follows_focus_visibility_and_always_animate() {
+        assert!(!should_animate_gradient(false, true, true, true, false));
+        assert!(should_animate_gradient(true, true, true, false, false));
+        assert!(!should_animate_gradient(true, false, true, false, false));
+        assert!(should_animate_gradient(true, false, true, true, false));
+        assert!(!should_animate_gradient(true, false, false, true, false));
+        assert!(should_animate_gradient(true, false, false, false, true));
     }
 }

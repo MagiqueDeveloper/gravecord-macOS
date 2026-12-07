@@ -30,6 +30,7 @@ pub(in crate::ui) struct State {
     /// The card menu: the clip it is for and where it was opened.
     pub menu: Option<(String, gpui::Point<gpui::Pixels>)>,
     pub scroll: gpui::ScrollHandle,
+    pub rail_scroll: gpui::ScrollHandle,
 }
 
 impl State {
@@ -38,6 +39,7 @@ impl State {
             facet,
             menu: None,
             scroll: gpui::ScrollHandle::new(),
+            rail_scroll: gpui::ScrollHandle::new(),
         }
     }
 }

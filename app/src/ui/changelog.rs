@@ -213,6 +213,8 @@ impl Root {
     /// Opens the What's New changelog modal (module `837601`) and fetches `config_0.json`.
     pub(super) fn open_changelog_modal(&mut self, cx: &mut Context<Self>) {
         self.changelog_modal = Some(ChangelogModal::Loading);
+        self.changelog_scroll
+            .set_offset(gpui::point(px(0.), px(0.)));
         let now = chrono::Utc::now().timestamp();
         let _ = self.requests.send(Request::Fetch {
             key: CONFIG_KEY.to_owned(),
@@ -500,21 +502,26 @@ impl Root {
                                     .child(icon("modal_close", 16., "--icon-subtle")),
                             ),
                     )
-                    // Scrollable content region (`HzBchE`: "Changelog content")
+                    // Scrollable content region (`HzBchE`: "Changelog content", `404938.a` `516521.Gt` `auto_tqapBM`)
                     .child(
                         div()
-                            .id("changelog-scroll-body")
-                            .aria_label(dc_intl::t("HzBchE"))
+                            .relative()
                             .flex_1()
                             .min_h(px(0.))
-                            .overflow_y_scroll()
-                            .px(px(24.))
-                            .py(px(16.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(12.))
-                            .children(media_el)
-                            .children(blocks.into_iter().map(|block| {
+                            .child(
+                                div()
+                                    .id("changelog-scroll-body")
+                                    .aria_label(dc_intl::t("HzBchE"))
+                                    .size_full()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.changelog_scroll)
+                                    .px(px(24.))
+                                    .py(px(16.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(12.))
+                                    .children(media_el)
+                                    .children(blocks.into_iter().map(|block| {
                                 match block {
                                     ChangelogBlock::Heading { text, tag } => {
                                         let accent = match tag.as_deref() {
@@ -575,6 +582,10 @@ impl Root {
                                         .into_any_element(),
                                 }
                             })),
+                            )
+                            .child(super::scrollbar::auto_vertical(
+                                self.changelog_scroll.clone(),
+                            )),
                     )
                     // Footer (`actionBarInput`: Twitter `/84uiD`, Facebook `h0or/l`, Instagram `5uVPyf`, `EjVVI7`)
                     .child(

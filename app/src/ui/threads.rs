@@ -1723,13 +1723,23 @@ impl Root {
             )
             .child(
                 div()
-                    .id("active-threads-list")
+                    .relative()
                     .flex_1()
                     .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .px(px(24.))
-                    .pt(px(12.))
-                    .children(rows),
+                    .child(
+                        div()
+                            .id("active-threads-list")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.thread_modal_scroll)
+                            .px(px(24.))
+                            .pt(px(12.))
+                            .children(rows),
+                    )
+                    // Module 400954 via `404938.a` `listProps: { fade: true }` (`auto_tqapBM fade_tqapBM`).
+                    .child(super::scrollbar::auto_vertical_fade(
+                        self.thread_modal_scroll.clone(),
+                    )),
             )
             .child(
                 div()

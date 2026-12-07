@@ -493,15 +493,7 @@ impl Root {
             .clone()
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| model::title(meta));
-        let thumbnail = self
-            .clips
-            .engine
-            .ui
-            .pictures
-            .borrow_mut()
-            .entry(meta.id.clone())
-            .or_insert_with(|| super::panels::decode(&meta.thumbnail))
-            .clone();
+        let thumbnail = self.clip_picture(&editor.clip, cx);
         let title_view: AnyElement = if editor.title_editing {
             div()
                 .id("clips-title-field")

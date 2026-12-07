@@ -120,7 +120,10 @@ fn obs_virtual_camera_delivers_frames() {
     let started = Instant::now();
     let started_camera = Camera::start(Some(&obs.id), move |frame| {
         // Only a count is kept: the picture may show whatever is in front of the camera.
-        let count = non_black(&frame.preview.data);
+        let count = frame
+            .preview
+            .materialize()
+            .map_or(0, |bytes| non_black(&bytes));
         let mut best = lit_sink.lock().unwrap();
         *best = (*best).max(count);
         let encoded = frame

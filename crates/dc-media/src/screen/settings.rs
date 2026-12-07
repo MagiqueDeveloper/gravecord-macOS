@@ -229,6 +229,9 @@ pub struct Overrides {
     pub start_bitrate: Option<u32>,
     pub keyframe_interval_ms: Option<u64>,
     pub prevent_frame_drop: bool,
+    /// Use the standalone archival Clips encoder preset (`High` profile, non-low-latency PeakConstrainedVBR with
+    /// 2x peak bitrate and 2-second VBV buffer). Always `false` for live Go Live WebRTC streams.
+    pub clips_preset: bool,
 }
 
 /// One share. Build it with [`Settings::new`] and check it with [`Settings::validate`].
@@ -638,6 +641,7 @@ mod tests {
             start_bitrate: Some(12_000_000),
             keyframe_interval_ms: Some(1000),
             prevent_frame_drop: true,
+            ..Overrides::default()
         };
         settings.validate().unwrap();
         assert_eq!(settings.effective_min_bitrate(), 250_000);

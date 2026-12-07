@@ -135,6 +135,46 @@ fn number_of(state: &crate::plugins::State, key: &str) -> u64 {
     state.value(ID, key).as_u64().unwrap_or(0)
 }
 
+fn asset_app_id(app_id: &str) -> &str {
+    if app_id.is_empty() { "0" } else { app_id }
+}
+
+fn shown_value(state: &crate::plugins::State, key: &str, check: Check) -> String {
+    let text = text_of(state, key);
+    // A number left at 0 shows empty, as `?? ""` of an unset value.
+    if matches!(check, Check::Number) && text == "0" {
+        String::new()
+    } else {
+        text
+    }
+}
+
+fn sync_dirty_fields(
+    entries: &[(&'static str, Check, String)],
+    state: &mut crate::plugins::State,
+    errors: &mut HashMap<&'static str, String>,
+) -> bool {
+    let kind = number_of(state, "type");
+    let mut changed = false;
+    for (key, check, typed) in entries {
+        if *typed == shown_value(state, key, *check) {
+            continue;
+        }
+        match checked(*check, typed, kind) {
+            Ok(value) => {
+                errors.remove(key);
+                if state.set_value(ID, key, &value) {
+                    changed = true;
+                }
+            }
+            Err(error) => {
+                errors.insert(*key, error);
+            }
+        }
+    }
+    changed
+}
+
 /// The plugin's values (`settings.store`).
 fn config() -> Config {
     crate::plugins::with(|state| Config {
@@ -249,13 +289,14 @@ impl Root {
             form.next_turn = if looping { form.anchor + span } else { 0 };
             (form.anchor, form.made)
         });
-        // `getApplicationAsset`: each picture's id, asked for once.
+        // `getApplicationAsset`: each picture's id, asked for once (`appID || "0"` as in Vencord's `createActivity`).
+        let asset_app = asset_app_id(&config.app_id);
         let mut wanted = Vec::new();
         let mut asset = |key: &str| -> Option<Option<String>> {
             if key.is_empty() {
                 return Some(None);
             }
-            let slot = (config.app_id.clone(), key.to_owned());
+            let slot = (asset_app.to_owned(), key.to_owned());
             match FORM.with(|form| form.borrow().assets.get(&slot).cloned()) {
                 Some(found) => found.map(Some),
                 None => {
@@ -271,12 +312,12 @@ impl Root {
                 let mut form = form.borrow_mut();
                 for key in &wanted {
                     form.assets
-                        .insert((config.app_id.clone(), key.clone()), None);
+                        .insert((asset_app.to_owned(), key.clone()), None);
                 }
             });
             let _ = self.requests.send(crate::net::Request::PluginRpcAssets {
-                key: format!("{ASSETS_KEY}{}", config.app_id),
-                app_id: config.app_id.clone(),
+                key: format!("{ASSETS_KEY}{asset_app}"),
+                app_id: asset_app.to_owned(),
                 keys: wanted,
             });
             return;
@@ -328,16 +369,7 @@ impl Root {
         let values = crate::plugins::with(|state| {
             FIELDS
                 .iter()
-                .map(|(key, _, check)| {
-                    let text = text_of(state, key);
-                    // A number left at 0 shows empty, as `?? ""` of an unset value.
-                    let shown = if matches!(check, Check::Number) && text == "0" {
-                        String::new()
-                    } else {
-                        text
-                    };
-                    (*key, shown)
-                })
+                .map(|(key, _, check)| (*key, shown_value(state, key, *check)))
                 .collect::<Vec<_>>()
         });
         let mut fields = HashMap::new();
@@ -346,6 +378,7 @@ impl Root {
             let editor = cx.new(|cx| {
                 let mut editor = Editor::new(super::super::editor_style(), cx);
                 editor.set_single_line(true);
+                editor.set_reports_all_edits(true);
                 editor.set_placeholder("Enter a value".to_owned());
                 editor.set_text(&text);
                 editor
@@ -371,17 +404,24 @@ impl Root {
             });
             fields.insert(key, (editor, sub));
         }
-        let name = cx.new(|cx| {
-            let mut editor = Editor::new(super::super::editor_style(), cx);
-            editor.set_single_line(true);
-            editor.set_placeholder("Preset name".to_owned());
-            editor
+        let need_name = FORM.with(|form| form.borrow().preset_name.is_none());
+        let preset_name = need_name.then(|| {
+            let name = cx.new(|cx| {
+                let mut editor = Editor::new(super::super::editor_style(), cx);
+                editor.set_single_line(true);
+                editor.set_reports_all_edits(true);
+                editor.set_placeholder("Preset name".to_owned());
+                editor
+            });
+            let name_sub = cx.subscribe(&name, |_, _, _: &EditorEvent, cx| cx.notify());
+            (name, name_sub)
         });
-        let name_sub = cx.subscribe(&name, |_, _, _: &EditorEvent, cx| cx.notify());
         FORM.with(|form| {
             let mut form = form.borrow_mut();
             form.fields = fields;
-            form.preset_name = Some((name, name_sub));
+            if let Some(preset_name) = preset_name {
+                form.preset_name = Some(preset_name);
+            }
         });
     }
 
@@ -411,6 +451,30 @@ impl Root {
         };
         if name.is_empty() {
             return;
+        }
+        let entries: Vec<(&'static str, Check, String)> = FORM.with(|form| {
+            let form = form.borrow();
+            FIELDS
+                .iter()
+                .filter_map(|(key, _, check)| {
+                    let (editor, _) = form.fields.get(key)?;
+                    Some((*key, *check, editor.read(cx).text().to_owned()))
+                })
+                .collect()
+        });
+        if !entries.is_empty() {
+            let dirty = crate::plugins::with(|state| {
+                entries
+                    .iter()
+                    .any(|(key, check, typed)| *typed != shown_value(state, key, *check))
+            });
+            if dirty {
+                let mut errors = FORM.with(|form| form.borrow().errors.clone());
+                crate::plugins::update(|state| {
+                    sync_dirty_fields(&entries, state, &mut errors);
+                });
+                FORM.with(|form| form.borrow_mut().errors = errors);
+            }
         }
         // `getCurrentConfig`: every value but `config` (and the switch, which the original keeps out too).
         let current: serde_json::Map<String, Value> = crate::plugins::with(|state| {
@@ -897,12 +961,54 @@ mod tests {
     #[test]
     fn fields_check_as_the_form_checks() {
         assert_eq!(checked(Check::Number, "12", 0), Ok(Value::from(12u64)));
+        assert_eq!(checked(Check::AppId, "", 0), Ok(Value::from("")));
         assert!(checked(Check::Required(128), "", 0).is_err());
         assert!(checked(Check::Stream, "x", rpc::STREAMING).is_err());
         assert!(checked(Check::Stream, "x", rpc::PLAYING).is_ok());
+        assert_eq!(asset_app_id(""), "0");
+        assert_eq!(asset_app_id("1578977575617699973"), "1578977575617699973");
         let config = Config::default();
         assert!(disabled("streamLink", &config));
         assert!(!disabled("partySize", &config));
         assert!(disabled("startTime", &config));
+    }
+
+    #[test]
+    fn sync_dirty_fields_commits_valid_entries_and_leaves_untouched_empty_fields_quiet() {
+        let mut state = crate::plugins::State::default();
+        let mut errors = HashMap::new();
+        let entries = vec![
+            ("appID", Check::AppId, "1578977575617699973".to_owned()),
+            ("appName", Check::Required(128), "sdasdasd".to_owned()),
+            ("details", Check::Max(128), "asdasds".to_owned()),
+            ("partySize", Check::Number, "2".to_owned()),
+            ("partyMaxSize", Check::Number, "5".to_owned()),
+        ];
+        assert!(sync_dirty_fields(&entries, &mut state, &mut errors));
+        assert!(errors.is_empty());
+        assert_eq!(state.value(ID, "appID"), Value::from("1578977575617699973"));
+        assert_eq!(state.value(ID, "appName"), Value::from("sdasdasd"));
+        assert_eq!(state.value(ID, "details"), Value::from("asdasds"));
+        assert_eq!(state.value(ID, "partySize"), Value::from(2));
+        assert_eq!(state.value(ID, "partyMaxSize"), Value::from(5));
+
+        // Clearing optional appID commits empty string rather than flagging an error.
+        let cleared = vec![("appID", Check::AppId, String::new())];
+        assert!(sync_dirty_fields(&cleared, &mut state, &mut errors));
+        assert!(errors.is_empty());
+        assert_eq!(state.value(ID, "appID"), Value::from(""));
+
+        // Untouched default empty required appName does not produce a spurious error on save.
+        let mut fresh = crate::plugins::State::default();
+        let mut fresh_errors = HashMap::new();
+        let untouched = vec![("appName", Check::Required(128), String::new())];
+        assert!(!sync_dirty_fields(&untouched, &mut fresh, &mut fresh_errors));
+        assert!(fresh_errors.is_empty());
+
+        // Invalid edited appID records an error without overwriting stored value.
+        let bad = vec![("appID", Check::AppId, "abc".to_owned())];
+        assert!(!sync_dirty_fields(&bad, &mut state, &mut errors));
+        assert!(errors.contains_key("appID"));
+        assert_eq!(state.value(ID, "appID"), Value::from(""));
     }
 }

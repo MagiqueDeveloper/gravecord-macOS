@@ -36,6 +36,7 @@ pub(crate) struct GroupDm {
     pub row: usize,
     /// Add to DM (`PWkO7+`) or Invite to Group DM (`NB5DFD`): the open DM, whose people come along.
     pub channel: Option<Id>,
+    pub scroll: gpui::ScrollHandle,
 }
 
 /// The users of `USER_AFFINITIES_V2` (`/users/@me/affinities/v2/users`, module 404885) with their communication
@@ -156,6 +157,7 @@ impl Root {
                     EditorEvent::Edited => {
                         picker.query = editor.read(cx).text().to_owned();
                         picker.row = 0;
+                        picker.scroll.set_offset(gpui::point(px(0.), px(0.)));
                     }
                     EditorEvent::Submit(text) => {
                         editor.update(cx, |editor, _| editor.set_text(text));
@@ -174,6 +176,7 @@ impl Root {
             selected: Vec::new(),
             row: 0,
             channel: None,
+            scroll: gpui::ScrollHandle::new(),
         });
         for user in self.group_dm_rows() {
             let (key, url) = avatar_source(&user);
@@ -698,13 +701,23 @@ impl Root {
             )
             .child(
                 div()
-                    .id("group-dm-list")
+                    .relative()
                     .flex_1()
                     .min_h(px(0.))
-                    .mx(px(-8.))
-                    .pt(px(12.))
-                    .overflow_y_scroll()
-                    .children(row_elements),
+                    .ml(px(-8.))
+                    .mr(px(-24.))
+                    .child(
+                        div()
+                            .id("group-dm-list")
+                            .size_full()
+                            .pr(px(16.))
+                            .pt(px(12.))
+                            .overflow_y_scroll()
+                            .track_scroll(&picker.scroll)
+                            .children(row_elements),
+                    )
+                    // `bodyList_dvN-MP` (`753190` via `404938.a` `listProps: { fade: true }`, `auto_tqapBM fade_tqapBM`).
+                    .child(super::scrollbar::auto_vertical_fade(picker.scroll.clone())),
             )
             // `bodyScrollingSpacerBottom`: the rule over the footer, the modal's full width.
             .child(div().mx(px(-24.)).h(px(1.)).bg(color("--border-subtle")))

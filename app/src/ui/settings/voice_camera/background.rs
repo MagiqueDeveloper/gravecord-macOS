@@ -2323,13 +2323,14 @@ mod tests {
             .unwrap();
         let picture = decode_still(&png).unwrap();
         assert_eq!((picture.width, picture.height), (3, 2));
-        assert_eq!(&picture.data[..4], &[10, 20, 30, 255]);
+        assert_eq!(&picture.cpu_bytes().unwrap()[..4], &[10, 20, 30, 255]);
         assert!(decode_still(b"GIF89a....").is_none());
         // A square picture is 720 high and centred: transparent at the sides, the picture in the middle.
         let square = Picture::rgba(2, 2, [200, 0, 0, 255].repeat(4)).unwrap();
         let canvas = official_canvas(&square).unwrap();
         assert_eq!((canvas.width, canvas.height), CANVAS);
-        let at = |x: u32, y: u32| &canvas.data[((y * CANVAS.0 + x) * 4) as usize..][..4];
+        let canvas_bytes = canvas.cpu_bytes().unwrap();
+        let at = |x: u32, y: u32| &canvas_bytes[((y * CANVAS.0 + x) * 4) as usize..][..4];
         assert_eq!(at(100, 360), &[0, 0, 0, 0]);
         assert_eq!(at(640, 360), &[200, 0, 0, 255]);
         assert_eq!(at(1200, 360), &[0, 0, 0, 0]);
@@ -2338,7 +2339,8 @@ mod tests {
         let canvas = official_canvas(&wide).unwrap();
         assert!(
             canvas
-                .data
+                .cpu_bytes()
+                .unwrap()
                 .as_chunks::<4>()
                 .0
                 .iter()

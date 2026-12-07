@@ -41,6 +41,9 @@ fn camera_failure_text(reason: &str) -> String {
 /// It used to poll for pictures every 33 ms instead. gpui's timers on Windows run on thread-pool timers at the 15.6 ms
 /// system tick, so that poll came every 47 ms: about 21 repaints a second, unevenly spaced, whatever the stream sent.
 const IDLE_CHECK: Duration = Duration::from_millis(250);
+/// Follow-up delay after leaving a call or stopping the last stream so asynchronously stopping capture, encoder, and
+/// decoder threads have exited before a final scratch/DXGI/heap trim runs.
+const MEDIA_RECLAIM_FOLLOWUP: Duration = Duration::from_millis(1500);
 /// A capture-only stream (the harness's `stream start`) ends by itself after this long.
 #[cfg(feature = "capture")]
 const HARNESS_STREAM_LIMIT: Duration = Duration::from_secs(10);
@@ -73,6 +76,8 @@ pub(super) struct Frames {
     /// Pictures each source delivered so far and when the last one came, for the tile health log.
     arrived: Mutex<HashMap<Key, (u64, std::time::Instant)>>,
     dirty: AtomicBool,
+    /// Rejects late frames from asynchronously stopping decoder threads after a call ends.
+    stopped: AtomicBool,
     seen: AtomicU64,
     /// Wakes the picture task. A wake with nobody waiting is kept for the next wait, so none is lost.
     wake: tokio::sync::Notify,
@@ -80,6 +85,13 @@ pub(super) struct Frames {
 
 impl Frames {
     fn store(&self, frame: RemoteFrame) {
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        let mut latest = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
         let seq = self.seen.fetch_add(1, Ordering::Relaxed) + 1;
         {
             let mut arrived = self.arrived.lock().unwrap_or_else(|e| e.into_inner());
@@ -89,13 +101,11 @@ impl Frames {
             entry.0 += 1;
             entry.1 = std::time::Instant::now();
         }
-        self.latest
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                (frame.user, frame.source),
-                (seq, Arc::new(frame.picture), frame.colour),
-            );
+        latest.insert(
+            (frame.user, frame.source),
+            (seq, Arc::new(frame.picture), frame.colour),
+        );
+        drop(latest);
         if !self.dirty.swap(true, Ordering::AcqRel) {
             self.wake.notify_one();
         }
@@ -136,15 +146,43 @@ impl Frames {
         self.dirty.swap(false, Ordering::AcqRel)
     }
 
-    fn clear(&self) {
-        self.latest
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        self.arrived
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+    pub(super) fn reset_for_call(&self) {
+        let mut latest = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        self.stopped.store(false, Ordering::Release);
+        latest.clear();
+        let mut arrived = self.arrived.lock().unwrap_or_else(|e| e.into_inner());
+        arrived.clear();
+        drop(arrived);
+        drop(latest);
+        if !self.dirty.swap(true, Ordering::AcqRel) {
+            self.wake.notify_one();
+        }
+    }
+
+    pub(super) fn stop_and_clear(&self) {
+        let mut latest = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        self.stopped.store(true, Ordering::Release);
+        latest.clear();
+        latest.shrink_to_fit();
+        let mut arrived = self.arrived.lock().unwrap_or_else(|e| e.into_inner());
+        arrived.clear();
+        arrived.shrink_to_fit();
+        drop(arrived);
+        drop(latest);
+        if !self.dirty.swap(true, Ordering::AcqRel) {
+            self.wake.notify_one();
+        }
+    }
+
+    pub(super) fn clear(&self) {
+        let mut latest = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        latest.clear();
+        latest.shrink_to_fit();
+        let mut arrived = self.arrived.lock().unwrap_or_else(|e| e.into_inner());
+        arrived.clear();
+        arrived.shrink_to_fit();
+        drop(arrived);
+        drop(latest);
         if !self.dirty.swap(true, Ordering::AcqRel) {
             self.wake.notify_one();
         }
@@ -300,6 +338,8 @@ pub(super) struct Video {
     main_hwnd: usize,
     /// The main window, which a new NV12 picture is presented in without a redraw (`Window::present_nv12`).
     main_window: Option<gpui::AnyWindowHandle>,
+    /// Packed DXGI adapter LUID of the main window's GPU renderer, published to live Windows D3D11VA decoders.
+    gpu_adapter_luid: Option<u64>,
     /// Video conversion was skipped on the last check because the window was minimized/occluded or preview paused.
     was_paused: bool,
     /// Previous `window.is_window_active()` value so returning focus immediately paints the latest decoded picture.
@@ -317,6 +357,8 @@ pub(super) struct Video {
     pub(super) debug_preview: std::cell::Cell<Option<Key>>,
     /// Remote video is not decoded (`Controls::set_video_decode_paused`).
     decode_paused: bool,
+    /// Own outgoing Go Live stream local preview readback is paused (`StreamControls::set_local_preview(false)`).
+    own_preview_paused: bool,
     /// Each source's conversion buffers between conversions.
     spares: HashMap<Key, Spare>,
     /// The latest NV12 picture of each source the call view draws on the GPU (`Window::paint_nv12`), and the sequence
@@ -334,26 +376,127 @@ pub(super) struct Video {
     held: Vec<Key>,
     /// When a redraw was last asked for to learn whether a held source is still drawn somewhere (`PROBE_EVERY`).
     probed: HashMap<Key, std::time::Instant>,
+    /// Monotonic token cancelling stale delayed post-call / post-stream memory reclaim timers.
+    reclaim_generation: u64,
 }
 
-/// An NV12 picture's bytes, shared with the decoded picture rather than copied.
+fn should_run_delayed_media_reclaim(
+    scheduled_generation: u64,
+    current_generation: u64,
+    in_call: bool,
+    active_streams: usize,
+    require_no_call: bool,
+) -> bool {
+    scheduled_generation == current_generation && active_streams == 0 && (!require_no_call || !in_call)
+}
+
+/// Whether our own outgoing screen share should schedule GPU->CPU NV12 readbacks for the local preview tile.
+///
+/// Returns `false` whenever the window is minimized/occluded, the client is unfocused with pause-preview enabled,
+/// the user hid their own stream tile, or the tile already has a picture and is currently covered or not drawn —
+/// unless an overlay, zoom minimap, or RTC debug preview window needs it.
+fn should_read_own_stream_preview(
+    pause_all: bool,
+    pause_own: bool,
+    own_hidden: bool,
+    has_picture: bool,
+    covered: bool,
+    drawn_recently: bool,
+    secondary_needed: bool,
+) -> bool {
+    if pause_all {
+        return false;
+    }
+    if secondary_needed {
+        return true;
+    }
+    if pause_own || own_hidden {
+        return false;
+    }
+    !(has_picture && (covered || !drawn_recently))
+}
+
+/// A CPU-backed NV12 picture's bytes, shared with the decoded picture rather than copied.
 struct PictureBytes(Arc<dc_media::Picture>);
 
 impl AsRef<[u8]> for PictureBytes {
     fn as_ref(&self) -> &[u8] {
-        &self.0.data
+        self.0.cpu_bytes().unwrap_or(&[])
     }
+}
+
+/// Safe adapter exposing a zero-copy `dc_media::SharedNv12Handle` to GPUI's DirectX renderer.
+#[cfg(windows)]
+struct SharedPicture(dc_media::SharedNv12Handle);
+
+#[cfg(windows)]
+impl gpui::SharedD3d11Nv12 for SharedPicture {
+    fn device_id(&self) -> u64 {
+        self.0.device_id()
+    }
+
+    fn adapter_luid(&self) -> u64 {
+        self.0.adapter_luid()
+    }
+
+    fn pool_id(&self) -> u64 {
+        self.0.pool_id()
+    }
+
+    fn slot_index(&self) -> u32 {
+        self.0.slot_index()
+    }
+
+    fn texture_nt_handle(&self) -> usize {
+        self.0.texture_nt_handle()
+    }
+
+    fn ready_fence_nt_handle(&self) -> usize {
+        self.0.ready_fence_nt_handle()
+    }
+
+    fn release_fence_nt_handle(&self) -> usize {
+        self.0.release_fence_nt_handle()
+    }
+
+    fn ready_value(&self) -> u64 {
+        self.0.ready_value()
+    }
+
+    fn next_release_value(&self) -> u64 {
+        self.0.next_release_value()
+    }
+
+    fn mark_released(&self, release_value: u64) {
+        self.0.mark_released(release_value);
+    }
+
+    fn report_device_error(&self) {
+        self.0.report_device_error();
+    }
+
+    fn to_cpu_nv12(&self) -> Option<Arc<[u8]>> {
+        self.0.to_cpu_nv12()
+    }
+}
+
+pub(crate) fn nv12_source(picture: Arc<dc_media::Picture>) -> gpui::Nv12Source {
+    #[cfg(windows)]
+    if let Some(shared) = picture.shared_nv12() {
+        return gpui::Nv12Source::SharedD3d11(Arc::new(SharedPicture(shared.clone())));
+    }
+    gpui::Nv12Source::Cpu(Arc::new(PictureBytes(picture)))
 }
 
 /// Whether the call view draws decoded NV12 pictures on the GPU, which converts and scales them as it draws, rather
 /// than converting each to BGRA on the CPU first. `GRAVECORD_VIDEO_RGB` keeps the CPU path (for comparisons).
-fn gpu_video() -> bool {
+pub(crate) fn gpu_video() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| cfg!(windows) && std::env::var_os("GRAVECORD_VIDEO_RGB").is_none())
 }
 
 /// A picture the GPU path takes: NV12 of even sizes, which every hardware decode is.
-fn gpu_picture(picture: &dc_media::Picture) -> bool {
+pub(crate) fn gpu_picture(picture: &dc_media::Picture) -> bool {
     picture.layout == dc_media::Layout::Nv12
         && picture.width.is_multiple_of(2)
         && picture.height.is_multiple_of(2)
@@ -531,10 +674,21 @@ pub(super) fn pause_own_preview_unfocused() -> bool {
 pub(super) static FAKE_UNFOCUSED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Harness only: whether `dmcall fake-unfocused` is forcing the client unfocused.
+pub(in crate::ui) fn is_fake_unfocused() -> bool {
+    #[cfg(feature = "capture")]
+    {
+        FAKE_UNFOCUSED.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(feature = "capture"))]
+    {
+        false
+    }
+}
+
 /// Whether no window of the client has the focus.
 pub(super) fn client_unfocused(cx: &gpui::App) -> bool {
-    #[cfg(feature = "capture")]
-    if FAKE_UNFOCUSED.load(std::sync::atomic::Ordering::Relaxed) {
+    if is_fake_unfocused() {
         return true;
     }
     cx.active_window().is_none()
@@ -701,10 +855,20 @@ impl Root {
         if self.video.main_window.is_none() {
             self.video.main_window = Some(window.window_handle());
         }
+        let luid = window.gpu_adapter_luid();
+        if self.video.gpu_adapter_luid != luid {
+            self.video.gpu_adapter_luid = luid;
+            if let Some(call) = &self.call {
+                call.controls.set_video_gpu_adapter_luid(luid);
+            }
+        }
         let active = window.is_window_active();
-        let regained = active && !self.video.last_window_active;
+        let active_changed = active != self.video.last_window_active;
         self.video.last_window_active = active;
-        if regained && self.call.is_some() && self.video.was_paused {
+        if active_changed
+            && self.call.is_some()
+            && (self.video.was_paused || self.video.own_preview_paused || self.own_stream_active())
+        {
             self.video_convert(cx);
         }
     }
@@ -714,14 +878,18 @@ impl Root {
         if self.call.is_none() {
             return;
         }
+        self.video.reclaim_generation = self.video.reclaim_generation.wrapping_add(1);
         let frames = self.video.frames.clone();
-        frames.clear();
+        frames.reset_for_call();
         self.video_release(cx);
-        // A new call's engine decodes until told otherwise.
+        // A new call's engine decodes and allows local preview until told otherwise.
         self.video.decode_paused = false;
+        self.video.own_preview_paused = false;
         let Some(call) = &self.call else {
             return;
         };
+        call.controls
+            .set_video_gpu_adapter_luid(self.video.gpu_adapter_luid);
         call.controls
             .set_video_sink(Some(Arc::new(move |frame| frames.store(frame))));
         self.apply_stream_attenuation();
@@ -742,7 +910,10 @@ impl Root {
                         root.video_release(cx);
                         return false;
                     }
-                    if root.video.frames.take_dirty() || root.video.was_paused {
+                    if root.video.frames.take_dirty()
+                        || root.video.was_paused
+                        || root.video.own_preview_paused
+                    {
                         root.video_convert(cx);
                     }
                     root.video_health_check();
@@ -937,7 +1108,7 @@ impl Root {
                     generation: seq,
                     width: picture.width,
                     height: picture.height,
-                    data: Arc::new(PictureBytes(picture)),
+                    source: nv12_source(picture),
                     colour: gpui::Nv12Colour {
                         bt709: colour.bt709,
                         full_range: colour.full_range,
@@ -1034,6 +1205,51 @@ impl Root {
             cx.notify();
         }
         self.video.held = holding;
+        // Gate outgoing screen-share GPU->CPU NV12 preview readbacks when own preview isn't visibly drawn.
+        let own_hidden = self
+            .call
+            .as_ref()
+            .is_some_and(|call| super::call_menus::own_stream_hidden(call.channel));
+        let own_preview_wanted = me.is_some_and(|id| {
+            let key = (id, VideoSource::Stream(id));
+            let has_picture =
+                self.video.nv12.contains_key(&key) || self.video.images.image(&key).is_some();
+            let covered = self.video_tile_covered(&key);
+            let drawn_recently = self
+                .video
+                .nv12_drawn
+                .borrow()
+                .get(&key)
+                .is_some_and(|at| now.saturating_duration_since(*at) < NV12_FRESH)
+                || self.video.shown.borrow().fresh(&key, now);
+            should_read_own_stream_preview(
+                pause_all,
+                pause_own,
+                own_hidden,
+                has_picture,
+                covered,
+                drawn_recently,
+                secondary_cpu(&key),
+            )
+        });
+        let next_own_paused = !own_preview_wanted;
+        if self.video.own_preview_paused != next_own_paused {
+            self.video.own_preview_paused = next_own_paused;
+            if self.own_stream_active() {
+                debug!(
+                    enabled = own_preview_wanted,
+                    pause_all,
+                    pause_own,
+                    own_hidden,
+                    "own stream local preview readback"
+                );
+            }
+        }
+        for live in self.video.streams.values() {
+            if live.last.role == Role::Send {
+                live.controls.set_local_preview(own_preview_wanted);
+            }
+        }
         let paused = |key: &Key| {
             pause_all
                 || unseen.contains(key)
@@ -1298,8 +1514,11 @@ impl Root {
             bounds,
             self.video.scale.get(),
         );
+        let Some(raw) = picture.materialize() else {
+            return "not written: picture bytes unavailable".to_owned();
+        };
         let mut bytes = header.clone().into_bytes();
-        bytes.extend_from_slice(&picture.data);
+        bytes.extend_from_slice(&raw);
         match std::fs::write(path, bytes) {
             Ok(()) => header.trim_end().to_owned(),
             Err(error) => format!("not written: {error}"),
@@ -1334,6 +1553,20 @@ impl Root {
     /// fits an image.
     pub(super) fn video_nv12_view(frame: Arc<gpui::Nv12Frame>) -> gpui::Canvas<()> {
         Self::video_nv12_view_rounded(frame, gpui::Pixels::ZERO)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn nv12_source(picture: Arc<dc_media::Picture>) -> gpui::Nv12Source {
+        nv12_source(picture)
+    }
+
+    pub(crate) fn gpu_video() -> bool {
+        gpu_video()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn gpu_picture(picture: &dc_media::Picture) -> bool {
+        gpu_picture(picture)
     }
 
     /// [`Self::video_nv12_view`] with the fitted picture's corners rounded, as `img(..).rounded(..)` rounds them.
@@ -1394,22 +1627,85 @@ impl Root {
     pub(super) fn video_release(&mut self, cx: &mut Context<Self>) {
         self.video.tile_bounds.borrow_mut().clear();
         self.video.spares.clear();
+        self.video.spares.shrink_to_fit();
         self.video.nv12.clear();
+        self.video.nv12.shrink_to_fit();
         let surfaces: Vec<u64> = self
             .video
             .nv12_surfaces
             .drain()
             .map(|(_, surface)| surface)
             .collect();
-        self.video.nv12_drawn.borrow_mut().clear();
+        self.video.nv12_surfaces.shrink_to_fit();
+        {
+            let mut drawn = self.video.nv12_drawn.borrow_mut();
+            drawn.clear();
+            drawn.shrink_to_fit();
+        }
         self.video.held.clear();
+        self.video.held.shrink_to_fit();
         self.video.probed.clear();
-        self.video.regrow.borrow_mut().clear();
+        self.video.probed.shrink_to_fit();
+        {
+            let mut regrow = self.video.regrow.borrow_mut();
+            regrow.clear();
+            regrow.shrink_to_fit();
+        }
         self.video.debug_preview.set(None);
         for image in self.video.images.clear() {
             cx.drop_image(image, None);
         }
         self.release_nv12_surfaces(surfaces, cx);
+    }
+
+    /// Reclaims `dc-media` conversion scratch, GPUI/DXGI staging pools, and freed heap pages immediately (after any
+    /// deferred image or NV12 surface drops queued right before this call) and once more after [`MEDIA_RECLAIM_FOLLOWUP`]
+    /// so asynchronously stopping capture, encoder, and decoder threads have finished tearing down.
+    pub(super) fn schedule_media_memory_reclaim(
+        &mut self,
+        require_no_call: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.video.reclaim_generation = self.video.reclaim_generation.wrapping_add(1);
+        let generation = self.video.reclaim_generation;
+        dc_media::trim_scratch();
+        cx.defer(|cx| {
+            super::memory_trim::trim_gpui_buffers(cx);
+            crate::heap_trim::wake();
+        });
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(MEDIA_RECLAIM_FOLLOWUP)
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                if !should_run_delayed_media_reclaim(
+                    generation,
+                    root.video.reclaim_generation,
+                    root.call.is_some(),
+                    root.video.streams.len(),
+                    require_no_call,
+                ) {
+                    return;
+                }
+                if root.call.is_none() {
+                    root.video.frames.stop_and_clear();
+                    root.video_release(cx);
+                }
+                root.clear_go_live_thumbnails(cx);
+                dc_media::trim_scratch();
+                cx.defer(|cx| {
+                    super::memory_trim::trim_gpui_buffers(cx);
+                    crate::heap_trim::wake();
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// Drops buffered remote video frames immediately and rejects late frames from teardown threads until the next
+    /// call starts.
+    pub(super) fn video_stop_frames(&self) {
+        self.video.frames.stop_and_clear();
     }
 
     /// The picture, image, and NV12 state of `owner`'s stream belong to one stream session: when it ends or a new one
@@ -1436,10 +1732,17 @@ impl Root {
         let pause = health.pause;
         let images = &self.video.images;
         let held = &self.video.held;
+        let own_preview_paused = self.video.own_preview_paused;
         health.check(
             now,
             |key| match pause {
                 _ if held.contains(key) => true,
+                _ if own_preview_paused
+                    && Some(key.0) == me
+                    && key.1 == VideoSource::Stream(key.0) =>
+                {
+                    true
+                }
                 super::video_health::Pause::None => false,
                 super::video_health::Pause::WindowOccluded => true,
                 super::video_health::Pause::OwnPreviewUnfocused => {
@@ -1607,9 +1910,23 @@ impl Root {
             return;
         }
         let generation = STREAM_GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
+        self.video.reclaim_generation = self.video.reclaim_generation.wrapping_add(1);
         self.video_forget_stream(me, cx);
         let controls = StreamControls::new();
         controls.set_previews(self.stream_previews_on());
+        let initial_local_preview = should_read_own_stream_preview(
+            !self.call_popped_out()
+                && self.overlay_video_keys().is_empty()
+                && main_window_iconic(self.video.main_hwnd),
+            client_unfocused(cx) && pause_own_preview_unfocused(),
+            super::call_menus::own_stream_hidden(channel),
+            false,
+            false,
+            true,
+            false,
+        );
+        controls.set_local_preview(initial_local_preview);
+        self.video.own_preview_paused = !initial_local_preview;
         let tracker = Tracker::new(key, Role::Send, me, session, Instant::now());
         let last = tracker.current();
         self.video.streams.insert(
@@ -1893,6 +2210,7 @@ impl Root {
         };
         let role = if watch { Role::Watch } else { Role::Send };
         let generation = STREAM_GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
+        self.video.reclaim_generation = self.video.reclaim_generation.wrapping_add(1);
         let tracker = Tracker::new(key, role, me, session, Instant::now());
         let last = tracker.current();
         self.video.streams.insert(
@@ -1926,12 +2244,7 @@ impl Root {
             self.video.frames.store(dc_voice::RemoteFrame {
                 user: owner,
                 source: dc_voice::VideoSource::Stream(owner),
-                picture: dc_media::Picture {
-                    width,
-                    height,
-                    layout: dc_media::Layout::Rgba,
-                    data,
-                },
+                picture: dc_media::Picture::from_bytes(width, height, dc_media::Layout::Rgba, data),
                 colour: dc_media::Colour::default(),
             });
         }
@@ -2099,6 +2412,10 @@ impl Root {
             op: Op::StreamDelete,
             data: streams::delete(&key),
         });
+        if self.video.streams.is_empty() && self.video.pending_restart.is_none() {
+            self.clear_go_live_thumbnails(cx);
+            self.schedule_media_memory_reclaim(false, cx);
+        }
         cx.notify();
     }
 
@@ -2111,6 +2428,7 @@ impl Root {
             return;
         }
         let generation = STREAM_GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
+        self.video.reclaim_generation = self.video.reclaim_generation.wrapping_add(1);
         self.video_forget_stream(key.owner(), cx);
         self.video.watched_owners.insert(key.owner());
         let tracker = Tracker::new(key, Role::Watch, me, session, Instant::now());
@@ -2767,12 +3085,7 @@ mod tests {
         RemoteFrame {
             user,
             source,
-            picture: dc_media::Picture {
-                width: 2,
-                height: 2,
-                layout: dc_media::Layout::Rgba,
-                data: vec![0; 16],
-            },
+            picture: dc_media::Picture::from_bytes(2, 2, dc_media::Layout::Rgba, vec![0; 16]),
             colour: dc_media::Colour::default(),
         }
     }
@@ -2854,7 +3167,7 @@ mod probe_tests {
             generation,
             width: 4,
             height: 2,
-            data: Arc::new(vec![0u8; gpui::Nv12Frame::len(4, 2)]),
+            source: gpui::Nv12Source::Cpu(Arc::new(vec![0u8; gpui::Nv12Frame::len(4, 2)])),
             colour: gpui::Nv12Colour::default(),
         })
     }
@@ -2867,24 +3180,24 @@ mod probe_tests {
         let switched_odd: Key = (2, VideoSource::Stream(2));
         let cpu_only: Key = (3, VideoSource::Camera);
 
-        let even = dc_media::Picture {
-            width: 4,
-            height: 2,
-            layout: dc_media::Layout::Nv12,
-            data: vec![0u8; dc_media::Layout::Nv12.len(4, 2).unwrap()],
-        };
-        let odd = dc_media::Picture {
-            width: 3,
-            height: 2,
-            layout: dc_media::Layout::Nv12,
-            data: vec![0u8; dc_media::Layout::Nv12.len(3, 2).unwrap()],
-        };
-        let i420 = dc_media::Picture {
-            width: 4,
-            height: 2,
-            layout: dc_media::Layout::I420,
-            data: vec![0u8; dc_media::Layout::I420.len(4, 2).unwrap()],
-        };
+        let even = dc_media::Picture::from_bytes(
+            4,
+            2,
+            dc_media::Layout::Nv12,
+            vec![0u8; dc_media::Layout::Nv12.len(4, 2).unwrap()],
+        );
+        let odd = dc_media::Picture::from_bytes(
+            3,
+            2,
+            dc_media::Layout::Nv12,
+            vec![0u8; dc_media::Layout::Nv12.len(3, 2).unwrap()],
+        );
+        let i420 = dc_media::Picture::from_bytes(
+            4,
+            2,
+            dc_media::Layout::I420,
+            vec![0u8; dc_media::Layout::I420.len(4, 2).unwrap()],
+        );
         assert!(gpu_picture(&even));
         assert!(!gpu_picture(&odd));
         assert!(!gpu_picture(&i420));
@@ -2944,12 +3257,12 @@ mod probe_tests {
         let frame_for = |user| RemoteFrame {
             user,
             source: VideoSource::Stream(user),
-            picture: dc_media::Picture {
-                width: 4,
-                height: 2,
-                layout: dc_media::Layout::Nv12,
-                data: vec![0u8; dc_media::Layout::Nv12.len(4, 2).unwrap()],
-            },
+            picture: dc_media::Picture::from_bytes(
+                4,
+                2,
+                dc_media::Layout::Nv12,
+                vec![0u8; dc_media::Layout::Nv12.len(4, 2).unwrap()],
+            ),
             colour: dc_media::Colour::default(),
         };
         video.frames.store(frame_for(10));
@@ -3039,7 +3352,7 @@ mod gpu_colour_tests {
             generation: 1,
             width,
             height,
-            data: Arc::new(vec![0u8; len]),
+            source: gpui::Nv12Source::Cpu(Arc::new(vec![0u8; len])),
             colour: gpui::Nv12Colour::default(),
         };
         assert_eq!(gpui::Nv12Frame::len(4, 2), 12);
@@ -3077,12 +3390,12 @@ mod gpu_colour_tests {
                 data[at + 1] = BARS[x / 2].2;
             }
         }
-        let picture = dc_media::Picture {
-            width: width as u32,
-            height: height as u32,
-            layout: dc_media::Layout::Nv12,
+        let picture = dc_media::Picture::from_bytes(
+            width as u32,
+            height as u32,
+            dc_media::Layout::Nv12,
             data,
-        };
+        );
         assert!(super::gpu_picture(&picture));
         for (bt709, full_range) in [(false, false), (true, false), (false, true), (true, true)] {
             let mut cpu = vec![0u8; width * height * 4];
@@ -3242,6 +3555,89 @@ mod camera_text_tests {
             Some((255, LWA_ALPHA)),
             LWA_ALPHA,
             LWA_COLORKEY
+        ));
+    }
+
+    #[test]
+    fn delayed_media_reclaim_guard_cancels_on_rejoin_or_new_stream() {
+        use super::should_run_delayed_media_reclaim;
+        // Post-call reclaim runs only when generation matches, no call is active, and no streams remain.
+        assert!(should_run_delayed_media_reclaim(5, 5, false, 0, true));
+        assert!(!should_run_delayed_media_reclaim(5, 6, false, 0, true));
+        assert!(!should_run_delayed_media_reclaim(5, 5, true, 0, true));
+        assert!(!should_run_delayed_media_reclaim(5, 5, false, 1, true));
+
+        // Post-stream reclaim inside an active call runs when no streams remain and generation matches.
+        assert!(should_run_delayed_media_reclaim(7, 7, true, 0, false));
+        assert!(!should_run_delayed_media_reclaim(7, 8, true, 0, false));
+        assert!(!should_run_delayed_media_reclaim(7, 7, true, 1, false));
+    }
+
+    #[test]
+    fn frames_stop_and_clear_drops_late_frames_until_next_call() {
+        use super::{Frames, RemoteFrame, VideoSource};
+        let frames = Frames::default();
+        let make = |user| RemoteFrame {
+            user,
+            source: VideoSource::Stream(user),
+            picture: dc_media::Picture::rgba(2, 2, vec![255; 16]).expect("rgba"),
+            colour: dc_media::Colour::default(),
+        };
+        frames.store(make(1));
+        assert!(frames.latest(1, VideoSource::Stream(1)).is_some());
+
+        frames.stop_and_clear();
+        assert!(frames.latest(1, VideoSource::Stream(1)).is_none());
+        assert_eq!(frames.latest.lock().unwrap().capacity(), 0);
+        // Late decoder callback arriving after end_voice must not retain a new frame.
+        frames.store(make(2));
+        assert!(frames.latest(2, VideoSource::Stream(2)).is_none());
+
+        // Starting the next call re-enables frame delivery.
+        frames.reset_for_call();
+        frames.store(make(3));
+        assert!(frames.latest(3, VideoSource::Stream(3)).is_some());
+    }
+
+    #[test]
+    fn own_stream_local_preview_gate_skips_readback_when_hidden_unfocused_or_unseen() {
+        use super::should_read_own_stream_preview;
+        // Focused, visible, drawn recently -> readback enabled.
+        assert!(should_read_own_stream_preview(
+            false, false, false, true, false, true, false
+        ));
+        // First frame (no picture yet) -> enabled while visible & focused so the tile populates.
+        assert!(should_read_own_stream_preview(
+            false, false, false, false, false, false, false
+        ));
+        // Window occluded/minimized -> always disabled.
+        assert!(!should_read_own_stream_preview(
+            true, false, false, true, false, true, true
+        ));
+        // Client unfocused with pause-preview enabled -> disabled unless a secondary consumer needs it.
+        assert!(!should_read_own_stream_preview(
+            false, true, false, true, false, true, false
+        ));
+        assert!(should_read_own_stream_preview(
+            false, true, false, true, false, true, true
+        ));
+        // Own stream preview toggled off -> disabled unless a secondary consumer needs it.
+        assert!(!should_read_own_stream_preview(
+            false, false, true, false, false, true, false
+        ));
+        assert!(should_read_own_stream_preview(
+            false, false, true, true, false, true, true
+        ));
+        // Tile covered by an opaque layer or not drawn lately (after first frame) -> disabled.
+        assert!(!should_read_own_stream_preview(
+            false, false, false, true, true, true, false
+        ));
+        assert!(!should_read_own_stream_preview(
+            false, false, false, true, false, false, false
+        ));
+        // Resumes immediately when drawn again or when a secondary view (overlay/minimap/debug) requests it.
+        assert!(should_read_own_stream_preview(
+            false, false, false, true, true, false, true
         ));
     }
 }

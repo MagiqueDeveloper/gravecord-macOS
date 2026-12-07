@@ -46,7 +46,7 @@ impl TrackEncoder {
 
     /// Drops what is waiting, as when the source went quiet for good.
     pub fn reset(&mut self) {
-        self.pending.clear();
+        self.pending = Vec::new();
     }
 
     /// Adds interleaved samples that were captured up to `now_ms` and returns the packets they complete. A packet starts

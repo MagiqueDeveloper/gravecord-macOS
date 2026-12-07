@@ -20,11 +20,17 @@ use std::time::Duration;
 thread_local! {
     static PIP_WINDOW: RefCell<Option<WindowHandle<PiPWindow>>> = const { RefCell::new(None) };
     static PIP_PLAYING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PIP_SOURCE_KEY: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 /// Whether the floating PictureInPicture window is currently playing video.
 pub(in crate::ui) fn is_playing() -> bool {
     PIP_PLAYING.get()
+}
+
+/// Source key of the video currently open in the floating PictureInPicture window, if any.
+pub(in crate::ui) fn active_source_key() -> Option<String> {
+    PIP_SOURCE_KEY.with(|slot| slot.borrow().clone())
 }
 
 pub(in crate::ui) fn on() -> bool {
@@ -48,20 +54,46 @@ pub(in crate::ui) struct PiPWindow {
     pump_started: bool,
     last_pos: f64,
     retired: Vec<Arc<gpui::RenderImage>>,
+    retired_surfaces: Vec<u64>,
 }
 
 impl Drop for PiPWindow {
     fn drop(&mut self) {
         self.player.pause();
         PIP_PLAYING.set(false);
+        PIP_SOURCE_KEY.with(|slot| {
+            if slot.borrow().as_deref() == Some(self.source_key.as_str()) {
+                *slot.borrow_mut() = None;
+            }
+        });
         PIP_WINDOW.with(|slot| *slot.borrow_mut() = None);
     }
 }
 
 impl PiPWindow {
+    fn drain_retired(&mut self, window: &mut Window) {
+        for old in self.retired.drain(..) {
+            let _ = window.drop_image(old);
+        }
+        #[cfg(windows)]
+        for surface in self.retired_surfaces.drain(..) {
+            window.drop_nv12_surface(surface);
+        }
+        #[cfg(not(windows))]
+        self.retired_surfaces.clear();
+    }
+
+    fn release_resources(&mut self, window: &mut Window) {
+        self.player.pause();
+        let (images, surfaces) = self.player.take_all_images();
+        self.retired.extend(images);
+        self.retired_surfaces.extend(surfaces);
+        self.drain_retired(window);
+    }
+
     fn close_and_restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let pos = self.last_pos;
-        self.player.pause();
+        self.release_resources(window);
         PIP_PLAYING.set(false);
         let src_key = self.source_key.clone();
         if let Some(root) = self.root.upgrade() {
@@ -70,6 +102,11 @@ impl PiPWindow {
                 this.update_power_mode(cx);
             });
         }
+        PIP_SOURCE_KEY.with(|slot| {
+            if slot.borrow().as_deref() == Some(src_key.as_str()) {
+                *slot.borrow_mut() = None;
+            }
+        });
         PIP_WINDOW.with(|slot| *slot.borrow_mut() = None);
         window.remove_window();
     }
@@ -90,6 +127,9 @@ impl PiPWindow {
                         win.last_pos = tick.position;
                         if !tick.retired.is_empty() {
                             win.retired.extend(tick.retired);
+                        }
+                        if !tick.retired_surfaces.is_empty() {
+                            win.retired_surfaces.extend(tick.retired_surfaces);
                         }
                         if tick.ended && loop_enabled() {
                             win.player.seek(0.0);
@@ -121,15 +161,15 @@ impl PiPWindow {
 impl Render for PiPWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_frame_pump(cx);
-        for old in self.retired.drain(..) {
-            let _ = window.drop_image(old);
-        }
+        self.drain_retired(window);
         let tick = self.player.tick();
         self.last_pos = tick.position;
-        if !tick.retired.is_empty() {
-            for old in tick.retired {
-                let _ = window.drop_image(old);
-            }
+        for old in tick.retired {
+            let _ = window.drop_image(old);
+        }
+        #[cfg(windows)]
+        for surface in tick.retired_surfaces {
+            window.drop_nv12_surface(surface);
         }
         if tick.ended && loop_enabled() {
             self.player.seek(0.0);
@@ -151,11 +191,15 @@ impl Render for PiPWindow {
             .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
                 window.start_window_move();
             })
-            .children(tick.frame.map(|frame| {
-                img(frame)
+            .children(tick.frame.map(|frame| match frame {
+                crate::video_vod::VodFrame::Image(image) => img(image)
                     .size_full()
                     .object_fit(ObjectFit::Contain)
-                    .into_any_element()
+                    .into_any_element(),
+                #[cfg(windows)]
+                crate::video_vod::VodFrame::Nv12(nv12) => {
+                    Root::video_nv12_view(nv12).size_full().into_any_element()
+                }
             }))
             .when(matches!(tick.status, LoadStatus::Loading), |this| {
                 this.child(
@@ -340,11 +384,14 @@ impl Root {
         video_key: String,
         src: String,
         aspect_size: (u32, u32),
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(existing) = PIP_WINDOW.with(|slot| slot.borrow_mut().take()) {
-            let _ = existing.update(cx, |_, win, _| win.remove_window());
+            let _ = existing.update(cx, |pip, win, _| {
+                pip.release_resources(win);
+                win.remove_window();
+            });
         }
 
         let (start_pos, volume, muted, preloaded) = {
@@ -359,15 +406,11 @@ impl Root {
         let pip_w = 420.0f32;
         let pip_h = (pip_w / aspect.clamp(0.4, 2.5)).clamp(180.0, 420.0);
         let pip_key = format!("{KEY_PREFIX}pip:{video_key}");
-        let mut player = VodPlayer::new(pip_key, src.clone(), preloaded);
-        player.start_load();
-        if start_pos > 0.05 {
-            player.seek(start_pos);
-        }
-        player.play(volume, muted);
+        let fallback_luid = window.gpu_adapter_luid();
 
         let bounds = Bounds::centered(None, size(px(pip_w), px(pip_h)), cx);
         let root_weak = cx.entity().downgrade();
+        let pip_source_key = video_key.clone();
         let handle = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -382,6 +425,13 @@ impl Root {
             },
             move |win, cx| {
                 crate::autostart::set_topmost(win, true);
+                let mut player = VodPlayer::new(pip_key, src.clone(), preloaded);
+                player.set_gpu_adapter_luid(win.gpu_adapter_luid().or(fallback_luid));
+                player.start_load();
+                if start_pos > 0.05 {
+                    player.seek(start_pos);
+                }
+                player.play(volume, muted);
                 cx.new(|_| PiPWindow {
                     root: root_weak,
                     source_key: video_key,
@@ -391,11 +441,13 @@ impl Root {
                     pump_started: false,
                     last_pos: start_pos,
                     retired: Vec::new(),
+                    retired_surfaces: Vec::new(),
                 })
             },
         );
         if let Ok(h) = handle {
             PIP_WINDOW.with(|slot| *slot.borrow_mut() = Some(h));
+            PIP_SOURCE_KEY.with(|slot| *slot.borrow_mut() = Some(pip_source_key));
             PIP_PLAYING.set(true);
             self.update_power_mode(cx);
         }

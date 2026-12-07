@@ -111,6 +111,7 @@ impl Settings {
             start_bitrate: Some(start_bps),
             keyframe_interval_ms: Some(self.keyframe_interval),
             prevent_frame_drop: self.prevent_framerate_reduction,
+            ..Overrides::default()
         };
         settings.validate().ok()?;
         Some(settings)

@@ -53,6 +53,9 @@ impl Root {
             let sub = cx.subscribe(&field, |this, ed, event: &EditorEvent, cx| {
                 if matches!(event, EditorEvent::Edited) {
                     this.voice.soundboard_server_query = ed.read(cx).text().to_owned();
+                    this.voice
+                        .soundboard_server_scroll
+                        .set_offset(gpui::point(px(0.), px(0.)));
                     cx.notify();
                 }
             });
@@ -177,6 +180,9 @@ impl Root {
                 let next = !matches!(this.setting_choices.get(OPEN), Some(Choice::On(true)));
                 this.setting_choices.insert(OPEN, Choice::On(next));
                 if next {
+                    this.voice
+                        .soundboard_server_scroll
+                        .set_offset(gpui::point(px(0.), px(0.)));
                     this.ensure_soundboard_server_search(window, cx);
                 }
                 cx.notify();
@@ -213,13 +219,25 @@ impl Root {
                     .child(dc_intl::t("Xe+fJM"))
                     .into_any_element()
             } else {
+                let scrollable = filtered.len() > 7;
+                let scroll = self.voice.soundboard_server_scroll.clone();
+                // Module 444550 `N.Ei` (`475825.Ei`, `auto_tqapBM`).
                 div()
-                    .id("entrance-sounds-server-list")
-                    .max_h(px(308.))
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .children(filtered.into_iter().map(|(idx, gid, name)| {
+                    .relative()
+                    .w_full()
+                    .child(
+                        div()
+                            .id("entrance-sounds-server-list")
+                            .w_full()
+                            .when(scrollable, |list| {
+                                list.pr(px(crate::ui::scrollbar::AUTO.gutter))
+                            })
+                            .max_h(px(308.))
+                            .overflow_y_scroll()
+                            .track_scroll(&scroll)
+                            .flex()
+                            .flex_col()
+                            .children(filtered.into_iter().map(|(idx, gid, name)| {
                         let is_selected = idx == chosen_index;
                         div()
                             .id(("entrance-sounds-server-row", idx))
@@ -264,7 +282,11 @@ impl Root {
                                 this.setting_choices.insert(OPEN, Choice::On(false));
                                 cx.notify();
                             }))
-                    }))
+                    })),
+                    )
+                    .when(scrollable, |box_| {
+                        box_.child(super::auto_scrollbar(scroll))
+                    })
                     .into_any_element()
             };
 

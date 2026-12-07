@@ -507,6 +507,7 @@ impl Root {
                             .child(match icon_img {
                                 Some(pic) => img(pic)
                                     .size_full()
+                                    .rounded(px(16.))
                                     .object_fit(gpui::ObjectFit::Cover)
                                     .into_any_element(),
                                 None => SharedString::from(
@@ -977,10 +978,14 @@ impl Root {
                         row.child(
                             div()
                                 .w(px(300.))
+                                .rounded_r(px(12.))
                                 .bg(color("--background-base-lowest"))
                                 .overflow_hidden()
                                 .children(splash_img.map(|pic| {
-                                    img(pic).size_full().object_fit(gpui::ObjectFit::Cover)
+                                    img(pic)
+                                        .size_full()
+                                        .rounded_r(px(12.))
+                                        .object_fit(gpui::ObjectFit::Cover)
                                 })),
                         )
                     })

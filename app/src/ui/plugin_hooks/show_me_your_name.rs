@@ -154,6 +154,27 @@ pub(in crate::ui) fn current_settings() -> Option<Settings> {
     crate::plugins::with(read_in)
 }
 
+/// Revision-cached check for `ShowMeYourName`'s `alwaysAnimateEffects` switch without allocating per frame.
+pub(in crate::ui) fn always_animate_effects() -> bool {
+    if crate::plugins::bypassed() {
+        return false;
+    }
+    thread_local! {
+        static CACHE: std::cell::Cell<Option<(u64, bool)>> = const { std::cell::Cell::new(None) };
+    }
+    let rev = crate::plugins::revision();
+    if let Some((cached_rev, on)) = CACHE.get()
+        && cached_rev == rev
+    {
+        return on;
+    }
+    let on = crate::plugins::with(|state| {
+        state.is_on(ID) && state.value(ID, "alwaysAnimateEffects") == Value::Bool(true)
+    });
+    CACHE.set(Some((rev, on)));
+    on
+}
+
 #[derive(Default)]
 struct CardState {
     user_id: Option<(Entity<Editor>, Subscription)>,

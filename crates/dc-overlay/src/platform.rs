@@ -26,6 +26,7 @@ use crate::decision::{Foreground, FullscreenType, Rect, Watch};
 use std::ptr;
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Dwm::{
     DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_COLOR_NONE,
@@ -46,7 +47,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     ALTTABINFO, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
     EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_SWITCHEND, GA_ROOT,
     GW_HWNDPREV, GWL_EXSTYLE, GWL_STYLE, GetAltTabInfoW, GetAncestor, GetClientRect, GetCursorPos,
-    GetForegroundWindow, GetMessageW, GetWindow, GetWindowDisplayAffinity, GetWindowLongPtrW,
+    GetForegroundWindow, GetLayeredWindowAttributes, GetMessageW, GetWindow,
+    GetWindowDisplayAffinity, GetWindowLongPtrW,
     GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible,
     IsZoomed, KillTimer, LWA_ALPHA, MSG, PostThreadMessageW, RealGetWindowClassW, SW_HIDE,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
@@ -237,6 +239,11 @@ pub fn covered(target: isize) -> bool {
     false
 }
 
+/// Whether a `WS_EX_LAYERED` window's attributes mark it fully transparent (`LWA_ALPHA` with `alpha == 0`).
+fn is_fully_transparent_layered(extended: u32, attrs: Option<(u8, u32)>) -> bool {
+    extended & WS_EX_LAYERED != 0 && matches!(attrs, Some((0, flags)) if flags & LWA_ALPHA != 0)
+}
+
 fn covers(window: HWND, game_pid: u32, point: POINT) -> bool {
     // SAFETY: plain queries with valid out pointers; a stale handle only makes them fail.
     unsafe {
@@ -246,6 +253,16 @@ fn covers(window: HWND, game_pid: u32, point: POINT) -> bool {
         let extended = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32;
         if extended & (WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW) != 0 {
             return false;
+        }
+        if extended & WS_EX_LAYERED != 0 {
+            let mut alpha = 255u8;
+            let mut flags = 0u32;
+            let attrs = (GetLayeredWindowAttributes(window, ptr::null_mut(), &mut alpha, &mut flags)
+                != 0)
+                .then_some((alpha, flags));
+            if is_fully_transparent_layered(extended, attrs) {
+                return false;
+            }
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(window, &mut pid);
@@ -268,24 +285,122 @@ fn covers(window: HWND, game_pid: u32, point: POINT) -> bool {
     }
 }
 
+/// Consecutive identical non-fullscreen samples and sustained elapsed time required before leaving
+/// `FullscreenType::Fullscreen` on the same window (suppresses transient DX12 `SHQueryUserNotificationState` flaps).
+const FULLSCREEN_EXIT_SAMPLES: u8 = 3;
+const FULLSCREEN_EXIT_DEBOUNCE: Duration = Duration::from_millis(300);
+/// Consecutive identical `Fullscreen` samples and elapsed time required before entering `Fullscreen` on the same
+/// already-tracked window (ignores single-sample `QUNS_RUNNING_D3D_FULL_SCREEN` spikes without delaying window launch).
+const FULLSCREEN_ENTER_SAMPLES: u8 = 2;
+const FULLSCREEN_ENTER_DEBOUNCE: Duration = Duration::from_millis(100);
+
+#[derive(Clone, Copy, Debug)]
+struct PendingFullscreen {
+    state: FullscreenType,
+    samples: u8,
+    since: Instant,
+}
+
+#[derive(Default, Debug)]
+struct FullscreenHysteresis {
+    hwnd: Option<isize>,
+    stable: Option<FullscreenType>,
+    pending: Option<PendingFullscreen>,
+}
+
+impl FullscreenHysteresis {
+    /// Stabilizes `front.fullscreen` for repeated readings of the same `hwnd`. Window changes (Alt+Tab, launch,
+    /// loss of focus) and `FullscreenType::Minimized` apply immediately with zero lag.
+    fn stabilize(&mut self, front: Option<Foreground>, at: Instant) -> Option<Foreground> {
+        let mut front = match front {
+            Some(front) => front,
+            None => {
+                self.hwnd = None;
+                self.stable = None;
+                self.pending = None;
+                return None;
+            }
+        };
+        if self.hwnd != Some(front.hwnd) || front.fullscreen == FullscreenType::Minimized {
+            self.hwnd = Some(front.hwnd);
+            self.stable = Some(front.fullscreen);
+            self.pending = None;
+            return Some(front);
+        }
+        let stable = match self.stable {
+            Some(stable) => stable,
+            None => {
+                self.stable = Some(front.fullscreen);
+                self.pending = None;
+                return Some(front);
+            }
+        };
+        if front.fullscreen == stable {
+            self.pending = None;
+            return Some(front);
+        }
+        let (min_samples, min_duration) = if stable == FullscreenType::Fullscreen {
+            (FULLSCREEN_EXIT_SAMPLES, FULLSCREEN_EXIT_DEBOUNCE)
+        } else if front.fullscreen == FullscreenType::Fullscreen {
+            (FULLSCREEN_ENTER_SAMPLES, FULLSCREEN_ENTER_DEBOUNCE)
+        } else {
+            self.stable = Some(front.fullscreen);
+            self.pending = None;
+            return Some(front);
+        };
+        let pending = match self.pending {
+            Some(prev) if prev.state == front.fullscreen => PendingFullscreen {
+                state: prev.state,
+                samples: prev.samples.saturating_add(1),
+                since: prev.since,
+            },
+            _ => PendingFullscreen {
+                state: front.fullscreen,
+                samples: 1,
+                since: at,
+            },
+        };
+        if pending.samples >= min_samples && at.saturating_duration_since(pending.since) >= min_duration
+        {
+            self.stable = Some(front.fullscreen);
+            self.pending = None;
+        } else {
+            self.pending = Some(pending);
+            front.fullscreen = stable;
+        }
+        Some(front)
+    }
+}
+
 type Callback = dyn Fn(Watch) + Send + Sync;
+
+struct SharedState {
+    last: Option<Foreground>,
+    hysteresis: FullscreenHysteresis,
+}
 
 struct Shared {
     on_change: Box<Callback>,
-    last: std::sync::Mutex<Option<Foreground>>,
+    state: std::sync::Mutex<SharedState>,
 }
 
 impl Shared {
     fn report(&self) {
-        let now = foreground();
-        let changed = match self.last.lock() {
-            Ok(mut last) if *last != now => {
-                *last = now;
-                true
+        let raw = foreground();
+        let at = Instant::now();
+        let next = match self.state.lock() {
+            Ok(mut state) => {
+                let stabilized = state.hysteresis.stabilize(raw, at);
+                if state.last != stabilized {
+                    state.last = stabilized;
+                    Some(stabilized)
+                } else {
+                    None
+                }
             }
-            _ => false,
+            Err(_) => None,
         };
-        if changed {
+        if let Some(now) = next {
             (self.on_change)(Watch::Front(now));
         }
     }
@@ -341,7 +456,10 @@ pub const POLL_MS: u32 = 100;
 pub fn watch(on_change: impl Fn(Watch) + Send + Sync + 'static) -> Result<Watcher, &'static str> {
     let shared = Arc::new(Shared {
         on_change: Box::new(on_change),
-        last: std::sync::Mutex::new(None),
+        state: std::sync::Mutex::new(SharedState {
+            last: None,
+            hysteresis: FullscreenHysteresis::default(),
+        }),
     });
     let (ready, installed) = std::sync::mpsc::channel::<Result<u32, &'static str>>();
     let thread = std::thread::Builder::new()
@@ -770,5 +888,134 @@ mod tests {
     #[test]
     fn the_desktop_has_a_name() {
         assert!(desktop_name().is_some_and(|name| !name.is_empty()));
+    }
+
+    #[test]
+    fn fully_transparent_layered_windows_do_not_cover() {
+        assert!(is_fully_transparent_layered(WS_EX_LAYERED, Some((0, LWA_ALPHA))));
+        assert!(!is_fully_transparent_layered(WS_EX_LAYERED, Some((1, LWA_ALPHA))));
+        assert!(!is_fully_transparent_layered(WS_EX_LAYERED, Some((255, LWA_ALPHA))));
+        assert!(!is_fully_transparent_layered(WS_EX_LAYERED, Some((0, 0))));
+        assert!(!is_fully_transparent_layered(WS_EX_LAYERED, None));
+        assert!(!is_fully_transparent_layered(0, Some((0, LWA_ALPHA))));
+    }
+
+    #[test]
+    fn fullscreen_hysteresis_filters_dx12_flaps_without_delaying_focus_changes() {
+        let sample = |hwnd: isize, fullscreen: FullscreenType| Foreground {
+            hwnd,
+            pid: 42,
+            client: Rect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            fullscreen,
+            kind: crate::decision::WindowKind::Normal,
+            root: hwnd,
+        };
+        let t0 = Instant::now();
+        let mut h = FullscreenHysteresis::default();
+
+        // Initial launch commits immediately.
+        assert_eq!(
+            h.stabilize(Some(sample(1, FullscreenType::Fullscreen)), t0)
+                .unwrap()
+                .fullscreen,
+            FullscreenType::Fullscreen
+        );
+
+        // Rapid alternating DX12 flaps (36 cycles at 100 ms) produce zero false exits.
+        for i in 1..=36u64 {
+            let raw = if i % 2 == 1 {
+                FullscreenType::BorderlessFullscreen
+            } else {
+                FullscreenType::Fullscreen
+            };
+            let out = h
+                .stabilize(Some(sample(1, raw)), t0 + Duration::from_millis(i * 100))
+                .unwrap()
+                .fullscreen;
+            assert_eq!(out, FullscreenType::Fullscreen, "flap {i}");
+        }
+
+        // Rapid WinEvent burst (< 300 ms) does not prematurely leave Fullscreen.
+        let base = t0 + Duration::from_millis(4_000);
+        for ms in [0u64, 5, 10, 15, 100, 200] {
+            let out = h
+                .stabilize(
+                    Some(sample(1, FullscreenType::BorderlessFullscreen)),
+                    base + Duration::from_millis(ms),
+                )
+                .unwrap()
+                .fullscreen;
+            assert_eq!(out, FullscreenType::Fullscreen, "burst at {ms}ms");
+        }
+        // Sustained exit at 300 ms commits cleanly.
+        assert_eq!(
+            h.stabilize(
+                Some(sample(1, FullscreenType::BorderlessFullscreen)),
+                base + Duration::from_millis(300),
+            )
+            .unwrap()
+            .fullscreen,
+            FullscreenType::BorderlessFullscreen
+        );
+
+        // Single spurious spike into Fullscreen is ignored; sustained re-entry commits after 100 ms.
+        let t_enter = base + Duration::from_millis(500);
+        assert_eq!(
+            h.stabilize(Some(sample(1, FullscreenType::Fullscreen)), t_enter)
+                .unwrap()
+                .fullscreen,
+            FullscreenType::BorderlessFullscreen
+        );
+        assert_eq!(
+            h.stabilize(
+                Some(sample(1, FullscreenType::BorderlessFullscreen)),
+                t_enter + Duration::from_millis(50),
+            )
+            .unwrap()
+            .fullscreen,
+            FullscreenType::BorderlessFullscreen
+        );
+        let t_real = base + Duration::from_millis(700);
+        assert_eq!(
+            h.stabilize(Some(sample(1, FullscreenType::Fullscreen)), t_real)
+                .unwrap()
+                .fullscreen,
+            FullscreenType::BorderlessFullscreen
+        );
+        assert_eq!(
+            h.stabilize(
+                Some(sample(1, FullscreenType::Fullscreen)),
+                t_real + Duration::from_millis(100),
+            )
+            .unwrap()
+            .fullscreen,
+            FullscreenType::Fullscreen
+        );
+
+        // Minimizing and Alt+Tab (different hwnd) commit immediately with zero lag.
+        assert_eq!(
+            h.stabilize(
+                Some(sample(1, FullscreenType::Minimized)),
+                t_real + Duration::from_millis(110),
+            )
+            .unwrap()
+            .fullscreen,
+            FullscreenType::Minimized
+        );
+        assert_eq!(
+            h.stabilize(
+                Some(sample(2, FullscreenType::Windowed)),
+                t_real + Duration::from_millis(120),
+            )
+            .unwrap()
+            .fullscreen,
+            FullscreenType::Windowed
+        );
+        assert_eq!(h.stabilize(None, t_real + Duration::from_millis(130)), None);
     }
 }

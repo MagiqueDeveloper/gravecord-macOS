@@ -220,6 +220,9 @@ pub(super) enum Target {
     PickerGifCollection,
     /// Not in the pinned client: GifCollections GIF right-click inside a collection (`plugin_hooks/gif_collections.rs`).
     PickerCollectionGif,
+    /// Overflow menu for docked Voice, Stage, and `GUILD_APP` side chat panels (`app-channel-chat-panel-overflow`,
+    /// module 108926).
+    ChannelChatPanelOverflow(Id),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -627,13 +630,15 @@ pub(super) enum Act {
     ThreadPins,
     /// Jump to the earliest message of the active thread (`nFP4oa`).
     ThreadJumpToTop,
+    /// Open a docked Voice, Stage, or `GUILD_APP` channel chat panel in Full View (`IxVmZi`, module 108926).
+    OpenChannelFullView,
 }
 
 impl Act {
     /// Every row kind once (`Correction` with its first index). `ordinal` is an exhaustive match, so adding a variant
     /// without listing it here fails the build or the `act_list_is_complete` test.
     #[cfg(test)]
-    pub(super) const ALL: [Act; 259] = [
+    pub(super) const ALL: [Act; 260] = [
         Act::InventoryAbout,
         Act::InventoryHide,
         Act::ReportApp,
@@ -893,6 +898,7 @@ impl Act {
         Act::ThreadSearch,
         Act::ThreadPins,
         Act::ThreadJumpToTop,
+        Act::OpenChannelFullView,
     ];
 
     #[cfg(test)]
@@ -1157,6 +1163,7 @@ impl Act {
             Act::ThreadSearch => 256,
             Act::ThreadPins => 257,
             Act::ThreadJumpToTop => 258,
+            Act::OpenChannelFullView => 259,
         }
     }
 }
@@ -1425,7 +1432,8 @@ pub(super) fn status(act: Act) -> Status {
         | Act::OpenThreadSplitView
         | Act::ThreadSearch
         | Act::ThreadPins
-        | Act::ThreadJumpToTop => Wired,
+        | Act::ThreadJumpToTop
+        | Act::OpenChannelFullView => Wired,
     }
 }
 
@@ -2588,8 +2596,17 @@ pub(super) fn menu_aria_label(target: Target) -> Option<&'static str> {
         Target::CommandPermRole { .. } => Some(dc_intl::t("337Ja9")),
         Target::TextSelection => Some(dc_intl::t("s285pq")),
         Target::ActivityPopoutOverflow { .. } => Some(dc_intl::t("SS9Y6P")),
+        Target::ChannelChatPanelOverflow(_) => Some(dc_intl::t("ogxXGq")),
         _ => None,
     }
+}
+
+/// `app-channel-chat-panel-overflow` (module 108926): single item `IxVmZi` ("Open in Full View").
+pub(super) fn channel_chat_panel_overflow_items() -> Vec<Entry> {
+    vec![Entry::Row(Row::new(
+        Act::OpenChannelFullView,
+        dc_intl::t("IxVmZi"),
+    ))]
 }
 
 /// Module 165747 (`guild-integrations-permission-role-context`, `aria-label` `337Ja9` "Server Role Actions"):
@@ -6030,6 +6047,7 @@ impl Root {
                 show_device_permissions,
                 ..
             } => activity_popout_overflow_items(show_device_permissions),
+            Target::ChannelChatPanelOverflow(_) => channel_chat_panel_overflow_items(),
             Target::CommandPermId(_) => vec![Entry::Row(
                 Row::new(Act::CopyId, dc_intl::t("oJ1Muw")).icon("menu_id"),
             )],
@@ -8098,6 +8116,7 @@ impl Root {
                     | Target::Link
                     | Target::TextSelection
                     | Target::ActivityPopoutOverflow { .. }
+                    | Target::ChannelChatPanelOverflow(_)
                     | Target::PickerGifCollection
                     | Target::PickerCollectionGif
                     | Target::InviteRoles => {
@@ -8218,6 +8237,7 @@ impl Root {
             (Act::ReportStage, Target::Channel(channel)) => self.open_report_stage(channel, cx),
             (Act::OpenChat, Target::Channel(channel)) => {
                 if let Some(guild) = self.guild_of_channel(channel) {
+                    self.vv.full_chat.remove(&channel);
                     self.vv.chat_open.insert(channel);
                     self.select(guild, Some(channel));
                     if !self.stores.messages.contains_key(&channel) {
@@ -8267,6 +8287,9 @@ impl Root {
             }
             (Act::OpenThreadSplitView, Target::Thread(thread)) => {
                 self.open_thread_in_split_view(thread, cx);
+            }
+            (Act::OpenChannelFullView, Target::ChannelChatPanelOverflow(channel)) => {
+                self.open_channel_full_view(channel, cx);
             }
             (Act::ThreadJumpToTop, Target::Thread(thread)) => {
                 if let Some(side) = self.thread_side.as_ref().filter(|s| s.thread == thread)
@@ -12103,6 +12126,26 @@ mod tests {
         ));
         assert!(!full_toolbar.contains(&"Open in Full View".to_owned()));
         assert!(full_toolbar.contains(&"Open in Split View".to_owned()));
+    }
+
+    #[test]
+    fn channel_chat_panel_overflow_offers_open_in_full_view() {
+        let items = channel_chat_panel_overflow_items();
+        assert_eq!(items.len(), 1);
+        match &items[0] {
+            Entry::Row(row) => {
+                assert_eq!(row.act, Act::OpenChannelFullView);
+                assert_eq!(row.label, "Open in Full View");
+                assert_eq!(row.label, dc_intl::t("IxVmZi"));
+                assert_eq!(status(row.act), Status::Wired);
+            }
+            other => panic!("expected row, got {other:?}"),
+        }
+        assert_eq!(
+            menu_aria_label(Target::ChannelChatPanelOverflow(42)),
+            Some(dc_intl::t("ogxXGq"))
+        );
+        assert_eq!(dc_intl::t("bX7EaG"), "Open in Split View");
     }
 
     #[test]

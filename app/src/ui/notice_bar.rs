@@ -76,6 +76,20 @@ pub(super) fn streamer_mode_notice_shown(enabled: bool, dismissed: bool) -> bool
     enabled && !dismissed
 }
 
+/// `PENDING_MEMBER` top notice predicate: selected guild requires membership screening without onboarding.
+pub(super) fn pending_member_notice_guild(
+    guild: Option<&dc_state::Guild>,
+    onboarding_active: bool,
+) -> Option<Id> {
+    let guild = guild?;
+    let has = |feature: &str| guild.features.iter().any(|known| known == feature);
+    (guild.my_pending
+        && has("MEMBER_VERIFICATION_GATE_ENABLED")
+        && !has("GUILD_ONBOARDING")
+        && !onboarding_active)
+        .then_some(guild.id)
+}
+
 /// The notice types this client shows, in the order of the table in module 596339 (`H.kqX`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Notice {
@@ -83,13 +97,15 @@ pub(super) enum Notice {
     VoiceDisabled(Id, Id),
     /// Discover server preview mode (`isLurking`): Back to Discover + preview notice + Join server button.
     LurkingGuild(Id),
-    /// `STREAMER_MODE` (module 596339): purple banner while Streamer Mode is enabled with "Disable" and dismiss.
-    StreamerMode,
     /// `PREMIUM_UNCANCEL`: a canceled Nitro subscription ending within 7 days (modules 596339 & 174705).
     PremiumUncancel(i64, dc_state::premium::PremiumType),
     /// `GIFT_PROMOTION_REMINDER` (module 823901): gradient nagbar with 20px gift icon, promo body,
     /// `"Check it out"` (`RzWDqY`) CTA opening Nitro gift flow, and `X` dismiss (`WAI6xu`).
     GiftPromotionReminder(String),
+    /// `PENDING_MEMBER`: 40px top blurple (or critical when rejected) screening notice bar without close `X`.
+    PendingMember(Id),
+    /// `STREAMER_MODE` (module 596339): purple banner while Streamer Mode is enabled with "Disable" and dismiss.
+    StreamerMode,
     /// `BLOCK_USER_FEEDBACK_NAGBAR`.
     BlockFeedback,
 }
@@ -127,7 +143,7 @@ impl State {
 }
 
 impl Root {
-    /// The notice shown now: `VOICE_DISABLED`, then `PREMIUM_UNCANCEL` (module 174705), then `BLOCK_USER_FEEDBACK_NAGBAR`.
+    /// The notice shown now, prioritized per module 596339 (`PendingMember` after `GiftPromotionReminder`, before `StreamerMode`).
     pub(super) fn shown_notice(&self) -> Option<Notice> {
         if let Some(notice) = self.vv.notices.shown() {
             return Some(notice);
@@ -136,10 +152,6 @@ impl Root {
             && self.is_lurking_guild(guild)
         {
             return Some(Notice::LurkingGuild(guild));
-        }
-        if streamer_mode_notice_shown(self.streamer_mode_enabled(), self.vv.notices.streamer_dismissed)
-        {
-            return Some(Notice::StreamerMode);
         }
         if let Some((days_left, tier)) = self.vv.notices.uncancel_demo {
             return Some(Notice::PremiumUncancel(days_left, tier));
@@ -150,7 +162,31 @@ impl Root {
         if let Some(body) = self.vv.notices.gift_promo_body.clone() {
             return Some(Notice::GiftPromotionReminder(body));
         }
+        if let Some(guild) =
+            pending_member_notice_guild(self.current_guild(), self.onboarding_flow_active())
+        {
+            return Some(Notice::PendingMember(guild));
+        }
+        if streamer_mode_notice_shown(self.streamer_mode_enabled(), self.vv.notices.streamer_dismissed)
+        {
+            return Some(Notice::StreamerMode);
+        }
         self.block_feedback_holds().then_some(Notice::BlockFeedback)
+    }
+
+    /// Height in pixels reserved by the active notice bar (40px for `view_as_role` and `PendingMember`, 36px otherwise).
+    pub(super) fn notice_bar_height(&self, cx: &mut Context<Self>) -> f32 {
+        if self.plugin_notice_bar(cx).is_some() {
+            return 36.;
+        }
+        if self.view_as_role_bar(cx).is_some() {
+            return 40.;
+        }
+        match self.shown_notice() {
+            Some(Notice::PendingMember(_)) => 40.,
+            Some(_) => 36.,
+            None => 0.,
+        }
     }
 
     /// `PREMIUM_UNCANCEL` predicate (modules 596339 & 174705): fast-path `None` when no subscription is loaded.
@@ -220,6 +256,9 @@ impl Root {
             }
             Notice::GiftPromotionReminder(body) => {
                 return Some(self.gift_promotion_reminder_bar(body, cx));
+            }
+            Notice::PendingMember(guild) => {
+                return Some(self.pending_member_bar(guild, cx));
             }
             Notice::BlockFeedback => return Some(self.block_feedback_bar(cx)),
         };
@@ -372,6 +411,76 @@ impl Root {
                     })
                     .when(submitting, |btn| btn.opacity(0.6))
                     .child(join_label),
+            )
+            .into_any_element()
+    }
+
+    fn pending_member_bar(&self, _guild: Id, cx: &mut Context<Self>) -> AnyElement {
+        use super::screening::{PendingBar, pending_bar};
+        let status = self.own_join_status();
+        let bar = pending_bar(status.as_deref());
+        let (message, label, rejected) = match bar {
+            PendingBar::Complete => (dc_intl::t("G5YKXP"), dc_intl::t("r8/DT+"), false),
+            PendingBar::Submitted => (dc_intl::t("5iLvSx"), dc_intl::t("mqtdmQ"), false),
+            PendingBar::Rejected => (dc_intl::t("lk30cY"), dc_intl::t("8RrsHr"), true),
+        };
+        div()
+            .id("pending-member-notice")
+            .relative()
+            .flex_none()
+            .w_full()
+            .h(px(40.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(color(if rejected {
+                "--background-feedback-mod-critical"
+            } else {
+                "--brand-600"
+            }))
+            .border_t_1()
+            .border_l_1()
+            .border_color(color("--app-frame-border"))
+            .rounded_tl(px(8.))
+            .child(
+                div()
+                    .mr(px(16.))
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_size(px(14.))
+                    .line_height(px(18.))
+                    .font_weight(FontWeight(400.))
+                    .text_color(color("--white"))
+                    .child(message),
+            )
+            .child(
+                div()
+                    .id("pending-member-notice-action")
+                    .flex_none()
+                    .h(px(32.))
+                    .min_w(px(60.))
+                    .px(px(11.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(color("--control-overlay-primary-border-default"))
+                    .bg(color("--control-overlay-primary-background-default"))
+                    .hover(|style| style.bg(color("--control-overlay-primary-background-hover")))
+                    .active(|style| style.bg(color("--control-overlay-primary-background-active")))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(14.))
+                    .line_height(px(18.))
+                    .font_weight(FontWeight(500.))
+                    .text_color(color("--control-overlay-primary-text-default"))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| match bar {
+                        PendingBar::Complete => this.open_screening(cx),
+                        PendingBar::Submitted => this.ask_withdraw_application(cx),
+                        PendingBar::Rejected => this.show_application_denied(cx),
+                    })),
             )
             .into_any_element()
     }
@@ -750,5 +859,46 @@ mod tests {
             dc_intl::format("uHN7ny", &[("guild", dc_intl::Arg::Str("Rust".into()))]),
             "Join Rust"
         );
+    }
+
+    #[test]
+    fn pending_member_notice_predicate_and_intl() {
+        let mut guild = dc_state::Guild {
+            id: 42,
+            my_pending: true,
+            features: vec!["MEMBER_VERIFICATION_GATE_ENABLED".to_owned()],
+            ..Default::default()
+        };
+        assert_eq!(pending_member_notice_guild(Some(&guild), false), Some(42));
+        assert_eq!(pending_member_notice_guild(Some(&guild), true), None);
+        assert_eq!(pending_member_notice_guild(None, false), None);
+
+        guild.my_pending = false;
+        assert_eq!(pending_member_notice_guild(Some(&guild), false), None);
+        guild.my_pending = true;
+
+        guild.features.push("GUILD_ONBOARDING".to_owned());
+        assert_eq!(pending_member_notice_guild(Some(&guild), false), None);
+
+        guild.features.clear();
+        assert_eq!(pending_member_notice_guild(Some(&guild), false), None);
+
+        assert_eq!(
+            dc_intl::t("G5YKXP"),
+            "You must complete a few more steps before you can start talking in this server."
+        );
+        assert_eq!(dc_intl::t("r8/DT+"), "Complete");
+        assert_eq!(
+            dc_intl::t("5iLvSx"),
+            "Your application to join the server is awaiting review."
+        );
+        assert_eq!(dc_intl::t("mqtdmQ"), "Withdraw Application");
+        assert_eq!(
+            dc_intl::t("lk30cY"),
+            "Your application to join the server has been rejected."
+        );
+        assert_eq!(dc_intl::t("8RrsHr"), "Learn more");
+        assert_eq!(dc_intl::t("uneDIi"), "Discoverable");
+        assert!(!dc_intl::t("01KOls").is_empty());
     }
 }

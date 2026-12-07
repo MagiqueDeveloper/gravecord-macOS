@@ -197,6 +197,7 @@ impl Encoder {
         let profile = match config.profile {
             Profile::Baseline => "constrained-baseline",
             Profile::Main => "main",
+            Profile::High => "high",
         };
         let profiles =
             gst::List::new([profile, "constrained-baseline", "baseline", "main", "high"]);

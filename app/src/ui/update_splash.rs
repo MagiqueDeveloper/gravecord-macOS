@@ -406,9 +406,18 @@ pub(crate) fn run(
     };
     *restore.borrow_mut() = Some((window.into(), None));
     let launched = Rc::new(Cell::new(false));
+    let quit_called = Rc::new(Cell::new(false));
+    let quit_once: Quit = {
+        let quit_called = quit_called.clone();
+        Rc::new(move |cx: &mut App| {
+            if !quit_called.replace(true) {
+                quit(cx);
+            }
+        })
+    };
     let closed_before = launched.clone();
     let splash_id = window.window_id();
-    let closed_quit = quit.clone();
+    let closed_quit = quit_once.clone();
     cx.on_window_closed(move |cx, closed| {
         if closed == splash_id && closing_quits(closed_before.get()) {
             closed_quit(cx);
@@ -427,7 +436,10 @@ pub(crate) fn run(
                 })
                 .is_err()
             {
-                // The splash is gone (closed, or by the setup): its closed handler decided.
+                // The splash is gone (closed, or by the setup): guarantee exit if main never opened.
+                if !launched.get() {
+                    cx.update(|cx| quit_once(cx));
+                }
                 break;
             }
             // The executor's clock (a test's fake one), not the wall clock.
@@ -456,7 +468,7 @@ pub(crate) fn run(
                             "launch update: the setup did not close the splash in time; quitting"
                         );
                     }
-                    cx.update(|cx| quit(cx));
+                    cx.update(|cx| quit_once(cx));
                     break;
                 }
             }

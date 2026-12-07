@@ -272,6 +272,8 @@ enum TileColor {
 pub(super) struct State {
     /// Channels whose chat is docked at the right.
     pub chat_open: HashSet<Id>,
+    /// Voice or Stage channels opened in full-width chat view (`IxVmZi`), keeping any active call in the mini panel.
+    pub(super) full_chat: HashSet<Id>,
     /// The idle state of the call (module 461782).
     pub idle: super::call_idle::CallIdle,
     /// A task is waiting for the idle time to run out.
@@ -352,6 +354,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             chat_open: HashSet::new(),
+            full_chat: HashSet::new(),
             idle: super::call_idle::CallIdle::new(super::call_idle::IDLE_TIMEOUT, Instant::now()),
             watching: false,
             ticking: false,
@@ -740,6 +743,7 @@ fn names(users: &[User]) -> String {
 impl Root {
     /// The click on a voice channel (or on the panel's channel name) opens its view in the main area.
     pub(super) fn open_voice_view(&mut self, guild: Id, channel: Id, cx: &mut Context<Self>) {
+        self.vv.full_chat.remove(&channel);
         if self.channel != Some(channel) {
             self.select(guild, Some(channel));
             self.request_images();
@@ -756,8 +760,70 @@ impl Root {
     }
 
     pub(super) fn voice_view_open(&self) -> bool {
-        self.current_channel()
-            .is_some_and(|channel| channel.kind == dc_state::ChannelKind::Voice)
+        self.current_channel().is_some_and(|channel| {
+            channel.kind == dc_state::ChannelKind::Voice
+                && !self.vv.full_chat.contains(&channel.id)
+        })
+    }
+
+    /// Whether the active channel is a Voice or Stage channel currently displayed in full-width chat view (`IxVmZi`).
+    pub(super) fn voice_or_stage_full_chat_channel(&self) -> Option<Id> {
+        let channel = self.current_channel()?;
+        ((channel.kind == dc_state::ChannelKind::Voice || Self::is_stage_channel(channel))
+            && self.vv.full_chat.contains(&channel.id))
+        .then_some(channel.id)
+    }
+
+    /// Switches a docked Voice, Stage, or `GUILD_APP` chat sidebar into full-width text channel view (`IxVmZi`,
+    /// module 108926 `app-channel-chat-panel-overflow` / module 964167 `?view=chat`).
+    pub(super) fn open_channel_full_view(&mut self, channel: Id, cx: &mut Context<Self>) {
+        let is_app_channel = self
+            .guild_of_channel(channel)
+            .or(self.guild)
+            .and_then(|g| self.stores.guild(g))
+            .and_then(|guild| guild.channels.iter().find(|c| c.id == channel))
+            .is_some_and(|c| c.kind.is_guild_app())
+            || self
+                .app_channels
+                .preview
+                .as_ref()
+                .is_some_and(|p| p.channel_id == channel);
+        if let Some(guild) = self.guild_of_channel(channel)
+            && self.channel != Some(channel)
+        {
+            self.select(guild, Some(channel));
+        }
+        if is_app_channel {
+            self.app_channels.full_chat_channels.insert(channel);
+            if self
+                .app_channels
+                .preview
+                .as_ref()
+                .is_some_and(|p| p.channel_id == channel)
+            {
+                self.app_channels.preview = None;
+            }
+        } else {
+            self.vv.fullscreen = false;
+            self.vv.chat_open.remove(&channel);
+            self.vv.full_chat.insert(channel);
+        }
+        if !self.stores.messages.contains_key(&channel) {
+            let _ = self
+                .requests
+                .send(crate::net::Request::LoadMessages { channel });
+        }
+        self.rebuild_rows();
+        cx.notify();
+    }
+
+    /// Returns a full-view Voice, Stage, or `GUILD_APP` channel chat back to split view (`bX7EaG`).
+    pub(super) fn open_channel_split_view(&mut self, channel: Id, cx: &mut Context<Self>) {
+        self.vv.full_chat.remove(&channel);
+        self.vv.chat_open.insert(channel);
+        self.app_channels.full_chat_channels.remove(&channel);
+        self.rebuild_rows();
+        cx.notify();
     }
 
     /// One redraw a second while in a call, for the timers.
@@ -5517,6 +5583,27 @@ impl Root {
                     .child(div().flex_1().child(name))
                     .child(
                         div()
+                            .id("voice-chat-overflow")
+                            .size(px(32.))
+                            .rounded(px(4.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(color("--background-mod-subtle")))
+                            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                                this.tip = None;
+                                this.open_context_menu(
+                                    super::context_menu::Target::ChannelChatPanelOverflow(channel),
+                                    event.position(),
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                            }))
+                            .child(icon("more_horizontal", 20., "--interactive-icon-default")),
+                    )
+                    .child(
+                        div()
                             .id("voice-chat-close")
                             .size(px(32.))
                             .flex()
@@ -6226,5 +6313,15 @@ mod tests {
             super::focus_toggle_top(false, 650., strip_top, 800., 500.),
             650. - 40. - 0. - 32.
         );
+    }
+
+    #[test]
+    fn voice_state_full_chat_defaults_empty_and_toggles_cleanly() {
+        let mut state = State::default();
+        assert!(state.full_chat.is_empty());
+        assert!(state.full_chat.insert(42));
+        assert!(state.full_chat.contains(&42));
+        assert!(state.full_chat.remove(&42));
+        assert!(!state.full_chat.contains(&42));
     }
 }

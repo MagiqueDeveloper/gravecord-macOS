@@ -150,6 +150,8 @@ struct SpsHead {
     pic_order_cnt_type: u32,
     log2_max_pic_order_cnt_lsb: u32,
     delta_pic_order_always_zero: bool,
+    pic_width_in_mbs_minus1: u32,
+    pic_height_in_map_units_minus1: u32,
     frame_mbs_only: bool,
 }
 
@@ -212,8 +214,8 @@ fn sps_head(bits: &mut Bits) -> Option<SpsHead> {
     }
     bits.ue()?; // max_num_ref_frames
     bits.flag()?;
-    bits.ue()?;
-    bits.ue()?;
+    head.pic_width_in_mbs_minus1 = bits.ue()?;
+    head.pic_height_in_map_units_minus1 = bits.ue()?;
     head.frame_mbs_only = bits.flag()?;
     if !head.frame_mbs_only {
         bits.flag()?; // mb_adaptive_frame_field_flag
@@ -435,6 +437,41 @@ impl SliceQp {
         let qp = pps.pic_init_qp + bits.se()?;
         (0..=51).contains(&qp).then_some(qp as i32)
     }
+}
+
+/// Coded frame display dimensions `(width, height)` parsed from an SPS NAL unit (with its header byte), applying
+/// H.264 §7.4.2.1.1 cropping offsets.
+pub fn sps_dimensions(sps: &[u8]) -> Option<(u32, u32)> {
+    if sps.first()? & 31 != NAL_SPS {
+        return None;
+    }
+    let mut bits = Bits::new(&sps[1..]);
+    let head = sps_head(&mut bits)?;
+    bits.flag()?; // direct_8x8_inference_flag
+    let (crop_left, crop_right, crop_top, crop_bottom) = if bits.flag()? {
+        (bits.ue()?, bits.ue()?, bits.ue()?, bits.ue()?)
+    } else {
+        (0, 0, 0, 0)
+    };
+    let field_factor = if head.frame_mbs_only { 1u32 } else { 2u32 };
+    let (crop_unit_x, crop_unit_y) = match head.chroma_array_type {
+        0 => (1u32, field_factor),
+        1 => (2u32, 2u32.checked_mul(field_factor)?),
+        2 => (2u32, field_factor),
+        3 => (1u32, field_factor),
+        _ => return None,
+    };
+    let raw_w = head.pic_width_in_mbs_minus1.checked_add(1)?.checked_mul(16)?;
+    let raw_h = head
+        .pic_height_in_map_units_minus1
+        .checked_add(1)?
+        .checked_mul(16)?
+        .checked_mul(field_factor)?;
+    let trim_x = crop_left.checked_add(crop_right)?.checked_mul(crop_unit_x)?;
+    let trim_y = crop_top.checked_add(crop_bottom)?.checked_mul(crop_unit_y)?;
+    let width = raw_w.checked_sub(trim_x)?;
+    let height = raw_h.checked_sub(trim_y)?;
+    (width > 0 && height > 0).then_some((width, height))
 }
 
 /// The [`VideoSignal`] of an SPS NAL unit (with its header byte). `None` when the unit is not an SPS, is cut short, or
@@ -735,5 +772,13 @@ mod tests {
             Bits::new(&[0, 0, 3, 1, 0, 0, 3, 0]).data,
             [0, 0, 1, 0, 0, 0]
         );
+    }
+
+    #[test]
+    fn sps_dimensions_applies_cropping_for_1080p() {
+        assert_eq!(sps_dimensions(&sps_head(77).nal()), Some((1920, 1080)));
+        assert_eq!(sps_dimensions(&sps_head(100).nal()), Some((1920, 1080)));
+        assert_eq!(sps_dimensions(&[0x68, 0xff]), None);
+        assert_eq!(sps_dimensions(&[0x67, 77]), None);
     }
 }

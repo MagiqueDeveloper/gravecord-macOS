@@ -23,9 +23,13 @@ mod av1;
 #[cfg(windows)]
 mod d3d11;
 #[cfg(windows)]
+pub use d3d11::SharedNv12Handle;
+#[cfg(windows)]
 mod mf;
 #[cfg(windows)]
 mod mf_codec;
+#[cfg(windows)]
+mod slots;
 #[cfg(windows)]
 use mf_codec::MfCodecDecoder as CodecDecoder;
 #[cfg(target_os = "linux")]
@@ -178,13 +182,33 @@ impl VodReorder {
     }
 }
 
+/// Consecutive live D3D11VA decode failures (across keyframe rebuilds) before downgrading to CPU MF.
+#[cfg(windows)]
+const MAX_LIVE_D3D11_FAILURES: u32 = 3;
+
+// Field order: `inner` MUST drop before `hw_slot` so D3D11VA transforms and surfaces release before the slot returns.
 pub struct Decoder {
     inner: Option<Inner>,
     backend: Backend,
     vod: bool,
-    /// Whether VOD MF H.264 rebuilds should retry D3D11VA; cleared once pre-first-frame fallback picks CPU MF.
+    /// Whether VOD MF H.264 rebuilds should request D3D11VA; cleared only on permanent D3D11VA failure/fallback,
+    /// NOT on `HwSlotTable` eviction (so later re-promotion works at a keyframe once a slot frees).
     #[cfg(windows)]
     vod_prefer_d3d11: bool,
+    #[cfg(windows)]
+    vod_gpu_output: bool,
+    #[cfg(windows)]
+    vod_adapter_luid: Option<u64>,
+    /// Whether live MF H.264 rebuilds should request zero-copy D3D11VA; cleared after pre-first-frame or repeated
+    /// D3D11VA failures downgrade the stream to CPU MF, NOT on `HwSlotTable` eviction.
+    #[cfg(windows)]
+    live_prefer_d3d11: bool,
+    #[cfg(windows)]
+    live_adapter_luid: Option<u64>,
+    #[cfg(windows)]
+    live_d3d11_failures: u32,
+    #[cfg(windows)]
+    hw_slot: Option<slots::SlotGuard>,
     reorder: VodReorder,
     needs_keyframe: bool,
     /// The backend raised an error and is rebuilt at the next keyframe.
@@ -195,6 +219,9 @@ pub struct Decoder {
 
 impl Decoder {
     /// Hardware when the machine has the Media Foundation decoder, openh264 otherwise.
+    ///
+    /// Stays strictly on the CPU Media Foundation path on Windows; callers presenting zero-copy NV12 textures can opt
+    /// into [`Decoder::new_live_gpu`].
     pub fn new() -> Result<Self> {
         Self::hardware().or_else(|error| {
             tracing::debug!("hardware H.264 decoder unavailable: {error}");
@@ -202,12 +229,103 @@ impl Decoder {
         })
     }
 
+    /// Opt-in live H.264 decoder using shared D3D11VA zero-copy NV12 output on `adapter_luid` (or the default adapter
+    /// when `None`), falling back to CPU Media Foundation and then openh264 when unavailable.
+    pub fn new_live_gpu(adapter_luid: Option<u64>) -> Result<Self> {
+        #[cfg(windows)]
+        {
+            Self::new_live_gpu_in(adapter_luid, slots::global())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = adapter_luid;
+            Self::new()
+        }
+    }
+
+    #[cfg(windows)]
+    fn new_live_gpu_in(
+        adapter_luid: Option<u64>,
+        table: &std::sync::Arc<slots::HwSlotTable>,
+    ) -> Result<Self> {
+        let resolved_luid = d3d11::resolve_adapter_luid(adapter_luid);
+        let mut slot = table.register(resolved_luid, 0);
+        let allow_hw = slot.try_acquire_hw();
+        match mf::Decoder::new_live_with_d3d11(allow_hw, adapter_luid) {
+            Ok(decoder) => {
+                let uses_hw = decoder.uses_d3d11();
+                tracing::debug!(
+                    requested_luid = ?adapter_luid,
+                    resolved_luid,
+                    actual_luid = ?decoder.adapter_luid(),
+                    allow_hw,
+                    uses_hw,
+                    "live H.264 decoder opened"
+                );
+                let live_prefer_d3d11 = if allow_hw && !uses_hw {
+                    slot.disable_hw();
+                    false
+                } else {
+                    // When `!allow_hw` (slot cap reached), preserve `live_prefer_d3d11 = true` so this stream can
+                    // promote on a later keyframe once a slot frees.
+                    true
+                };
+                let mut wrapped = Self::with(Inner::Hardware(decoder), Backend::Hardware, false);
+                wrapped.live_prefer_d3d11 = live_prefer_d3d11;
+                wrapped.live_adapter_luid = adapter_luid;
+                wrapped.hw_slot = Some(slot);
+                Ok(wrapped)
+            }
+            Err(error) => {
+                drop(slot);
+                tracing::debug!("hardware live H.264 decoder unavailable: {error}");
+                Self::software()
+            }
+        }
+    }
+
+    /// Whether this decoder holds a hardware decode slot that a higher-priority stream is waiting to claim at the
+    /// next keyframe boundary.
+    pub fn eviction_pending(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.hw_slot
+                .as_ref()
+                .is_some_and(slots::SlotGuard::eviction_pending)
+        }
+        #[cfg(not(windows))]
+        false
+    }
+
+    /// Whether this decoder is currently backed by a Windows D3D11VA device.
+    pub fn uses_d3d11(&self) -> bool {
+        #[cfg(windows)]
+        {
+            matches!(
+                self.inner.as_ref(),
+                Some(Inner::Hardware(decoder)) if decoder.uses_d3d11()
+            )
+        }
+        #[cfg(not(windows))]
+        false
+    }
+
     /// VOD decoder configured without low-latency flushing so Main/High MP4 B-frames reorder cleanly.
     pub fn new_vod() -> Result<Self> {
-        Self::hardware_vod().or_else(|error| {
-            tracing::debug!("hardware H.264 VOD decoder unavailable: {error}");
-            Self::software_vod()
-        })
+        Self::new_vod_with_options(true, false, None, 0)
+    }
+
+    fn new_vod_with_options(
+        prefer_d3d11: bool,
+        gpu_output: bool,
+        adapter_luid: Option<u64>,
+        initial_pixels: u64,
+    ) -> Result<Self> {
+        Self::hardware_vod_with_options(prefer_d3d11, gpu_output, adapter_luid, initial_pixels)
+            .or_else(|error| {
+                tracing::debug!("hardware H.264 VOD decoder unavailable: {error}");
+                Self::software_vod()
+            })
     }
 
     /// openh264 only, whatever the machine offers.
@@ -236,16 +354,71 @@ impl Decoder {
 
     /// The Media Foundation decoder in VOD mode (full DPB B-frame reordering).
     pub fn hardware_vod() -> Result<Self> {
+        Self::hardware_vod_with_options(true, false, None, 0)
+    }
+
+    fn hardware_vod_with_options(
+        prefer_d3d11: bool,
+        gpu_output: bool,
+        adapter_luid: Option<u64>,
+        initial_pixels: u64,
+    ) -> Result<Self> {
         #[cfg(windows)]
         {
-            Ok(Self::with(
-                Inner::Hardware(mf::Decoder::new_vod()?),
-                Backend::Hardware,
-                true,
-            ))
+            Self::hardware_vod_with_options_in(
+                prefer_d3d11,
+                gpu_output,
+                adapter_luid,
+                initial_pixels,
+                slots::global(),
+            )
         }
         #[cfg(not(windows))]
-        Err(Error::Unsupported("the hardware H.264 VOD decoder"))
+        {
+            let _ = (prefer_d3d11, gpu_output, adapter_luid, initial_pixels);
+            Err(Error::Unsupported("the hardware H.264 VOD decoder"))
+        }
+    }
+
+    #[cfg(windows)]
+    fn hardware_vod_with_options_in(
+        prefer_d3d11: bool,
+        gpu_output: bool,
+        adapter_luid: Option<u64>,
+        initial_pixels: u64,
+        table: &std::sync::Arc<slots::HwSlotTable>,
+    ) -> Result<Self> {
+        if !prefer_d3d11 {
+            let decoder = mf::Decoder::new_vod_with_options(false, false, None)?;
+            return Ok(Self::with(Inner::Hardware(decoder), Backend::Hardware, true));
+        }
+        let resolved_luid = d3d11::resolve_adapter_luid(adapter_luid);
+        let mut slot = table.register(resolved_luid, initial_pixels);
+        let allow_hw = slot.try_acquire_hw();
+        let decoder = mf::Decoder::new_vod_with_options(allow_hw, gpu_output, adapter_luid)?;
+        let uses_hw = decoder.uses_d3d11();
+        tracing::debug!(
+            requested_luid = ?adapter_luid,
+            resolved_luid,
+            actual_luid = ?decoder.adapter_luid(),
+            initial_pixels,
+            allow_hw,
+            uses_hw,
+            gpu_output,
+            "VOD H.264 decoder opened"
+        );
+        let vod_prefer_d3d11 = if allow_hw && !uses_hw {
+            slot.disable_hw();
+            false
+        } else {
+            true
+        };
+        let mut wrapped = Self::with(Inner::Hardware(decoder), Backend::Hardware, true);
+        wrapped.vod_prefer_d3d11 = vod_prefer_d3d11;
+        wrapped.vod_gpu_output = gpu_output;
+        wrapped.vod_adapter_luid = adapter_luid;
+        wrapped.hw_slot = Some(slot);
+        Ok(wrapped)
     }
 
     fn with(inner: Inner, backend: Backend, vod: bool) -> Self {
@@ -260,6 +433,18 @@ impl Decoder {
             vod,
             #[cfg(windows)]
             vod_prefer_d3d11,
+            #[cfg(windows)]
+            vod_gpu_output: false,
+            #[cfg(windows)]
+            vod_adapter_luid: None,
+            #[cfg(windows)]
+            live_prefer_d3d11: false,
+            #[cfg(windows)]
+            live_adapter_luid: None,
+            #[cfg(windows)]
+            live_d3d11_failures: 0,
+            #[cfg(windows)]
+            hw_slot: None,
             reorder: VodReorder::new(if vod { VOD_MAX_REORDER } else { 0 }),
             needs_keyframe: true,
             dirty: false,
@@ -308,6 +493,76 @@ impl Decoder {
         if self.needs_keyframe && !keyframe {
             return Err(DecodeError::NeedKeyframe);
         }
+        #[cfg(windows)]
+        if keyframe {
+            if let Some(sps) =
+                h264::nals(access_unit).find(|nal| nal[0] & 31 == h264::NAL_SPS)
+                && let Some((w, h)) = h264::sps_dimensions(sps)
+                && let Some(slot) = self.hw_slot.as_mut()
+            {
+                slot.update_pixels(w, h);
+            }
+            if !self.dirty
+                && self.live_prefer_d3d11
+                && self.backend == Backend::Hardware
+                && let Some(action) = self
+                    .hw_slot
+                    .as_mut()
+                    .map(slots::SlotGuard::reconcile_at_keyframe)
+            {
+                match action {
+                    slots::SlotAction::Keep => {}
+                    slots::SlotAction::EvictToCpu => {
+                        // Drop the D3D11VA transform and surfaces BEFORE releasing the slot.
+                        self.inner = None;
+                        if let Some(slot) = self.hw_slot.as_mut() {
+                            slot.release_hw();
+                        }
+                        self.inner = Some(match mf::Decoder::new() {
+                            Ok(cpu) => Inner::Hardware(cpu),
+                            Err(error) => {
+                                tracing::debug!(
+                                    "live CPU MF open on slot eviction failed, falling back to openh264: {error}"
+                                );
+                                if let Some(slot) = self.hw_slot.as_mut() {
+                                    slot.disable_hw();
+                                }
+                                self.live_prefer_d3d11 = false;
+                                self.backend = Backend::Software;
+                                Inner::software().map_err(|_| DecodeError::Failed)?
+                            }
+                        });
+                    }
+                    slots::SlotAction::PromoteToHw => {
+                        self.inner = None;
+                        self.inner = Some(
+                            match mf::Decoder::new_live_with_d3d11(true, self.live_adapter_luid) {
+                                Ok(decoder) => {
+                                    if !decoder.uses_d3d11() {
+                                        if let Some(slot) = self.hw_slot.as_mut() {
+                                            slot.disable_hw();
+                                        }
+                                        self.live_prefer_d3d11 = false;
+                                    }
+                                    Inner::Hardware(decoder)
+                                }
+                                Err(error) => {
+                                    tracing::debug!(
+                                        "live hardware promotion failed, falling back to openh264: {error}"
+                                    );
+                                    if let Some(slot) = self.hw_slot.as_mut() {
+                                        slot.disable_hw();
+                                    }
+                                    self.live_prefer_d3d11 = false;
+                                    self.backend = Backend::Software;
+                                    Inner::software().map_err(|_| DecodeError::Failed)?
+                                }
+                            },
+                        );
+                    }
+                }
+            }
+        }
         if self.dirty {
             // A fresh decoder starts clean; the keyframe carries what it needs.
             match self.rebuild() {
@@ -321,9 +576,60 @@ impl Decoder {
             .ok_or(DecodeError::Failed)?
             .decode(access_unit)
         {
-            Ok(picture) => picture,
+            Ok(picture) => {
+                #[cfg(windows)]
+                {
+                    let (dims, uses_hw) = match self.inner.as_ref() {
+                        Some(Inner::Hardware(mf_dec)) => {
+                            (mf_dec.output_dimensions(), mf_dec.uses_d3d11())
+                        }
+                        _ => (None, false),
+                    };
+                    if let Some(slot) = self.hw_slot.as_mut() {
+                        if let Some((w, h)) = dims {
+                            slot.update_pixels(w, h);
+                        }
+                        if slot.holds_hw() && !uses_hw {
+                            // Internal pre-first-frame CPU fallback inside `mf::Decoder`.
+                            slot.disable_hw();
+                            self.live_prefer_d3d11 = false;
+                        }
+                    } else if self.live_prefer_d3d11 && !uses_hw {
+                        self.live_prefer_d3d11 = false;
+                    }
+                    if self.live_prefer_d3d11 && uses_hw && picture.is_some() {
+                        self.live_d3d11_failures = 0;
+                    }
+                }
+                picture
+            }
             Err(error) => {
                 tracing::debug!("H.264 decode failed: {error}");
+                #[cfg(windows)]
+                if self.live_prefer_d3d11 {
+                    let holds_hw = self
+                        .hw_slot
+                        .as_ref()
+                        .is_none_or(slots::SlotGuard::holds_hw);
+                    if holds_hw && !self.uses_d3d11() {
+                        if let Some(slot) = self.hw_slot.as_mut() {
+                            slot.disable_hw();
+                        }
+                        self.live_prefer_d3d11 = false;
+                    } else if self.uses_d3d11() {
+                        self.live_d3d11_failures = self.live_d3d11_failures.saturating_add(1);
+                        if self.live_d3d11_failures >= MAX_LIVE_D3D11_FAILURES {
+                            tracing::warn!(
+                                failures = self.live_d3d11_failures,
+                                "live H.264 D3D11VA failed repeatedly; downgrading to CPU MF"
+                            );
+                            if let Some(slot) = self.hw_slot.as_mut() {
+                                slot.disable_hw();
+                            }
+                            self.live_prefer_d3d11 = false;
+                        }
+                    }
+                }
                 self.needs_keyframe = true;
                 self.dirty = true;
                 return Err(DecodeError::Failed);
@@ -349,6 +655,86 @@ impl Decoder {
         if self.needs_keyframe && !keyframe {
             return Err(DecodeError::NeedKeyframe);
         }
+        #[cfg(windows)]
+        if keyframe {
+            if let Some(sps) =
+                h264::nals(access_unit).find(|nal| nal[0] & 31 == h264::NAL_SPS)
+                && let Some((w, h)) = h264::sps_dimensions(sps)
+                && let Some(slot) = self.hw_slot.as_mut()
+            {
+                slot.update_pixels(w, h);
+            }
+            if !self.dirty
+                && self.vod_prefer_d3d11
+                && self.backend == Backend::Hardware
+                && let Some(action) = self
+                    .hw_slot
+                    .as_mut()
+                    .map(slots::SlotGuard::reconcile_at_keyframe)
+            {
+                match action {
+                    slots::SlotAction::Keep => {}
+                    slots::SlotAction::EvictToCpu => {
+                        // Drain trailing B-frames of the outgoing GOP before dropping the HW transform.
+                        if let Some(Inner::Hardware(decoder)) = self.inner.as_mut()
+                            && let Ok(frames) = decoder.drain_eos()
+                        {
+                            for (pts, pic) in frames {
+                                self.reorder.push_ready(pts, pic);
+                            }
+                        }
+                        self.inner = None;
+                        if let Some(slot) = self.hw_slot.as_mut() {
+                            slot.release_hw();
+                        }
+                        match mf::Decoder::new_vod_with_options(false, false, None) {
+                            Ok(cpu) => self.inner = Some(Inner::Hardware(cpu)),
+                            Err(error) => {
+                                tracing::debug!("MF VOD CPU open on slot eviction failed: {error}");
+                                self.needs_keyframe = true;
+                                self.dirty = true;
+                                return Err(DecodeError::Failed);
+                            }
+                        }
+                    }
+                    slots::SlotAction::PromoteToHw => {
+                        if let Some(Inner::Hardware(decoder)) = self.inner.as_mut()
+                            && let Ok(frames) = decoder.drain_eos()
+                        {
+                            for (pts, pic) in frames {
+                                self.reorder.push_ready(pts, pic);
+                            }
+                        }
+                        self.inner = None;
+                        match mf::Decoder::new_vod_with_options(
+                            true,
+                            self.vod_gpu_output,
+                            self.vod_adapter_luid,
+                        ) {
+                            Ok(hw) => {
+                                if !hw.uses_d3d11() {
+                                    if let Some(slot) = self.hw_slot.as_mut() {
+                                        slot.disable_hw();
+                                    }
+                                    self.vod_prefer_d3d11 = false;
+                                }
+                                self.inner = Some(Inner::Hardware(hw));
+                            }
+                            Err(error) => {
+                                tracing::debug!("MF VOD HW promotion failed: {error}");
+                                if let Some(slot) = self.hw_slot.as_mut() {
+                                    slot.disable_hw();
+                                }
+                                self.vod_prefer_d3d11 = false;
+                                self.needs_keyframe = true;
+                                self.dirty = true;
+                                return Err(DecodeError::Failed);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if self.dirty {
             match self.rebuild() {
                 Ok(()) => self.dirty = false,
@@ -360,7 +746,19 @@ impl Decoder {
             #[cfg(windows)]
             Inner::Hardware(decoder) => {
                 let result = decoder.decode_vod(access_unit, pts_100ns);
-                self.vod_prefer_d3d11 = decoder.uses_d3d11();
+                let dims = decoder.output_dimensions();
+                let uses_hw = decoder.uses_d3d11();
+                if let Some(slot) = self.hw_slot.as_mut() {
+                    if let Some((w, h)) = dims {
+                        slot.update_pixels(w, h);
+                    }
+                    if slot.holds_hw() && !uses_hw {
+                        slot.disable_hw();
+                        self.vod_prefer_d3d11 = false;
+                    }
+                } else if self.vod_prefer_d3d11 && !uses_hw {
+                    self.vod_prefer_d3d11 = false;
+                }
                 match result {
                     Ok(frames) => {
                         for (pts, pic) in frames {
@@ -426,7 +824,15 @@ impl Decoder {
                 #[cfg(windows)]
                 Inner::Hardware(decoder) => {
                     let result = decoder.drain_eos();
-                    self.vod_prefer_d3d11 = decoder.uses_d3d11();
+                    let uses_hw = decoder.uses_d3d11();
+                    if let Some(slot) = self.hw_slot.as_mut() {
+                        if slot.holds_hw() && !uses_hw {
+                            slot.disable_hw();
+                            self.vod_prefer_d3d11 = false;
+                        }
+                    } else if self.vod_prefer_d3d11 && !uses_hw {
+                        self.vod_prefer_d3d11 = false;
+                    }
                     match result {
                         Ok(frames) => {
                             for (pts, pic) in frames {
@@ -494,18 +900,78 @@ impl Decoder {
 
     fn rebuild(&mut self) -> Result<()> {
         self.inner = None;
+        #[cfg(windows)]
+        if let Some(slot) = self.hw_slot.as_mut()
+            && slot.holds_hw()
+        {
+            slot.release_hw();
+        }
         self.reorder.clear();
         self.inner = Some(match self.backend {
             Backend::Software if self.vod => Inner::software_vod()?,
             Backend::Software => Inner::software()?,
             #[cfg(windows)]
             Backend::Hardware if self.vod => {
-                let decoder = mf::Decoder::new_vod_with_hardware(self.vod_prefer_d3d11)?;
-                self.vod_prefer_d3d11 = decoder.uses_d3d11();
+                let allow_hw = if self.vod_prefer_d3d11 {
+                    self.hw_slot
+                        .as_mut()
+                        .is_none_or(slots::SlotGuard::try_acquire_hw)
+                } else {
+                    false
+                };
+                let decoder = mf::Decoder::new_vod_with_options(
+                    allow_hw,
+                    self.vod_gpu_output,
+                    self.vod_adapter_luid,
+                )?;
+                if allow_hw && !decoder.uses_d3d11() {
+                    if let Some(slot) = self.hw_slot.as_mut() {
+                        slot.disable_hw();
+                    }
+                    self.vod_prefer_d3d11 = false;
+                }
                 Inner::Hardware(decoder)
             }
             #[cfg(windows)]
-            Backend::Hardware => Inner::Hardware(mf::Decoder::new()?),
+            Backend::Hardware if self.live_prefer_d3d11 => {
+                let allow_hw = self
+                    .hw_slot
+                    .as_mut()
+                    .is_none_or(slots::SlotGuard::try_acquire_hw);
+                match mf::Decoder::new_live_with_d3d11(allow_hw, self.live_adapter_luid) {
+                    Ok(decoder) => {
+                        if allow_hw && !decoder.uses_d3d11() {
+                            if let Some(slot) = self.hw_slot.as_mut() {
+                                slot.disable_hw();
+                            }
+                            self.live_prefer_d3d11 = false;
+                        }
+                        Inner::Hardware(decoder)
+                    }
+                    Err(error) => {
+                        tracing::debug!(
+                            "live hardware H.264 rebuild failed, falling back to openh264: {error}"
+                        );
+                        if let Some(slot) = self.hw_slot.as_mut() {
+                            slot.disable_hw();
+                        }
+                        self.live_prefer_d3d11 = false;
+                        self.backend = Backend::Software;
+                        Inner::software()?
+                    }
+                }
+            }
+            #[cfg(windows)]
+            Backend::Hardware => match mf::Decoder::new() {
+                Ok(decoder) => Inner::Hardware(decoder),
+                Err(error) => {
+                    tracing::debug!(
+                        "CPU MF H.264 rebuild failed, falling back to openh264: {error}"
+                    );
+                    self.backend = Backend::Software;
+                    Inner::software()?
+                }
+            },
             #[cfg(not(windows))]
             Backend::Hardware => return Err(Error::Unsupported("the hardware H.264 decoder")),
         });
@@ -576,12 +1042,7 @@ fn yuv_to_picture(decoded: openh264::decoder::DecodedYUV<'_>) -> Result<Picture>
             )
         })
         .ok_or_else(|| Error::failed("decoded planes are shorter than their strides say"))?;
-    Ok(Picture {
-        width: width32,
-        height: height32,
-        layout: Layout::I420,
-        data,
-    })
+    Ok(Picture::from_bytes(width32, height32, Layout::I420, data))
 }
 
 enum VodInner {
@@ -598,28 +1059,72 @@ enum VodInner {
 /// Prefers hardware/platform Media Foundation decoding where available and falls back to software decoding
 /// (`openh264` for H.264, `rav1d` for AV1). For AV1, if the hardware path fails before producing its first frame,
 /// the decoder transparently falls back to `rav1d` and retries the packet.
+// Field order: `inner` MUST drop before `hw_slot` so D3D11VA transforms and surfaces release before the slot returns.
 pub struct VodDecoder {
     inner: VodInner,
     config: VodConfig,
     backend: Backend,
     backend_name: &'static str,
+    prefer_hardware: bool,
+    #[cfg(windows)]
+    gpu_output: bool,
+    #[cfg(windows)]
+    adapter_luid: Option<u64>,
+    #[cfg(windows)]
+    hw_slot: Option<slots::SlotGuard>,
     reorder: VodReorder,
     produced_frame: bool,
     _thread: PhantomData<*const ()>,
 }
 
 impl VodDecoder {
-    /// Opens the best available decoder for `config` (hardware/MF first, software fallback for H.264 and AV1).
+    /// Opens the best available decoder for `config` (hardware/MF first with CPU staging readback, software fallback
+    /// for H.264 and AV1).
     pub fn new(config: VodConfig) -> Result<Self> {
+        Self::with_options(config, true, false, None)
+    }
+
+    /// Opens a VOD decoder configured for zero-copy shared D3D11 NV12 presentation targeting `adapter_luid` (or the
+    /// default adapter when `None`). Falls back cleanly to CPU NV12 / staging readback (including 10-bit `P010` ->
+    /// CPU `NV12`) and software decoding when unavailable.
+    pub fn new_gpu(config: VodConfig, adapter_luid: Option<u64>) -> Result<Self> {
+        Self::with_options(config, true, true, adapter_luid)
+    }
+
+    /// Opens a CPU-preferred decoder for one-shot tasks like single-frame thumbnails so idle chats avoid spinning up
+    /// and immediately tearing down the shared D3D11 video device. Falls back to hardware Media Foundation MFTs only
+    /// when a codec has no CPU decoder candidate on the system.
+    pub fn new_cpu(config: VodConfig) -> Result<Self> {
+        Self::with_options(config, false, false, None)
+    }
+
+    fn with_options(
+        config: VodConfig,
+        prefer_hardware: bool,
+        gpu_output: bool,
+        adapter_luid: Option<u64>,
+    ) -> Result<Self> {
+        #[cfg(not(windows))]
+        let _ = (gpu_output, adapter_luid);
+        let initial_pixels = config
+            .width
+            .zip(config.height)
+            .map_or(0, |(w, h)| u64::from(w).saturating_mul(u64::from(h)));
         match config.codec {
             VideoCodec::H264 => {
                 // Linux: FFmpeg's decoder through GStreamer when gst-libav is there, openh264 otherwise.
                 #[cfg(target_os = "linux")]
-                match CodecDecoder::open(&config) {
+                match CodecDecoder::open_with_hardware(&config, prefer_hardware) {
                     Ok(dec) => {
                         let backend = dec.backend();
                         let name = dec.backend_name();
-                        return Ok(Self::wrap(VodInner::MfCodec(dec), config, backend, name));
+                        return Ok(Self::wrap(
+                            VodInner::MfCodec(dec),
+                            config,
+                            backend,
+                            name,
+                            prefer_hardware,
+                        ));
                     }
                     Err(error) => tracing::debug!("H.264 through GStreamer unavailable: {error}"),
                 }
@@ -630,25 +1135,142 @@ impl VodDecoder {
                 let dec = if below_mf_min {
                     Decoder::software_vod()?
                 } else {
-                    Decoder::new_vod()?
+                    Decoder::new_vod_with_options(
+                        prefer_hardware,
+                        gpu_output,
+                        adapter_luid,
+                        initial_pixels,
+                    )?
                 };
                 let backend = dec.backend();
                 let backend_name = dec.backend_label();
-                Ok(Self::wrap(
+                #[cfg_attr(not(windows), allow(unused_mut))]
+                let mut wrapped = Self::wrap(
                     VodInner::H264(dec),
                     config,
                     backend,
                     backend_name,
-                ))
+                    prefer_hardware,
+                );
+                #[cfg(windows)]
+                {
+                    wrapped.gpu_output = gpu_output;
+                    wrapped.adapter_luid = adapter_luid;
+                }
+                Ok(wrapped)
             }
             VideoCodec::Av1 => {
-                #[cfg(any(windows, target_os = "linux"))]
+                if !prefer_hardware {
+                    match av1::Av1SoftwareDecoder::new() {
+                        Ok(dec) => {
+                            return Ok(Self::wrap(
+                                VodInner::Av1Software(dec),
+                                config,
+                                Backend::Software,
+                                "rav1d",
+                                false,
+                            ));
+                        }
+                        Err(error) => {
+                            tracing::debug!("rav1d AV1 decoder unavailable: {error}");
+                        }
+                    }
+                }
+                #[cfg(windows)]
                 {
-                    match CodecDecoder::open(&config) {
+                    if prefer_hardware {
+                        let mut slot = slots::global()
+                            .register(d3d11::resolve_adapter_luid(adapter_luid), initial_pixels);
+                        if slot.try_acquire_hw() {
+                            match CodecDecoder::open_with_options(
+                                &config,
+                                true,
+                                gpu_output,
+                                adapter_luid,
+                                true,
+                            ) {
+                                Ok(dec) => {
+                                    if !dec.uses_d3d11() {
+                                        slot.disable_hw();
+                                    }
+                                    let backend = dec.backend();
+                                    let name = dec.backend_name();
+                                    let mut wrapped = Self::wrap(
+                                        VodInner::MfCodec(dec),
+                                        config,
+                                        backend,
+                                        name,
+                                        true,
+                                    );
+                                    wrapped.gpu_output = gpu_output;
+                                    wrapped.adapter_luid = adapter_luid;
+                                    wrapped.hw_slot = Some(slot);
+                                    return Ok(wrapped);
+                                }
+                                Err(error) => {
+                                    slot.disable_hw();
+                                    tracing::debug!(
+                                        "hardware AV1 decoder unavailable, using rav1d: {error}"
+                                    );
+                                }
+                            }
+                        } else {
+                            // Slot table full: start on CPU MF or rav1d while keeping `hw_slot` (`want_hw = true`) so
+                            // this stream can promote back to hardware at a keyframe once a slot frees.
+                            if let Ok(dec) = CodecDecoder::open_cpu_only(&config) {
+                                let backend = dec.backend();
+                                let name = dec.backend_name();
+                                let mut wrapped = Self::wrap(
+                                    VodInner::MfCodec(dec),
+                                    config,
+                                    backend,
+                                    name,
+                                    true,
+                                );
+                                wrapped.gpu_output = gpu_output;
+                                wrapped.adapter_luid = adapter_luid;
+                                wrapped.hw_slot = Some(slot);
+                                return Ok(wrapped);
+                            }
+                            if let Ok(sw) = av1::Av1SoftwareDecoder::new() {
+                                let mut wrapped = Self::wrap(
+                                    VodInner::Av1Software(sw),
+                                    config,
+                                    Backend::Software,
+                                    "rav1d",
+                                    true,
+                                );
+                                wrapped.gpu_output = gpu_output;
+                                wrapped.adapter_luid = adapter_luid;
+                                wrapped.hw_slot = Some(slot);
+                                return Ok(wrapped);
+                            }
+                        }
+                    } else if let Ok(dec) = CodecDecoder::open_with_hardware(&config, false) {
+                        let backend = dec.backend();
+                        let name = dec.backend_name();
+                        return Ok(Self::wrap(
+                            VodInner::MfCodec(dec),
+                            config,
+                            backend,
+                            name,
+                            false,
+                        ));
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    match CodecDecoder::open_with_hardware(&config, prefer_hardware) {
                         Ok(dec) => {
                             let backend = dec.backend();
                             let name = dec.backend_name();
-                            return Ok(Self::wrap(VodInner::MfCodec(dec), config, backend, name));
+                            return Ok(Self::wrap(
+                                VodInner::MfCodec(dec),
+                                config,
+                                backend,
+                                name,
+                                prefer_hardware,
+                            ));
                         }
                         Err(error) => {
                             tracing::debug!(
@@ -659,7 +1281,89 @@ impl VodDecoder {
                 }
                 Self::software(VideoCodec::Av1)
             }
-            VideoCodec::Vp8 | VideoCodec::Vp9 | VideoCodec::Hevc => Self::hardware(config),
+            VideoCodec::Vp8 | VideoCodec::Vp9 | VideoCodec::Hevc => {
+                #[cfg(windows)]
+                {
+                    if prefer_hardware {
+                        let mut slot = slots::global()
+                            .register(d3d11::resolve_adapter_luid(adapter_luid), initial_pixels);
+                        if slot.try_acquire_hw() {
+                            let dec = CodecDecoder::open_with_options(
+                                &config,
+                                true,
+                                gpu_output,
+                                adapter_luid,
+                                true,
+                            )?;
+                            if !dec.uses_d3d11() {
+                                slot.disable_hw();
+                            }
+                            let backend = dec.backend();
+                            let name = dec.backend_name();
+                            let mut wrapped =
+                                Self::wrap(VodInner::MfCodec(dec), config, backend, name, true);
+                            wrapped.gpu_output = gpu_output;
+                            wrapped.adapter_luid = adapter_luid;
+                            wrapped.hw_slot = Some(slot);
+                            Ok(wrapped)
+                        } else if let Ok(dec) = CodecDecoder::open_cpu_only(&config) {
+                            let backend = dec.backend();
+                            let name = dec.backend_name();
+                            let mut wrapped =
+                                Self::wrap(VodInner::MfCodec(dec), config, backend, name, true);
+                            wrapped.gpu_output = gpu_output;
+                            wrapped.adapter_luid = adapter_luid;
+                            wrapped.hw_slot = Some(slot);
+                            Ok(wrapped)
+                        } else {
+                            // No CPU decoder candidate installed (hardware-only codec extension): open hardware
+                            // untracked so playback never fails solely due to the slot cap.
+                            slot.disable_hw();
+                            drop(slot);
+                            let dec = CodecDecoder::open_with_options(
+                                &config,
+                                true,
+                                gpu_output,
+                                adapter_luid,
+                                true,
+                            )?;
+                            let backend = dec.backend();
+                            let name = dec.backend_name();
+                            let mut wrapped =
+                                Self::wrap(VodInner::MfCodec(dec), config, backend, name, true);
+                            wrapped.gpu_output = gpu_output;
+                            wrapped.adapter_luid = adapter_luid;
+                            Ok(wrapped)
+                        }
+                    } else {
+                        let dec = CodecDecoder::open_with_hardware(&config, false)?;
+                        let backend = dec.backend();
+                        let name = dec.backend_name();
+                        Ok(Self::wrap(
+                            VodInner::MfCodec(dec),
+                            config,
+                            backend,
+                            name,
+                            false,
+                        ))
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    let dec = CodecDecoder::open_with_hardware(&config, prefer_hardware)?;
+                    let backend = dec.backend();
+                    let name = dec.backend_name();
+                    Ok(Self::wrap(
+                        VodInner::MfCodec(dec),
+                        config,
+                        backend,
+                        name,
+                        prefer_hardware,
+                    ))
+                }
+                #[cfg(not(any(windows, target_os = "linux")))]
+                Err(Error::Unsupported("the hardware video decoder"))
+            }
         }
     }
 
@@ -674,6 +1378,7 @@ impl VodDecoder {
                     config,
                     Backend::Hardware,
                     backend_name,
+                    true,
                 ))
             }
             #[cfg(any(windows, target_os = "linux"))]
@@ -681,7 +1386,13 @@ impl VodDecoder {
                 let dec = CodecDecoder::open(&config)?;
                 let backend = dec.backend();
                 let name = dec.backend_name();
-                Ok(Self::wrap(VodInner::MfCodec(dec), config, backend, name))
+                Ok(Self::wrap(
+                    VodInner::MfCodec(dec),
+                    config,
+                    backend,
+                    name,
+                    true,
+                ))
             }
             #[cfg(not(any(windows, target_os = "linux")))]
             _ => Err(Error::Unsupported("the hardware video decoder")),
@@ -699,6 +1410,7 @@ impl VodDecoder {
                     config,
                     Backend::Software,
                     "openh264",
+                    false,
                 ))
             }
             VideoCodec::Av1 => {
@@ -708,6 +1420,7 @@ impl VodDecoder {
                     config,
                     Backend::Software,
                     "rav1d",
+                    false,
                 ))
             }
             VideoCodec::Hevc | VideoCodec::Vp8 | VideoCodec::Vp9 => Err(Error::unavailable(
@@ -721,12 +1434,20 @@ impl VodDecoder {
         config: VodConfig,
         backend: Backend,
         backend_name: &'static str,
+        prefer_hardware: bool,
     ) -> Self {
         Self {
             inner,
             config,
             backend,
             backend_name,
+            prefer_hardware,
+            #[cfg(windows)]
+            gpu_output: false,
+            #[cfg(windows)]
+            adapter_luid: None,
+            #[cfg(windows)]
+            hw_slot: None,
             reorder: VodReorder::new(0),
             produced_frame: false,
             _thread: PhantomData,
@@ -756,6 +1477,10 @@ impl VodDecoder {
     ) -> std::result::Result<Vec<(i64, Picture)>, DecodeError> {
         if packet.is_empty() || packet.len() > h264::MAX_VOD_ACCESS_UNIT {
             return Err(DecodeError::Invalid);
+        }
+        #[cfg(windows)]
+        if is_keyframe && self.prefer_hardware {
+            self.reconcile_codec_slot_at_keyframe();
         }
         match &mut self.inner {
             VodInner::H264(dec) => {
@@ -788,6 +1513,18 @@ impl VodDecoder {
             #[cfg(any(windows, target_os = "linux"))]
             VodInner::MfCodec(dec) => match dec.decode_vod(packet, pts_100ns, is_keyframe) {
                 Ok(frames) => {
+                    #[cfg(windows)]
+                    if let Some(slot) = self.hw_slot.as_mut() {
+                        if let Some((_, first)) = frames.first() {
+                            let (w, h) = dec
+                                .output_dimensions()
+                                .unwrap_or((first.width, first.height));
+                            slot.update_pixels(w, h);
+                        }
+                        if slot.holds_hw() && !dec.uses_d3d11() {
+                            slot.disable_hw();
+                        }
+                    }
                     if !frames.is_empty() {
                         self.produced_frame = true;
                     }
@@ -805,8 +1542,34 @@ impl VodDecoder {
                         );
                         if let Ok(sw) = av1::Av1SoftwareDecoder::new() {
                             self.inner = VodInner::Av1Software(sw);
+                            #[cfg(windows)]
+                            if let Some(slot) = self.hw_slot.as_mut() {
+                                slot.disable_hw();
+                            }
                             self.backend = Backend::Software;
                             self.backend_name = "rav1d";
+                            self.reorder.clear();
+                            return self.decode(packet, pts_100ns, is_keyframe);
+                        }
+                    }
+                    #[cfg(windows)]
+                    if !self.prefer_hardware && !self.produced_frame && !dec.uses_d3d11() {
+                        tracing::debug!(
+                            "MF {} CPU decode failed before first frame, retrying with D3D11: {error}",
+                            self.config.codec.label()
+                        );
+                        if let Ok(hw) = CodecDecoder::open_with_options(
+                            &self.config,
+                            true,
+                            self.gpu_output,
+                            self.adapter_luid,
+                            true,
+                        ) && hw.uses_d3d11()
+                        {
+                            self.backend = hw.backend();
+                            self.backend_name = hw.backend_name();
+                            self.prefer_hardware = true;
+                            self.inner = VodInner::MfCodec(hw);
                             self.reorder.clear();
                             return self.decode(packet, pts_100ns, is_keyframe);
                         }
@@ -817,6 +1580,12 @@ impl VodDecoder {
             },
             VodInner::Av1Software(dec) => match dec.decode(packet, pts_100ns) {
                 Ok(frames) => {
+                    #[cfg(windows)]
+                    if let Some(slot) = self.hw_slot.as_mut()
+                        && let Some((_, pic)) = frames.first()
+                    {
+                        slot.update_pixels(pic.width, pic.height);
+                    }
                     if !frames.is_empty() {
                         self.produced_frame = true;
                     }
@@ -892,7 +1661,46 @@ impl VodDecoder {
                         "MF {} flush failed, reopening: {error}",
                         self.config.codec.label()
                     );
-                    let replacement = CodecDecoder::open(&self.config)?;
+                    #[cfg(windows)]
+                    let replacement = {
+                        let wants_hw_now = self
+                            .hw_slot
+                            .as_ref()
+                            .map_or(self.prefer_hardware, slots::SlotGuard::holds_hw);
+                        let rep = if wants_hw_now {
+                            CodecDecoder::open_with_options(
+                                &self.config,
+                                true,
+                                self.gpu_output,
+                                self.adapter_luid,
+                                true,
+                            )?
+                        } else if self.hw_slot.is_some() {
+                            CodecDecoder::open_cpu_only(&self.config).or_else(|_| {
+                                CodecDecoder::open_with_options(
+                                    &self.config,
+                                    false,
+                                    self.gpu_output,
+                                    self.adapter_luid,
+                                    true,
+                                )
+                            })?
+                        } else {
+                            CodecDecoder::open_with_hardware(&self.config, false)?
+                        };
+                        if let Some(slot) = self.hw_slot.as_mut()
+                            && slot.holds_hw()
+                            && !rep.uses_d3d11()
+                        {
+                            slot.disable_hw();
+                        }
+                        rep
+                    };
+                    #[cfg(target_os = "linux")]
+                    let replacement =
+                        CodecDecoder::open_with_hardware(&self.config, self.prefer_hardware)?;
+                    self.backend = replacement.backend();
+                    self.backend_name = replacement.backend_name();
                     self.inner = VodInner::MfCodec(replacement);
                 }
                 Ok(())
@@ -900,6 +1708,91 @@ impl VodDecoder {
             VodInner::Av1Software(dec) => {
                 dec.flush();
                 Ok(())
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn reconcile_codec_slot_at_keyframe(&mut self) {
+        if matches!(self.inner, VodInner::H264(_)) {
+            return;
+        }
+        let Some(action) = self
+            .hw_slot
+            .as_mut()
+            .map(slots::SlotGuard::reconcile_at_keyframe)
+        else {
+            return;
+        };
+        match action {
+            slots::SlotAction::Keep => {}
+            slots::SlotAction::EvictToCpu => {
+                // Probe CPU replacement before draining/dropping the HW decoder so hardware-only MFTs keep playing.
+                let replacement = match CodecDecoder::open_cpu_only(&self.config) {
+                    Ok(cpu) => {
+                        let backend = cpu.backend();
+                        let name = cpu.backend_name();
+                        Some((VodInner::MfCodec(cpu), backend, name))
+                    }
+                    Err(_) if self.config.codec == VideoCodec::Av1 => {
+                        av1::Av1SoftwareDecoder::new()
+                            .ok()
+                            .map(|sw| (VodInner::Av1Software(sw), Backend::Software, "rav1d"))
+                    }
+                    Err(_) => None,
+                };
+                if let Some((next_inner, backend, backend_name)) = replacement {
+                    if let VodInner::MfCodec(dec) = &mut self.inner
+                        && let Ok(frames) = dec.drain_eos()
+                    {
+                        if !frames.is_empty() {
+                            self.produced_frame = true;
+                        }
+                        for (pts, pic) in frames {
+                            self.reorder.push_ready(pts, pic);
+                        }
+                    }
+                    // Replacing `self.inner` drops the old HW `MfCodecDecoder` before releasing the slot.
+                    self.inner = next_inner;
+                    self.backend = backend;
+                    self.backend_name = backend_name;
+                    if let Some(slot) = self.hw_slot.as_mut() {
+                        slot.release_hw();
+                    }
+                }
+            }
+            slots::SlotAction::PromoteToHw => {
+                match CodecDecoder::open_with_options(
+                    &self.config,
+                    true,
+                    self.gpu_output,
+                    self.adapter_luid,
+                    true,
+                ) {
+                    Ok(hw) if hw.uses_d3d11() => {
+                        let drained = match &mut self.inner {
+                            VodInner::MfCodec(dec) => dec.drain_eos().ok(),
+                            VodInner::Av1Software(dec) => dec.drain().ok(),
+                            VodInner::H264(_) => None,
+                        };
+                        if let Some(frames) = drained {
+                            if !frames.is_empty() {
+                                self.produced_frame = true;
+                            }
+                            for (pts, pic) in frames {
+                                self.reorder.push_ready(pts, pic);
+                            }
+                        }
+                        self.backend = hw.backend();
+                        self.backend_name = hw.backend_name();
+                        self.inner = VodInner::MfCodec(hw);
+                    }
+                    Ok(_) | Err(_) => {
+                        if let Some(slot) = self.hw_slot.as_mut() {
+                            slot.disable_hw();
+                        }
+                    }
+                }
             }
         }
     }
@@ -1056,12 +1949,7 @@ mod tests {
     #[test]
     fn vod_reorder_buffer_emits_monotonic_pts_across_b_frame_patterns() {
         let mut reorder = VodReorder::new(VOD_MAX_REORDER);
-        let blank = Picture {
-            width: 2,
-            height: 2,
-            layout: Layout::Rgba,
-            data: vec![0; 16],
-        };
+        let blank = Picture::from_bytes(2, 2, Layout::Rgba, vec![0; 16]);
         let dts_to_pts = [
             0, 1_000_000, 333_333, 666_666, 2_000_000, 1_333_333, 1_666_666,
         ];
@@ -1191,7 +2079,7 @@ mod tests {
             for (index, unit) in units.iter().enumerate() {
                 let picture = whole.decode(unit).unwrap();
                 if index >= 26 {
-                    expected.push(picture.map(|p| p.data));
+                    expected.push(picture.and_then(|p| p.materialize().map(|b| b.to_vec())));
                 }
                 // The gap: pictures 6 to 23 never reach the second decoder.
                 if (6..24).contains(&index) {
@@ -1199,7 +2087,7 @@ mod tests {
                 }
                 let picture = resumed.decode(unit).unwrap();
                 if index >= 26 {
-                    got.push(picture.map(|p| p.data));
+                    got.push(picture.and_then(|p| p.materialize().map(|b| b.to_vec())));
                 }
             }
             assert!(
@@ -1292,6 +2180,213 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn vod_decoder_new_cpu_decodes_h264_without_d3d11_device() {
+        let (width, height) = (128usize, 96usize);
+        let planes = yuv(&test_card(width, height), width, height);
+        let mut enc = encoder(width as u32, height as u32);
+        let key = enc
+            .encode(&planes, Chroma::Planar, true)
+            .unwrap()
+            .expect("keyframe");
+
+        let cfg = VodConfig {
+            codec: VideoCodec::H264,
+            width: Some(width as u32),
+            height: Some(height as u32),
+            extra_data: Vec::new(),
+        };
+        let is_cpu_h264 = |name: &str| {
+            #[cfg(target_os = "linux")]
+            {
+                matches!(name, "GStreamer H.264 (FFmpeg)" | "openh264")
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                matches!(name, "MF H.264" | "openh264")
+            }
+        };
+        let mut vod = VodDecoder::new_cpu(cfg).unwrap();
+        assert!(
+            is_cpu_h264(vod.backend_name()),
+            "unexpected CPU backend: {}",
+            vod.backend_name()
+        );
+        assert!(!vod.prefer_hardware);
+
+        #[cfg(windows)]
+        if let VodInner::H264(ref dec) = vod.inner {
+            assert!(!dec.vod_prefer_d3d11);
+            if let Some(Inner::Hardware(ref mf_dec)) = dec.inner {
+                assert!(!mf_dec.uses_d3d11());
+                assert!(mf_dec.d3d11_device_id().is_none());
+            }
+        }
+
+        let mut frames = vod.decode(&key.data, 0, true).unwrap();
+        frames.extend(vod.finish().unwrap());
+        assert_eq!(frames.len(), 1);
+        assert_eq!(
+            (frames[0].1.width, frames[0].1.height),
+            (width as u32, height as u32)
+        );
+        let rgba = frames[0].1.to_rgba().unwrap();
+        let inside = rgb_at(&rgba, width, 32, 32);
+        assert!(
+            inside[0] >= 255 - 24 && inside[1] <= 24 && inside[2] <= 24,
+            "red square decoded as {inside:?} ({})",
+            vod.backend_name()
+        );
+        assert!(is_cpu_h264(vod.backend_name()));
+
+        // Flush and rebuild stay on CPU without acquiring a D3D11 device.
+        vod.flush().unwrap();
+        assert!(is_cpu_h264(vod.backend_name()));
+        #[cfg(windows)]
+        if let VodInner::H264(ref mut dec) = vod.inner {
+            dec.rebuild().unwrap();
+            assert!(!dec.vod_prefer_d3d11);
+            if let Some(Inner::Hardware(ref mf_dec)) = dec.inner {
+                assert!(!mf_dec.uses_d3d11());
+                assert!(mf_dec.d3d11_device_id().is_none());
+            }
+        }
+
+        let av1 = VodDecoder::new_cpu(VodConfig::new(VideoCodec::Av1)).unwrap();
+        assert_eq!(av1.backend(), Backend::Software);
+        assert_eq!(av1.backend_name(), "rav1d");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_adapter_luid_matches_default_d3d11_device() {
+        let resolved = d3d11::resolve_adapter_luid(None);
+        if let Ok(readback) = d3d11::D3d11Readback::open_for_adapter(None) {
+            assert_eq!(resolved, readback.adapter_luid());
+            assert_eq!(
+                d3d11::resolve_adapter_luid(Some(readback.adapter_luid())),
+                readback.adapter_luid()
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn vod_decoder_new_gpu_decodes_nv12_and_preserves_colours() {
+        let (width, height) = (128usize, 96usize);
+        let planes = yuv(&test_card(width, height), width, height);
+        let mut enc = encoder(width as u32, height as u32);
+        let mut encoded = Vec::new();
+        for i in 0..4 {
+            if let Some(frame) = enc.encode(&planes, Chroma::Planar, i == 0).unwrap() {
+                encoded.push((i as i64 * 333_333, frame));
+            }
+        }
+        let cfg = VodConfig {
+            codec: VideoCodec::H264,
+            width: Some(width as u32),
+            height: Some(height as u32),
+            extra_data: Vec::new(),
+        };
+        let mut vod = VodDecoder::new_gpu(cfg, None).unwrap();
+        let mut frames = Vec::new();
+        for (pts, au) in &encoded {
+            frames.extend(vod.decode(&au.data, *pts, au.keyframe).unwrap());
+        }
+        frames.extend(vod.finish().unwrap());
+        assert_eq!(frames.len(), encoded.len());
+        assert_eq!(frames[0].1.layout, Layout::Nv12);
+        assert_eq!(
+            (frames[0].1.width, frames[0].1.height),
+            (width as u32, height as u32)
+        );
+        let rgba = frames[0].1.to_rgba().unwrap();
+        let inside = rgb_at(&rgba, width, 32, 32);
+        assert!(
+            inside[0] >= 255 - 24 && inside[1] <= 24 && inside[2] <= 24,
+            "red square decoded as {inside:?} ({})",
+            vod.backend_name()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hw_slot_table_evicts_and_repromotes_live_and_vod_decoders_at_keyframes() {
+        let encode_gop = |w: usize, h: usize| -> Vec<Vec<u8>> {
+            let planes = yuv(&test_card(w, h), w, h);
+            let mut enc = encoder(w as u32, h as u32);
+            let mut out = Vec::new();
+            for i in 0..3 {
+                if let Some(frame) = enc.encode(&planes, Chroma::Planar, i == 0).unwrap() {
+                    out.push(frame.data);
+                }
+            }
+            out
+        };
+        let small_gop = encode_gop(64, 48);
+        let big_gop = encode_gop(128, 96);
+
+        // Live GPU decoders sharing a cap=1 table.
+        let live_table = slots::HwSlotTable::with_cap(1);
+        let mut small_live = Decoder::new_live_gpu_in(None, &live_table).unwrap();
+        if small_live.uses_d3d11() {
+            let _ = small_live.decode(&small_gop[0]).unwrap();
+            let mut big_live = Decoder::new_live_gpu_in(None, &live_table).unwrap();
+            assert!(!big_live.uses_d3d11(), "strict cap=1 keeps 2nd decoder on CPU");
+            assert!(big_live.live_prefer_d3d11, "slot denial must keep live_prefer_d3d11");
+            // Feeding 128x96 keyframe updates `big_live`'s pixels from SPS -> `small_live` pending eviction.
+            let _ = big_live.decode(&big_gop[0]).unwrap();
+            assert!(small_live.eviction_pending());
+            // Delta frame never evicts mid-GOP.
+            let _ = small_live.decode(&small_gop[1]).unwrap();
+            assert!(small_live.uses_d3d11());
+            // Next keyframe evicts `small_live` to CPU while keeping `live_prefer_d3d11 = true`.
+            let _ = small_live.decode(&small_gop[0]).unwrap();
+            assert!(!small_live.uses_d3d11());
+            assert!(small_live.live_prefer_d3d11);
+            // Next keyframe promotes `big_live` to D3D11VA.
+            let _ = big_live.decode(&big_gop[0]).unwrap();
+            assert!(big_live.uses_d3d11());
+            // Dropping `big_live` releases the slot; `small_live` re-promotes at its next keyframe.
+            drop(big_live);
+            let _ = small_live.decode(&small_gop[0]).unwrap();
+            assert!(small_live.uses_d3d11());
+        }
+
+        // VOD H.264 decoders sharing a cap=1 table drain outgoing GOP and preserve `vod_prefer_d3d11`.
+        let vod_table = slots::HwSlotTable::with_cap(1);
+        let mut small_vod =
+            Decoder::hardware_vod_with_options_in(true, true, None, 64 * 48, &vod_table).unwrap();
+        if small_vod.uses_d3d11() {
+            let mut produced = Vec::new();
+            for (i, au) in small_gop.iter().enumerate() {
+                produced.extend(small_vod.decode_vod(au, i as i64 * 333_333).unwrap());
+            }
+            let mut big_vod =
+                Decoder::hardware_vod_with_options_in(true, true, None, 128 * 96, &vod_table)
+                    .unwrap();
+            assert!(!big_vod.uses_d3d11());
+            assert!(big_vod.vod_prefer_d3d11);
+            assert!(small_vod.eviction_pending());
+
+            // Evict `small_vod` at a second GOP's keyframe without losing frames from the first GOP.
+            produced.extend(small_vod.decode_vod(&small_gop[0], 1_000_000).unwrap());
+            assert!(!small_vod.uses_d3d11());
+            assert!(small_vod.vod_prefer_d3d11);
+            produced.extend(small_vod.finish_vod().unwrap());
+            assert_eq!(produced.len(), small_gop.len() + 1);
+            assert!(small_vod.vod_prefer_d3d11);
+
+            // `big_vod` promotes at its keyframe; after dropping it, `small_vod` re-promotes.
+            let _ = big_vod.decode_vod(&big_gop[0], 0).unwrap();
+            assert!(big_vod.uses_d3d11());
+            drop(big_vod);
+            small_vod.flush_vod().unwrap();
+            let _ = small_vod.decode_vod(&small_gop[0], 2_000_000).unwrap();
+            assert!(small_vod.uses_d3d11());
         }
     }
 }

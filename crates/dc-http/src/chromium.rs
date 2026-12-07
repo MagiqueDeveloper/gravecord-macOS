@@ -390,12 +390,15 @@ pub fn builder() -> wreq::ClientBuilder {
     builder_for(compact_tls_active())
 }
 
+const SHARED_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// The shared client for a file from a Discord host outside the API routes (an attachment, a sound, a video).
 pub fn client() -> wreq::Client {
     static CLIENT: OnceLock<Mutex<(wreq::Client, bool)>> = OnceLock::new();
     let cache = CLIENT.get_or_init(|| {
         let compact = compact_tls_active();
         let built = builder_for(compact)
+            .pool_idle_timeout(SHARED_POOL_IDLE_TIMEOUT)
             .pool_max_idle_per_host(8)
             .build()
             .unwrap_or_else(|_| wreq::Client::new());
@@ -404,7 +407,10 @@ pub fn client() -> wreq::Client {
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     if !guard.1
         && compact_tls_active()
-        && let Ok(fresh) = builder_for(true).pool_max_idle_per_host(8).build()
+        && let Ok(fresh) = builder_for(true)
+            .pool_idle_timeout(SHARED_POOL_IDLE_TIMEOUT)
+            .pool_max_idle_per_host(8)
+            .build()
     {
         *guard = (fresh, true);
     }

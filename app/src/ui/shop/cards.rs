@@ -226,7 +226,13 @@ impl Root {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let live = animate && window.is_window_active() && !crate::ui::motion::reduced();
+        let focused = crate::ui::motion::effective_focus(
+            window.is_window_active(),
+            crate::ui::memory_release::window_effectively_visible(window),
+            crate::ui::plugin_hooks::always_animate_enabled()
+                && !crate::ui::voice_video::is_fake_unfocused(),
+        );
+        let live = animate && focused && !crate::ui::motion::reduced();
         let anim_art = if live {
             self.shop_img(animated_url)
         } else {
@@ -476,55 +482,18 @@ impl Root {
             }
             data::KIND_NAMEPLATE => {
                 let id = item.map_or(product.sku_id.clone(), |item| item.sku_id.clone());
-                let w = size - 34.;
-                let h = w * 0.1875;
-                let art = self.shop_animated_media(
-                    &format!("shop-plate-{surface}-{id}"),
-                    &item_animated(&id),
-                    &item_static(&id),
+                let palette = item.map(|item| item.palette.as_str()).unwrap_or_default();
+                let label = item.map(|item| item.label.clone());
+                self.shop_small_nameplate_preview(
+                    &id,
+                    palette,
+                    label.as_deref(),
+                    surface,
+                    size,
                     hovering,
-                    (w, h),
-                    4.,
-                    true,
                     window,
                     cx,
-                );
-                div()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(8.))
-                    .child(skeleton_row(0.5))
-                    .child(
-                        div()
-                            .relative()
-                            .w(px(w))
-                            .h(px(h))
-                            .rounded(px(4.))
-                            .overflow_hidden()
-                            .children(art)
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(px(8.))
-                                    .top_0()
-                                    .bottom_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .size(px(24.))
-                                            .rounded_full()
-                                            .bg(color("--background-mod-strong")),
-                                    )
-                                    .child(skeleton_bar(80.)),
-                            ),
-                    )
-                    .child(skeleton_row(0.35))
-                    .into_any_element()
+                )
             }
             data::KIND_PROFILE_EFFECT | data::KIND_PROFILE_FRAME => {
                 // `preview_lG0NAh`: the profile mock covering the card from its top.
@@ -775,6 +744,204 @@ impl Root {
                     .child(fade(true))
                     .child(fade(false)),
             )
+            .into_any_element()
+    }
+
+    /// Scaled `size="small"` 3-visible-row mini member-list preview for wishlist and compact surfaces
+    /// (modules 607123, 761365, 130147, 872200).
+    #[allow(clippy::too_many_arguments)]
+    fn shop_small_nameplate_preview(
+        &mut self,
+        id: &str,
+        palette: &str,
+        label: Option<&str>,
+        surface: &str,
+        size: f32,
+        hovering: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let s = if size <= 68. {
+            (size / 90. * 0.8).clamp(0.48, 0.736)
+        } else if size <= 82. {
+            0.736
+        } else if size <= 160. {
+            0.8
+        } else {
+            (size / 242.).clamp(0.8, 1.)
+        };
+        let inner_w = (size - 8.).max(16.);
+        let row_h = 30. * s;
+        let radius = 8. * s;
+        let avatar_px = 24. * s;
+        let dot_px = (7.5 * s).max(4.);
+        let bar_h = 10. * s;
+        let light = crate::ui::theme() == dc_tokens::Theme::Light;
+        let grad = nameplate_palette_gradient(palette, light, hovering);
+        let art = self.shop_animated_media(
+            &format!("shop-plate-{surface}-{id}"),
+            &item_animated(id),
+            &item_static(id),
+            hovering,
+            (inner_w, row_h),
+            radius,
+            true,
+            window,
+            cx,
+        );
+        let placeholder_row = || {
+            div()
+                .flex_none()
+                .w_full()
+                .h(px(28. * s))
+                .px(px(8. * s))
+                .flex()
+                .items_center()
+                .opacity(0.55)
+                .child(
+                    div()
+                        .relative()
+                        .flex_none()
+                        .size(px(avatar_px))
+                        .child(
+                            div()
+                                .size_full()
+                                .rounded_full()
+                                .bg(color("--background-mod-subtle")),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .right(px(-1.))
+                                .bottom(px(-1.))
+                                .size(px(dot_px))
+                                .rounded_full()
+                                .bg(color("--border-subtle")),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h(px(bar_h))
+                        .ml(px(10. * s))
+                        .rounded(px(radius))
+                        .bg(color("--background-mod-subtle")),
+                )
+        };
+        let plate_row = div()
+            .id(gpui::SharedString::from(format!(
+                "shop-small-nameplate-{surface}-{id}"
+            )))
+            .aria_label(nameplate_preview_label(label))
+            .relative()
+            .flex_none()
+            .w_full()
+            .h(px(row_h))
+            .rounded(px(radius))
+            .overflow_hidden()
+            .when_some(grad, |el, bg| el.bg(bg))
+            .children(art.map(|layer| {
+                div()
+                    .absolute()
+                    .inset_0()
+                    .opacity(if hovering { 1. } else { 0.8 })
+                    .child(layer)
+            }))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .pl(px(8. * s))
+                    .pr(px(24. * s))
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .relative()
+                            .flex_none()
+                            .size(px(avatar_px))
+                            .child(
+                                div()
+                                    .size_full()
+                                    .rounded_full()
+                                    .bg(gpui::rgba(0x717177ff))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        gpui::svg()
+                                            .path("icons/sb_discord.svg")
+                                            .size(px(15. * s))
+                                            .text_color(gpui::rgba(0xb1b1b4ff)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .right(px(-1.))
+                                    .bottom(px(-1.))
+                                    .size(px(dot_px))
+                                    .rounded_full()
+                                    .bg(gpui::rgba(0x706f74ff)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .h(px(bar_h))
+                            .ml(px(10. * s))
+                            .rounded(px(radius))
+                            .opacity(0.5)
+                            .bg(gpui::rgba(0x706f74ff)),
+                    ),
+            );
+        div()
+            .size_full()
+            .px(px(4.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(inner_w))
+                    .max_h_full()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .gap(px(4. * s))
+                    .child(placeholder_row())
+                    .child(plate_row)
+                    .child(placeholder_row()),
+            )
+            .into_any_element()
+    }
+
+    /// `MINI_PREVIEW` nameplate square thumbnail (modules 14702 / 351952): `42×42`, `rounded(4.)`, full opacity,
+    /// right-aligned artwork over the nameplate's palette gradient.
+    pub(super) fn shop_nameplate_mini_preview(
+        &mut self,
+        product: &Product,
+        size: f32,
+    ) -> AnyElement {
+        let item = product.items.first();
+        let id = item.map_or(product.sku_id.as_str(), |item| item.sku_id.as_str());
+        let palette = item.map(|item| item.palette.as_str()).unwrap_or_default();
+        let light = crate::ui::theme() == dc_tokens::Theme::Light;
+        let grad = nameplate_palette_gradient(palette, light, true);
+        let url = item_static(id);
+        let art = self.shop_cover_at(Some(&url), size, size, (1., 0.5));
+        div()
+            .relative()
+            .flex_none()
+            .size(px(size))
+            .rounded(px(4.))
+            .overflow_hidden()
+            .bg(color("--background-mod-subtle"))
+            .when_some(grad, |el, bg| el.bg(bg))
+            .children(art)
             .into_any_element()
     }
 
@@ -2346,19 +2513,40 @@ fn nameplate_placeholder_row(width: f32, opacity: f32) -> gpui::Div {
         )
 }
 
-fn skeleton_row(opacity: f32) -> gpui::Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .opacity(opacity)
-        .child(
-            div()
-                .size(px(24.))
-                .rounded_full()
-                .bg(color("--background-mod-strong")),
-        )
-        .child(skeleton_bar(110.))
+/// Horizontal palette backdrop gradient for nameplate preview rows (module 351952).
+pub(super) fn nameplate_palette_gradient(
+    palette: &str,
+    light: bool,
+    hovered: bool,
+) -> Option<gpui::Background> {
+    if palette.is_empty() {
+        return None;
+    }
+    let rgb = dc_state::collectibles::Nameplate {
+        sku_id: 0,
+        label: String::new(),
+        palette: palette.to_owned(),
+    }
+    .background(light)?;
+    let with_alpha = |alpha: f32| gpui::Rgba {
+        r: ((rgb >> 16) & 0xff) as f32 / 255.,
+        g: ((rgb >> 8) & 0xff) as f32 / 255.,
+        b: (rgb & 0xff) as f32 / 255.,
+        a: alpha,
+    };
+    let start = if light { 0.14 } else { 0.10 };
+    let end = if hovered {
+        if light { 0.36 } else { 0.42 }
+    } else if light {
+        0.26
+    } else {
+        0.30
+    };
+    Some(linear_gradient(
+        90.,
+        linear_color_stop(with_alpha(start), 0.),
+        linear_color_stop(with_alpha(end), 1.),
+    ))
 }
 
 #[cfg(test)]

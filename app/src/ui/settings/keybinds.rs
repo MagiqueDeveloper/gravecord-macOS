@@ -10,8 +10,8 @@ use super::client_theme::solid;
 use super::model::Choice;
 use super::render::{plain_switch, select_field_open};
 use super::voice::{
-    KEYBOARD_KEY, MOUSE_BUTTON, WINDOWS, push_recorded_part, release_recorded_part,
-    resolved_modifier_codes, shortcut_down, shortcut_text, windows_code,
+    KEYBOARD_KEY, MOUSE_BUTTON, RawModifierTrack, WINDOWS, push_recorded_part,
+    release_recorded_part, resolved_modifier_codes, shortcut_down, shortcut_text, windows_code,
 };
 use super::{Page, Root, color, mask_icon};
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
@@ -492,6 +492,7 @@ pub(in crate::ui) struct State {
     held: Vec<[u32; 2]>,
     /// The row whose action list is open.
     select_for: String,
+    select_scroll: gpui::ScrollHandle,
     /// The keybinds whose keys are down in the window right now.
     active: HashSet<String>,
     hooks: Vec<(String, dc_hotkey::Hook)>,
@@ -934,27 +935,36 @@ impl Root {
         }
     }
 
-    /// Fallback modifier-diff recorder when no native side-specific modifier tap is active.
+    /// Modifier-diff recorder active until the native side-specific modifier tap delivers a press,
+    /// while still releasing any window-recorded modifier the tap does not own.
     pub(in crate::ui) fn kb_modifiers_codes(
         &mut self,
         was: &[u32],
         now: &[u32],
+        raw: RawModifierTrack,
         cx: &mut Context<Self>,
     ) {
         if self.settings_extra.kb.recording.is_none() {
             return;
         }
+        let mut changed = false;
         for code in was {
-            if !now.contains(code) {
+            if !now.contains(code) && !raw.owns(*code) {
                 self.kb_release(KEYBOARD_KEY, *code);
+                changed = true;
             }
         }
-        for &code in now {
-            if !was.contains(&code) {
-                self.kb_record_part(KEYBOARD_KEY, code, cx);
+        if !raw.is_active() {
+            for &code in now {
+                if !was.contains(&code) {
+                    self.kb_record_part(KEYBOARD_KEY, code, cx);
+                    changed = true;
+                }
             }
         }
-        cx.notify();
+        if changed || !raw.is_active() {
+            cx.notify();
+        }
     }
 
     /// Global side-specific modifier transition while recording a custom or overlay keybind.
@@ -1009,6 +1019,8 @@ impl Root {
     /// The recorder's button: starts recording a keybind's shortcut, or stops it.
     pub(in crate::ui) fn kb_toggle_recording(&mut self, id: &str, cx: &mut Context<Self>) {
         self.voice_stop_recording();
+        self.clips_stop_recording();
+        self.raw_modifiers.reset();
         let state = &mut self.settings_extra.kb;
         state.held.clear();
         state.recording = if state.recording.as_deref() == Some(id) {
@@ -1021,7 +1033,10 @@ impl Root {
         cx.notify();
     }
 
-    fn kb_stop_recording(&mut self) {
+    pub(in crate::ui) fn kb_stop_recording(&mut self) {
+        if self.settings_extra.kb.recording.is_none() && self.settings_extra.kb.held.is_empty() {
+            return;
+        }
         self.settings_extra.kb.recording = None;
         self.settings_extra.kb.held.clear();
         self.kb_sync_hooks();
@@ -1312,6 +1327,12 @@ impl Root {
                 this.cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.settings_extra.kb.select_for = id.clone();
+                        if !open {
+                            this.settings_extra
+                                .kb
+                                .select_scroll
+                                .set_offset(gpui::point(px(0.), px(0.)));
+                        }
                         this.setting_choices.insert(SELECT_OPEN, Choice::On(!open));
                         cx.notify();
                     }))
@@ -1357,16 +1378,31 @@ impl Root {
                             spread_radius: px(0.),
                             inset: false,
                         }])
-                        .child(
+                        // `listBox_b5PEJH` (`475825.Ei`, `auto_tqapBM`): 208 tall, then it scrolls.
+                        .child({
+                            let scrollable = (rows.len() as f32) * 40. > 208.;
+                            let scroll = self.settings_extra.kb.select_scroll.clone();
                             div()
-                                .id("keybind-action-rows")
-                                .flex()
-                                .flex_col()
-                                // `listBox_b5PEJH`: 208 tall, then it scrolls.
-                                .max_h(px(208.))
-                                .overflow_y_scroll()
-                                .children(rows),
-                        ),
+                                .relative()
+                                .w_full()
+                                .child(
+                                    div()
+                                        .id("keybind-action-rows")
+                                        .w_full()
+                                        .when(scrollable, |list| {
+                                            list.pr(px(crate::ui::scrollbar::AUTO.gutter))
+                                        })
+                                        .flex()
+                                        .flex_col()
+                                        .max_h(px(208.))
+                                        .overflow_y_scroll()
+                                        .track_scroll(&scroll)
+                                        .children(rows),
+                                )
+                                .when(scrollable, |box_| {
+                                    box_.child(super::auto_scrollbar(scroll))
+                                })
+                        }),
                     )
                     .with_priority(2),
                 )
@@ -1436,19 +1472,7 @@ impl Root {
                 this.border_color(color("--input-border-default"))
                     .hover(|style| style.border_color(color("--border-strong")))
             })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.voice_stop_recording();
-                let state = &mut this.settings_extra.kb;
-                state.held.clear();
-                state.recording = if state.recording.as_deref() == Some(id.as_str()) {
-                    None
-                } else {
-                    Some(id.clone())
-                };
-                this.kb_sync_hooks();
-                this.sync_mouse_record_tap();
-                cx.notify();
-            }))
+            .on_click(cx.listener(move |this, _, _, cx| this.kb_toggle_recording(&id, cx)))
             .child(
                 div()
                     .flex_1()

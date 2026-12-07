@@ -127,6 +127,8 @@ pub struct Item {
     pub sku_id: String,
     pub asset: String,
     pub label: String,
+    /// Nameplates: palette key (`"sky"`, `"berry"`, etc.) for the row gradient backdrop.
+    pub palette: String,
     /// Profile effects: `thumbnailPreviewSrc`, the still the card and the modal show.
     pub thumbnail: Option<String>,
     /// Profile frames: the ids of the layers, drawn from `<item sku>/<layer>/static`.
@@ -236,6 +238,7 @@ fn parse_items_list(value: &serde_json::Value) -> Vec<Item> {
                     sku_id: item["sku_id"].as_str().unwrap_or_default().to_owned(),
                     asset: item["asset"].as_str().unwrap_or_default().to_owned(),
                     label: item["label"].as_str().unwrap_or_default().to_owned(),
+                    palette: item["palette"].as_str().unwrap_or_default().to_owned(),
                     thumbnail: item["thumbnailPreviewSrc"].as_str().map(str::to_owned),
                     layers: item["layers"]
                         .as_array()

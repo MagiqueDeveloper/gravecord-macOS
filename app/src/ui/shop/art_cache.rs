@@ -195,10 +195,79 @@ pub(crate) fn raw_path(url: &str) -> Option<PathBuf> {
     )
 }
 
-/// Removes an entry from `img-cache` when present.
+/// Removes an entry from `img-cache` when present, along with any rendered Lottie still sidecar.
 pub(crate) fn remove_raw(url: &str) {
     if let Some(path) = raw_path(url) {
-        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(lottie_still_path_for(&path));
+    }
+}
+
+/// Sidecar path for a pre-rendered 192px Lottie first-frame PNG stored beside its raw JSON entry.
+fn lottie_still_file_name(url: &str) -> String {
+    let raw = file_name(url, None);
+    let stem = raw.strip_suffix(".bin").unwrap_or(&raw);
+    format!("{stem}.still192.png")
+}
+
+fn lottie_still_path_for(raw_path: &std::path::Path) -> PathBuf {
+    let name = raw_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let stem = name.strip_suffix(".bin").unwrap_or(name);
+    raw_path.with_file_name(format!("{stem}.still192.png"))
+}
+
+fn is_valid_png(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n") && crate::ui::image_retry::complete(bytes)
+}
+
+fn read_lottie_still_from(dir: &std::path::Path, url: &str) -> Option<Cached> {
+    let path = dir.join(lottie_still_file_name(url));
+    let modified = std::fs::metadata(&path).ok()?.modified().ok()?;
+    let bytes = std::fs::read(&path).ok()?;
+    if !is_valid_png(&bytes) {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    Some(Cached {
+        bytes,
+        stale: !is_fresh(modified, SystemTime::now()),
+    })
+}
+
+fn write_lottie_still_to(dir: &std::path::Path, url: &str, bytes: &[u8]) -> bool {
+    if !is_valid_png(bytes) {
+        return false;
+    }
+    let name = lottie_still_file_name(url);
+    let temporary = temp_path(dir, &name);
+    if std::fs::write(&temporary, bytes).is_ok()
+        && std::fs::rename(&temporary, dir.join(&name)).is_ok()
+    {
+        return true;
+    }
+    let _ = std::fs::remove_file(&temporary);
+    false
+}
+
+/// Reads a validated pre-rendered 192px Lottie first-frame PNG sidecar from `img-cache`.
+/// Corrupt or truncated sidecars are deleted and return `None` so callers fall back to re-rendering.
+pub(crate) fn read_lottie_still(url: &str) -> Option<Cached> {
+    let dir = dir_for("img-cache")?;
+    read_lottie_still_from(&dir, url)
+}
+
+/// Atomically writes a validated pre-rendered 192px Lottie first-frame PNG sidecar into `img-cache`.
+pub(crate) fn write_lottie_still(url: &str, bytes: &[u8]) {
+    let Some(dir) = dir_for("img-cache") else {
+        return;
+    };
+    if write_lottie_still_to(&dir, url, bytes) {
+        finish_write(&dir, &IMG_CACHE_PRUNED, bytes.len() as u64);
+    } else {
+        prune_once(&dir, &IMG_CACHE_PRUNED);
     }
 }
 
@@ -217,6 +286,14 @@ pub(crate) fn write(url: &str, box_: Option<(f32, f32, f32)>, bytes: &[u8]) {
 
 /// Writes an unresized CDN asset through a temporary file under `img-cache`.
 pub(crate) fn write_raw(url: &str, bytes: &[u8]) {
+    if canonical_url(url)
+        .split('?')
+        .next()
+        .is_some_and(|path| path.ends_with(".json"))
+        && let Some(dir) = dir_for("img-cache")
+    {
+        let _ = std::fs::remove_file(dir.join(lottie_still_file_name(url)));
+    }
     write_in("img-cache", &IMG_CACHE_PRUNED, url, None, bytes);
 }
 
@@ -414,6 +491,61 @@ mod tests {
         std::fs::write(&path, &apng).unwrap();
         let hit = read_from(&dir, url, None).expect("animated APNG should be returned");
         assert_eq!(hit.bytes, apng);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lottie_still192_round_trips_and_discards_corrupt_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "gravecord-art-cache-lottie-still-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let url = "https://discord.com/stickers/1234567890.json?passthrough=false";
+        let sidecar = dir.join(lottie_still_file_name(url));
+        assert!(lottie_still_file_name(url).ends_with(".still192.png"));
+        assert_eq!(
+            lottie_still_path_for(&dir.join(file_name(url, None))),
+            sidecar
+        );
+
+        let mut png = Vec::new();
+        image::RgbaImage::new(2, 2)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+
+        // Rejects non-PNG and truncated PNG payloads on write.
+        assert!(!write_lottie_still_to(&dir, url, b"not a png"));
+        assert!(!write_lottie_still_to(&dir, url, &png[..16]));
+        assert!(!sidecar.exists());
+
+        // Valid PNG writes atomically (no leftover .part) and reads back cleanly.
+        assert!(write_lottie_still_to(&dir, url, &png));
+        assert!(sidecar.exists());
+        let hit = read_lottie_still_from(&dir, url).expect("valid still192.png hits");
+        assert_eq!(hit.bytes, png);
+        assert!(!hit.stale);
+        let leftover_parts = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.path().extension().and_then(|e| e.to_str()) == Some("part"))
+            .count();
+        assert_eq!(leftover_parts, 0);
+
+        // Corrupt header is rejected and deleted for transparent re-render fallback.
+        std::fs::write(&sidecar, b"corrupt-bytes").unwrap();
+        assert!(read_lottie_still_from(&dir, url).is_none());
+        assert!(!sidecar.exists());
+
+        // Truncated PNG (valid header, missing IEND) is also rejected and deleted.
+        std::fs::write(&sidecar, &png[..png.len() - 8]).unwrap();
+        assert!(read_lottie_still_from(&dir, url).is_none());
+        assert!(!sidecar.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

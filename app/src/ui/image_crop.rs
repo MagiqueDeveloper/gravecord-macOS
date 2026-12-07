@@ -18,13 +18,12 @@ pub(crate) use math::UploadType;
 
 use super::modal::{self, Tone};
 use super::tooltip::{Side, Tip};
-use super::{Root, color, editor_style, icon};
-use crate::editor::{Editor, EditorEvent};
+use super::{Root, color, icon};
 use crate::net::Request;
 use gpui::{
-    AnyElement, Bounds, Context, Entity, Focusable, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
-    ScrollHandle, SharedString, Styled, Window, canvas, div, img, prelude::*, px,
+    AnyElement, Bounds, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, SharedString, Styled,
+    Window, canvas, div, img, prelude::*, px,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -38,8 +37,6 @@ const DELETE_PREFIX: &str = "recent-avatar-delete:";
 const THUMB_PREFIX: &str = "recent-avatar:";
 /// A recent avatar fetched at 1024 to be cropped (`onSelectRecentAvatar`): `recent-avatar-full:{id}`.
 pub(super) const FULL_PREFIX: &str = "recent-avatar-full:";
-/// Trending/search Tenor GIF lists fetched inside the select modal (`crop-gif:trending` / `crop-gif:search:...`).
-const GIF_FETCH_PREFIX: &str = "crop-gif:";
 /// `recentAvatarsLimit` (module 685663).
 const RECENT_LIMIT: usize = 6;
 /// `shouldFetch`: the list is fetched again after five minutes.
@@ -58,28 +55,55 @@ const GIF_GRID: [(&str, &str); 4] = [
     ("918ac9ba948b5e6b.gif", "ca693e3ef16951f4.png"),
 ];
 
-fn percent_encode_gif_query(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for byte in raw.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(byte as char);
-        } else if byte == b' ' {
-            out.push_str("%20");
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
+/// Infers the upload file extension for a picked GIF payload from its header bytes, falling back to `gif`.
+fn crop_gif_extension(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "gif"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "webp"
+    } else if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        "png"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "jpg"
+    } else {
+        "gif"
     }
-    out
 }
 
-struct CropGifPicker {
-    editor: Entity<Editor>,
-    _sub: gpui::Subscription,
-    scroll: ScrollHandle,
-    query: String,
-    results: Vec<super::gifs::Gif>,
-    loading: bool,
+/// Topmost Escape step across the stacked image-upload modals (`confirm` -> `crop` -> `gif_picker` -> `select`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EscapeAction {
+    CloseConfirm,
+    CancelCrop,
+    GifBackToCategories,
+    CloseGifPicker,
+    CloseSelect,
+    None,
 }
+
+fn next_escape_action(
+    has_confirm: bool,
+    has_crop: bool,
+    has_select: bool,
+    gif_view: Option<&super::gifs::GifView>,
+) -> EscapeAction {
+    if has_confirm {
+        EscapeAction::CloseConfirm
+    } else if has_crop {
+        EscapeAction::CancelCrop
+    } else if let Some(view) = gif_view {
+        if *view != super::gifs::GifView::Categories {
+            EscapeAction::GifBackToCategories
+        } else {
+            EscapeAction::CloseGifPicker
+        }
+    } else if has_select {
+        EscapeAction::CloseSelect
+    } else {
+        EscapeAction::None
+    }
+}
+
 /// `.overlay_tvT5v-{box-shadow:0 0 0 9999px rgba(47,49,54,.6)}`.
 const DIM: [u8; 4] = [47, 49, 54, 153];
 /// The arrow-key step of the slider (`keyboardStep: .025`).
@@ -182,10 +206,13 @@ impl Recent {
 pub(super) struct Select {
     pub purpose: Purpose,
     gif_hovered: bool,
-    gif_picker: Option<CropGifPicker>,
-    /// `setFetchError`: the selected recent avatar could not be fetched.
+    /// Stacked `Choose GIF` modal (module 491981) rendered above `Select an Image`.
+    pub(super) gif_picker: Option<super::gifs::Gifs>,
+    /// ID of the GIF currently being downloaded (`recent-avatar-full:gif:{id}`), ignoring stale completions.
+    pending_gif: Option<String>,
+    /// `setFetchError`: the selected recent avatar or GIF could not be fetched.
     error: Option<String>,
-    /// `x`: a recent avatar is being fetched.
+    /// `x`: a recent avatar or picked GIF is being fetched.
     busy: bool,
     /// The recent avatar under the pointer (its Remove button shows).
     hovered: Option<String>,
@@ -264,6 +291,16 @@ pub(super) struct State {
 impl State {
     pub(super) fn open(&self) -> bool {
         self.select.is_some() || self.crop.is_some() || self.confirm.is_some()
+    }
+
+    pub(super) fn gif_picker(&self) -> Option<&super::gifs::Gifs> {
+        self.select
+            .as_ref()
+            .and_then(|select| select.gif_picker.as_ref())
+    }
+
+    pub(super) fn gif_picker_open(&self) -> bool {
+        self.gif_picker().is_some()
     }
 }
 
@@ -346,6 +383,7 @@ impl Root {
             purpose,
             gif_hovered: false,
             gif_picker: None,
+            pending_gif: None,
             error: None,
             busy: false,
             hovered: None,
@@ -857,28 +895,45 @@ impl Root {
         self.set_crop_zoom(1. + f64::from(fraction) * (top - 1.), cx);
     }
 
+    /// Steps back or closes the topmost image-upload dialog (`confirm` -> `crop` -> `gif_picker` -> `select`).
+    pub(super) fn image_crop_escape(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let action = next_escape_action(
+            self.image_crop.confirm.is_some(),
+            self.image_crop.crop.is_some(),
+            self.image_crop.select.is_some(),
+            self.image_crop.gif_picker().map(|picker| &picker.view),
+        );
+        match action {
+            EscapeAction::CloseConfirm => self.image_crop.confirm = None,
+            EscapeAction::CancelCrop => self.cancel_crop(cx),
+            EscapeAction::GifBackToCategories => {
+                self.back_to_gif_categories(super::gifs::GifPickerTarget::PickForCrop, window, cx);
+            }
+            EscapeAction::CloseGifPicker => self.close_crop_gif_picker(cx),
+            EscapeAction::CloseSelect => self.image_crop.select = None,
+            EscapeAction::None => return false,
+        }
+        cx.notify();
+        true
+    }
+
     /// Keys while a dialog of this module is open, before the window's own handlers: Escape closes the top one; the
     /// arrows move the picture while the editing area has focus (`e5`) and step the zoom on the focused slider.
     pub(super) fn image_crop_key(
         &mut self,
         keys: &gpui::Keystroke,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         if !self.image_crop.open() {
             return false;
         }
         if keys.key == "escape" {
-            // The top dialog closes: the confirmation, else the cropper (Cancel), else the select modal.
-            if self.image_crop.confirm.is_some() {
-                self.image_crop.confirm = None;
-            } else if self.image_crop.crop.is_some() {
-                self.cancel_crop(cx);
-            } else {
-                self.image_crop.select = None;
-            }
-            cx.notify();
-            return true;
+            return self.image_crop_escape(window, cx);
         }
         let Some(crop) = self.image_crop.crop.as_ref() else {
             return false;
@@ -976,83 +1031,52 @@ impl Root {
             cx.notify();
             return true;
         }
-        if let Some(rest) = key.strip_prefix(GIF_FETCH_PREFIX) {
-            let expected = self
-                .image_crop
-                .select
-                .as_ref()
-                .and_then(|s| s.gif_picker.as_ref())
-                .map(|p| {
-                    if p.query.trim().is_empty() {
-                        "trending".to_owned()
-                    } else {
-                        format!("search:{}", p.query.trim())
-                    }
-                });
-            if expected.as_deref() != Some(rest) {
-                return true;
-            }
-            let ok = body["ok"].as_bool().unwrap_or(false);
-            let items = if ok {
-                super::gifs::gifs_of(&body["body"])
-            } else {
-                Vec::new()
-            };
-            for gif in &items {
-                self.request_image(
-                    gif.picture.clone(),
-                    super::gifs::preview_gif_url(&gif.picture),
-                );
-            }
-            if let Some(select) = self.image_crop.select.as_mut() {
-                if !ok {
-                    select.error = body["body"]["message"].as_str().map(str::to_owned);
-                } else {
-                    select.error = None;
-                }
-                if let Some(picker) = select.gif_picker.as_mut() {
-                    picker.loading = false;
-                    picker.results = items;
-                }
-            }
-            cx.notify();
-            return true;
-        }
         false
     }
 
-    fn request_crop_gif_list(&mut self, query: &str, cx: &mut Context<Self>) {
-        let trimmed = query.trim();
-        let (key, route) = if trimmed.is_empty() {
-            (
-                format!("{GIF_FETCH_PREFIX}trending"),
-                "/gifs/trending-gifs?media_format=gif&locale=en-US&limit=24".to_owned(),
-            )
-        } else {
-            let encoded = percent_encode_gif_query(trimmed);
-            (
-                format!("{GIF_FETCH_PREFIX}search:{trimmed}"),
-                format!("/gifs/search?q={encoded}&media_format=gif&locale=en-US&limit=24"),
-            )
-        };
-        if let Some(picker) = self
-            .image_crop
-            .select
-            .as_mut()
-            .and_then(|s| s.gif_picker.as_mut())
-        {
-            if picker.query == trimmed && (!picker.results.is_empty() || picker.loading) {
-                return;
-            }
-            picker.query = trimmed.to_owned();
-            picker.loading = true;
+    /// Opens the stacked `Choose GIF` modal (module 491981) on `Categories` (never redirected to Favorites).
+    fn open_crop_gif_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.image_crop.select.is_none() {
+            return;
         }
-        let _ = self.requests.send(Request::Rest {
-            key: Some(key),
-            method: reqwest::Method::GET,
-            route,
-            body: None,
-        });
+        let picker = self.new_gifs_state(super::gifs::GifPickerTarget::PickForCrop, window, cx);
+        let handle = gpui::Focusable::focus_handle(picker.search.read(cx), cx);
+        if let Some(select) = self.image_crop.select.as_mut() {
+            select.error = None;
+            select.busy = false;
+            select.pending_gif = None;
+            select.gif_picker = Some(picker);
+        }
+        self.ensure_gif_categories_fetched();
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    /// Closes only the stacked `Choose GIF` modal, leaving `Select an Image` open underneath.
+    fn close_crop_gif_picker(&mut self, cx: &mut Context<Self>) {
+        if let Some(select) = self.image_crop.select.as_mut() {
+            select.gif_picker = None;
+            select.pending_gif = None;
+            select.busy = false;
+            select.error = None;
+        }
+        cx.notify();
+    }
+
+    /// Downloads the chosen GIF at full resolution so it can open in the crop modal (module 491981).
+    pub(super) fn pick_crop_gif(&mut self, gif: &super::gifs::Gif, cx: &mut Context<Self>) {
+        let Some(select) = self.image_crop.select.as_mut() else {
+            return;
+        };
+        if select.gif_picker.is_none() || select.busy {
+            return;
+        }
+        select.busy = true;
+        select.error = None;
+        select.pending_gif = Some(gif.id.clone());
+        let key = format!("{FULL_PREFIX}gif:{}", gif.id);
+        self.requested.remove(&key);
+        self.request_image(key, gif.full_picture_url().to_owned());
         cx.notify();
     }
 
@@ -1069,13 +1093,21 @@ impl Root {
         let Some(select) = self.image_crop.select.as_mut() else {
             return;
         };
-        select.busy = false;
-        let purpose = select.purpose;
         if let Some(gif_id) = id.strip_prefix("gif:") {
+            if select.gif_picker.is_none() || select.pending_gif.as_deref() != Some(gif_id) {
+                return;
+            }
+            let purpose = select.purpose;
+            select.busy = false;
+            select.pending_gif = None;
+            select.error = None;
             select.gif_picker = None;
-            self.open_crop(purpose, bytes, format!("{gif_id}.gif"), None, cx);
+            let ext = crop_gif_extension(&bytes);
+            self.open_crop(purpose, bytes, format!("{gif_id}.{ext}"), None, cx);
             return;
         }
+        select.busy = false;
+        let purpose = select.purpose;
         let Some(avatar) = self
             .image_crop
             .recent
@@ -1105,12 +1137,18 @@ impl Root {
         );
     }
 
-    /// A recent avatar's download failed: "Something went wrong getting your file." (`fZRH9P`).
+    /// A recent avatar's or picked GIF's download failed: "Something went wrong getting your file." (`fZRH9P`).
     pub(super) fn image_crop_full_failed(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
-        if !key.starts_with(FULL_PREFIX) {
+        let Some(id) = key.strip_prefix(FULL_PREFIX) else {
             return false;
-        }
+        };
         if let Some(select) = self.image_crop.select.as_mut() {
+            if let Some(gif_id) = id.strip_prefix("gif:") {
+                if select.gif_picker.is_none() || select.pending_gif.as_deref() != Some(gif_id) {
+                    return true;
+                }
+                select.pending_gif = None;
+            }
             select.busy = false;
             select.error = Some(dc_intl::t("fZRH9P").to_owned());
         }
@@ -1169,6 +1207,9 @@ impl Root {
         let mut layers = Vec::new();
         if let Some(select) = self.select_modal(window, cx) {
             layers.push(select);
+        }
+        if let Some(gif_picker) = self.gif_picker_modal(window, cx) {
+            layers.push(gif_picker);
         }
         if self.image_crop.crop.is_some() {
             self.crop_layout(area_height(window));
@@ -1283,35 +1324,7 @@ impl Root {
                 cx.notify();
             }))
             .on_click(cx.listener(|this, _, window, cx| {
-                let editor = cx.new(|cx| {
-                    let mut editor = Editor::new(editor_style(), cx);
-                    editor.set_reports_all_edits(true);
-                    editor.set_placeholder(
-                        super::plugin_hooks::gif_provider_placeholder()
-                            .unwrap_or_else(|| "Search GIFs".to_owned()),
-                    );
-                    editor
-                });
-                let sub = cx.subscribe(&editor, |this, editor, event: &EditorEvent, cx| {
-                    if matches!(event, EditorEvent::Edited) {
-                        let query = editor.read(cx).text().trim().to_owned();
-                        this.request_crop_gif_list(&query, cx);
-                    }
-                });
-                let handle = editor.read(cx).focus_handle(cx);
-                if let Some(select) = this.image_crop.select.as_mut() {
-                    select.error = None;
-                    select.gif_picker = Some(CropGifPicker {
-                        editor,
-                        _sub: sub,
-                        scroll: ScrollHandle::new(),
-                        query: String::new(),
-                        results: Vec::new(),
-                        loading: false,
-                    });
-                }
-                window.focus(&handle, cx);
-                this.request_crop_gif_list("", cx);
+                this.open_crop_gif_picker(window, cx);
             }))
             .child(grid)
             .child(div().relative().child(label(
@@ -1319,174 +1332,126 @@ impl Root {
                 premium_kind,
                 "crop_gif",
             )));
-        let body = if let Some(picker) = select.gif_picker.as_ref() {
-            let mut panel = div()
-                .w(px(430.))
-                .max_w_full()
+        let mut body = div().flex().flex_col().gap(px(24.)).child(
+            div()
                 .flex()
                 .flex_col()
-                .gap(px(12.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .id("image-select-gif-back")
-                                .h(px(32.))
-                                .px(px(12.))
-                                .rounded(px(6.))
-                                .bg(color("--background-mod-normal"))
-                                .hover(|s| s.bg(color("--interactive-background-selected")))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .text_size(px(13.))
-                                .font_weight(FontWeight(600.))
-                                .text_color(color("--text-strong"))
-                                .child("Back")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(select) = this.image_crop.select.as_mut() {
-                                        select.gif_picker = None;
-                                        select.error = None;
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .h(px(32.))
-                                .px(px(10.))
-                                .rounded(px(6.))
-                                .bg(color("--input-background-default"))
-                                .border_1()
-                                .border_color(color("--border-subtle"))
-                                .flex()
-                                .items_center()
-                                .child(picker.editor.clone()),
-                        ),
-                );
-            if let Some(err) = select.error.as_ref() {
-                panel = panel.child(
-                    div()
-                        .text_size(px(13.))
-                        .text_color(color("--text-feedback-critical"))
-                        .child(err.clone()),
-                );
-            }
-            if picker.loading && picker.results.is_empty() {
-                panel = panel.child(
-                    div()
-                        .h(px(320.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(14.))
-                        .text_color(color("--text-muted"))
-                        .child("Loading GIFs..."),
-                );
-            } else if picker.results.is_empty() {
-                panel = panel.child(
-                    div()
-                        .h(px(320.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(14.))
-                        .text_color(color("--text-muted"))
-                        .child("No GIFs found"),
-                );
-            } else {
-                let busy = select.busy;
-                panel = panel.child(
-                    div()
-                        .id("crop-gif-grid")
-                        .h(px(340.))
-                        .w(px(430.))
-                        .max_w_full()
-                        .overflow_y_scroll()
-                        .track_scroll(&picker.scroll)
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap(px(8.))
-                                .children(picker.results.iter().enumerate().map(|(index, item)| {
-                                    let gif_id = item.id.clone();
-                                    let gif_url = item.picture.clone();
-                                    let picture = self.images.get(&gif_url).cloned();
-                                    div()
-                                        .id(("crop-gif-item", index))
-                                        .w(px(134.))
-                                        .h(px(96.))
-                                        .rounded(px(6.))
-                                        .overflow_hidden()
-                                        .bg(color("--background-mod-normal"))
-                                        .when(!busy, |d| d.cursor_pointer())
-                                        .children(picture.map(|picture| {
-                                            img(picture)
-                                                .size_full()
-                                                .object_fit(gpui::ObjectFit::Cover)
-                                        }))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let Some(select) = this.image_crop.select.as_mut() else {
-                                                return;
-                                            };
-                                            if select.busy {
-                                                return;
-                                            }
-                                            select.busy = true;
-                                            select.error = None;
-                                            let key = format!("{FULL_PREFIX}gif:{gif_id}");
-                                            this.requested.remove(&key);
-                                            this.request_image(key, gif_url.clone());
-                                            cx.notify();
-                                        }))
-                                })),
-                        ),
-                );
-            }
-            panel
-        } else {
-            let mut body = div().flex().flex_col().gap(px(24.)).child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(div().flex().gap(px(8.)).child(upload).child(gif))
-                    // `imageSpecifications` (the profile banner's `IhzZlo`).
-                    .when(purpose == Purpose::ProfileBanner, |this| {
-                        this.child(
-                            div()
-                                .px(px(4.))
-                                .text_size(px(14.))
-                                .line_height(px(18.))
-                                .text_color(color("--text-muted"))
-                                .child(dc_intl::t("IhzZlo")),
-                        )
-                    }),
-            );
-            if purpose.recent_avatars() {
-                body = body.child(self.recent_avatars_section(select, window, cx));
-            }
-            body.children(self.better_image_editor_select_shelf(purpose, cx))
-        };
+                .gap(px(8.))
+                .child(div().flex().gap(px(8.)).child(upload).child(gif))
+                // `imageSpecifications` (the profile banner's `IhzZlo`).
+                .when(purpose == Purpose::ProfileBanner, |this| {
+                    this.child(
+                        div()
+                            .px(px(4.))
+                            .text_size(px(14.))
+                            .line_height(px(18.))
+                            .text_color(color("--text-muted"))
+                            .child(dc_intl::t("IhzZlo")),
+                    )
+                }),
+        );
+        if purpose.recent_avatars() {
+            body = body.child(self.recent_avatars_section(select, window, cx));
+        }
+        let body = body.children(self.better_image_editor_select_shelf(purpose, cx));
         let spec = modal::Spec {
             id: "image-select",
-            title: if select.gif_picker.is_some() {
-                dc_intl::t("xsC+/y").into()
-            } else {
-                purpose.title().into()
-            },
+            title: purpose.title().into(),
             subtitle: None,
             body: Some(body.into_any_element()),
             buttons: Vec::new(),
             close: Box::new(|this, _, _| this.image_crop.select = None),
         };
         Some(modal::render_over_layers(spec, cx))
+    }
+
+    /// Module 491981: stacked `Choose GIF` modal above `Select an Image`, reusing the shared masonry `GIFPicker`.
+    fn gif_picker_modal(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let select = self.image_crop.select.as_ref()?;
+        select.gif_picker.as_ref()?;
+        let viewport = window.viewport_size();
+        let panel_width = ((f32::from(viewport.width) - 48.).min(480.) - 2.).max(1.);
+        let config = super::gifs::GifPickerConfig {
+            id_prefix: "crop-gif",
+            panel_width,
+            max_cols: 4,
+            hide_favorites: true,
+            show_favorite_star: false,
+            transparent_content_bg: true,
+            heading_color: "--text-subtle",
+            top_padding: 16.,
+            target: super::gifs::GifPickerTarget::PickForCrop,
+        };
+        let busy = select.busy;
+        let picker = self.gif_panel_with(&config, window, cx);
+        let content = div()
+            .flex_1()
+            .min_h(px(0.))
+            .w_full()
+            .flex()
+            .flex_col()
+            .when_some(select.error.clone(), |this, message| {
+                this.child(
+                    div()
+                        .px(px(16.))
+                        .pt(px(8.))
+                        .flex()
+                        .items_start()
+                        .gap(px(6.))
+                        .child(icon("shop_circle_error", 16., "--text-feedback-critical"))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_size(px(13.))
+                                .line_height(px(18.))
+                                .text_color(color("--text-feedback-critical"))
+                                .child(message),
+                        ),
+                )
+            })
+            .child(picker)
+            .when(busy, |this| this.opacity(0.6));
+        let body = div()
+            .relative()
+            .flex_1()
+            .min_h(px(0.))
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(content)
+            .when(busy, |this| {
+                this.child(
+                    div()
+                        .id("crop-gif-spinner-overlay")
+                        .occlude()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
+                        .child(super::components::dots(
+                            "crop-gif-spinner",
+                            "--text-strong",
+                        )),
+                )
+            });
+        let spec = modal::Spec {
+            id: "image-select-gif-modal",
+            title: dc_intl::t("xsC+/y").into(),
+            subtitle: None,
+            body: Some(body.into_any_element()),
+            buttons: Vec::new(),
+            close: Box::new(|this, _, cx| this.close_crop_gif_picker(cx)),
+        };
+        Some(modal::render_tall_over_layers(
+            spec,
+            f32::from(viewport.height),
+            cx,
+        ))
     }
 
     /// The recent avatars (`ea` and `en` of module 685663): the header, the avatars and the empty slots.
@@ -1628,7 +1593,12 @@ impl Root {
                 )
                 .into_any_element()
         };
-        let error = select.error.clone().or_else(|| recent.error.clone());
+        let error = select
+            .gif_picker
+            .is_none()
+            .then(|| select.error.clone())
+            .flatten()
+            .or_else(|| recent.error.clone());
         div()
             .flex()
             .flex_col()
@@ -2668,5 +2638,55 @@ mod tests {
         let square = dim_mask(100., 50., 0., 1.);
         let frame = &square.as_bytes(0).expect("one frame");
         assert!(frame.chunks(4).all(|pixel| pixel[3] == 0));
+    }
+
+    #[test]
+    fn escape_steps_back_through_gif_views_before_closing_gif_modal_and_select() {
+        use super::super::gifs::GifView;
+
+        let search = GifView::Search("cats".to_owned());
+        assert_eq!(
+            next_escape_action(true, true, true, Some(&search)),
+            EscapeAction::CloseConfirm
+        );
+        assert_eq!(
+            next_escape_action(false, true, true, Some(&search)),
+            EscapeAction::CancelCrop
+        );
+        assert_eq!(
+            next_escape_action(false, false, true, Some(&search)),
+            EscapeAction::GifBackToCategories
+        );
+        assert_eq!(
+            next_escape_action(false, false, true, Some(&GifView::Trending)),
+            EscapeAction::GifBackToCategories
+        );
+        // Once back on Categories, Escape closes only the stacked GIF picker, leaving Select mounted.
+        assert_eq!(
+            next_escape_action(false, false, true, Some(&GifView::Categories)),
+            EscapeAction::CloseGifPicker
+        );
+        // Next Escape closes Select an Image itself.
+        assert_eq!(
+            next_escape_action(false, false, true, None),
+            EscapeAction::CloseSelect
+        );
+        assert_eq!(
+            next_escape_action(false, false, false, None),
+            EscapeAction::None
+        );
+    }
+
+    #[test]
+    fn crop_gif_extension_reads_magic_bytes_with_gif_fallback() {
+        assert_eq!(crop_gif_extension(b"GIF89a..."), "gif");
+        assert_eq!(crop_gif_extension(b"GIF87a..."), "gif");
+        assert_eq!(crop_gif_extension(b"RIFF\x12\x00\x00\x00WEBPVP8X"), "webp");
+        assert_eq!(
+            crop_gif_extension(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00]),
+            "png"
+        );
+        assert_eq!(crop_gif_extension(&[0xFF, 0xD8, 0xFF, 0xE0]), "jpg");
+        assert_eq!(crop_gif_extension(b"unknown"), "gif");
     }
 }

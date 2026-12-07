@@ -40,6 +40,7 @@ pub(in crate::ui) struct Test {
 #[derive(Default)]
 pub(in crate::ui) struct CameraPage {
     pub open: bool,
+    pub scroll: gpui::ScrollHandle,
     pub devices: Vec<CameraDevice>,
     pub test: Option<Test>,
     pub background: BackgroundPage,
@@ -69,12 +70,12 @@ impl Root {
     #[cfg(feature = "capture")]
     pub(in crate::ui) fn camera_test_synthetic(&mut self, cx: &mut Context<Self>) {
         self.camera_test_stop(cx);
-        let picture = Picture {
-            width: 640,
-            height: 360,
-            layout: dc_media::Layout::I420,
-            data: dc_media::synthetic::pattern_i420(640, 360, 7),
-        };
+        let picture = Picture::from_bytes(
+            640,
+            360,
+            dc_media::Layout::I420,
+            dc_media::synthetic::pattern_i420(640, 360, 7),
+        );
         self.voice.camera.test = Some(Test {
             camera: None,
             latest: Arc::new(Mutex::new(None)),
@@ -305,6 +306,12 @@ impl Root {
             .on_click(cx.listener(|this, _, _, cx| {
                 this.voice.camera.devices = dc_voice::camera_devices();
                 this.voice.camera.open = !this.voice.camera.open;
+                if this.voice.camera.open {
+                    this.voice
+                        .camera
+                        .scroll
+                        .set_offset(gpui::point(px(0.), px(0.)));
+                }
                 this.voice_sync_select_flag();
                 cx.notify();
             }))
@@ -431,9 +438,30 @@ impl Root {
                                 .border_color(color("--border-subtle"))
                                 .bg(color("--background-surface-higher"))
                                 .shadow(vec![super::super::shadow_high()])
-                                .max_h(px(260.))
-                                .overflow_y_scroll()
-                                .child(div().flex().flex_col().children(rows)),
+                                .overflow_hidden()
+                                // `listBox_b5PEJH` (`475825.Ei`, `auto_tqapBM`).
+                                .child({
+                                    let scrollable = rows.len() * 48 > 260;
+                                    let scroll = self.voice.camera.scroll.clone();
+                                    div()
+                                        .relative()
+                                        .w_full()
+                                        .child(
+                                            div()
+                                                .id("camera-device-rows")
+                                                .w_full()
+                                                .when(scrollable, |list| {
+                                                    list.pr(px(crate::ui::scrollbar::AUTO.gutter))
+                                                })
+                                                .max_h(px(260.))
+                                                .overflow_y_scroll()
+                                                .track_scroll(&scroll)
+                                                .child(div().flex().flex_col().children(rows)),
+                                        )
+                                        .when(scrollable, |box_| {
+                                            box_.child(super::auto_scrollbar(scroll))
+                                        })
+                                }),
                             )
                             .with_priority(2),
                         )

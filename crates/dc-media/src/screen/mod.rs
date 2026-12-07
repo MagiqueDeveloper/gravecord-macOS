@@ -195,6 +195,10 @@ impl Worker {
     pub fn drop_every(&self, _interval: Option<u32>) {}
     pub fn force_keyframe(&self) {}
     pub fn set_local_sink(&self, _sink: Option<LocalSink>) {}
+    pub fn set_local_preview_enabled(&self, _enabled: bool) {}
+    pub fn local_bt709_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))
+    }
     pub fn take_preview(&self) -> Option<Picture> {
         None
     }
@@ -246,8 +250,9 @@ mod tests {
         }
         let small = thumbnail_from(&bgra, 4, 2, 2, 2).unwrap();
         assert_eq!((small.width, small.height), (2, 1));
-        assert_eq!(&small.data[..4], &[0, 0, 255, 255]);
-        assert_eq!(&small.data[4..8], &[255, 0, 0, 255]);
+        let small_bytes = small.cpu_bytes().unwrap();
+        assert_eq!(&small_bytes[..4], &[0, 0, 255, 255]);
+        assert_eq!(&small_bytes[4..8], &[255, 0, 0, 255]);
         let same = thumbnail_from(&bgra, 4, 2, 100, 100).unwrap();
         assert_eq!((same.width, same.height), (4, 2));
     }

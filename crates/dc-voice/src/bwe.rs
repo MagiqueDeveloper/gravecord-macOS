@@ -762,6 +762,10 @@ pub(crate) struct Aimd {
     /// `WebRTC-DontIncreaseDelayBasedBweInAlr/Enabled/`: no AIMD increase while application
     /// limited (only probes raise the estimate while under-utilizing the target).
     no_increase_in_alr: bool,
+    /// `WebRTC-BweAimdRateControlConfig/link_capacity_fix:true/`: when overusing with
+    /// `estimated * BACKOFF - 5 kb/s > current`, skip the legacy fallback to `BACKOFF * link_capacity`
+    /// so stale link-capacity estimates do not trigger unwarranted drops.
+    link_capacity_fix: bool,
 }
 
 impl Aimd {
@@ -776,6 +780,7 @@ impl Aimd {
             rtt: DEFAULT_RTT,
             in_alr: false,
             no_increase_in_alr: true,
+            link_capacity_fix: true,
         }
     }
 
@@ -820,6 +825,7 @@ impl Aimd {
                     decreased -= BACKOFF_TERM_BPS;
                 }
                 if decreased > self.current
+                    && !self.link_capacity_fix
                     && let Some(capacity) = self.link.estimate_kbps
                 {
                     decreased = BACKOFF * capacity * 1000.0;
@@ -1797,6 +1803,11 @@ impl CongestionWindow {
         self.outstanding = bytes;
     }
 
+    #[cfg(test)]
+    pub fn outstanding(&self) -> usize {
+        self.outstanding
+    }
+
     /// One feedback message (`OnTransportPacketsFeedback`): its longest feedback round trip joins the window, and
     /// the data window follows the loss-based target (`UpdateCongestionWindowSize`).
     pub fn feedback(&mut self, packets: &[PacketResult], target: u32, now: Instant) {
@@ -2381,5 +2392,47 @@ mod tests {
         let update = estimator.feedback(&probe_packets, start + Duration::from_millis(1_150), true);
         assert!(update.probe);
         assert!(estimator.estimate() > 1_000_000);
+    }
+
+    #[test]
+    fn aimd_link_capacity_fix_skips_stale_capacity_fallback_on_overuse() {
+        let start = Instant::now();
+        let mut fixed = Aimd::new(3_000_000, 150_000);
+        assert!(fixed.link_capacity_fix);
+        // Seed a lower historical link capacity at 1 Mb/s via an initial overuse.
+        let lowered = fixed.update(Usage::Overusing, Some(1_000_000.0), start);
+        assert_eq!(lowered, 1_000_000.0 * BACKOFF - BACKOFF_TERM_BPS);
+        // Suppose measured throughput recovers to 1.6 Mb/s (`1.6M * 0.85 - 5k = 1.355M > current`),
+        // and the detector triggers overuse while `current` is raised to 1.0 Mb/s.
+        let at_probe = start + Duration::from_secs(1);
+        fixed.set_estimate(1_000_000.0, at_probe);
+        let after_fixed = fixed.update(
+            Usage::Overusing,
+            Some(1_600_000.0),
+            at_probe + Duration::from_millis(250),
+        );
+        // With `link_capacity_fix`, we neither raise above `current` nor drop to `0.85 * stale 1 Mb/s`.
+        assert_eq!(after_fixed, 1_000_000.0);
+        assert_eq!(fixed.state, RateState::Hold);
+
+        // Contrast with legacy `link_capacity_fix = false`, which falls back to `0.85 * stale 1 Mb/s`.
+        let mut legacy = Aimd::new(3_000_000, 150_000);
+        legacy.link_capacity_fix = false;
+        legacy.update(Usage::Overusing, Some(1_000_000.0), start);
+        legacy.set_estimate(1_000_000.0, at_probe);
+        let after_legacy = legacy.update(
+            Usage::Overusing,
+            Some(1_600_000.0),
+            at_probe + Duration::from_millis(250),
+        );
+        assert_eq!(after_legacy, 1_000_000.0 * BACKOFF);
+
+        // Normal backoff still reduces when `estimated * 0.85 - 5k < current`.
+        let reduced = fixed.update(
+            Usage::Overusing,
+            Some(900_000.0),
+            at_probe + Duration::from_millis(600),
+        );
+        assert_eq!(reduced, 900_000.0 * BACKOFF - BACKOFF_TERM_BPS);
     }
 }

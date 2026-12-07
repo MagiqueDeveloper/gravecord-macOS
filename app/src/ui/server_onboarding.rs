@@ -9009,6 +9009,7 @@ mod tests {
             icon: None,
             banner: None,
             splash: None,
+            discovery_splash: None,
             description: None,
             preferred_locale: None,
             verification_level: None,

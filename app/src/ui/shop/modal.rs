@@ -3,7 +3,10 @@
 //! the checkout summary: no purchase request, payment data or Orbs spend is ever sent from here. Official modules
 //! followed: 987421 (the buttons), 44120 (the checkout), 786953 (the modal).
 
-use super::cards::{decoration_preview_label, item_static, nameplate_preview_label, orbs_badge};
+use super::cards::{
+    decoration_preview_label, item_static, nameplate_palette_gradient, nameplate_preview_label,
+    orbs_badge,
+};
 use super::data::{self, Product, item_animated};
 use super::{Root, color, icon, text};
 use crate::parity::Parity;
@@ -43,6 +46,7 @@ impl Root {
         self.shop.bundle_slide = 0;
         self.shop.checkout = None;
         self.shop.fiat_checkout = None;
+        self.release_gift_box_if_unused(cx);
         self.shop
             .modal_scroll
             .set_offset(gpui::point(px(0.), px(0.)));
@@ -66,7 +70,7 @@ impl Root {
 
     /// "Buy for ..." and the gift button: opens the checkout flow (module 661925 gates unverified accounts).
     pub(super) fn shop_buy(&mut self, sku: &str, gift: bool, cx: &mut Context<Self>) {
-        self.shop_buy_for(sku, gift, None, cx);
+        self.shop_buy_for(sku, gift, None, false, cx);
     }
 
     pub(super) fn shop_buy_for(
@@ -74,6 +78,7 @@ impl Root {
         sku: &str,
         gift: bool,
         recipient_id: Option<dc_state::Id>,
+        from_wishlist: bool,
         cx: &mut Context<Self>,
     ) {
         #[cfg(not(feature = "capture"))]
@@ -96,10 +101,10 @@ impl Root {
             return;
         }
         self.shop.checkout = None;
-        if self.shop.modal.is_none() {
+        if !gift && self.shop.modal.is_none() {
             self.shop.modal = Some(sku.to_owned());
         }
-        self.shop_open_fiat_checkout_for(sku, gift, recipient_id, cx);
+        self.shop_open_fiat_checkout_for(sku, gift, recipient_id, from_wishlist, cx);
     }
 
     /// Whether the current user already owns `sku` via collectibles purchases or active entitlements.
@@ -122,6 +127,7 @@ impl Root {
             self.shop_request(&format!("shop:product:{sku}"), data::product_route(sku));
         }
         self.shop.fiat_checkout = None;
+        self.release_gift_box_if_unused(cx);
         self.shop.checkout = Some(Checkout {
             sku: sku.to_owned(),
             gift: false,
@@ -540,7 +546,11 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let sku = self.shop.modal.clone()?;
+        let Some(sku) = self.shop.modal.clone() else {
+            // Mount standalone `Send a gift` / fiat checkout directly without popping the Shop product modal behind it.
+            let checkout = self.shop_fiat_checkout_modal(window, cx)?;
+            return Some(deferred(checkout).with_priority(3).into_any_element());
+        };
         let product = self.shop_product(&sku);
         let width = (f32::from(window.viewport_size().width) - 48.).clamp(320., 945.);
         let height = (f32::from(window.viewport_size().height) - 96.).clamp(300., 650.);
@@ -676,7 +686,11 @@ impl Root {
         let nitro_price = (!nitro && !orbs_only && !nitro_only_locked)
             .then(|| resolved_variant.fiat_price(true).cloned())
             .flatten();
-        let left_preview = self.shop_preview(&view, "modal", 330., true, true, window, cx);
+        let left_preview = if view.kind == data::KIND_NAMEPLATE {
+            self.shop_modal_nameplate_left_preview(&view, window, cx)
+        } else {
+            self.shop_preview(&view, "modal", 330., true, true, window, cx)
+        };
         let claimable = self.shop_claimable(&action_sku);
         let orb_state = self.shop_orb_state(&resolved_variant);
         let orb_amount = orb_price
@@ -1944,17 +1958,127 @@ impl Root {
         div()
             .parity("shop-nameplate-pane")
             .w(px(240.))
-            .pb(px(8.))
+            .py(px(8.))
             .rounded(px(8.))
             .bg(color("--background-surface-high"))
-            .child(group("Admins - 3"))
             .child(member("Mallow", "--role-sky-blue"))
+            .child(group("Admins - 3"))
             .child(member("Phibi", "--role-magenta"))
             .child(own)
             .child(member("Locke", "--role-magenta"))
             .child(group("Online - 12"))
             .child(member("Boom", "--role-light-green"))
             .child(member("Cherry", "--role-light-green"))
+    }
+
+    /// Single `260px`-wide `large` nameplate row centered inside `.leftPreviewSlot` (module 844821 `eo`), preventing
+    /// the older `296px` preview from clipping against the vertical divider, with a `50px` bottom fade.
+    fn shop_modal_nameplate_left_preview(
+        &mut self,
+        view: &Product,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let item = view.items.first();
+        let plate_id = item.map_or(view.sku_id.as_str(), |item| item.sku_id.as_str());
+        let palette = item.map(|item| item.palette.as_str()).unwrap_or_default();
+        let plate_label = nameplate_preview_label(item.map(|item| item.label.as_str()));
+        // `.density-*` heights for `large` nameplate preview: compact 48, default 52, cozy 58.
+        let plate_height = [48., 52., 58.][self.pref_index("appearance_ui_density", 1).min(2)];
+        let light = crate::ui::theme() == dc_tokens::Theme::Light;
+        let grad = nameplate_palette_gradient(palette, light, true);
+        let art = self.shop_animated_media(
+            &format!("shop-modal-left-plate-{plate_id}"),
+            &item_animated(plate_id),
+            &item_static(plate_id),
+            true,
+            (260., plate_height),
+            8.,
+            true,
+            window,
+            cx,
+        );
+        let current = self.stores.current_user.clone();
+        let display_name = current
+            .as_ref()
+            .map(|u| u.display_name().to_owned())
+            .unwrap_or_else(|| "Wumpus".to_owned());
+        let avatar_img = current
+            .as_ref()
+            .and_then(|u| self.shop_user_avatar_image(u, 80));
+        let avatar: AnyElement = match avatar_img {
+            Some(image) => img(image)
+                .size_full()
+                .rounded_full()
+                .object_fit(ObjectFit::Cover)
+                .into_any_element(),
+            None => icon("sb_discord", 24., "--white").into_any_element(),
+        };
+        let fade_color = color("--background-surface-high");
+        div()
+            .relative()
+            .size(px(260.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .id(SharedString::from(format!(
+                        "shop-modal-left-plate-row-{plate_id}"
+                    )))
+                    .aria_label(plate_label)
+                    .relative()
+                    .w(px(260.))
+                    .h(px(plate_height))
+                    .rounded(px(8.))
+                    .overflow_hidden()
+                    .bg(color("--background-surface-high"))
+                    .when_some(grad, |el, bg| el.bg(bg))
+                    .children(art)
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(px(10.))
+                            .right(px(38.))
+                            .flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .child(
+                                div()
+                                    .size(px(40.))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .overflow_hidden()
+                                    .bg(color("--background-brand"))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(avatar),
+                            )
+                            .child(
+                                text(16., 20., 500., "--text-strong")
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .child(display_name),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(px(50.))
+                    .bg(linear_gradient(
+                        180.,
+                        linear_color_stop(gpui::Rgba { a: 0., ..fade_color }, 0.),
+                        linear_color_stop(gpui::Rgba { a: 0.72, ..fade_color }, 1.),
+                    )),
+            )
+            .into_any_element()
     }
 
     /// The Nitro credit's right pane (`eW` of module 355735): the Nitro artwork, the wordmark and the perks.

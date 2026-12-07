@@ -531,8 +531,14 @@ impl Root {
     pub(super) fn prepare_inline_videos(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let autoplay = self.pref_on("animate_gifs", true) && !crate::ui::motion::reduced();
         let reused = super::regions::reused();
-        let work = self.inline_videos.borrow_mut().prepare_with_reused(
+        let focused = super::motion::effective_focus(
             window.is_window_active(),
+            super::memory_release::window_effectively_visible(window),
+            super::plugin_hooks::always_animate_enabled()
+                && !super::voice_video::is_fake_unfocused(),
+        );
+        let work = self.inline_videos.borrow_mut().prepare_with_reused(
+            focused,
             autoplay,
             &reused,
         );

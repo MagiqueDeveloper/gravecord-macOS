@@ -18,10 +18,10 @@ use std::time::{Duration, Instant};
 /// Most decoded bytes kept for pictures that are not on screen. The idle budget of the whole process is 150 MB
 ///; a screen of avatars, emoji and attachments decodes to about 30 MB, so 32 MiB of recently
 /// seen pictures beside it keeps the last views warm without letting the total drift past the budget.
-pub(super) const BUDGET: usize = 64 * 1024 * 1024;
+pub(super) const BUDGET: usize = 32 * 1024 * 1024;
 /// A picture not painted for this long is dropped even when the cache is under its budget, so a view that was closed
 /// gives its memory back.
-pub(super) const IDLE_AFTER: Duration = Duration::from_secs(300);
+pub(super) const IDLE_AFTER: Duration = Duration::from_secs(60);
 /// While no window of the client is focused, a picture off screen goes once it was not painted for this long: nothing
 /// is looked at, and what comes back on screen later is decoded again.
 pub(super) const BACKGROUND_IDLE_AFTER: Duration = Duration::from_secs(30);
@@ -448,6 +448,21 @@ pub(super) fn release_all(cx: &mut App) {
     drop_pictures(dropped, cx);
 }
 
+thread_local! {
+    /// Coalesces trailing DXGI/frame-buffer trims when multiple `drop_pictures` batches run in one deferred flush.
+    static GPU_TRIM_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn schedule_trailing_gpu_trim(cx: &mut App) {
+    if GPU_TRIM_PENDING.replace(true) {
+        return;
+    }
+    cx.defer(|cx| {
+        GPU_TRIM_PENDING.set(false);
+        cx.trim_frame_buffers();
+    });
+}
+
 fn drop_pictures(dropped: Vec<PaintedImage>, cx: &mut App) {
     if dropped.is_empty() {
         return;
@@ -465,6 +480,7 @@ fn drop_pictures(dropped: Vec<PaintedImage>, cx: &mut App) {
         for render in renders {
             cx.drop_image(render, None);
         }
+        schedule_trailing_gpu_trim(cx);
     });
 }
 
@@ -1209,5 +1225,12 @@ mod tests {
         clear_awaiting_bytes(id);
         assert!(AWAITING_BYTES.with(|awaiting| !awaiting.borrow().contains_key(&id)));
         assert!(BYTES_WANTED.with(|wanted| !wanted.borrow().contains(&id)));
+    }
+
+    #[test]
+    fn default_budget_and_idle_thresholds_match_focused_and_background_targets() {
+        assert_eq!(BUDGET, 32 * 1024 * 1024);
+        assert_eq!(IDLE_AFTER, Duration::from_secs(60));
+        assert_eq!(BACKGROUND_IDLE_AFTER, Duration::from_secs(30));
     }
 }

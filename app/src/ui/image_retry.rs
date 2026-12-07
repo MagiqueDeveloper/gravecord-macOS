@@ -139,16 +139,18 @@ impl Retries {
         };
         // Another address for the same picture (a signed attachment link refreshed, a message fetched again) is a new
         // request, not a retry of the one that failed: it goes at once, as a new `src` loads at once in an `<img>`.
+        // A backward clock jump (`now_ms < at`) also ends the rest instead of wedging behind a stale future timestamp.
         let moved = url.is_some_and(|url| url != entry.url);
-        let due = if moved {
+        let clock_rewound = now_ms < at;
+        let due = if moved || clock_rewound {
             now_ms
         } else if permanent {
-            at + REST_PERMANENT_MS
+            at.saturating_add(REST_PERMANENT_MS)
         } else if online_since > at {
             // The network came back after it gave up: no need to wait out the rest.
-            now_ms.min(at + REST_MS)
+            now_ms.min(at.saturating_add(REST_MS))
         } else {
-            at + REST_MS
+            at.saturating_add(REST_MS)
         };
         if now_ms < due {
             return Demand::Later(due);
@@ -441,7 +443,12 @@ impl Images {
         self.insert_at(key, image, now_ms())
     }
 
-    fn insert_at(&mut self, key: String, image: Arc<Image>, at_ms: u64) -> Option<Arc<Image>> {
+    pub(super) fn insert_at(
+        &mut self,
+        key: String,
+        image: Arc<Image>,
+        at_ms: u64,
+    ) -> Option<Arc<Image>> {
         self.evicted.remove(&key);
         self.thinned.remove(&key);
         self.forgotten_unpainted.borrow_mut().remove(&image.id);
@@ -451,11 +458,11 @@ impl Images {
         prev
     }
 
-    fn touch_at(&self, key: &str, at_ms: u64) {
+    pub(super) fn touch_at(&self, key: &str, at_ms: u64) {
         let mut touched = self.touched.borrow_mut();
         match touched.get_mut(key) {
             Some(last) => {
-                if at_ms.saturating_sub(*last) >= TOUCH_GRANULARITY_MS {
+                if at_ms < *last || at_ms - *last >= TOUCH_GRANULARITY_MS {
                     *last = at_ms;
                 }
             }
@@ -485,7 +492,7 @@ impl Images {
         self.get_at(key, now_ms())
     }
 
-    fn get_at<Q>(&self, key: &Q, at_ms: u64) -> Option<&Arc<Image>>
+    pub(super) fn get_at<Q>(&self, key: &Q, at_ms: u64) -> Option<&Arc<Image>>
     where
         String: Borrow<Q>,
         Q: Hash + Eq + ?Sized + AsRef<str>,
@@ -632,6 +639,30 @@ impl Images {
             .iter()
             .filter(|(_, url)| test(url))
             .map(|(key, _)| key.clone())
+            .collect()
+    }
+
+    /// Returns atlas-tracked image ids that are not `protected` and whose `(key, url)` satisfies `predicate`.
+    pub(super) fn tracked_ids_matching(
+        &self,
+        tracked: &HashSet<u64>,
+        protected: &HashSet<u64>,
+        predicate: impl Fn(&str, &str) -> bool,
+    ) -> HashSet<u64> {
+        self.map
+            .iter()
+            .filter_map(|(key, image)| {
+                let id = image.id;
+                if protected.contains(&id)
+                    || !tracked.contains(&id)
+                    || is_pinned_chrome_key(key)
+                    || is_persistent_chrome_key(key)
+                {
+                    return None;
+                }
+                let url = self.urls.get(key)?;
+                predicate(key, url).then_some(id)
+            })
             .collect()
     }
 

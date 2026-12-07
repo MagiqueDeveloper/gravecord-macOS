@@ -248,8 +248,11 @@ impl Root {
             } else {
                 self.picker_image(&deco.static_url())
             };
+            let visible = crate::ui::motion::window_visible()
+                && !crate::ui::voice_video::is_fake_unfocused();
             let want_anim = crate::ui::member_avatars::should_animate_decoration(
                 crate::ui::motion::window_active(),
+                visible,
                 hovered,
                 crate::ui::motion::reduced(),
                 true,

@@ -186,9 +186,24 @@ pub(super) fn established(guild: Id) -> String {
         .unwrap_or_default()
 }
 
+/// Image size ladder of module 776231 `kr`, matching `getGuildDiscoverySplashURL` at `512 * dpr`.
+pub(super) fn discovery_splash_url_at(guild: Id, hash: &str, dpr: f32) -> String {
+    const LADDER: [u32; 31] = [
+        16, 20, 22, 24, 28, 32, 40, 44, 48, 56, 60, 64, 80, 96, 100, 128, 160, 240, 256, 300, 320,
+        480, 512, 600, 640, 1024, 1280, 1536, 2048, 3072, 4096,
+    ];
+    let wanted = (512. * dpr.max(1.)) as u32;
+    let size = LADDER
+        .iter()
+        .copied()
+        .find(|step| wanted <= *step)
+        .unwrap_or(4096);
+    format!("https://cdn.discordapp.com/discovery-splashes/{guild}/{hash}.jpg?size={size}")
+}
+
 /// Module 649640 `_3`: a discoverable server's own banner (`custom_banner_hash`) as its discovery splash at 512 points
 /// (module 486020 `getGuildDiscoverySplashURL`, the size on the image ladder of module 776231 `kr`).
-fn splash_url(body: &serde_json::Value, guild: Id) -> Option<String> {
+pub(super) fn splash_url(body: &serde_json::Value, guild: Id) -> Option<String> {
     let hash = body["custom_banner_hash"]
         .as_str()
         .filter(|hash| !hash.is_empty())?;
@@ -198,18 +213,10 @@ fn splash_url(body: &serde_json::Value, guild: Id) -> Option<String> {
     if !discoverable {
         return None;
     }
-    const LADDER: [u32; 31] = [
-        16, 20, 22, 24, 28, 32, 40, 44, 48, 56, 60, 64, 80, 96, 100, 128, 160, 240, 256, 300, 320,
-        480, 512, 600, 640, 1024, 1280, 1536, 2048, 3072, 4096,
-    ];
-    let wanted = (512. * super::media_image::pixel_ratio()) as u32;
-    let size = LADDER
-        .iter()
-        .copied()
-        .find(|step| wanted <= *step)
-        .unwrap_or(4096);
-    Some(format!(
-        "https://cdn.discordapp.com/discovery-splashes/{guild}/{hash}.jpg?size={size}"
+    Some(discovery_splash_url_at(
+        guild,
+        hash,
+        super::media_image::pixel_ratio(),
     ))
 }
 
@@ -779,22 +786,88 @@ impl Root {
         .detach();
     }
 
-    fn request_guild_profile_images(&mut self, guild: Id) {
-        let Some(body) = self.fetched.get(&profile_key(guild)).cloned() else {
-            return;
-        };
-        if let Some(icon) = body["icon_hash"].as_str().or(body["icon"].as_str()) {
-            self.request_image(
-                format!("guild:{guild}"),
-                format!("https://cdn.discordapp.com/icons/{guild}/{icon}.webp?size=128"),
-            );
-        }
-        if let Some(badge) = body["badge_hash"].as_str() {
-            let url = format!("https://cdn.discordapp.com/clan-badges/{guild}/{badge}.png?size=16");
-            self.request_image(url.clone(), url);
-        }
-        if let Some(url) = splash_url(&body, guild) {
-            self.request_image(url.clone(), url);
+    pub(super) fn request_guild_profile_images(&mut self, guild: Id) {
+        let body = self.fetched.get(&profile_key(guild)).cloned();
+        let known = self.stores.guild(guild).cloned();
+        if let Some(body) = body.as_ref() {
+            if let Some(icon) = body["icon_hash"].as_str().or(body["icon"].as_str()) {
+                self.request_image(
+                    format!("guild:{guild}"),
+                    format!("https://cdn.discordapp.com/icons/{guild}/{icon}.webp?size=128"),
+                );
+            }
+            if let Some(badge) = body["badge_hash"].as_str().filter(|hash| !hash.is_empty()) {
+                let url =
+                    format!("https://cdn.discordapp.com/clan-badges/{guild}/{badge}.png?size=16");
+                self.request_image(url.clone(), url);
+            }
+            if let Some(url) = splash_url(body, guild) {
+                self.request_image(url.clone(), url);
+            } else if body["features"]
+                .as_array()
+                .is_some_and(|list| list.iter().any(|one| one == "DISCOVERABLE"))
+                && let Some(known) = known.as_ref()
+            {
+                if let Some(splash) = known
+                    .discovery_splash
+                    .as_deref()
+                    .filter(|hash| !hash.is_empty())
+                {
+                    let url = discovery_splash_url_at(
+                        guild,
+                        splash,
+                        super::media_image::pixel_ratio(),
+                    );
+                    self.request_image(url.clone(), url);
+                } else if let Some(banner) =
+                    known.banner.as_deref().filter(|hash| !hash.is_empty())
+                {
+                    let url =
+                        format!("https://cdn.discordapp.com/banners/{guild}/{banner}.webp?size=512");
+                    self.request_image(url.clone(), url);
+                }
+            }
+            let games: Vec<String> = body["game_application_ids"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|id| id.as_str().map(str::to_owned))
+                .collect();
+            if !games.is_empty() {
+                self.request_games(&games);
+            }
+        } else if let Some(known) = known.as_ref() {
+            if let Some(icon) = known.icon.as_deref().filter(|hash| !hash.is_empty()) {
+                self.request_image(
+                    format!("guild:{guild}"),
+                    format!("https://cdn.discordapp.com/icons/{guild}/{icon}.webp?size=128"),
+                );
+            }
+            if let Some(badge) = known.tag_badge.as_deref().filter(|hash| !hash.is_empty()) {
+                let url =
+                    format!("https://cdn.discordapp.com/clan-badges/{guild}/{badge}.png?size=16");
+                self.request_image(url.clone(), url);
+            }
+            if known.features.iter().any(|f| f == "DISCOVERABLE") {
+                if let Some(splash) = known
+                    .discovery_splash
+                    .as_deref()
+                    .filter(|hash| !hash.is_empty())
+                {
+                    let url = discovery_splash_url_at(
+                        guild,
+                        splash,
+                        super::media_image::pixel_ratio(),
+                    );
+                    self.request_image(url.clone(), url);
+                } else if let Some(banner) =
+                    known.banner.as_deref().filter(|hash| !hash.is_empty())
+                {
+                    let url =
+                        format!("https://cdn.discordapp.com/banners/{guild}/{banner}.webp?size=512");
+                    self.request_image(url.clone(), url);
+                }
+            }
         }
     }
 
@@ -1364,7 +1437,6 @@ impl Root {
                     )
                     .child(
                         div()
-                            .mt(px(4.))
                             .flex()
                             .flex_wrap()
                             .gap_x(px(8.))
@@ -1377,7 +1449,6 @@ impl Root {
                     )
                     .child(
                         text(14., 18., 400., "--text-subtle")
-                            .mt(px(4.))
                             .child(SharedString::from(established(guild))),
                     ),
             )

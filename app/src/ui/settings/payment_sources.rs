@@ -664,6 +664,8 @@ impl Root {
                                         ))
                                         .child(self.anchor_probe("payment-picker-select"))
                                         .when(dropdown_open, |trigger| {
+                                    let scrollable = picker.sources.len() * 38 + 47 > 188;
+                                    let dropdown_scroll = picker.dropdown_scroll.clone();
                                     trigger.child(
                                         gpui::deferred(
                                         div()
@@ -673,18 +675,12 @@ impl Root {
                                             .left(px(-1.))
                                             .right(px(-1.))
                                             .top(px(47.))
-                                            // `maxOptionsVisible` 5 (module 691885): five 36px rows, 2px gaps, 4px padding.
-                                            .max_h(px(196.))
-                                            .overflow_y_scroll()
                                             .p(px(4.))
                                             .rounded(px(8.))
                                             .border_1()
                                             .border_color(color("--border-subtle"))
                                             .bg(solid("--background-base-lower"))
                                             .shadow(vec![crate::ui::shadow_high()])
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(2.))
                                             .on_click(|_, _, cx| cx.stop_propagation())
                                             .on_mouse_down_out(cx.listener(
                                                 |this, event: &gpui::MouseDownEvent, _, cx| {
@@ -703,7 +699,28 @@ impl Root {
                                                     }
                                                 },
                                             ))
-                                            .children(picker.sources.iter().enumerate().map(
+                                            // `listBox_b5PEJH` (`475825.Ei`, `auto_tqapBM`); `maxOptionsVisible` 5 (module 691885).
+                                            .child(
+                                                div()
+                                                    .relative()
+                                                    .w_full()
+                                                    .child(
+                                                        div()
+                                                            .id("payment-picker-rows")
+                                                            .w_full()
+                                                            .when(scrollable, |list| {
+                                                                list.pr(px(
+                                                                    crate::ui::scrollbar::AUTO
+                                                                        .gutter,
+                                                                ))
+                                                            })
+                                                            .max_h(px(188.))
+                                                            .overflow_y_scroll()
+                                                            .track_scroll(&dropdown_scroll)
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(2.))
+                                                            .children(picker.sources.iter().enumerate().map(
                                                 |(i, src)| {
                                                     let is_sel = selected_src
                                                         .is_some_and(|s| s.id == src.id);
@@ -788,6 +805,9 @@ impl Root {
                                                         cx.notify();
                                                     })),
                                             ),
+                                                    )
+                                                    .child(super::auto_scrollbar(dropdown_scroll)),
+                                            ),
                                         )
                                         .with_priority(99),
                                     )
@@ -795,6 +815,10 @@ impl Root {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             if let Some(p) = this.payment_source_picker.as_mut() {
                                                 p.dropdown_open = !p.dropdown_open;
+                                                if p.dropdown_open {
+                                                    p.dropdown_scroll
+                                                        .set_offset(gpui::point(px(0.), px(0.)));
+                                                }
                                             }
                                             cx.notify();
                                         })),
@@ -877,6 +901,7 @@ impl Root {
             hide_personal_info: trimmed == "streamer",
             is_trial: !unsupported,
             dropdown_open: trimmed != "unsupported-empty",
+            dropdown_scroll: gpui::ScrollHandle::new(),
             unsupported_card_variant: unsupported,
             notice_message: unsupported.then(|| {
                 "Your current payment method isn't supported for this purchase. Please add a new payment option.".to_owned()
@@ -1900,6 +1925,7 @@ pub(in crate::ui) struct PaymentSourcePickerState {
     pub hide_personal_info: bool,
     pub is_trial: bool,
     pub dropdown_open: bool,
+    pub dropdown_scroll: gpui::ScrollHandle,
     /// Module 6151: `variant: "unsupported_payment_modal_card"` (`56px` min-h card + `u+Cw58`/`rNF29q`).
     pub unsupported_card_variant: bool,
     /// Module 6151: optional info notice banner (`.noticeMessageContainer_sFISJa`).

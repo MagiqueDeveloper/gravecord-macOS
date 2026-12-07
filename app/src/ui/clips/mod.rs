@@ -16,6 +16,7 @@ mod widgets;
 use super::*;
 pub(in crate::ui) use actions::ShareClip;
 pub(in crate::ui) use gallery::Facet;
+pub(in crate::ui) use player::decode_keyframe;
 use gpui::deferred;
 #[cfg(any(windows, target_os = "macos"))]
 pub(in crate::ui) use reminder::clip_session_key;
@@ -34,6 +35,8 @@ pub(in crate::ui) struct State {
     pub quick_bar_open: bool,
     /// Thumbnails by clip id, decoded from the clips data URLs when first drawn.
     pub pictures: RefCell<HashMap<String, Option<Arc<gpui::RenderImage>>>>,
+    /// Bounded background fallback queue for clips whose stored metadata thumbnail is empty.
+    pub thumb_fallback: RefCell<panels::ThumbFallback>,
     /// The gallery modal (module 657766), open while a clip is edited or the gallery is shown.
     pub modal: Option<Modal>,
     /// What the last write of a clip's document did, for the harness.

@@ -14,8 +14,8 @@ pub(in crate::ui) mod engine;
 use super::model::{ButtonKind, Choice, Runs};
 use super::render::{self, PANEL};
 use super::voice::{
-    KEYBOARD_KEY, MOUSE_BUTTON, push_recorded_part, release_recorded_part, resolved_modifier_codes,
-    shortcut_text, windows_code,
+    KEYBOARD_KEY, MOUSE_BUTTON, RawModifierTrack, push_recorded_part, release_recorded_part,
+    resolved_modifier_codes, shortcut_text, windows_code,
 };
 use super::{Page, Root, button, color, divider, mask_icon};
 use crate::parity::Parity;
@@ -756,20 +756,23 @@ impl ClipsState {
         &mut self,
         active: bool,
         after: &[u32],
-        raw_tap: bool,
+        raw: RawModifierTrack,
     ) -> (bool, bool) {
         let before = std::mem::replace(&mut self.held_modifiers, after.to_vec());
-        if !self.recording || raw_tap {
+        if !self.recording {
             return (false, false);
         }
         let mut ended = false;
         for code in &before {
-            if !after.contains(code) && self.apply_recorded_release(KEYBOARD_KEY, *code) {
+            if !after.contains(code)
+                && !raw.owns(*code)
+                && self.apply_recorded_release(KEYBOARD_KEY, *code)
+            {
                 ended = true;
             }
         }
         let mut saved = false;
-        if active && self.recording {
+        if active && self.recording && !raw.is_active() {
             for &code in after {
                 if !before.contains(&code) && self.apply_recorded_part(KEYBOARD_KEY, code) {
                     saved = true;
@@ -1856,10 +1859,23 @@ impl Root {
         true
     }
 
+    pub(in crate::ui) fn clips_stop_recording(&mut self) {
+        if !self.clips.recording && self.clips.recording_held.is_empty() {
+            return;
+        }
+        self.clips.recording = false;
+        self.clips.recording_held.clear();
+        self.sync_clips_hook();
+        self.sync_mouse_record_tap();
+    }
+
     fn clips_toggle_recording(&mut self) {
         if !self.clips_enabled() {
             return;
         }
+        self.voice_stop_recording();
+        self.kb_stop_recording();
+        self.raw_modifiers.reset();
         self.clips.recording = !self.clips.recording;
         self.clips.recording_held.clear();
         self.sync_clips_hook();
@@ -1892,9 +1908,9 @@ impl Root {
             return false;
         }
         // The modifiers held with the key count as pressed before it.
-        let raw_tap = self.has_modifier_record_tap();
+        let raw = self.active_raw_modifiers();
         let current_mods = resolved_modifier_codes(&keystroke.modifiers);
-        self.clips_modifiers_codes(&current_mods, raw_tap, cx);
+        self.clips_modifiers_codes(&current_mods, raw, cx);
         let key = keystroke.key.as_str();
         if key == "escape" {
             self.clips.recording = false;
@@ -1902,7 +1918,7 @@ impl Root {
             self.sync_clips_hook();
             self.sync_mouse_record_tap();
         } else if let Some(code) = windows_code(key) {
-            if raw_tap {
+            if raw.is_active() {
                 for modifier in current_mods {
                     self.clips_record_part(KEYBOARD_KEY, modifier);
                 }
@@ -1924,22 +1940,23 @@ impl Root {
         if let Some(code) = windows_code(&keystroke.key) {
             self.clips_release(KEYBOARD_KEY, code);
         }
-        let raw_tap = self.has_modifier_record_tap();
+        let raw = self.active_raw_modifiers();
         let current_mods = resolved_modifier_codes(&keystroke.modifiers);
-        self.clips_modifiers_codes(&current_mods, raw_tap, cx);
+        self.clips_modifiers_codes(&current_mods, raw, cx);
         cx.notify();
     }
 
-    /// Updates clip modifier tracking; records diffs only when no native side-specific modifier tap is active.
+    /// Updates clip modifier tracking; records diffs until the native modifier tap delivers a press,
+    /// while still releasing any window-recorded modifier the tap does not own.
     pub(in crate::ui) fn clips_modifiers_codes(
         &mut self,
         after: &[u32],
-        raw_tap: bool,
+        raw: RawModifierTrack,
         cx: &mut Context<Self>,
     ) {
         let was_recording = self.clips.recording;
         let active = self.clips_recording();
-        let (saved, ended) = self.clips.apply_modifier_codes(active, after, raw_tap);
+        let (saved, ended) = self.clips.apply_modifier_codes(active, after, raw);
         if saved {
             self.clips.save_keybind();
             self.sync_clips_hook();
@@ -1948,7 +1965,7 @@ impl Root {
             self.sync_clips_hook();
             self.sync_mouse_record_tap();
         }
-        if was_recording && !raw_tap {
+        if was_recording && (!raw.is_active() || saved || ended) {
             cx.notify();
         }
     }
@@ -1964,7 +1981,15 @@ impl Root {
             return false;
         }
         let active = self.clips_recording();
-        if down && !active {
+        if !active {
+            if !down {
+                let (_, ended) = self.clips.apply_raw_modifier(false, code, false);
+                if ended {
+                    self.sync_clips_hook();
+                    self.sync_mouse_record_tap();
+                    cx.notify();
+                }
+            }
             return false;
         }
         let (saved, ended) = self.clips.apply_raw_modifier(active, code, down);
@@ -2307,10 +2332,12 @@ mod tests {
         let mut state = ClipsState::detached(store);
         state.recording = true;
 
-        // Right Alt + C via raw modifier tap; GPUI ModifiersChanged is suppressed while raw tap runs.
+        // Right Alt + C via raw modifier tap; GPUI ModifiersChanged additions are suppressed once raw tap runs.
+        let mut raw = RawModifierTrack::default();
+        raw.observe(165, true);
         assert_eq!(state.apply_raw_modifier(true, 165, true), (true, false));
         assert_eq!(
-            state.apply_modifier_codes(true, &[162, 164], true),
+            state.apply_modifier_codes(true, &[162, 164], raw),
             (false, false)
         );
         assert!(state.apply_recorded_part(KEYBOARD_KEY, 67));
@@ -2318,7 +2345,21 @@ mod tests {
         assert_eq!(state.keybind_label().as_deref(), Some("RIGHT ALT + C"));
         assert_eq!(keybind_from_value(&json!(state.keybind)), Some(state.keybind.clone()));
         assert!(!state.apply_recorded_release(KEYBOARD_KEY, 67));
+        raw.observe(165, false);
         assert_eq!(state.apply_raw_modifier(true, 165, false), (false, true));
+        assert!(!state.recording);
+
+        // Silent tap (zero raw presses observed yet): window ModifiersChanged records & releases right modifiers.
+        let silent = RawModifierTrack::default();
+        state.recording = true;
+        state.recording_held.clear();
+        state.held_modifiers.clear();
+        assert_eq!(state.apply_modifier_codes(true, &[163], silent), (true, false));
+        assert_eq!(state.apply_modifier_codes(true, &[163, 161], silent), (true, false));
+        assert_eq!(state.keybind, vec![[0, 163, 1], [0, 161, 1]]);
+        assert_eq!(state.apply_modifier_codes(true, &[161], silent), (false, false));
+        assert!(state.recording);
+        assert_eq!(state.apply_modifier_codes(true, &[], silent), (false, true));
         assert!(!state.recording);
 
         // Pressing Right Shift while Left Shift is already held records both sides.

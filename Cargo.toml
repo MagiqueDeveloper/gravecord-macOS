@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["app", "crates/*", "xtask"]
-exclude = ["vendor"]
+exclude = ["vendor", "third_party"]
 
 [workspace.package]
 edition = "2024"
@@ -158,6 +158,69 @@ opt-level = 3
 [profile.dev.package.rsa]
 opt-level = 3
 
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = "symbols"
+# Required by std::panic::catch_unwind boundaries across app and crates.
+panic = "unwind"
+
+# Keep real-time rendering, audio/DSP, Lottie, and media codecs at full speed.
+[profile.release.package.gpui]
+opt-level = 3
+[profile.release.package.gpui_windows]
+opt-level = 3
+[profile.release.package.rasterlottie]
+opt-level = 3
+[profile.release.package."tiny-skia@0.12.0"]
+opt-level = 3
+[profile.release.package."tiny-skia-path@0.12.0"]
+opt-level = 3
+[profile.release.package.deep_filter]
+opt-level = 3
+[profile.release.package.tract-core]
+opt-level = 3
+[profile.release.package.tract-linalg]
+opt-level = 3
+[profile.release.package.tract-data]
+opt-level = 3
+[profile.release.package.tract-nnef]
+opt-level = 3
+[profile.release.package.tract-onnx]
+opt-level = 3
+[profile.release.package.tract-onnx-opl]
+opt-level = 3
+[profile.release.package.tract-hir]
+opt-level = 3
+[profile.release.package.tract-pulse]
+opt-level = 3
+[profile.release.package.tract-pulse-opl]
+opt-level = 3
+[profile.release.package.sonora]
+opt-level = 3
+[profile.release.package.sonora-agc2]
+opt-level = 3
+[profile.release.package.sonora-simd]
+opt-level = 3
+[profile.release.package.rustfft]
+opt-level = 3
+[profile.release.package.realfft]
+opt-level = 3
+[profile.release.package.ndarray]
+opt-level = 3
+[profile.release.package.dc-voice]
+opt-level = 3
+[profile.release.package.dc-clips]
+opt-level = 3
+[profile.release.package.dc-media]
+opt-level = 3
+[profile.release.package.rav1d]
+opt-level = 3
+[profile.release.package.opus2]
+opt-level = 3
+[profile.release.package.openh264]
+opt-level = 3
+
 # Same revisions as vendor/zed/Cargo.toml: gpui is built and tested against these forks.
 [patch.crates-io]
 async-process = { git = "https://github.com/zed-industries/async-process.git", rev = "0b6d6713570af61806e1e5cb40e0f757cb93fd9d" }
@@ -169,3 +232,4 @@ wreq = { git = "https://github.com/0x676e67/wreq", rev = "cd76bcdf1307153de289d3
 btls = { git = "https://github.com/0x676e67/btls", rev = "129887582a538b8f4dcf371d15c953335312ca37" }
 btls-sys = { git = "https://github.com/0x676e67/btls", rev = "129887582a538b8f4dcf371d15c953335312ca37" }
 tokio-btls = { git = "https://github.com/0x676e67/btls", rev = "129887582a538b8f4dcf371d15c953335312ca37" }
+rasterlottie = { path = "third_party/rasterlottie" }

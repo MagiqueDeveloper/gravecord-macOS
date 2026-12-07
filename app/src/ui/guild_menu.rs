@@ -348,6 +348,8 @@ impl Root {
             // "Active Threads" opens the "All Active Threads" modal (module 400954).
             Entry::ActiveThreads => {
                 self.thread_modal = true;
+                self.thread_modal_scroll
+                    .set_offset(gpui::point(px(0.), px(0.)));
                 cx.notify();
             }
             Entry::Profile => self.open_profile_editor_for(Some(guild), None, cx),

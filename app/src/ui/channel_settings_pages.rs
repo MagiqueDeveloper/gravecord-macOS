@@ -438,6 +438,7 @@ impl Root {
             theirs.sort_by_key(|entry| entry.id);
             ours == theirs
         });
+        let is_category = channel.kind == dc_state::ChannelKind::Category;
         let vocal = matches!(
             channel.kind,
             dc_state::ChannelKind::Voice | dc_state::ChannelKind::Other(13)
@@ -480,14 +481,22 @@ impl Root {
         div()
             .flex()
             .flex_col()
-            .child(Self::page_title("Channel Permissions"))
+            .child(Self::page_title(if is_category {
+                dc_intl::t("PgkvDf")
+            } else {
+                dc_intl::t("BAZMBn")
+            }))
             .child(
                 div()
                     .mb(px(16.))
                     .text_size(px(14.))
                     .line_height(px(18.))
                     .text_color(color("--text-default"))
-                    .child("Use permissions to customize who can do what in this channel."),
+                    .child(if is_category {
+                        dc_intl::t("8iAg3Q")
+                    } else {
+                        dc_intl::t("XLrZyp")
+                    }),
             )
             .when_some(parent.filter(|_| !synced), |this, parent| {
                 // `OIhm0M` with Sync Now (module 336541): the category's overwrites after a confirmation.
@@ -568,7 +577,11 @@ impl Root {
                                     .line_height(px(20.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--text-strong"))
-                                    .child("Private Channel"),
+                                    .child(if is_category {
+                                        dc_intl::t("lEPAZ5")
+                                    } else {
+                                        dc_intl::t("aUI70g")
+                                    }),
                             )
                             .child(
                                 div()
@@ -633,13 +646,31 @@ impl Root {
                             .text_size(px(12.))
                             .line_height(px(16.))
                             .text_color(color("--text-default"))
-                            .child("By making a channel private, only select members and roles will be able to view this channel."),
+                            .child(if is_category {
+                                dc_intl::t("RQUk61")
+                            } else {
+                                dc_intl::t("hfbjIH")
+                            }),
                     )
                     .when(private, |box_div| {
                         let guild_id = guild_id_resolved.or(self.guild).unwrap_or(1);
-                        box_div.child(
-                            div()
-                                .id("channel-settings-add-members-roles")
+                        box_div
+                            .child(
+                                div()
+                                    .mt(px(8.))
+                                    .text_size(px(12.))
+                                    .line_height(px(16.))
+                                    .font_weight(FontWeight(600.))
+                                    .text_color(color("--text-strong"))
+                                    .child(if is_category {
+                                        dc_intl::t("8VIxJu")
+                                    } else {
+                                        dc_intl::t("P6eCbP")
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("channel-settings-add-members-roles")
                                 .mt(px(4.))
                                 .self_start()
                                 .cursor_pointer()
@@ -1778,6 +1809,92 @@ impl Root {
     }
 }
 
+/// `createOverwritePopout_4T6RB7` (`12ce8aae0978968a.js`, module `336541` `e1`, `8cd644fc212a893c.css`):
+/// 250px wide popout hosting an 88px header (`pt:12 + label:20 + mb:8 + input:40 + pb:8`) and a `941030`
+/// `listBox_b5PEJH` (`auto_tqapBM`) with `maxVisibleItems: 7` and 40px rows (`select.OPTION_HEIGHT`).
+const ADD_TARGET_WIDTH: f32 = 250.;
+const ADD_TARGET_HEADER_H: f32 = 88.;
+const ADD_TARGET_LIST_PAD: f32 = 8.;
+const ADD_TARGET_ROW_H: f32 = 40.;
+const ADD_TARGET_VISIBLE_ROWS: usize = 7;
+const ADD_TARGET_GAP_BELOW: f32 = 14.;
+const ADD_TARGET_GAP_ABOVE: f32 = 8.;
+const ADD_TARGET_MARGIN: f32 = 8.;
+
+/// Computes `(left, top, popout_h, list_inner_h, scrollable)` for `createOverwritePopout_4T6RB7`.
+///
+/// Preserves the captured `anchor.bottom + 14` placement whenever the popout fits below (up to 7 visible
+/// rows), flips above `anchor.top - 8` when bottom space is insufficient and more room exists above, and
+/// clamps `list_inner_h` so the popout never clips off the viewport at `1280×720` or shorter.
+fn add_target_layout(
+    anchor: [f32; 4],
+    viewport: [f32; 2],
+    row_count: usize,
+) -> (f32, f32, f32, f32, bool) {
+    let [anchor_left, anchor_top, _, anchor_height] = anchor;
+    let [vw, vh] = viewport;
+    let anchor_bottom = anchor_top + anchor_height;
+    let left = (anchor_left - 183.).clamp(
+        ADD_TARGET_MARGIN,
+        (vw - ADD_TARGET_WIDTH - ADD_TARGET_MARGIN).max(ADD_TARGET_MARGIN),
+    );
+    let chrome_h = ADD_TARGET_HEADER_H + ADD_TARGET_LIST_PAD;
+    let total_rows_h = row_count as f32 * ADD_TARGET_ROW_H;
+    let natural_list_h = (row_count.min(ADD_TARGET_VISIBLE_ROWS) as f32) * ADD_TARGET_ROW_H;
+    let natural_h = chrome_h + natural_list_h;
+
+    let below_top = anchor_bottom + ADD_TARGET_GAP_BELOW;
+    let space_below = (vh - ADD_TARGET_MARGIN - below_top).max(0.);
+    let space_above = (anchor_top - ADD_TARGET_GAP_ABOVE - ADD_TARGET_MARGIN).max(0.);
+
+    let flip_above = natural_h > space_below && space_above > space_below;
+    let available_h = if flip_above { space_above } else { space_below };
+    let desired_list_h = if row_count == 0 {
+        0.
+    } else {
+        let max_list = (available_h - chrome_h).max(ADD_TARGET_ROW_H);
+        natural_list_h.min(max_list)
+    };
+    let max_popout_h = (vh - 2. * ADD_TARGET_MARGIN).max(chrome_h);
+    let popout_h = (chrome_h + desired_list_h).min(max_popout_h);
+    let list_inner_h = if row_count == 0 {
+        0.
+    } else {
+        (popout_h - chrome_h).max(0.)
+    };
+    let raw_top = if flip_above {
+        anchor_top - ADD_TARGET_GAP_ABOVE - popout_h
+    } else {
+        below_top
+    };
+    let top = raw_top.clamp(
+        ADD_TARGET_MARGIN,
+        (vh - popout_h - ADD_TARGET_MARGIN).max(ADD_TARGET_MARGIN),
+    );
+    let scrollable = total_rows_h > list_inner_h + 0.5;
+    (left, top, popout_h, list_inner_h, scrollable)
+}
+
+/// Keyed by the open search `Editor`'s entity id so reopening the popout starts with a fresh `ScrollHandle`
+/// without altering `ChannelSettings`.
+fn add_target_scroll(field: gpui::EntityId) -> gpui::ScrollHandle {
+    thread_local! {
+        static SLOT: std::cell::RefCell<Option<(gpui::EntityId, gpui::ScrollHandle)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    SLOT.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some((known, handle)) = slot.as_ref()
+            && *known == field
+        {
+            return handle.clone();
+        }
+        let handle = gpui::ScrollHandle::new();
+        *slot = Some((field, handle.clone()));
+        handle
+    })
+}
+
 impl Root {
     fn toggle_add_target(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
         let Some(settings) = self.channel_settings.as_mut() else {
@@ -1792,11 +1909,18 @@ impl Root {
             editor.set_placeholder("Role/Member".to_owned());
             editor
         });
-        let events = cx.subscribe(&field, |this, _, event: &crate::editor::EditorEvent, cx| {
-            if matches!(event, crate::editor::EditorEvent::Cancel)
-                && let Some(settings) = this.channel_settings.as_mut()
-            {
-                settings.add_target = None;
+        let events = cx.subscribe(&field, |this, editor, event: &crate::editor::EditorEvent, cx| {
+            match event {
+                crate::editor::EditorEvent::Edited => {
+                    add_target_scroll(editor.entity_id())
+                        .set_offset(gpui::point(px(0.), px(0.)));
+                }
+                crate::editor::EditorEvent::Cancel => {
+                    if let Some(settings) = this.channel_settings.as_mut() {
+                        settings.add_target = None;
+                    }
+                }
+                crate::editor::EditorEvent::Submit(_) => {}
             }
             cx.notify();
         });
@@ -1873,107 +1997,159 @@ impl Root {
             .get("permissions-add-target")
             .copied()?;
         let query = field.read(cx).text().to_owned();
-        let rows = self
-            .add_target_candidates(&query)
-            .into_iter()
-            .map(|(id, kind, name, user)| {
-                let picture = user
-                    .as_ref()
-                    .and_then(|user| self.images.get(&avatar_source(user).0).cloned());
-                div()
-                    .id(SharedString::from(format!("permissions-add-{id}")))
-                    .flex_none()
-                    .h(px(40.))
-                    .rounded(px(4.))
-                    .pl(px(8.))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(color("--interactive-background-hover")))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .when(user.is_some(), |this| {
-                        this.child(div().size(px(32.)).rounded_full().children(
-                            picture.map(|picture| img(picture).size(px(32.)).rounded_full()),
-                        ))
-                        .child(div().w(px(16.)))
-                    })
-                    .child(
+        let candidates = self.add_target_candidates(&query);
+        let row_count = candidates.len();
+        let (left, top, popout_h, list_inner_h, scrollable) = add_target_layout(
+            [
+                anchor.left().into(),
+                anchor.top().into(),
+                anchor.size.width.into(),
+                anchor.size.height.into(),
+            ],
+            [self.viewport.0, self.viewport.1],
+            row_count,
+        );
+        let scroll = add_target_scroll(field.entity_id());
+        let rows = candidates.into_iter().map(|(id, kind, name, user)| {
+            let picture = user
+                .as_ref()
+                .and_then(|user| self.images.get(&avatar_source(user).0).cloned());
+            div()
+                .id(SharedString::from(format!("permissions-add-{id}")))
+                .flex_none()
+                .h(px(ADD_TARGET_ROW_H))
+                .rounded(px(4.))
+                .pl(px(8.))
+                .pr(px(8.))
+                .cursor_pointer()
+                .hover(|style| style.bg(color("--interactive-background-hover")))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .when(user.is_some(), |this| {
+                    this.child(
                         div()
-                            .text_size(px(16.))
-                            .line_height(px(20.))
-                            .text_color(color("--text-default"))
-                            .child(name),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(settings) = this.channel_settings.as_mut() {
-                            settings.perm_edits.insert(id, (0, 0, kind));
-                            settings.perm_target = Some(id);
-                            settings.add_target = None;
-                        }
-                        cx.notify();
-                    }))
-            });
-        // The popout's left is the list's, 8px under the header row.
-        let left = anchor.left() - px(183.);
-        Some(
-            gpui::deferred(
-                div()
-                    .parity("permissions-add")
-                    .id("permissions-add-popout")
-                    .occlude()
-                    .absolute()
-                    .left(left)
-                    .top(anchor.bottom() + px(14.))
-                    .w(px(250.))
-                    .rounded(px(8.))
-                    .bg(solid("--background-base-lower"))
-                    .shadow(vec![gpui::BoxShadow {
-                        color: gpui::hsla(0., 0., 0., 0.24),
-                        offset: gpui::point(px(0.), px(12.)),
-                        blur_radius: px(24.),
-                        spread_radius: px(0.),
-                        inset: false,
-                    }])
-                    .on_mouse_down_out(cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
-                        let on_plus = this
-                            .tip_anchors
-                            .borrow()
-                            .get("permissions-add-target")
-                            .is_some_and(|bounds| bounds.contains(&event.position));
-                        if !on_plus && let Some(settings) = this.channel_settings.as_mut() {
-                            settings.add_target = None;
-                        }
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .pt(px(12.))
-                            .px(px(12.))
-                            .pb(px(8.))
-                            .child(
-                                div()
-                                    .mb(px(8.))
-                                    .text_size(px(16.))
-                                    .line_height(px(20.))
-                                    .font_weight(FontWeight(500.))
-                                    .text_color(color("--text-strong"))
-                                    .child("Add:"),
-                            )
-                            .child(
-                                div()
-                                    .h(px(40.))
-                                    .rounded(px(8.))
-                                    .border_1()
-                                    .border_color(color("--input-border-active"))
-                                    .bg(color("--input-background-default"))
-                                    .pl(px(12.))
-                                    .pr(px(8.))
-                                    .flex()
-                                    .items_center()
-                                    .child(div().flex_1().min_w(px(0.)).child(field.clone())),
+                            .size(px(32.))
+                            .flex_none()
+                            .rounded_full()
+                            .children(
+                                picture.map(|picture| img(picture).size(px(32.)).rounded_full()),
                             ),
                     )
-                    .child(div().p(px(4.)).flex().flex_col().children(rows)),
+                    .child(div().w(px(16.)).flex_none())
+                })
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(16.))
+                        .line_height(px(20.))
+                        .text_color(color("--text-default"))
+                        .child(name),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(settings) = this.channel_settings.as_mut() {
+                        settings.perm_edits.insert(id, (0, 0, kind));
+                        settings.perm_target = Some(id);
+                        settings.add_target = None;
+                    }
+                    cx.notify();
+                }))
+        });
+        let card = div()
+            .parity("permissions-add")
+            .id("permissions-add-popout")
+            .occlude()
+            .w(px(ADD_TARGET_WIDTH))
+            .h(px(popout_h))
+            .rounded(px(8.))
+            .bg(solid("--background-base-lower"))
+            .shadow(vec![gpui::BoxShadow {
+                color: gpui::hsla(0., 0., 0., 0.24),
+                offset: gpui::point(px(0.), px(12.)),
+                blur_radius: px(24.),
+                spread_radius: px(0.),
+                inset: false,
+            }])
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .on_mouse_down_out(cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
+                let on_plus = this
+                    .tip_anchors
+                    .borrow()
+                    .get("permissions-add-target")
+                    .is_some_and(|bounds| bounds.contains(&event.position));
+                if !on_plus && let Some(settings) = this.channel_settings.as_mut() {
+                    settings.add_target = None;
+                }
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex_none()
+                    .pt(px(12.))
+                    .px(px(12.))
+                    .pb(px(8.))
+                    .child(
+                        div()
+                            .mb(px(8.))
+                            .text_size(px(16.))
+                            .line_height(px(20.))
+                            .font_weight(FontWeight(500.))
+                            .text_color(color("--text-strong"))
+                            .child("Add:"),
+                    )
+                    .child(
+                        div()
+                            .h(px(40.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(color("--input-border-active"))
+                            .bg(color("--input-background-default"))
+                            .pl(px(12.))
+                            .pr(px(8.))
+                            .flex()
+                            .items_center()
+                            .child(div().flex_1().min_w(px(0.)).child(field.clone())),
+                    ),
+            )
+            .child(
+                // `listBox_b5PEJH` (`941030`, `auto_tqapBM`): rows past `ADD_TARGET_VISIBLE_ROWS` (or the
+                // clamped viewport height) scroll inside with an 8px thumb in a 16px right gutter.
+                div()
+                    .flex_none()
+                    .h(px(list_inner_h + ADD_TARGET_LIST_PAD))
+                    .p(px(4.))
+                    .child(
+                        div()
+                            .relative()
+                            .size_full()
+                            .child(
+                                div()
+                                    .id("permissions-add-list")
+                                    .size_full()
+                                    .when(scrollable, |list| {
+                                        list.pr(px(super::scrollbar::AUTO.gutter))
+                                    })
+                                    .flex()
+                                    .flex_col()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&scroll)
+                                    .children(rows),
+                            )
+                            .when(scrollable, |box_| {
+                                box_.child(super::scrollbar::auto_vertical(scroll))
+                            }),
+                    ),
+            );
+        Some(
+            gpui::deferred(
+                gpui::anchored()
+                    .anchor(gpui::Anchor::TopLeft)
+                    .position(gpui::point(px(left), px(top)))
+                    .snap_to_window_with_margin(px(ADD_TARGET_MARGIN))
+                    .child(card),
             )
             .with_priority(3)
             .into_any_element(),
@@ -1984,8 +2160,8 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::{
-        VIEW_CHANNEL, expires_in, incident_body, lifts_lockdown, permissions,
-        private_channel_overwrites,
+        ADD_TARGET_MARGIN, VIEW_CHANNEL, add_target_layout, expires_in, incident_body,
+        lifts_lockdown, permissions, private_channel_overwrites,
     };
 
     /// Module 671576: the feedback of module 336496 follows only a save that lifts every pause that was on.
@@ -2071,5 +2247,41 @@ mod tests {
             private_channel_overwrites(0, VIEW_CHANNEL | permissions::CONNECT | 4, false, true),
             (0, 4)
         );
+    }
+
+    #[test]
+    fn add_target_popout_flips_and_clamps_with_scroll_at_720p() {
+        // 1-row golden capture position (`add-permission-target-darker-cozy`): stays below at anchor.bottom + 14.
+        let (left, top, popout_h, list_h, scrollable) =
+            add_target_layout([596., 424., 16., 16.], [1280., 720.], 1);
+        assert_eq!((left, top, popout_h, list_h, scrollable), (413., 454., 136., 40., false));
+
+        // 10 rows at 1280x720: flips above `+`, caps at 7 visible rows (280px), and enables auto scrollbar.
+        let (left, top, popout_h, list_h, scrollable) =
+            add_target_layout([596., 424., 16., 16.], [1280., 720.], 10);
+        assert_eq!(left, 413.);
+        assert_eq!(list_h, 280.);
+        assert_eq!(popout_h, 376.);
+        assert_eq!(top, 40.);
+        assert!(top >= ADD_TARGET_MARGIN && top + popout_h <= 424.);
+        assert!(scrollable);
+
+        // Near top with 10 rows: fits below at 7 visible rows with scroll.
+        let (_, top, popout_h, list_h, scrollable) =
+            add_target_layout([596., 100., 16., 16.], [1280., 720.], 10);
+        assert_eq!((top, popout_h, list_h, scrollable), (130., 376., 280., true));
+
+        // Tight viewport where even 6 rows don't fit unclipped: clamps list height and turns scroll on.
+        let (_, top, popout_h, list_h, scrollable) =
+            add_target_layout([596., 260., 16., 16.], [1280., 520.], 6);
+        assert!(top >= ADD_TARGET_MARGIN);
+        assert!(top + popout_h <= 520. - ADD_TARGET_MARGIN);
+        assert!(list_h < 240.);
+        assert!(scrollable);
+
+        // Left edge clamping and empty candidate list.
+        let (left, _, popout_h, list_h, scrollable) =
+            add_target_layout([100., 200., 16., 16.], [1280., 720.], 0);
+        assert_eq!((left, popout_h, list_h, scrollable), (8., 96., 0., false));
     }
 }

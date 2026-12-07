@@ -95,11 +95,38 @@ pub(crate) fn address(
     }
 }
 
-/// `toDiscordGif` of Tenor (the desktop's `webm` format reads `tinywebm`).
+fn is_webm_url(url: &str) -> bool {
+    url.split(['?', '#'])
+        .next()
+        .is_some_and(|path| path.to_ascii_lowercase().ends_with(".webm"))
+}
+
+/// `toDiscordGif` of Tenor: prefers compact decodable image previews (`tinywebp` / `tinygif` / `nanogif`) in `src`
+/// while retaining full-resolution `gif` in `gif_src`, never returning `.webm` in `src`.
 pub(crate) fn tenor_gif(item: &Value) -> Option<Value> {
     let media = &item["media"][0];
     let gif = &media["gif"];
-    let small = &media["tinywebm"];
+    let gif_url = gif["url"].as_str().filter(|u| !u.is_empty())?;
+    let small = ["tinywebp", "tinygif", "nanogif", "mediumgif", "gif"]
+        .into_iter()
+        .map(|key| &media[key])
+        .find(|entry| {
+            entry["url"]
+                .as_str()
+                .is_some_and(|u| !u.is_empty() && !is_webm_url(u))
+        })?;
+    let dims = if small["dims"].as_array().is_some_and(|a| a.len() >= 2) {
+        &small["dims"]
+    } else if gif["dims"].as_array().is_some_and(|a| a.len() >= 2) {
+        &gif["dims"]
+    } else {
+        &media["tinywebm"]["dims"]
+    };
+    let preview = small["preview"]
+        .as_str()
+        .or_else(|| gif["preview"].as_str())
+        .or_else(|| media["tinywebm"]["preview"].as_str())
+        .unwrap_or(gif_url);
     let title = item["title"]
         .as_str()
         .filter(|title| !title.is_empty())
@@ -109,20 +136,44 @@ pub(crate) fn tenor_gif(item: &Value) -> Option<Value> {
         "id": item["id"].as_str()?,
         "title": title,
         "url": item["itemurl"].as_str()?,
-        "gif_src": gif["url"].as_str()?,
+        "gif_src": gif_url,
         "src": small["url"].as_str()?,
-        "width": small["dims"][0],
-        "height": small["dims"][1],
-        "preview": small["preview"],
+        "width": dims[0],
+        "height": dims[1],
+        "preview": preview,
     }))
 }
 
-/// `toDiscordGif` of Giphy (the desktop's `webm` format reads `mp4`).
+/// `toDiscordGif` of Giphy: prefers compact animated WebP (`fixed_width.webp` / `fixed_height.webp`) in `src` while
+/// retaining full-resolution `original.url` in `gif_src`.
 pub(crate) fn giphy_gif(item: &Value) -> Option<Value> {
     let images = &item["images"];
-    let original = images["original"]["url"].as_str()?;
-    let fixed = &images["fixed_height"];
-    let src = fixed["mp4"].as_str()?;
+    let original = images["original"]["url"].as_str().filter(|u| !u.is_empty())?;
+    let fixed_width = &images["fixed_width"];
+    let fixed_height = &images["fixed_height"];
+    fn non_empty(v: &Value) -> Option<&str> {
+        v.as_str().filter(|u| !u.is_empty() && !is_webm_url(u))
+    }
+    let (src, sized) = if let Some(url) = non_empty(&fixed_width["webp"]) {
+        (url, fixed_width)
+    } else if let Some(url) = non_empty(&fixed_height["webp"]) {
+        (url, fixed_height)
+    } else if let Some(url) = non_empty(&fixed_width["url"]) {
+        (url, fixed_width)
+    } else if let Some(url) = non_empty(&fixed_height["url"]) {
+        (url, fixed_height)
+    } else if let Some(url) = non_empty(&fixed_height["mp4"]) {
+        (url, fixed_height)
+    } else {
+        (original, &images["original"])
+    };
+    let dims = if sized["width"].as_str().is_some() && sized["height"].as_str().is_some() {
+        sized
+    } else if fixed_height["width"].as_str().is_some() && fixed_height["height"].as_str().is_some() {
+        fixed_height
+    } else {
+        &images["original"]
+    };
     let number = |value: &Value| value.as_str().and_then(|text| text.parse::<f64>().ok());
     Some(json!({
         "id": item["id"].as_str()?,
@@ -130,8 +181,8 @@ pub(crate) fn giphy_gif(item: &Value) -> Option<Value> {
         "url": item["url"].as_str()?,
         "gif_src": original,
         "src": src,
-        "width": number(&fixed["width"]),
-        "height": number(&fixed["height"]),
+        "width": number(&dims["width"]),
+        "height": number(&dims["height"]),
         "preview": images["fixed_height_still"]["url"].as_str().unwrap_or(original),
     }))
 }
@@ -155,10 +206,13 @@ pub(crate) fn categories(provider: Provider, body: &Value) -> Value {
             .into_iter()
             .flatten()
             .filter_map(|category| {
+                let images = &category["gif"]["images"];
                 Some((
                     category["name"].as_str()?.to_owned(),
-                    category["gif"]["images"]["fixed_height"]["url"]
-                        .as_str()?
+                    images["fixed_width"]["webp"]
+                        .as_str()
+                        .or_else(|| images["fixed_height"]["webp"].as_str())
+                        .or_else(|| images["fixed_height"]["url"].as_str())?
                         .to_owned(),
                 ))
             })
@@ -248,5 +302,78 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn provider_src_prefers_compact_webp_or_gif_and_never_emits_webm() {
+        let tenor_webp = json!({
+            "id": "10",
+            "title": "wave",
+            "itemurl": "https://tenor.com/view/10",
+            "media": [{
+                "gif": {"url": "https://media.tenor.com/x/full.gif", "dims": [498, 280]},
+                "tinywebm": {"url": "https://media.tenor.com/x/tiny.webm", "dims": [220, 124]},
+                "tinywebp": {"url": "https://media.tenor.com/x/tiny.webp", "dims": [220, 124], "preview": "https://media.tenor.com/x/p.png"},
+                "tinygif": {"url": "https://media.tenor.com/x/tiny.gif", "dims": [220, 124]}
+            }]
+        });
+        let out = tenor_gif(&tenor_webp).unwrap();
+        assert_eq!(out["src"], "https://media.tenor.com/x/tiny.webp");
+        assert_eq!(out["gif_src"], "https://media.tenor.com/x/full.gif");
+
+        let tenor_tinygif = json!({
+            "id": "11",
+            "itemurl": "https://tenor.com/view/11",
+            "media": [{
+                "gif": {"url": "https://media.tenor.com/y/full.gif"},
+                "tinywebm": {"url": "https://media.tenor.com/y/tiny.webm", "dims": [200, 100]},
+                "tinygif": {"url": "https://media.tenor.com/y/tiny.gif", "dims": [200, 100]},
+                "nanogif": {"url": "https://media.tenor.com/y/nano.gif", "dims": [90, 45]}
+            }]
+        });
+        let out = tenor_gif(&tenor_tinygif).unwrap();
+        assert_eq!(out["src"], "https://media.tenor.com/y/tiny.gif");
+        assert_eq!(out["gif_src"], "https://media.tenor.com/y/full.gif");
+
+        let tenor_nanogif = json!({
+            "id": "12",
+            "itemurl": "https://tenor.com/view/12",
+            "media": [{
+                "gif": {"url": "https://media.tenor.com/z/full.gif"},
+                "tinywebm": {"url": "https://media.tenor.com/z/tiny.webm", "dims": [200, 100]},
+                "nanogif": {"url": "https://media.tenor.com/z/nano.gif", "dims": [120, 60]}
+            }]
+        });
+        let out = tenor_gif(&tenor_nanogif).unwrap();
+        assert_eq!(out["src"], "https://media.tenor.com/z/nano.gif");
+
+        // When only `gif` and `tinywebm` are present, fall back to `gif` instead of leaking `.webm`.
+        let tenor_webm_fallback = json!({
+            "id": "13",
+            "itemurl": "https://tenor.com/view/13",
+            "media": [{
+                "gif": {"url": "https://media.tenor.com/w/full.gif"},
+                "tinywebm": {"url": "https://media.tenor.com/w/tiny.webm", "dims": [220, 120]}
+            }]
+        });
+        let out = tenor_gif(&tenor_webm_fallback).unwrap();
+        assert_eq!(out["src"], "https://media.tenor.com/w/full.gif");
+        assert!(!out["src"].as_str().unwrap().ends_with(".webm"));
+
+        let giphy_webp = json!({
+            "id": "g1",
+            "title": "cat",
+            "url": "https://giphy.com/gifs/g1",
+            "images": {
+                "original": {"url": "https://media.giphy.com/media/g1/giphy.gif", "width": "480", "height": "270"},
+                "fixed_width": {"webp": "https://media.giphy.com/media/g1/200w.webp", "url": "https://media.giphy.com/media/g1/200w.gif", "width": "200", "height": "113"},
+                "fixed_height": {"mp4": "https://media.giphy.com/media/g1/200.mp4", "width": "356", "height": "200"}
+            }
+        });
+        let out = giphy_gif(&giphy_webp).unwrap();
+        assert_eq!(out["src"], "https://media.giphy.com/media/g1/200w.webp");
+        assert_eq!(out["gif_src"], "https://media.giphy.com/media/g1/giphy.gif");
+        assert_eq!(out["width"], 200.0);
+        assert_eq!(out["height"], 113.0);
     }
 }

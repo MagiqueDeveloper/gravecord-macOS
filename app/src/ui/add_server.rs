@@ -144,7 +144,7 @@ pub(crate) const TEMPLATES: [Template; 7] = [
             ("20", None, "Voice Channels", CATEGORY),
             ("21", Some("20"), "Lounge", VOICE),
             ("22", Some("20"), "Meeting Room 1", VOICE),
-            ("22", Some("20"), "Meeting Room 2", VOICE),
+            ("23", Some("20"), "Meeting Room 2", VOICE),
         ],
     },
     Template {
@@ -217,9 +217,53 @@ pub(crate) fn invite_code(text: &str) -> Option<String> {
         let code = dc_state::coded_links::split_invite_key(&key).base_code;
         return Some(code);
     }
-    text.chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '-')
-        .then(|| text.to_owned())
+    let stripped = text
+        .split_once("://")
+        .filter(|(scheme, _)| {
+            scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")
+        })
+        .map(|(_, rest)| rest)
+        .unwrap_or(text);
+    let stripped = stripped
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/');
+    let stripped = if stripped
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("www."))
+    {
+        &stripped[4..]
+    } else {
+        stripped
+    };
+    let candidate = if let Some((host, rest)) = stripped.split_once('/') {
+        if host.eq_ignore_ascii_case("discord.gg") {
+            rest
+        } else if matches!(
+            host.to_ascii_lowercase().as_str(),
+            "discord.com"
+                | "discordapp.com"
+                | "canary.discord.com"
+                | "ptb.discord.com"
+                | "canary.discordapp.com"
+                | "ptb.discordapp.com"
+        ) && rest
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("invite/"))
+        {
+            &rest[7..]
+        } else {
+            text
+        }
+    } else {
+        text
+    };
+    (!candidate.is_empty()
+        && candidate
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+    .then(|| candidate.to_owned())
 }
 
 fn picture(bytes: &'static [u8]) -> Arc<gpui::Image> {
@@ -533,8 +577,7 @@ impl Root {
                     }
                     None => {
                         if let Some(add) = self.add_server.as_mut() {
-                            add.error =
-                                Some("Please enter a valid invite link or invite code.".to_owned());
+                            add.error = Some(dc_intl::t("IRq5ah").to_owned());
                         }
                     }
                 }
@@ -650,14 +693,20 @@ impl Root {
                     .id("add-server-close")
                     .absolute()
                     .top(px(12.))
-                    .right(px(16.))
+                    .right(px(12.))
                     .size(px(32.))
                     .rounded(px(3.))
+                    .opacity(0.5)
+                    .hover(|style| {
+                        style
+                            .opacity(1.0)
+                            .text_color(color("--interactive-text-hover"))
+                    })
                     .cursor_pointer()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(icon("modal_close", 16., "--text-strong"))
+                    .child(icon("modal_close", 24., "--icon-strong"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.add_server = None;
                         cx.notify();
@@ -687,6 +736,7 @@ impl Root {
         div()
             .id(id)
             .cursor_pointer()
+            .hover(|style| style.underline())
             .text_size(px(if brand { 14. } else { 16. }))
             .line_height(px(if brand { 18. } else { 20. }))
             .font_weight(FontWeight(500.))
@@ -703,18 +753,20 @@ impl Root {
     fn add_primary(
         id: &'static str,
         label: &'static str,
-        width: f32,
+        min_width: f32,
         cx: &mut Context<Self>,
         run: impl Fn(&mut Root, &mut Window, &mut Context<Root>) + 'static,
     ) -> AnyElement {
         div()
             .id(id)
-            .w(px(width))
+            .min_w(px(min_width))
+            .px(px(15.))
             .h(px(40.))
             .rounded(px(8.))
             .border_1()
             .border_color(rgba(0xffffff14))
             .bg(color("--control-primary-background-default"))
+            .hover(|style| style.bg(color("--control-primary-background-hover")))
             .cursor_pointer()
             .flex()
             .items_center()
@@ -728,21 +780,47 @@ impl Root {
             .into_any_element()
     }
 
-    fn field(&self, editor: Entity<Editor>) -> AnyElement {
+    fn field(
+        &self,
+        editor: Entity<Editor>,
+        has_error: bool,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let focused = editor.read(cx).focus_handle(cx).is_focused(window);
+        let bg = color(if has_error {
+            "--input-background-error-default"
+        } else {
+            "--input-background-default"
+        });
+        let border = color(if has_error {
+            "--input-border-error-default"
+        } else if focused {
+            "--input-border-active"
+        } else {
+            "--input-border-default"
+        });
         div()
             .h(px(40.))
             .rounded(px(8.))
-            .border_1()
-            .border_color(color("--input-border-active"))
-            .bg(color("--input-background-default"))
-            .px(px(12.))
+            .bg(bg)
+            .when(focused, |box_| box_.border_2().px(px(11.)))
+            .when(!focused, |box_| box_.border_1().px(px(12.)))
+            .border_color(border)
+            .when(!focused && !has_error, |box_| {
+                box_.hover(|style| style.border_color(color("--input-border-hover")))
+            })
             .flex()
             .items_center()
             .child(div().flex_1().min_w(px(0.)).child(editor))
             .into_any_element()
     }
 
-    pub(super) fn add_server_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn add_server_modal(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let add = self.add_server.as_ref()?;
         let (name, invite, topic) = (add.name.clone(), add.invite.clone(), add.topic.clone());
         let name_ready = !name.read(cx).text().trim().is_empty() && !add.submitting;
@@ -886,7 +964,11 @@ impl Root {
                                         .child("*"),
                                 ),
                         )
-                        .child(div().mt(px(8.)).child(self.field(name)))
+                        .child(
+                            div()
+                                .mt(px(8.))
+                                .child(self.field(name, error.is_some(), window, cx)),
+                        )
                         .children(error.clone().map(|message| {
                             div()
                                 .mt(px(8.))
@@ -926,18 +1008,32 @@ impl Root {
                 )
                 .into_any_element(),
             Step::Join => {
-                let sample = |text: &'static str| {
+                let sample = |index: usize, text: &'static str, cx: &mut Context<Self>| {
                     div()
+                        .id(SharedString::from(format!("add-server-sample-{index}")))
                         .h(px(28.))
-                        .px(px(5.))
-                        .rounded(px(3.))
-                        .bg(rgba(muted_card()))
+                        .p(px(4.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(color("--border-muted"))
+                        .bg(color("--background-mod-muted"))
+                        .hover(|style| style.bg(color("--interactive-background-hover")))
+                        .cursor_pointer()
                         .flex()
                         .items_center()
                         .text_size(px(14.))
                         .line_height(px(18.))
                         .text_color(color("--text-strong"))
                         .child(text)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(add) = this.add_server.as_mut() {
+                                add.error = None;
+                                let editor = add.invite.clone();
+                                editor.update(cx, |editor, _| editor.set_text(text));
+                                window.focus(&editor.read(cx).focus_handle(cx), cx);
+                            }
+                            cx.notify();
+                        }))
                 };
                 div()
                     .w_full()
@@ -954,7 +1050,7 @@ impl Root {
                             .line_height(px(20.))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--text-strong"))
-                            .child("Invite link")
+                            .child(dc_intl::t("qreV25"))
                             .child(
                                 div()
                                     .ml(px(4.))
@@ -962,15 +1058,28 @@ impl Root {
                                     .child("*"),
                             ),
                     )
-                    .child(div().mt(px(8.)).child(self.field(invite)))
+                    .child(
+                        div()
+                            .mt(px(8.))
+                            .child(self.field(invite, error.is_some(), window, cx)),
+                    )
                     .children(error.clone().map(|message| {
-                        div().mt(px(8.)).child(super::motion::messages::status_message(
+                        div().mt(px(4.)).child(super::motion::messages::status_message(
                             "add-server-join-error",
                             div()
-                                .text_size(px(12.))
-                                .line_height(px(16.))
-                                .text_color(color("--text-feedback-critical"))
-                                .child(message),
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(icon("shop_circle_error", 12., "--text-feedback-critical"))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .text_size(px(12.))
+                                        .line_height(px(16.))
+                                        .text_color(color("--text-feedback-critical"))
+                                        .child(message),
+                                ),
                         ))
                     }))
                     .child(
@@ -980,36 +1089,42 @@ impl Root {
                             .text_size(px(14.))
                             .line_height(px(18.))
                             .font_weight(FontWeight(500.))
-                            .text_color(color("--text-muted"))
-                            .child("Invites should look like"),
+                            .text_color(color("--text-subtle"))
+                            .child(dc_intl::t("Bnq46H")),
                     )
                     .child(
                         div()
-                            .mt(px(0.))
-                            .p(px(4.))
+                            .py(px(12.))
+                            .px(px(4.))
                             .flex()
                             .flex_wrap()
                             .gap(px(8.))
-                            .child(sample("hTKzmak"))
-                            .child(sample("https://discord.gg/hTKzmak"))
-                            .child(sample("https://discord.gg/wumpus-friends")),
+                            .child(sample(0, "hTKzmak", cx))
+                            .child(sample(1, "https://discord.gg/hTKzmak", cx))
+                            .child(sample(2, "https://discord.gg/wumpus-friends", cx)),
                     )
                     .child(
                         div()
                             .id("add-server-discover")
-                            .mt(px(0.))
                             .h(px(76.))
                             .rounded(px(8.))
-                            .bg(color("--background-surface-higher"))
+                            .bg(color("--background-base-lower"))
+                            .hover(|style| style.bg(color("--interactive-background-hover")))
+                            .active(|style| style.bg(color("--interactive-background-active")))
                             .px(px(12.))
                             .cursor_pointer()
                             .flex()
                             .items_center()
-                            .gap(px(12.))
-                            .child(img(template_icon("add_server_discover")).size(px(40.)))
+                            .child(
+                                img(template_icon("add_server_discover"))
+                                    .flex_none()
+                                    .size(px(40.))
+                                    .mr(px(12.)),
+                            )
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w(px(0.))
                                     .flex()
                                     .flex_col()
                                     .child(
@@ -1019,19 +1134,23 @@ impl Root {
                                             .line_height(px(20.))
                                             .font_weight(FontWeight(600.))
                                             .text_color(color("--text-strong"))
-                                            .child("Don't have an invite?"),
+                                            .child(dc_intl::t("DwDxDU")),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(12.))
                                             .line_height(px(16.))
                                             .text_color(color("--text-default"))
-                                            .child(
-                                                "Check out Discoverable communities in Server Discovery.",
-                                            ),
+                                            .child(dc_intl::t("5RL4CD")),
                                     ),
                             )
-                            .child(img(template_icon("add_server_arrow")).size(px(20.)))
+                            .child(
+                                img(template_icon("add_server_arrow"))
+                                    .flex_none()
+                                    .size(px(20.))
+                                    .ml_auto()
+                                    .mr(px(16.)),
+                            )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.add_server = None;
                                 this.open_discover(super::discover::Place::Servers, cx);
@@ -1106,8 +1225,8 @@ impl Root {
                 cx,
             ),
             Step::Join => Self::add_header(
-                "Join a Server",
-                Self::subtitle("Enter an invite below to join an existing server", 14., 18.),
+                dc_intl::t("riOUtB"),
+                Self::subtitle(dc_intl::t("7jub2t"), 14., 18.),
                 0.,
                 cx,
             ),
@@ -1222,23 +1341,48 @@ impl Root {
                 .px(px(24.))
                 .py(px(16.))
                 .h(px(72.))
+                .bg(super::settings::client_theme::solid(
+                    "--modal-footer-background",
+                ))
                 .flex()
                 .items_center()
                 .justify_between()
                 .child(Self::add_text_button(
                     "add-server-back",
-                    "Back",
+                    dc_intl::t("13/7kX"),
                     true,
                     cx,
                     |this, window, cx| this.add_server_step(Step::Pick, window, cx),
                 ))
-                .child(Self::add_primary(
-                    "add-server-join-go",
-                    "Join Server",
-                    110.,
-                    cx,
-                    |this, window, cx| this.add_server_submit(window, cx),
-                ))
+                .child(if add.submitting {
+                    div()
+                        .id("add-server-join-go")
+                        .min_w(px(100.))
+                        .px(px(15.))
+                        .h(px(40.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgba(0xffffff14))
+                        .bg(color("--control-primary-background-default"))
+                        .opacity(0.5)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(16.))
+                        .line_height(px(20.))
+                        .font_weight(FontWeight(500.))
+                        .text_color(color("--white"))
+                        .child(dc_intl::t("Ts/9Ac"))
+                        .into_any_element()
+                } else {
+                    Self::add_primary(
+                        "add-server-join-go",
+                        dc_intl::t("Ts/9Ac"),
+                        100.,
+                        cx,
+                        |this, window, cx| this.add_server_submit(window, cx),
+                    )
+                })
                 .into_any_element(),
             Step::ChannelPrompt => div()
                 .flex_none()
@@ -1293,10 +1437,8 @@ impl Root {
             .w(px(444.))
             .rounded(px(12.))
             .border_1()
-            .border_color(color("--border-subtle"))
-            .bg(super::settings::client_theme::solid(
-                "--background-surface-high",
-            ))
+            .border_color(color("--border-normal"))
+            .bg(super::settings::client_theme::solid("--modal-background"))
             .shadow(vec![super::shadow_high()])
             .flex()
             .flex_col()
@@ -2427,6 +2569,10 @@ mod tests {
     fn invites_are_read_from_codes_and_links() {
         assert_eq!(invite_code("hTKzmak").as_deref(), Some("hTKzmak"));
         assert_eq!(
+            invite_code("my_server_code").as_deref(),
+            Some("my_server_code")
+        );
+        assert_eq!(
             invite_code(" https://discord.gg/hTKzmak ").as_deref(),
             Some("hTKzmak")
         );
@@ -2435,11 +2581,32 @@ mod tests {
             Some("wumpus-friends")
         );
         assert_eq!(
+            invite_code("https://discord.gg/wumpus_friends").as_deref(),
+            Some("wumpus_friends")
+        );
+        assert_eq!(
             invite_code("discord.com/invite/abc123").as_deref(),
             Some("abc123")
         );
         assert_eq!(invite_code(""), None);
         assert_eq!(invite_code("not an invite!"), None);
+        for k in [
+            "riOUtB", "7jub2t", "qreV25", "Bnq46H", "DwDxDU", "5RL4CD", "Ts/9Ac", "13/7kX",
+            "IRq5ah", "GEYI+Z", "dDZRdy",
+        ] {
+            assert!(dc_intl::has_key(k), "missing join-server key {k}");
+        }
+    }
+
+    #[test]
+    fn school_club_template_has_unique_channel_ids() {
+        let club = TEMPLATES.iter().find(|t| t.id == "SCHOOL_CLUB").unwrap();
+        let mut seen = std::collections::HashSet::new();
+        for (id, _, _, _) in club.channels {
+            assert!(seen.insert(*id), "duplicate channel id {id} in SCHOOL_CLUB");
+        }
+        assert!(seen.contains("22"));
+        assert!(seen.contains("23"));
     }
 
     #[test]

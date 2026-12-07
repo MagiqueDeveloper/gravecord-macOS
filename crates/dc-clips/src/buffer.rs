@@ -67,6 +67,11 @@ impl VideoRing {
         *self = Self::default();
     }
 
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.frames.capacity()
+    }
+
     /// Adds an access unit. `timestamp` is the encoder's 90 kHz value (it wraps like an RTP timestamp).
     pub fn push(&mut self, arrival_ms: u64, timestamp: u32, keyframe: bool, data: Vec<u8>) {
         let delta = match self.last_timestamp {
@@ -192,7 +197,12 @@ impl AudioRing {
     }
 
     pub fn clear(&mut self) {
-        self.packets.clear();
+        *self = Self::default();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.packets.capacity()
     }
 
     pub fn push(&mut self, packet: AudioPacket) {

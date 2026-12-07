@@ -53,6 +53,10 @@ fn caps(config: &VodConfig) -> Option<gst::Caps> {
 }
 
 impl GstDecoder {
+    pub(super) fn open_with_hardware(config: &VodConfig, _prefer_hardware: bool) -> Result<Self> {
+        Self::open(config)
+    }
+
     pub(super) fn open(config: &VodConfig) -> Result<Self> {
         if config.codec == VideoCodec::Av1 {
             return Err(Error::Unsupported("this codec through GStreamer"));
@@ -283,10 +287,5 @@ fn nv12(buffer: &gst::BufferRef, info: &video::VideoInfo) -> Option<Picture> {
         width.div_ceil(2) as usize * 2,
         height.div_ceil(2) as usize,
     )?;
-    Some(Picture {
-        width,
-        height,
-        layout: Layout::Nv12,
-        data,
-    })
+    Picture::nv12(width, height, data)
 }

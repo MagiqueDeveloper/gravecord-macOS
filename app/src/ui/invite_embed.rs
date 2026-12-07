@@ -310,6 +310,158 @@ pub(super) fn banner_png(base: [u8; 3], width: u32, height: u32) -> Vec<u8> {
     bytes
 }
 
+/// Pure helper mirroring module 9994 `oO`: prefers `body["profile"]` when present as an object,
+/// falling back to `body["guild"]` + top-level approximate counts. Never copies `guild.banner` into
+/// `custom_banner` so `/discovery-splashes/` never receives a guild banner hash.
+pub(super) fn invite_profile_from_body(
+    body: &serde_json::Value,
+) -> Option<super::discover::profile::Profile> {
+    if body["profile"].is_object()
+        && let Some(mut profile) = super::discover::profile::parse_profile(&body["profile"])
+    {
+        if body["profile"]["online_count"].is_null() {
+            profile.online = body["approximate_presence_count"].as_u64().unwrap_or(0);
+        }
+        if body["profile"]["member_count"].is_null() {
+            profile.members = body["approximate_member_count"].as_u64().unwrap_or(0);
+        }
+        if profile.custom_banner.is_none() {
+            profile.custom_banner = body["guild"]["discovery_splash"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
+        return Some(profile);
+    }
+    let guild = body.get("guild").filter(|value| value.is_object())?;
+    let id: Id = guild["id"]
+        .as_str()
+        .and_then(|text| text.parse().ok())
+        .or_else(|| guild["id"].as_u64())?;
+    let non_empty = |value: &serde_json::Value| {
+        value
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    };
+    let tag = non_empty(&guild["profile"]["tag"]).or_else(|| non_empty(&guild["clan"]["tag"]));
+    let badge_hash =
+        non_empty(&guild["profile"]["badge"]).or_else(|| non_empty(&guild["clan"]["badge"]));
+    Some(super::discover::profile::Profile {
+        id,
+        name: guild["name"].as_str().unwrap_or_default().to_owned(),
+        description: guild["description"].as_str().unwrap_or_default().to_owned(),
+        icon: non_empty(&guild["icon"]),
+        custom_banner: non_empty(&guild["discovery_splash"]),
+        online: guild["approximate_presence_count"]
+            .as_u64()
+            .or_else(|| body["approximate_presence_count"].as_u64())
+            .unwrap_or(0),
+        members: guild["approximate_member_count"]
+            .as_u64()
+            .or_else(|| body["approximate_member_count"].as_u64())
+            .unwrap_or(0),
+        brand_color: None,
+        visibility: 0,
+        traits: Vec::new(),
+        games: Vec::new(),
+        activity: std::collections::HashMap::new(),
+        features: guild["features"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|feature| feature.as_str().map(str::to_owned))
+            .collect(),
+        tag,
+        badge_hash,
+        boosts: guild["premium_subscription_count"].as_u64().unwrap_or(0),
+        tier: guild["premium_tier"].as_u64().unwrap_or(0),
+    })
+}
+
+/// Banner URL rule (module 649640 `_3` + safe `banners/` fallback): only discoverable guilds use a photo banner.
+/// `custom_banner_or_splash` maps to `/discovery-splashes/{id}/{hash}.jpg?size={ladder(512 * dpr)}`; `guild_banner`
+/// is only ever requested from `/banners/{id}/{hash}.webp?size=512`.
+pub(super) fn guild_banner_cdn_url(
+    guild: Id,
+    features: &[String],
+    custom_banner_or_splash: Option<&str>,
+    guild_banner: Option<&str>,
+    dpr: f32,
+) -> Option<String> {
+    if !features.iter().any(|feature| feature == "DISCOVERABLE") {
+        return None;
+    }
+    if let Some(hash) = custom_banner_or_splash.filter(|hash| !hash.is_empty()) {
+        return Some(super::message_header::discovery_splash_url_at(
+            guild, hash, dpr,
+        ));
+    }
+    guild_banner
+        .filter(|hash| !hash.is_empty())
+        .map(|hash| format!("https://cdn.discordapp.com/banners/{guild}/{hash}.webp?size=512"))
+}
+
+/// Call-to-action classification for an invite card (module 461888).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InviteCta {
+    GoToServer,
+    AcceptRoles,
+    ViewApplicationStatus,
+    ApplyToJoin,
+    Join,
+}
+
+impl InviteCta {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::GoToServer => dc_intl::t("IRoQXr"),
+            Self::AcceptRoles => dc_intl::t("MMlhsr"),
+            Self::ViewApplicationStatus => dc_intl::t("4yfIDk"),
+            Self::ApplyToJoin => dc_intl::t("7XdMW2"),
+            Self::Join => dc_intl::t("VJlc0S"),
+        }
+    }
+}
+
+pub(super) fn invite_cta_kind(
+    joined: bool,
+    missing_invite_role: bool,
+    has_pending_application: bool,
+    features: &[String],
+    invite_flags: u64,
+) -> InviteCta {
+    if joined {
+        return if missing_invite_role {
+            InviteCta::AcceptRoles
+        } else {
+            InviteCta::GoToServer
+        };
+    }
+    if has_pending_application {
+        return InviteCta::ViewApplicationStatus;
+    }
+    let has = |feature: &str| features.iter().any(|known| known == feature);
+    let bypass = (invite_flags & super::invite::IS_APPLICATION_BYPASS) != 0;
+    if has("MEMBER_VERIFICATION_GATE_ENABLED")
+        && has("MEMBER_VERIFICATION_MANUAL_APPROVAL")
+        && !bypass
+    {
+        return InviteCta::ApplyToJoin;
+    }
+    InviteCta::Join
+}
+
+/// Localized `{online} Online` label (`LC+S+m`) with automatic ICU digit grouping.
+pub(super) fn online_count_label(online: u64) -> String {
+    dc_intl::t!("LC+S+m", membersOnline = online)
+}
+
+/// Localized `{count} Member(s)` label (`zRl6XR`) with automatic ICU digit grouping.
+pub(super) fn member_count_label(members: u64) -> String {
+    dc_intl::t!("zRl6XR", count = members)
+}
+
 /// A role the invite grants (`ZW` of module 7864 over the invite's `roles`).
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct InviteRole {
@@ -507,13 +659,13 @@ impl Root {
         self.request_voice_invite_start_times();
     }
 
-    /// A resolved invite: the icon for the card and its palette.
+    /// A resolved invite: cache embedded guild profile (`guildprof:{id}`) and prefetch icon, banner, badge, and games.
     pub(super) fn invite_fetched(&mut self, key: &str) {
-        let Some(body) = self.fetched.get(key) else {
+        let Some(body) = self.fetched.get(key).cloned() else {
             return;
         };
         // `INVITE_RESOLVE_SUCCESS` of GuildScheduledEventStore (module 698441): the invite's event is kept.
-        if let Some(event_id) = super::coded_link_cards::invite_event(body) {
+        if let Some(event_id) = super::coded_link_cards::invite_event(&body) {
             let event = body["guild_scheduled_event"].clone();
             let guild = event["guild_id"]
                 .as_str()
@@ -529,16 +681,54 @@ impl Root {
                 self.event_fetch_counts(guild, event_id);
             }
         }
-        let Some(body) = self.fetched.get(key) else {
-            return;
-        };
-        let guild = &body["guild"];
-        if let (Some(id), Some(icon)) = (guild["id"].as_str(), guild["icon"].as_str()) {
-            let (id, icon) = (id.to_owned(), icon.to_owned());
-            self.request_image(
-                format!("guild:{id}"),
-                format!("https://cdn.discordapp.com/icons/{id}/{icon}.webp?size=96"),
-            );
+        // `INVITE_RESOLVE_SUCCESS` (module 837011): persist `body["profile"]` into the shared `guildprof:{id}` cache.
+        if body["profile"].is_object()
+            && let Some(gid) = body["profile"]["id"]
+                .as_str()
+                .and_then(|id| id.parse::<Id>().ok())
+                .or_else(|| body["profile"]["id"].as_u64())
+        {
+            self.fetched
+                .insert(super::message_header::profile_key(gid), body["profile"].clone());
+        }
+        if let Some(profile) = invite_profile_from_body(&body) {
+            let id = profile.id;
+            if let Some(icon) = profile.icon.as_deref().filter(|s| !s.is_empty()) {
+                self.request_image(
+                    format!("guild:{id}"),
+                    format!("https://cdn.discordapp.com/icons/{id}/{icon}.webp?size=96"),
+                );
+            }
+            let guild_banner = body["guild"]["banner"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    self.stores
+                        .guild(id)
+                        .and_then(|known| known.banner.as_deref())
+                });
+            let splash = profile.custom_banner.as_deref().or_else(|| {
+                self.stores
+                    .guild(id)
+                    .and_then(|known| known.discovery_splash.as_deref())
+            });
+            if let Some(url) = guild_banner_cdn_url(
+                id,
+                &profile.features,
+                splash,
+                guild_banner,
+                super::media_image::pixel_ratio(),
+            ) {
+                self.request_image(url.clone(), url);
+            }
+            if let Some(badge) = profile.badge_hash.as_deref().filter(|s| !s.is_empty()) {
+                let url =
+                    format!("https://cdn.discordapp.com/clan-badges/{id}/{badge}.png?size=16");
+                self.request_image(url.clone(), url);
+            }
+            if !profile.games.is_empty() {
+                self.request_games(&profile.games);
+            }
         }
         self.request_voice_invite_start_times();
     }
@@ -583,8 +773,249 @@ impl Root {
         made
     }
 
-    fn invite_banner(&self, guild: Id) -> Option<Arc<gpui::Image>> {
-        Some(self.banner_image(self.guild_banner_base(guild), 300, 72))
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_guild_banner(
+        &self,
+        guild: Id,
+        features: &[String],
+        splash_hash: Option<&str>,
+        guild_banner: Option<&str>,
+        brand_color: Option<&str>,
+        color_override: Option<[u8; 3]>,
+        allow_photo: bool,
+        width: u32,
+        height: u32,
+    ) -> Arc<gpui::Image> {
+        if allow_photo && features.iter().any(|feature| feature == "DISCOVERABLE") {
+            let dpr = super::media_image::pixel_ratio();
+            if let Some(hash) = splash_hash.filter(|hash| !hash.is_empty()) {
+                let url = super::message_header::discovery_splash_url_at(guild, hash, dpr);
+                if let Some(image) = self.images.get(&url).cloned() {
+                    return image;
+                }
+                self.images.want(url.clone(), url);
+                if let Some(image) = self.images.get(&format!("guild-banner:{guild}")).cloned() {
+                    return image;
+                }
+                if let Some(banner_hash) = guild_banner.filter(|h| !h.is_empty()) {
+                    let banner_url = format!(
+                        "https://cdn.discordapp.com/banners/{guild}/{banner_hash}.webp?size=512"
+                    );
+                    if let Some(image) = self.images.get(&banner_url).cloned() {
+                        return image;
+                    }
+                }
+            } else {
+                if let Some(image) = self.images.get(&format!("guild-banner:{guild}")).cloned() {
+                    return image;
+                }
+                if let Some(banner_hash) = guild_banner.filter(|h| !h.is_empty()) {
+                    let banner_url = format!(
+                        "https://cdn.discordapp.com/banners/{guild}/{banner_hash}.webp?size=512"
+                    );
+                    if let Some(image) = self.images.get(&banner_url).cloned() {
+                        return image;
+                    }
+                    self.images.want(banner_url.clone(), banner_url);
+                }
+            }
+        }
+        let base = color_override
+            .or_else(|| brand_color.and_then(super::discover::profile::parse_hex))
+            .unwrap_or_else(|| self.guild_banner_base(guild));
+        self.banner_image(base, width, height)
+    }
+
+    /// `.body_Xweo-z` (module 136696): description, games row (26px tiles + high-activity fire badge + `+N` overflow),
+    /// and bordered trait pills (`rounded(16.)`, `px(8.) py(4.)`). Returns `(element, estimated_height)`.
+    fn guild_profile_body(
+        &self,
+        profile: &super::discover::profile::Profile,
+    ) -> Option<(AnyElement, f32)> {
+        let mut known_games: Vec<(&str, &str, String, Option<Arc<gpui::Image>>)> = Vec::new();
+        for game_id in &profile.games {
+            let Some(game) = self.games.get(game_id) else {
+                continue;
+            };
+            let Some(icon_url) = game.icon.as_ref().filter(|url| !url.is_empty()) else {
+                continue;
+            };
+            let key = format!("game-icon:{icon_url}");
+            let picture = self.images.get(&key).cloned();
+            if picture.is_none() {
+                self.images.want(key, icon_url.clone());
+            }
+            known_games.push((game_id.as_str(), game.name.as_str(), icon_url.clone(), picture));
+        }
+        known_games.sort_by_key(|(id, _, _, _)| {
+            std::cmp::Reverse(profile.activity.get(*id).map_or(0, |(_, score)| *score))
+        });
+        let total_games = known_games.len();
+        let max_tiles = if total_games > 5 { 4 } else { 5 };
+        let overflow_games = total_games.saturating_sub(max_tiles);
+        known_games.truncate(max_tiles);
+
+        let games_el = (!known_games.is_empty()).then(|| {
+            let single = known_games.len() == 1 && overflow_games == 0;
+            let tile = |game_id: &str, picture: Option<Arc<gpui::Image>>| {
+                let busy = profile
+                    .activity
+                    .get(game_id)
+                    .is_some_and(|(level, _)| *level == 2);
+                div()
+                    .relative()
+                    .flex_none()
+                    .size(px(26.))
+                    .child(
+                        div()
+                            .size(px(26.))
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(color("--border-subtle"))
+                            .bg(color("--background-mod-subtle"))
+                            .overflow_hidden()
+                            .children(picture.map(|image| {
+                                img(image)
+                                    .size_full()
+                                    .rounded(px(3.))
+                                    .object_fit(gpui::ObjectFit::Cover)
+                            })),
+                    )
+                    .when(busy, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .top(px(-4.))
+                                .left(px(16.))
+                                .size(px(14.))
+                                .rounded_full()
+                                .bg(color("--background-surface-highest"))
+                                .p(px(2.))
+                                .child(icon("discover_fire", 10., "--orange-330")),
+                        )
+                    })
+            };
+            div()
+                .flex_none()
+                .h(px(26.))
+                .flex()
+                .items_center()
+                .gap(px(if single { 8. } else { 4. }))
+                .children(known_games.iter().map(|(game_id, name, _, picture)| {
+                    let tile = tile(game_id, picture.clone());
+                    if single {
+                        div()
+                            .min_w(px(0.))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(tile)
+                            .child(
+                                div()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_size(px(14.))
+                                    .line_height(px(18.))
+                                    .font_weight(FontWeight(500.))
+                                    .text_color(color("--text-default"))
+                                    .child((*name).to_owned()),
+                            )
+                            .into_any_element()
+                    } else {
+                        tile.into_any_element()
+                    }
+                }))
+                .when(overflow_games > 0, |row| {
+                    row.child(
+                        div()
+                            .flex_none()
+                            .h(px(26.))
+                            .px(px(6.))
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(color("--border-subtle"))
+                            .bg(color("--background-mod-subtle"))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .font_weight(FontWeight(600.))
+                            .text_color(color("--text-muted"))
+                            .child(format!("+{overflow_games}")),
+                    )
+                })
+                .into_any_element()
+        });
+
+        let traits_el = (!profile.traits.is_empty()).then(|| {
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .gap(px(4.))
+                .children(profile.traits.iter().map(|label| {
+                    div()
+                        .flex_none()
+                        .px(px(8.))
+                        .py(px(4.))
+                        .rounded(px(16.))
+                        .border_1()
+                        .border_color(color("--border-subtle"))
+                        .text_size(px(14.))
+                        .line_height(px(18.))
+                        .text_color(color("--text-default"))
+                        .child(label.clone())
+                }))
+                .into_any_element()
+        });
+
+        let desc = (!profile.description.is_empty()).then(|| profile.description.clone());
+        if desc.is_none() && games_el.is_none() && traits_el.is_none() {
+            return None;
+        }
+        let mut sections = 0usize;
+        let mut est_h = 16.0_f32;
+        if let Some(ref text) = desc {
+            sections += 1;
+            let lines = text
+                .lines()
+                .map(|line| (line.chars().count().max(1) as f32 / 36.).ceil())
+                .sum::<f32>()
+                .max(1.);
+            est_h += lines * 18.;
+        }
+        if games_el.is_some() {
+            sections += 1;
+            est_h += 26.;
+        }
+        if traits_el.is_some() {
+            sections += 1;
+            let trait_lines = (profile.traits.len() as f32 / 3.).ceil().max(1.);
+            est_h += trait_lines * 28. + (trait_lines - 1.).max(0.) * 4.;
+        }
+        if sections > 1 {
+            est_h += (sections - 1) as f32 * 16.;
+        }
+        let body = div()
+            .px(px(16.))
+            .mb(px(16.))
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .when_some(desc, |this, text| {
+                this.child(
+                    div()
+                        .text_size(px(14.))
+                        .line_height(px(18.))
+                        .text_color(color("--text-subtle"))
+                        .child(text),
+                )
+            })
+            .children(games_el)
+            .children(traits_el)
+            .into_any_element();
+        Some((body, est_h))
     }
 
     fn invalid_invite_card(&self, message: &Message, banned: bool, probe: bool) -> AnyElement {
@@ -725,29 +1156,17 @@ impl Root {
         if let Some((guild, channel)) = self.voice_invite_channel(body) {
             return Some(self.voice_channel_invite_card(code, message, guild, &channel, cx));
         }
+        let profile = invite_profile_from_body(body)?;
         let guild = &body["guild"];
-        let id: Id = guild["id"].as_str()?.parse().ok()?;
-        let name = guild["name"].as_str().unwrap_or_default().to_owned();
-        let online = body["approximate_presence_count"].as_u64().unwrap_or(0);
-        let members = body["approximate_member_count"].as_u64().unwrap_or(0);
-        let joined = self.stores.guilds.iter().any(|known| known.id == id);
-        let founded =
-            chrono::DateTime::from_timestamp_millis((id >> 22) as i64 + 1_420_070_400_000)
-                .map(|time| {
-                    time.with_timezone(&chrono::Local)
-                        .format("Est. %b %Y")
-                        .to_string()
-                })
-                .unwrap_or_default();
+        let id = profile.id;
+        let name = profile.name.clone();
+        let online = profile.online;
+        let members = profile.members;
+        let known = self.stores.guild(id);
+        let joined = known.is_some();
+        let founded = super::message_header::established(id);
         let icon = self.images.get(&format!("guild:{id}")).cloned();
         let acronym = dc_state::Guild::acronym_of(&name);
-        let count = |n: u64, one: &str, many: &str| {
-            if n == 1 {
-                format!("1 {one}")
-            } else {
-                format!("{n} {many}")
-            }
-        };
         let stat = |dot: &str, text: String| {
             div()
                 .flex()
@@ -764,6 +1183,42 @@ impl Root {
         };
         let code_owned = code.to_owned();
         let nsfw_level = guild["nsfw_level"].as_u64().unwrap_or(0);
+        let target_channel = body["channel"]["id"]
+            .as_str()
+            .and_then(|channel| channel.parse::<Id>().ok());
+        let roles = invite_roles(body);
+        let missing_invite_role = known.is_some_and(|known| {
+            !roles.is_empty() && roles.iter().any(|role| !known.my_roles.contains(&role.id))
+        });
+        let has_pending_application = self.stores.join_requests.get_request(id).is_some();
+        let invite_flags = body["flags"].as_u64().unwrap_or(0);
+        let cta = invite_cta_kind(
+            joined,
+            missing_invite_role,
+            has_pending_application,
+            &profile.features,
+            invite_flags,
+        );
+        let badge = super::tooltip::badge_image_for(
+            dc_state::Badge::from_features(&profile.features),
+            profile.boosts > 0 || profile.tier > 0,
+            18,
+        );
+        let tag_chip = profile
+            .tag
+            .as_deref()
+            .filter(|tag| !tag.is_empty())
+            .map(|tag| {
+                let chip = dc_state::ServerTag {
+                    guild_id: id,
+                    badge: profile.badge_hash.clone(),
+                    tag: tag.to_owned(),
+                };
+                self.server_tag_chip(&chip)
+                    .ml(px(0.))
+                    .mt(px(-2.))
+                    .into_any_element()
+            });
         // Each part is erased on its own: one long builder chain here overflows the code generator.
         let avatar: AnyElement = div()
             .mt(px(-34.))
@@ -797,17 +1252,11 @@ impl Root {
             )
             .into_any_element();
         let stats: AnyElement = div()
-            .h(px(18.))
             .flex()
-            .gap(px(8.))
-            .child(stat(
-                "--icon-status-online",
-                count(online, dc_intl::tr("Online"), dc_intl::tr("Online")),
-            ))
-            .child(stat(
-                "--icon-status-offline",
-                count(members, dc_intl::tr("Member"), dc_intl::tr("Members")),
-            ))
+            .flex_wrap()
+            .gap_x(px(8.))
+            .child(stat("--icon-status-online", online_count_label(online)))
+            .child(stat("--icon-status-offline", member_count_label(members)))
             .into_any_element();
         let expiry_badge = self.better_invites_expiry_badge(code, body, cx);
         let inviter_row = self.better_invites_inviter_row(code, body, &name, cx);
@@ -816,20 +1265,17 @@ impl Root {
         let header: AnyElement = div()
             .my(px(8.))
             .px(px(16.))
-            .h(px(56.))
             .flex()
             .flex_col()
             .child(
                 div()
-                    .h(px(20.))
+                    .min_h(px(20.))
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .gap(px(6.))
+                    .gap(px(4.))
                     .child(
                         div()
                             .id(SharedString::from(format!("invite-guild-name-{code}")))
-                            .flex_1()
                             .min_w(px(0.))
                             .truncate()
                             .text_size(px(16.))
@@ -845,7 +1291,9 @@ impl Root {
                             })
                             .child(name),
                     )
-                    .children(expiry_badge),
+                    .children(badge.map(|image| img(image).size(px(18.)).flex_none()))
+                    .children(tag_chip)
+                    .children(expiry_badge.map(|el| div().ml_auto().flex_none().child(el))),
             )
             .child(stats)
             .child(
@@ -857,6 +1305,64 @@ impl Root {
                     .child(founded),
             )
             .into_any_element();
+        let profile_body = self.guild_profile_body(&profile);
+        let collapsible = profile_body
+            .as_ref()
+            .is_some_and(|(_, est_h)| 230. + *est_h > 292. && *est_h > 96.);
+        let expanded = !collapsible || self.expanded_invites.contains(code);
+        let expand_code = code.to_owned();
+        let collapse_code = code.to_owned();
+        let body_slot: AnyElement = match profile_body {
+            Some((body_el, _)) if collapsible && !expanded => {
+                let surface = color("--background-surface-high");
+                let transparent = gpui::Rgba { a: 0., ..surface };
+                div()
+                    .id(SharedString::from(format!("invite-expand-{code}")))
+                    .relative()
+                    .max_h(px(96.))
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.expanded_invites.insert(expand_code.clone());
+                        cx.notify();
+                    }))
+                    .child(body_el)
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .h(px(48.))
+                            .bg(gpui::linear_gradient(
+                                180.,
+                                gpui::linear_color_stop(transparent, 0.),
+                                gpui::linear_color_stop(surface, 1.),
+                            )),
+                    )
+                    .into_any_element()
+            }
+            Some((body_el, _)) => body_el,
+            None => div().h(px(8.)).into_any_element(),
+        };
+        let hide_details = (collapsible && expanded).then(|| {
+            div()
+                .id(SharedString::from(format!("invite-collapse-{code}")))
+                .px(px(16.))
+                .mb(px(8.))
+                .cursor_pointer()
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .font_weight(FontWeight(500.))
+                .text_color(color("--text-muted"))
+                .hover(|s| s.text_color(color("--text-default")).underline())
+                .child(dc_intl::t("xdCLeM"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.expanded_invites.remove(&collapse_code);
+                    cx.notify();
+                }))
+                .into_any_element()
+        });
         let button: AnyElement = div()
             .id(SharedString::from(format!("invite-embed-{code}")))
             .h(px(32.))
@@ -864,6 +1370,7 @@ impl Root {
             .border_1()
             .border_color(gpui::rgba(0xffffff14))
             .bg(color("--control-connected-background-default"))
+            .hover(|style| style.bg(color("--control-connected-background-hover")))
             .cursor_pointer()
             .flex()
             .items_center()
@@ -872,37 +1379,79 @@ impl Root {
             .line_height(px(18.))
             .font_weight(FontWeight(500.))
             .text_color(color("--white"))
-            .child(if joined {
-                dc_intl::tr("Go to Server")
-            } else {
-                dc_intl::tr("Join")
-            })
+            .child(cta.label())
             .on_click(cx.listener(move |this, _, _, cx| {
-                if joined {
-                    this.select(id, None);
-                } else if this.pre_join_age_gate(nsfw_level, joined) {
-                    // `qC` of module 963055: an age-restricted server warns before joining (module 656 `DO`); adults
-                    // can continue into the guild cap check and `POST /invites/{code}`.
-                    let group = account_age_group(this.stores.account.age_verification_status);
-                    this.chat_extra.alert =
-                        Some(age_restricted_alert(group, Some((code_owned.clone(), id))));
-                } else if this.birthday_invite_gate(nsfw_level, joined) {
-                    // `N` of module 963055: an age-restricted server asks an account without a date of birth for one
-                    // (module 189282, `NSFW_SERVER_INVITE_EMBED`); nothing is joined.
-                    this.open_birthday_modal(super::birthday::Source::NsfwServerInviteEmbed, cx);
-                } else if this.at_guild_cap() {
-                    // `GUILD_CAP_SHOWN` of module 963055: the upsell of module 716480 instead of the join.
-                    this.open_guild_cap_upsell(cx);
-                } else {
-                    // `acceptInvite`: POST /invites/{code}, then the server opens when it arrives.
-                    this.accept_invite_code(&code_owned, id);
+                match cta {
+                    InviteCta::GoToServer => {
+                        this.select(id, target_channel);
+                    }
+                    InviteCta::AcceptRoles => {
+                        this.accept_invite_code(&code_owned, id);
+                    }
+                    InviteCta::ViewApplicationStatus => {
+                        if this.stores.guild(id).is_some() {
+                            this.select(id, target_channel);
+                        } else {
+                            this.open_invite_accept(code_owned.clone(), cx);
+                        }
+                    }
+                    InviteCta::ApplyToJoin | InviteCta::Join => {
+                        if this.pre_join_age_gate(nsfw_level, joined) {
+                            // `qC` of module 963055: an age-restricted server warns before joining (module 656 `DO`); adults
+                            // can continue into the guild cap check and `POST /invites/{code}`.
+                            let group = account_age_group(this.stores.account.age_verification_status);
+                            this.chat_extra.alert =
+                                Some(age_restricted_alert(group, Some((code_owned.clone(), id))));
+                        } else if this.birthday_invite_gate(nsfw_level, joined) {
+                            // `N` of module 963055: an age-restricted server asks an account without a date of birth for one
+                            // (module 189282, `NSFW_SERVER_INVITE_EMBED`); nothing is joined.
+                            this.open_birthday_modal(
+                                super::birthday::Source::NsfwServerInviteEmbed,
+                                cx,
+                            );
+                        } else if this.at_guild_cap() {
+                            // `GUILD_CAP_SHOWN` of module 963055: the upsell of module 716480 instead of the join.
+                            this.open_guild_cap_upsell(cx);
+                        } else {
+                            // `acceptInvite`: POST /invites/{code}, then the server opens when it arrives.
+                            this.accept_invite_code(&code_owned, id);
+                        }
+                    }
                 }
                 cx.notify();
             }))
             .into_any_element();
-        let banner = self
-            .invite_banner(id)
-            .map(|banner| img(banner).w(px(300.)).h(px(72.)).into_any_element());
+        let splash_hash = profile
+            .custom_banner
+            .as_deref()
+            .or_else(|| known.and_then(|known| known.discovery_splash.as_deref()));
+        let guild_banner = guild["banner"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| known.and_then(|known| known.banner.as_deref()));
+        let banner_pic = self.resolve_guild_banner(
+            id,
+            &profile.features,
+            splash_hash,
+            guild_banner,
+            profile.brand_color.as_deref(),
+            None,
+            true,
+            300,
+            72,
+        );
+        let banner = div()
+            .flex_none()
+            .w(px(300.))
+            .h(px(72.))
+            .rounded_t(px(15.))
+            .overflow_hidden()
+            .child(
+                img(banner_pic)
+                    .size_full()
+                    .rounded_t(px(15.))
+                    .object_fit(gpui::ObjectFit::Cover),
+            );
         Some(
             div()
                 .parity_with_border("invite-embed", 1.)
@@ -914,12 +1463,13 @@ impl Root {
                 .overflow_hidden()
                 .flex()
                 .flex_col()
-                .children(banner)
+                .child(banner)
                 .child(avatar)
                 .child(header)
                 .children(inviter_row)
-                .child(div().h(px(8.)))
-                .children(self.invite_roles_list(&invite_roles(body), cx))
+                .child(body_slot)
+                .children(hide_details)
+                .children(self.invite_roles_list(&roles, cx))
                 .child(div().px(px(16.)).pb(px(16.)).child(button))
                 .into_any_element(),
         )
@@ -959,19 +1509,29 @@ impl Root {
     }
 
     /// Server Profile's preview (`container_Xweo-z`): the invite card's top for a joined server, counts from the store,
-    /// no button; `color` is a banner preset picked on the page.
+    /// no button; `color_override` is a banner preset picked on the page, `custom_banner_override` replaces the profile's
+    /// custom banner hash when editing Server Profile (`Some(None)` clears a custom banner in favour of the preset color).
     pub(super) fn invite_preview(
         &self,
         guild: Id,
         color_override: Option<[u8; 3]>,
+        custom_banner_override: Option<Option<&str>>,
         name_override: Option<String>,
         body: Option<AnyElement>,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        self.invite_preview_sized(guild, color_override, name_override, body, 300., cx)
+        self.invite_preview_with_banner(
+            guild,
+            color_override,
+            custom_banner_override,
+            name_override,
+            body,
+            300.,
+            cx,
+        )
     }
 
-    /// The card at another width (Access shows it 314 and 282 wide), its banner across it.
+    /// The card at another width (Access shows it 314 and 282 wide, Screening 280 wide), its banner across it.
     pub(super) fn invite_preview_sized(
         &self,
         guild: Id,
@@ -979,41 +1539,59 @@ impl Root {
         name_override: Option<String>,
         body: Option<AnyElement>,
         width: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        self.invite_preview_with_banner(guild, color_override, None, name_override, body, width, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn invite_preview_with_banner(
+        &self,
+        guild: Id,
+        color_override: Option<[u8; 3]>,
+        custom_banner_override: Option<Option<&str>>,
+        name_override: Option<String>,
+        body: Option<AnyElement>,
+        width: f32,
         _cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let known = self.stores.guilds.iter().find(|known| known.id == guild)?;
+        let cached_profile = self
+            .fetched
+            .get(&super::message_header::profile_key(guild))
+            .filter(|body| !super::fetch_failures::private_guild_profile(body))
+            .and_then(super::discover::profile::parse_profile);
         // The page's edits show on the card as they are typed.
-        let name = name_override.unwrap_or_else(|| known.name.clone());
+        let name = name_override.unwrap_or_else(|| {
+            cached_profile
+                .as_ref()
+                .map(|p| p.name.as_str())
+                .filter(|n| !n.is_empty())
+                .unwrap_or(&known.name)
+                .to_owned()
+        });
         let picture = self.images.get(&format!("guild:{guild}")).cloned();
-        let acronym = dc_state::Guild::acronym_of(&known.name);
+        let acronym = dc_state::Guild::acronym_of(&name);
         let preview = self
             .fetched
             .get(&format!("screening-preview:{guild}"))
             .filter(|report| report["ok"].as_bool() == Some(true))
             .map(|report| &report["body"]);
-        // 93895: the member count store first, the preview's approximate counts after it; neither means no number.
+        // Prefer cached `guildprof:{guild}` when populated, else member count store and `screening-preview`.
         let counts = &self.stores.member_counts;
-        let members = counts
-            .get_member_count(guild)
+        let members = cached_profile
+            .as_ref()
+            .map(|p| p.members)
+            .filter(|n| *n > 0)
+            .or_else(|| counts.get_member_count(guild))
             .or_else(|| preview.and_then(|body| body["approximate_member_count"].as_u64()));
-        let online = counts
-            .get_online_count(guild)
+        let online = cached_profile
+            .as_ref()
+            .map(|p| p.online)
+            .filter(|n| *n > 0)
+            .or_else(|| counts.get_online_count(guild))
             .or_else(|| preview.and_then(|body| body["approximate_presence_count"].as_u64()));
-        let founded =
-            chrono::DateTime::from_timestamp_millis((guild >> 22) as i64 + 1_420_070_400_000)
-                .map(|time| {
-                    time.with_timezone(&chrono::Local)
-                        .format("Est. %b %Y")
-                        .to_string()
-                })
-                .unwrap_or_default();
-        let count = |n: u64, one: &str, many: &str| {
-            if n == 1 {
-                format!("1 {one}")
-            } else {
-                format!("{n} {many}")
-            }
-        };
+        let founded = super::message_header::established(guild);
         let stat = |dot: &str, text: String| {
             div()
                 .flex()
@@ -1028,8 +1606,99 @@ impl Root {
                         .child(text),
                 )
         };
-        let base = color_override.unwrap_or_else(|| self.guild_banner_base(guild));
-        let banner = self.banner_image(base, (width - 2.).max(1.) as u32, 120);
+        let features = cached_profile
+            .as_ref()
+            .filter(|p| !p.features.is_empty())
+            .map(|p| p.features.as_slice())
+            .unwrap_or(known.features.as_slice());
+        let premium = cached_profile
+            .as_ref()
+            .map(|p| p.boosts > 0 || p.tier > 0)
+            .unwrap_or_else(|| known.premium());
+        let badge = super::tooltip::badge_image_for(
+            dc_state::Badge::from_features(features),
+            premium,
+            18,
+        );
+        let tag_chip = cached_profile
+            .as_ref()
+            .and_then(|p| {
+                let tag = p.tag.as_deref().filter(|t| !t.is_empty())?;
+                Some((tag.to_owned(), p.badge_hash.clone()))
+            })
+            .or_else(|| {
+                let tag = known.tag.as_deref().filter(|t| !t.is_empty())?;
+                Some((tag.to_owned(), known.tag_badge.clone()))
+            })
+            .map(|(tag, badge)| {
+                let chip = dc_state::ServerTag {
+                    guild_id: guild,
+                    badge,
+                    tag,
+                };
+                self.server_tag_chip(&chip)
+                    .ml(px(0.))
+                    .mt(px(-2.))
+                    .into_any_element()
+            });
+        let (allow_photo, splash_hash) = match custom_banner_override {
+            Some(Some(hash)) => (true, Some(hash)),
+            Some(None) => (false, None),
+            None => (
+                color_override.is_none(),
+                cached_profile
+                    .as_ref()
+                    .and_then(|p| p.custom_banner.as_deref())
+                    .or(known.discovery_splash.as_deref())
+                    .or_else(|| {
+                        preview
+                            .and_then(|body| body["discovery_splash"].as_str())
+                            .filter(|s| !s.is_empty())
+                    }),
+            ),
+        };
+        let guild_banner = known.banner.as_deref().or_else(|| {
+            preview
+                .and_then(|body| body["banner"].as_str())
+                .filter(|s| !s.is_empty())
+        });
+        let banner_w = (width - 2.).max(1.) as u32;
+        let banner = self.resolve_guild_banner(
+            guild,
+            features,
+            splash_hash,
+            guild_banner,
+            cached_profile
+                .as_ref()
+                .and_then(|p| p.brand_color.as_deref()),
+            color_override,
+            allow_photo,
+            banner_w,
+            120,
+        );
+        let body_slot = body.unwrap_or_else(|| {
+            cached_profile
+                .as_ref()
+                .and_then(|profile| self.guild_profile_body(profile).map(|(el, _)| el))
+                .or_else(|| {
+                    let desc = known
+                        .description
+                        .as_deref()
+                        .or_else(|| preview.and_then(|b| b["description"].as_str()))
+                        .filter(|s| !s.is_empty())?;
+                    Some(
+                        div()
+                            .px(px(16.))
+                            .mb(px(16.))
+                            .text_size(px(14.))
+                            .line_height(px(18.))
+                            .text_color(color("--text-subtle"))
+                            .child(desc.to_owned())
+                            .into_any_element(),
+                    )
+                })
+                .unwrap_or_else(|| div().h(px(8.)).into_any_element())
+        });
         Some(
             div()
                 .w(px(width))
@@ -1040,7 +1709,20 @@ impl Root {
                 .overflow_hidden()
                 .flex()
                 .flex_col()
-                .child(img(banner).w(px(width - 2.)).h(px(120.)).rounded_t(px(15.)))
+                .child(
+                    div()
+                        .flex_none()
+                        .w_full()
+                        .h(px(120.))
+                        .rounded_t(px(15.))
+                        .overflow_hidden()
+                        .child(
+                            img(banner)
+                                .size_full()
+                                .rounded_t(px(15.))
+                                .object_fit(gpui::ObjectFit::Cover),
+                        ),
+                )
                 .child(
                     div()
                         .mt(px(-34.))
@@ -1064,30 +1746,19 @@ impl Root {
                                 .items_center()
                                 .gap(px(4.))
                                 .child(div().min_w(px(0.)).truncate().child(name))
-                                .children(
-                                    super::tooltip::badge_image(known)
-                                        .map(|image| img(image).size(px(18.)).flex_none()),
-                                ),
+                                .children(badge.map(|image| img(image).size(px(18.)).flex_none()))
+                                .children(tag_chip),
                         )
                         .child(
                             div()
                                 .flex()
-                                .gap(px(8.))
+                                .flex_wrap()
+                                .gap_x(px(8.))
                                 .children(online.map(|online| {
-                                    stat(
-                                        "--icon-status-online",
-                                        count(online, dc_intl::tr("Online"), dc_intl::tr("Online")),
-                                    )
+                                    stat("--icon-status-online", online_count_label(online))
                                 }))
                                 .children(members.map(|members| {
-                                    stat(
-                                        "--icon-status-offline",
-                                        count(
-                                            members,
-                                            dc_intl::tr("Member"),
-                                            dc_intl::tr("Members"),
-                                        ),
-                                    )
+                                    stat("--icon-status-offline", member_count_label(members))
                                 })),
                         )
                         .child(
@@ -1099,7 +1770,7 @@ impl Root {
                         ),
                 )
                 // `emptyBody_Xweo-z` (8px) unless the description, games or traits fill `body_Xweo-z`.
-                .child(body.unwrap_or_else(|| div().h(px(8.)).into_any_element()))
+                .child(body_slot)
                 .into_any_element(),
         )
     }
@@ -1108,8 +1779,9 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::{
-        AgeGroup, account_age_group, age_gate_for, age_restricted_alert, brighten, invite_codes,
-        invite_roles, pre_join_age_gate_shown,
+        AgeGroup, InviteCta, account_age_group, age_gate_for, age_restricted_alert, brighten,
+        guild_banner_cdn_url, invite_codes, invite_cta_kind, invite_profile_from_body,
+        invite_roles, member_count_label, online_count_label, pre_join_age_gate_shown,
     };
 
     /// Module 897288 sorts the granted roles by `d6`: position high to low, then id.
@@ -1177,5 +1849,156 @@ mod tests {
         for (got, want) in lighter.iter().zip([87u8, 87, 89]) {
             assert!(got.abs_diff(want) <= 1, "{lighter:?}");
         }
+    }
+
+    #[test]
+    fn invite_profile_prefers_profile_and_falls_back_to_guild() {
+        let with_profile = serde_json::json!({
+            "approximate_presence_count": 100,
+            "approximate_member_count": 500,
+            "guild": {
+                "id": "12345",
+                "name": "Guild Name",
+                "banner": "guild_banner_hash",
+                "discovery_splash": "splash_from_guild",
+                "features": ["COMMUNITY"]
+            },
+            "profile": {
+                "id": "12345",
+                "name": "HUNGER",
+                "description": "Play with us",
+                "icon_hash": "icon_h",
+                "custom_banner_hash": "custom_h",
+                "online_count": 29434,
+                "member_count": 61650,
+                "brand_color_primary": "#1a2b3c",
+                "features": ["DISCOVERABLE", "VERIFIED"],
+                "tag": "HNGR",
+                "badge_hash": "badge_h",
+                "game_application_ids": ["999"],
+                "traits": [{"position": 0, "label": "PvP"}],
+                "premium_subscription_count": 14,
+                "premium_tier": 3
+            }
+        });
+        let parsed = invite_profile_from_body(&with_profile).unwrap();
+        assert_eq!(parsed.name, "HUNGER");
+        assert_eq!(parsed.online, 29_434);
+        assert_eq!(parsed.members, 61_650);
+        assert_eq!(parsed.custom_banner.as_deref(), Some("custom_h"));
+        assert_eq!(parsed.tag.as_deref(), Some("HNGR"));
+        assert_eq!(parsed.badge_hash.as_deref(), Some("badge_h"));
+        assert_eq!(parsed.traits, vec!["PvP".to_owned()]);
+        assert_eq!(parsed.games, vec!["999".to_owned()]);
+
+        // Guild fallback never copies `guild.banner` into `custom_banner`.
+        let guild_only = serde_json::json!({
+            "approximate_presence_count": 42,
+            "approximate_member_count": 900,
+            "guild": {
+                "id": "54321",
+                "name": "Fallback Guild",
+                "description": "Desc",
+                "icon": "g_icon",
+                "banner": "g_banner_only",
+                "features": ["DISCOVERABLE", "COMMUNITY"]
+            }
+        });
+        let fallback = invite_profile_from_body(&guild_only).unwrap();
+        assert_eq!(fallback.name, "Fallback Guild");
+        assert_eq!(fallback.online, 42);
+        assert_eq!(fallback.members, 900);
+        assert_eq!(fallback.custom_banner, None);
+
+        // Guild fallback preserves explicit `discovery_splash`.
+        let with_splash = serde_json::json!({
+            "guild": {
+                "id": "54321",
+                "name": "Splash Guild",
+                "discovery_splash": "ds_hash",
+                "banner": "g_banner",
+                "features": ["DISCOVERABLE"]
+            }
+        });
+        assert_eq!(
+            invite_profile_from_body(&with_splash)
+                .unwrap()
+                .custom_banner
+                .as_deref(),
+            Some("ds_hash")
+        );
+    }
+
+    #[test]
+    fn banner_url_uses_discovery_splash_safe_banner_fallback_or_gradient() {
+        let discoverable = vec!["DISCOVERABLE".to_owned()];
+        assert_eq!(
+            guild_banner_cdn_url(77, &discoverable, Some("sp_hash"), Some("bn_hash"), 1.0)
+                .as_deref(),
+            Some("https://cdn.discordapp.com/discovery-splashes/77/sp_hash.jpg?size=512")
+        );
+        assert_eq!(
+            guild_banner_cdn_url(77, &discoverable, Some("sp_hash"), None, 1.5).as_deref(),
+            Some("https://cdn.discordapp.com/discovery-splashes/77/sp_hash.jpg?size=1024")
+        );
+        // Never sends `guild.banner` to `/discovery-splashes/`.
+        assert_eq!(
+            guild_banner_cdn_url(77, &discoverable, None, Some("bn_hash"), 1.0).as_deref(),
+            Some("https://cdn.discordapp.com/banners/77/bn_hash.webp?size=512")
+        );
+        assert_eq!(guild_banner_cdn_url(77, &discoverable, None, None, 1.0), None);
+        // Non-discoverable stays radial gradient.
+        let community = vec!["COMMUNITY".to_owned()];
+        assert_eq!(
+            guild_banner_cdn_url(77, &community, Some("sp_hash"), Some("bn_hash"), 1.0),
+            None
+        );
+    }
+
+    #[test]
+    fn invite_counts_group_digits_and_cta_labels_match_intl() {
+        assert_eq!(online_count_label(29_434), "29,434 Online");
+        assert_eq!(member_count_label(61_650), "61,650 Members");
+        assert_eq!(member_count_label(1), "1 Member");
+
+        let gated = vec![
+            "MEMBER_VERIFICATION_GATE_ENABLED".to_owned(),
+            "MEMBER_VERIFICATION_MANUAL_APPROVAL".to_owned(),
+        ];
+        assert_eq!(
+            invite_cta_kind(true, false, false, &gated, 0),
+            InviteCta::GoToServer
+        );
+        assert_eq!(
+            invite_cta_kind(true, true, false, &gated, 0),
+            InviteCta::AcceptRoles
+        );
+        assert_eq!(
+            invite_cta_kind(false, false, true, &gated, 0),
+            InviteCta::ViewApplicationStatus
+        );
+        assert_eq!(
+            invite_cta_kind(false, false, false, &gated, 0),
+            InviteCta::ApplyToJoin
+        );
+        assert_eq!(
+            invite_cta_kind(
+                false,
+                false,
+                false,
+                &gated,
+                super::super::invite::IS_APPLICATION_BYPASS
+            ),
+            InviteCta::Join
+        );
+        assert_eq!(InviteCta::GoToServer.label(), "Go to Server");
+        assert_eq!(InviteCta::AcceptRoles.label(), "Accept");
+        assert_eq!(
+            InviteCta::ViewApplicationStatus.label(),
+            "View Application Status"
+        );
+        assert_eq!(InviteCta::ApplyToJoin.label(), "Apply to Join");
+        assert_eq!(InviteCta::Join.label(), "Join");
+        assert_eq!(dc_intl::t("xdCLeM"), "Hide Details");
     }
 }

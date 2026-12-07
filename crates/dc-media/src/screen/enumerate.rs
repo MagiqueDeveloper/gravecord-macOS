@@ -5,7 +5,7 @@
 
 use super::sources::{DisplayInfo, WindowInfo, assemble};
 use super::{Source, SourceId};
-use crate::{Error, Layout, Picture, Result};
+use crate::{Error, Picture, Result};
 use std::collections::HashMap;
 use windows::{
     Win32::{
@@ -202,12 +202,13 @@ fn window_icon(hwnd: HWND) -> Option<Picture> {
         return None;
     }
     let picture = icon_pixels(icon)?;
+    let data = picture.materialize()?;
     let raw = crate::convert::Raw {
         width: picture.width as usize,
         height: picture.height as usize,
         stride: picture.width as usize * 4,
         order: crate::convert::PixelOrder::Rgba,
-        data: &picture.data,
+        data: &data,
     };
     crate::convert::downscale_rgba(raw, 64, 64).ok()
 }
@@ -284,12 +285,7 @@ fn icon_pixels(icon: HICON) -> Option<Picture> {
                 };
                 rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], alpha]);
             }
-            Some(Picture {
-                width: width as u32,
-                height: height as u32,
-                layout: Layout::Rgba,
-                data: rgba,
-            })
+            Picture::rgba(width as u32, height as u32, rgba)
         })();
         let _ = DeleteObject(info.hbmColor.into());
         if !info.hbmMask.is_invalid() {

@@ -335,15 +335,7 @@ fn convert_picture(pic: &Dav1dPicture) -> Result<Picture> {
         }
     }
 
-    let picture = Picture {
-        width: width32,
-        height: height32,
-        layout: Layout::I420,
-        data,
-    };
-    picture
-        .is_valid()
-        .then_some(picture)
+    Picture::i420(width32, height32, data)
         .ok_or_else(|| Error::failed("rav1d: invalid output picture"))
 }
 

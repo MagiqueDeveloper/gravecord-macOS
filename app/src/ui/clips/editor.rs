@@ -75,6 +75,9 @@ pub(in crate::ui) struct Editor {
     /// Tells a polling task which editor it belongs to.
     pub generation: u64,
     serial: u64,
+    /// Lowest frame serial matching the current playhead intent (a pure resize bumps `serial` without advancing this,
+    /// so an in-flight frame for the same position is still shown while `self.frame` is empty).
+    min_accept_serial: u64,
     pub position: f64,
     pub playing: bool,
     resume: bool,
@@ -167,6 +170,7 @@ impl Editor {
             preset,
             generation: GENERATION.fetch_add(1, Ordering::Relaxed),
             serial: 1,
+            min_accept_serial: 1,
             position,
             playing: false,
             resume: false,
@@ -221,10 +225,26 @@ impl Editor {
         }
     }
 
+    /// Whether an incoming decoded frame should be accepted into `Editor::frame`.
+    /// Matches exact `current_serial`, and while paused with no frame shown yet (`!has_frame`) also accepts an
+    /// in-flight frame for the same playhead position (`frame_serial >= min_accept_serial`) so a concurrent modal/DPI
+    /// resize does not discard the initial picture while still rejecting stale frames from prior seeks or `play()`.
+    fn accept_frame(
+        frame_serial: u64,
+        current_serial: u64,
+        min_accept_serial: u64,
+        has_frame: bool,
+        playing: bool,
+    ) -> bool {
+        frame_serial == current_serial
+            || (!playing && !has_frame && frame_serial >= min_accept_serial)
+    }
+
     /// Shows the picture at `seconds`: the playhead moves and the player is asked for it.
     pub(super) fn seek(&mut self, seconds: f64) {
         self.position = self.edit.crop.keep_inside(seconds);
         self.serial += 1;
+        self.min_accept_serial = self.serial;
         self.player.send(Command::Seek {
             ms: (self.position * 1000.).round() as u64,
             serial: self.serial,
@@ -235,6 +255,16 @@ impl Editor {
         }
     }
 
+    /// Re-requests the picture at the current `self.position` after a viewport or scale change without discarding an
+    /// in-flight frame for the same position while `self.frame` is still empty.
+    fn reseek_for_size(&mut self) {
+        self.serial += 1;
+        self.player.send(Command::Seek {
+            ms: (self.position * 1000.).round() as u64,
+            serial: self.serial,
+        });
+    }
+
     pub(super) fn play(&mut self) {
         let crop = self.edit.crop;
         // Playing outside the range, or from its very end, starts at the start (module 923904 `play`).
@@ -242,6 +272,7 @@ impl Editor {
             self.position = crop.start;
         }
         self.serial += 1;
+        self.min_accept_serial = self.serial;
         self.playing = true;
         self.player.send(Command::Play {
             from: (self.position * 1000.).round() as u64,
@@ -351,7 +382,8 @@ impl Editor {
                     self.position = position;
                 }
                 self.rebuild_audio_clip();
-                self.seek(self.position);
+                // Wait for `sizes(modal)` on the same poll tick to send `Command::Size` first and issue a single
+                // initial seek, avoiding a duplicate decode + serial race on open.
                 changed = true;
             } else if let Some(error) = shared.failed.lock().ok().and_then(|failed| failed.clone())
                 && self.failed.as_deref() != Some(error.as_str())
@@ -362,7 +394,13 @@ impl Editor {
         }
         let frame = shared.frame.lock().ok().and_then(|mut frame| frame.take());
         if let Some(frame) = frame
-            && frame.serial == self.serial
+            && Self::accept_frame(
+                frame.serial,
+                self.serial,
+                self.min_accept_serial,
+                self.frame.is_some(),
+                self.playing,
+            )
             && let Some(buffer) = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra)
         {
             let image = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
@@ -412,18 +450,24 @@ impl Editor {
         let aspect = self.aspect();
         let layout = layout(modal, aspect);
         let size = (
-            (layout.video.0 * scale).ceil() as u32,
-            (layout.video.1 * scale).ceil() as u32,
+            ((layout.video.0 * scale).ceil() as u32).max(1),
+            ((layout.video.1 * scale).ceil() as u32).max(1),
         );
         if size != self.sent_size {
+            let initial = self.sent_size == (0, 0);
             self.sent_size = size;
             self.player.send(Command::Size {
                 width: size.0,
                 height: size.1,
             });
-            // The picture on screen is of the old size: ask for it again.
+            // Initial load issues the first exact seek after `Command::Size`; subsequent resizes re-request the same
+            // position without discarding an in-flight first picture.
             if !self.playing {
-                self.seek(self.position);
+                if initial {
+                    self.seek(self.position);
+                } else {
+                    self.reseek_for_size();
+                }
             }
         }
         let (width, count) = thumb_cells(layout.strip, aspect);
@@ -617,6 +661,7 @@ impl Root {
                     {
                         cx.drop_image(old, None);
                     }
+                    this.clips.engine.ui.thumb_fallback.borrow_mut().forget(&id);
                     cx.notify();
                 }
                 Err(error) => {
@@ -815,5 +860,22 @@ mod tests {
         let (width, count) = thumb_cells(794., 16. / 9.);
         assert_eq!(width, 100);
         assert_eq!(count, 8);
+    }
+
+    #[test]
+    fn accept_frame_keeps_in_flight_first_frame_across_resize_but_rejects_stale_seeks() {
+        // Initial frame arrived at serial 2 after a resize bumped serial to 3 without changing position (`min = 2`).
+        assert!(Editor::accept_frame(2, 3, 2, false, false));
+        // Once the resized serial 3 arrives, it replaces the initial frame.
+        assert!(Editor::accept_frame(3, 3, 2, true, false));
+        // After a frame is already visible, an older resize serial is ignored.
+        assert!(!Editor::accept_frame(2, 3, 2, true, false));
+        // A real user seek bumps both `serial` and `min_accept_serial` to 4: serial 2 and 3 are rejected even when blank.
+        assert!(!Editor::accept_frame(2, 4, 4, false, false));
+        assert!(!Editor::accept_frame(3, 4, 4, false, false));
+        assert!(Editor::accept_frame(4, 4, 4, false, false));
+        // During playback, only exact `current_serial` is accepted.
+        assert!(!Editor::accept_frame(4, 5, 4, false, true));
+        assert!(Editor::accept_frame(5, 5, 5, false, true));
     }
 }

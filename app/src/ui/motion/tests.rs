@@ -606,6 +606,16 @@ fn a_pose_dims_the_scrim_by_its_factor_and_keeps_the_colour() {
 }
 
 #[test]
+fn fullscreen_video_layers_exit_without_a_closing_ghost() {
+    assert!(skip_ghost_layer("Name(\"call-fullscreen\")"));
+    assert!(skip_ghost_layer("Name(\"video-fullscreen-layer\")"));
+    assert!(!skip_ghost_layer("Name(\"call-fullscreen-menu\")"));
+    assert!(!skip_ghost_layer("Name(\"video-fullscreen-layer-2\")"));
+    assert!(!skip_ghost_layer("Name(\"lightbox\")"));
+    assert!(!skip_ghost_layer("Name(\"forward-layer\")"));
+}
+
+#[test]
 fn only_the_media_viewer_leaves_without_a_scale() {
     assert!(subtle_layer("Name(\"lightbox\")"));
     assert!(!subtle_layer("Name(\"lightbox-more-menu\")"));

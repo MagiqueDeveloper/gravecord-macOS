@@ -14,15 +14,51 @@ const MESSAGE_LIMIT: usize = dc_state::message_window::TRUNCATE_LIMIT;
 #[cfg(test)]
 const KEEP_MESSAGES: usize = dc_state::message_window::TRUNCATE_KEEP;
 
+/// Initial delay after launch before recording the baseline draw count for the one-shot startup trim.
+const STARTUP_BASELINE_DELAY: Duration = Duration::from_secs(3);
+/// Interval between startup quietness checks (first check at 5 s, one retry at 7 s if still busy).
+const STARTUP_TRIM_CHECK_STEP: Duration = Duration::from_secs(2);
+const STARTUP_TRIM_MAX_CHECKS: usize = 2;
+
 /// Starts the timer for `root`, for as long as the view exists.
 pub(crate) fn start(root: &Entity<Root>, cx: &mut App) {
     let root = root.downgrade();
     cx.spawn(async move |cx| {
+        let mut elapsed = Duration::ZERO;
+        cx.background_executor().timer(STARTUP_BASELINE_DELAY).await;
+        elapsed += STARTUP_BASELINE_DELAY;
+        if root
+            .update(cx, |root, _| {
+                record_gpui_startup_baseline(root.idle_route())
+            })
+            .is_err()
+        {
+            return;
+        }
+        for _ in 0..STARTUP_TRIM_MAX_CHECKS {
+            cx.background_executor()
+                .timer(STARTUP_TRIM_CHECK_STEP)
+                .await;
+            elapsed += STARTUP_TRIM_CHECK_STEP;
+            let Ok(trimmed) = root.update(cx, |root, cx| {
+                trim_gpui_buffers_startup_if_quiet(Instant::now(), root.idle_route(), cx)
+            }) else {
+                return;
+            };
+            if trimmed {
+                break;
+            }
+        }
+        if let Some(remaining) = PERIOD.checked_sub(elapsed)
+            && !remaining.is_zero()
+        {
+            cx.background_executor().timer(remaining).await;
+        }
         loop {
-            cx.background_executor().timer(PERIOD).await;
             if root.update(cx, |root, cx| root.trim_memory(cx)).is_err() {
                 break;
             }
+            cx.background_executor().timer(PERIOD).await;
         }
     })
     .detach();
@@ -41,16 +77,23 @@ const SHOP_CLOSED_IDLE_MS: u64 = 10_000;
 /// The emoji sheet's cells go once no surface drew one for this long (ours: three passes of the timer). Opening a
 /// picker again reads them back from their disk pack in a few milliseconds.
 const CELLS_IDLE_MS: u64 = 30_000;
-/// Untracked disk-backed still images belonging to closed transient surfaces (sticker picker, Discover, Settings app
-/// icons, Quests, Nitro) expire after this long without access and reload from `img-cache` when revisited.
+/// Untracked disk-backed still images belonging to closed transient surfaces (sticker picker, Discover, Settings art,
+/// Quests, Nitro, closed-channel embeds) expire after this long without access and reload from `img-cache` when revisited.
 const CLOSED_SURFACE_IDLE_MS: u64 = 30_000;
 const CLOSED_SURFACE_IDLE: Duration = Duration::from_millis(CLOSED_SURFACE_IDLE_MS);
+/// Decoded atlas tiles belonging to closed transient surfaces (`discover`, `settings`, `quests`, `stickers`, `nitro`,
+/// excluding tiny `app_icon:*` previews and active pins) are released from `image_cache` after this long away.
+const CLOSED_SURFACE_ATLAS_IDLE: Duration = Duration::from_secs(60);
 /// Untracked images still held with encoded bytes whose decoded asset (if laid out outside a clip and never painted)
 /// can be cleared from GPUI's asset cache after this long without access.
 const UNPAINTED_IDLE_MS: u64 = 15_000;
 /// Duplicate raw `shop:*` and `discover:*` catalog JSON responses (already parsed into typed stores) are cleared once
 /// the user has been off those routes for this long.
 const CATALOG_JSON_IDLE: Duration = Duration::from_secs(60);
+/// `gifs:trending-gifs` and the most recent `gifs:search:*` JSON responses stay warm across the 30 s UI-state trim
+/// for instant picker re-open, evicting after 5 minutes idle or immediately under memory pressure / `HiddenAgain`.
+const GIF_JSON_IDLE: Duration = Duration::from_secs(300);
+const GIF_SEARCH_JSON_CAP: usize = 8;
 const FETCHED_TOTAL_THRESHOLD: usize = 256;
 const FETCHED_ACTIVITY_CAP: usize = 150;
 const FETCHED_PINS_CAP: usize = 32;
@@ -85,13 +128,27 @@ thread_local! {
     static DISCOVER_LEFT_AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
     static STICKER_PICKER_LEFT_AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
     static GIF_PICKER_LEFT_AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    static GIF_JSON_LEFT_AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    static DISCOVER_ATLAS_LEFT_AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    static SETTINGS_ATLAS_LEFT_AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    static QUESTS_ATLAS_LEFT_AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    static STICKERS_ATLAS_LEFT_AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    static NITRO_ATLAS_LEFT_AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
     static PROFILE_LRU: std::cell::RefCell<ProfileLru> = std::cell::RefCell::new(ProfileLru::default());
+    static GIF_SEARCH_LRU: std::cell::RefCell<ProfileLru> = std::cell::RefCell::new(ProfileLru::default());
 }
 
 /// Records recent use/arrival of a `profile:*` key in `Root::fetched` for LRU eviction.
 pub(super) fn touch_profile_key(key: &str) {
     if key.starts_with("profile:") {
         PROFILE_LRU.with(|lru| lru.borrow_mut().touch(key));
+    }
+}
+
+/// Records recent use/arrival of a `gifs:search:*` key in `Root::fetched` for LRU retention across short picker closes.
+pub(super) fn touch_gif_search_key(key: &str) {
+    if key.starts_with("gifs:search:") {
+        GIF_SEARCH_LRU.with(|lru| lru.borrow_mut().touch(key));
     }
 }
 
@@ -121,19 +178,34 @@ fn thinnable(key: &str, url: &str) -> bool {
             && (url.contains("/discovery-splashes/") || url.contains("/icons/")))
         || (key.starts_with("https://")
             && key == url
-            && (url.contains("/assets/content/")
-                || url.contains("/promotions/premium-marketing/")));
+            && (url.contains("/assets/content/") || url.contains("/promotions/premium-marketing/")));
     page_art && crate::net::disk_cacheable_raw_image(key, url)
+}
+
+#[derive(Clone, Copy, Default)]
+struct OpenSurfaces {
+    shop: bool,
+    stickers: bool,
+    discover: bool,
+    settings: bool,
+    quests: bool,
+    nitro: bool,
+    profile: bool,
+}
+
+fn embed_message_id(key: &str) -> Option<dc_state::Id> {
+    key.strip_prefix("embed:")?
+        .split(':')
+        .next()?
+        .parse::<dc_state::Id>()
+        .ok()
 }
 
 fn closed_surface_evictable(
     key: &str,
     url: &str,
-    stickers_shown: bool,
-    discover_open: bool,
-    settings_open: bool,
-    quests_open: bool,
-    nitro_open: bool,
+    open: OpenSurfaces,
+    open_embed_messages: Option<&std::collections::HashSet<dc_state::Id>>,
 ) -> bool {
     if key == super::nitro::home::BACKGROUND_KEY
         || key == "nitro-home:wumpus"
@@ -141,18 +213,87 @@ fn closed_surface_evictable(
     {
         return false;
     }
-    (!stickers_shown && key.starts_with("sticker:"))
-        || (!discover_open && key.starts_with("discover:img:"))
-        || (!settings_open && (key.starts_with("app_icon:") || key == "video-background:upsell-art"))
-        || (!quests_open && (key.starts_with("quest-reward:") || key.starts_with("quests:")))
-        || (!nitro_open && (key.starts_with("nitro-art:") || key.starts_with("nitro-home:")))
-        || (!nitro_open
-            && !quests_open
-            && !settings_open
+    let settings_art = key.starts_with("app_icon:")
+        || key == "video-background:upsell-art"
+        || key == "overlay_nux_first"
+        || key == "overlay_nux_settings"
+        || key.starts_with("language-flag:")
+        || key == "theme_upsell_banner";
+    let closed_channel_embed = open_embed_messages.is_some_and(|messages| {
+        embed_message_id(key).is_some_and(|message_id| !messages.contains(&message_id))
+    });
+    (!open.stickers && key.starts_with("sticker:"))
+        || (!open.discover && key.starts_with("discover:img:"))
+        || (!open.settings && settings_art)
+        || (!open.settings && !open.profile && key.starts_with("connection-icon:"))
+        || (!open.quests && (key.starts_with("quest-reward:") || key.starts_with("quests:")))
+        || (!open.nitro && (key.starts_with("nitro-art:") || key.starts_with("nitro-home:")))
+        || (!open.nitro
+            && !open.quests
+            && !open.settings
             && key.starts_with("https://")
             && key == url
-            && (url.contains("/assets/content/")
-                || url.contains("/promotions/premium-marketing/")))
+            && (url.contains("/assets/content/") || url.contains("/promotions/premium-marketing/")))
+        || closed_channel_embed
+}
+
+fn closed_surface_atlas_evictable(key: &str, url: &str, open_or_recent: OpenSurfaces) -> bool {
+    // Keep tiny `app_icon:*` previews warm in the atlas so reopening Settings never flashes a draw miss.
+    if key.starts_with("app_icon:") {
+        return false;
+    }
+    closed_surface_evictable(key, url, open_or_recent, None)
+}
+
+fn closed_surface_encoded_evictable(
+    key: &str,
+    url: &str,
+    open: OpenSurfaces,
+    open_embed_messages: &std::collections::HashSet<dc_state::Id>,
+    immediate_hidden: bool,
+    disk_cache_enabled: bool,
+) -> bool {
+    // On immediate `Reason::Hidden` eviction (after `release_not_drawn` drops off-screen atlas handles),
+    // keep tiny `app_icon:*` previews warm while reclaiming off-route disk-cacheable `shop:img:*` and
+    // transient page art immediately.
+    if immediate_hidden && key.starts_with("app_icon:") {
+        return false;
+    }
+    let matched = closed_surface_evictable(key, url, open, Some(open_embed_messages))
+        || (immediate_hidden && !open.shop && key.starts_with("shop:img:"));
+    matched && disk_cache_enabled && crate::net::disk_cacheable_raw_image_kind(key, url)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evict_closed_surface_encoded_in(
+    images: &mut super::image_retry::Images,
+    requested: &mut std::collections::HashSet<String>,
+    now_ms: u64,
+    min_idle_ms: u64,
+    open_surfaces: OpenSurfaces,
+    open_embed_messages: &std::collections::HashSet<dc_state::Id>,
+    protected: &std::collections::HashSet<u64>,
+    tracked: &std::collections::HashSet<u64>,
+    disk_cache_enabled: bool,
+) -> Vec<String> {
+    let mut skip_surface = protected.clone();
+    skip_surface.extend(tracked.iter().copied());
+    let immediate_hidden = min_idle_ms == 0;
+    let surface_dropped =
+        images.evict_matching_idle(now_ms, min_idle_ms, &skip_surface, |key, url| {
+            closed_surface_encoded_evictable(
+                key,
+                url,
+                open_surfaces,
+                open_embed_messages,
+                immediate_hidden,
+                disk_cache_enabled,
+            )
+        });
+    for key in &surface_dropped {
+        requested.remove(key);
+    }
+    surface_dropped
 }
 
 fn elapsed_off_route(
@@ -205,6 +346,7 @@ impl Root {
     fn trim_memory(&mut self, cx: &mut gpui::App) {
         let empty = std::collections::HashSet::new();
         self.trim_memory_with(false, &empty, cx);
+        self.release_idle_paused_videos(false, cx);
         trim_gpui_buffers_if_idle(Instant::now(), self.idle_route(), cx);
         self.update_power_mode(cx);
     }
@@ -232,14 +374,21 @@ impl Root {
                 protected.insert(image_id);
             }
         }
-        let gifs_open = self
+        let chat_gifs_open = self
             .picker
             .as_ref()
             .is_some_and(|picker| picker.tab == super::picker::Tab::Gifs);
-        if gifs_open && let Some(gifs) = self.gifs.as_ref() {
-            let shown = gifs.shown.borrow();
-            protected.extend(shown_picker_ids(&shown, |key| self.images.peek_id(key)));
-        }
+        let chat_shown = self.gifs.as_ref().map(|gifs| gifs.shown.borrow());
+        let crop_shown = self
+            .image_crop
+            .gif_picker()
+            .map(|gifs| gifs.shown.borrow());
+        protected.extend(active_gif_picker_shown_ids(
+            chat_gifs_open,
+            chat_shown.as_deref(),
+            crop_shown.as_deref(),
+            |key| self.images.peek_id(key),
+        ));
         for sticker_id in self.sticker_ui.player.borrow().active_sticker_ids() {
             if let Some(image_id) = self.images.peek_id(&super::stickers::art_key(sticker_id)) {
                 protected.insert(image_id);
@@ -332,7 +481,7 @@ impl Root {
                 }
             }
         }
-        let tracked = super::image_cache::tracked_ids();
+        let mut tracked = super::image_cache::tracked_ids();
         let cells_shown = self.picker.is_some()
             || self.autocomplete.open.is_some()
             || self.inventory_popout_is_open();
@@ -347,35 +496,71 @@ impl Root {
             // The next surface to draw a cell asks for the sheet again, which reads the cells' pack.
             self.requested.remove("emoji-sheet");
         }
-        let mut skip_surface = protected.clone();
-        skip_surface.extend(tracked.iter().copied());
-        let stickers_shown = self
-            .picker
-            .as_ref()
-            .is_some_and(|picker| picker.tab == super::picker::Tab::Stickers)
-            || self.autocomplete.open.is_some()
-            || self.sticker_popout.is_some();
-        let shop_open = self.shop_active();
-        let discover_open = self.discover_active();
-        let settings_open = self.settings.is_some();
-        let quests_open = self.quests_active();
-        let nitro_open = self.nitro_open && self.guild.is_none() && self.channel.is_none();
-        let surface_dropped =
-            self.images
-                .evict_matching_idle(now_ms, CLOSED_SURFACE_IDLE_MS, &skip_surface, |key, url| {
-                    closed_surface_evictable(
-                        key,
-                        url,
-                        stickers_shown,
-                        discover_open,
-                        settings_open,
-                        quests_open,
-                        nitro_open,
-                    ) && crate::net::disk_cacheable_raw_image(key, url)
-                });
-        for key in surface_dropped {
-            self.requested.remove(&key);
+        let open_surfaces = self.open_surfaces();
+        let stickers_shown = open_surfaces.stickers;
+        let shop_open = open_surfaces.shop;
+        let discover_open = open_surfaces.discover;
+        let settings_open = open_surfaces.settings;
+        let quests_open = open_surfaces.quests;
+        let nitro_open = open_surfaces.nitro;
+        let profile_open = open_surfaces.profile;
+        let stickers_atlas_due = elapsed_off_route(
+            &STICKERS_ATLAS_LEFT_AT,
+            stickers_shown,
+            now,
+            CLOSED_SURFACE_ATLAS_IDLE,
+        );
+        let discover_atlas_due = elapsed_off_route(
+            &DISCOVER_ATLAS_LEFT_AT,
+            discover_open,
+            now,
+            CLOSED_SURFACE_ATLAS_IDLE,
+        );
+        let settings_atlas_due = elapsed_off_route(
+            &SETTINGS_ATLAS_LEFT_AT,
+            settings_open,
+            now,
+            CLOSED_SURFACE_ATLAS_IDLE,
+        );
+        let quests_atlas_due = elapsed_off_route(
+            &QUESTS_ATLAS_LEFT_AT,
+            quests_open,
+            now,
+            CLOSED_SURFACE_ATLAS_IDLE,
+        );
+        let nitro_atlas_due = elapsed_off_route(
+            &NITRO_ATLAS_LEFT_AT,
+            nitro_open,
+            now,
+            CLOSED_SURFACE_ATLAS_IDLE,
+        );
+        if stickers_atlas_due
+            || discover_atlas_due
+            || settings_atlas_due
+            || quests_atlas_due
+            || nitro_atlas_due
+        {
+            let open_or_recent = OpenSurfaces {
+                shop: true,
+                stickers: !stickers_atlas_due,
+                discover: !discover_atlas_due,
+                settings: !settings_atlas_due,
+                quests: !quests_atlas_due,
+                nitro: !nitro_atlas_due,
+                profile: profile_open,
+            };
+            let surface_atlas_ids =
+                self.images
+                    .tracked_ids_matching(&tracked, &protected, |key, url| {
+                        closed_surface_atlas_evictable(key, url, open_or_recent)
+                            && crate::net::disk_cacheable_raw_image(key, url)
+                    });
+            if !surface_atlas_ids.is_empty() {
+                super::image_cache::release(&surface_atlas_ids, cx);
+                tracked.retain(|id| !surface_atlas_ids.contains(id));
+            }
         }
+        self.evict_closed_surface_encoded(now_ms, CLOSED_SURFACE_IDLE_MS, &protected, &tracked);
         let mut gone = self.images.take_gone_ids();
         gone.extend(self.images.take_stale_unpainted_ids(
             now_ms,
@@ -390,10 +575,12 @@ impl Root {
             .picker
             .as_ref()
             .is_some_and(|picker| picker.tab == super::picker::Tab::Stickers);
-        let gif_picker_open = self
-            .picker
-            .as_ref()
-            .is_some_and(|picker| picker.tab == super::picker::Tab::Gifs);
+        let gif_picker_open = is_gif_picker_open(
+            self.picker
+                .as_ref()
+                .is_some_and(|picker| picker.tab == super::picker::Tab::Gifs),
+            self.image_crop.gif_picker_open(),
+        );
         if (!sticker_picker_open && pressure)
             || elapsed_off_route(
                 &STICKER_PICKER_LEFT_AT,
@@ -404,16 +591,31 @@ impl Root {
         {
             self.sticker_ui.clear_picker();
         }
-        if (!gif_picker_open && pressure)
+        let drop_gif_ui = (!gif_picker_open && pressure)
             || elapsed_off_route(
                 &GIF_PICKER_LEFT_AT,
                 gif_picker_open,
                 now,
                 CLOSED_SURFACE_IDLE,
-            )
-        {
+            );
+        let drop_gif_json = (!gif_picker_open && pressure)
+            || elapsed_off_route(&GIF_JSON_LEFT_AT, gif_picker_open, now, GIF_JSON_IDLE);
+        if drop_gif_ui {
             self.gifs = None;
-            prune_idle_gif_search_json(&mut self.fetched);
+        }
+        if drop_gif_json {
+            GIF_SEARCH_LRU.with(|lru| {
+                prune_idle_gif_search_json(&mut self.fetched, &mut lru.borrow_mut(), false, 0);
+            });
+        } else if drop_gif_ui {
+            GIF_SEARCH_LRU.with(|lru| {
+                prune_idle_gif_search_json(
+                    &mut self.fetched,
+                    &mut lru.borrow_mut(),
+                    true,
+                    GIF_SEARCH_JSON_CAP,
+                );
+            });
         }
         let can_drop_shop = !shop_open
             && self.shop.modal.is_none()
@@ -469,6 +671,55 @@ impl Root {
         self.images.shrink_sparse();
         super::image_retry::shrink_map_if_sparse(&mut self.fetched);
         super::image_retry::shrink_set_if_sparse(&mut self.requested);
+    }
+
+    fn open_surfaces(&self) -> OpenSurfaces {
+        let stickers = self
+            .picker
+            .as_ref()
+            .is_some_and(|picker| picker.tab == super::picker::Tab::Stickers)
+            || self.autocomplete.open.is_some()
+            || self.sticker_popout.is_some();
+        OpenSurfaces {
+            shop: self.shop_active(),
+            stickers,
+            discover: self.discover_active(),
+            settings: self.settings.is_some(),
+            quests: self.quests_active(),
+            nitro: self.nitro_open && self.guild.is_none() && self.channel.is_none(),
+            profile: self.profile.is_some() || self.full_profile.is_some(),
+        }
+    }
+
+    /// Evicts untracked, unprotected, disk-cacheable encoded images belonging to closed transient
+    /// surfaces that have been idle for at least `min_idle_ms`. Passing `min_idle_ms = 0` (used on
+    /// `Reason::Hidden`) reclaims recently-visited closed-surface bytes (including off-route
+    /// `shop:img:*`) immediately while keeping tiny `app_icon:*` previews warm.
+    pub(super) fn evict_closed_surface_encoded(
+        &mut self,
+        now_ms: u64,
+        min_idle_ms: u64,
+        protected: &std::collections::HashSet<u64>,
+        tracked: &std::collections::HashSet<u64>,
+    ) {
+        let open_surfaces = self.open_surfaces();
+        let open_embed_messages: std::collections::HashSet<dc_state::Id> = self
+            .pinned_channel_set()
+            .into_iter()
+            .filter_map(|channel| self.stores.messages.get(&channel))
+            .flat_map(|messages| messages.iter().map(|message| message.id))
+            .collect();
+        evict_closed_surface_encoded_in(
+            &mut self.images,
+            &mut self.requested,
+            now_ms,
+            min_idle_ms,
+            open_surfaces,
+            &open_embed_messages,
+            protected,
+            tracked,
+            crate::ui::start_cache::enabled(),
+        );
     }
 
     /// Channels directly displayed in the main pane, thread split, or `SidebarChat` (docked or popped out).
@@ -685,20 +936,87 @@ fn idle_trim_due(
     }
 }
 
-fn trim_gpui_buffers_if_idle(now: Instant, route: IdleRoute, cx: &mut gpui::App) {
-    thread_local! {
-        static STATE: std::cell::Cell<IdleTrimState> = const { std::cell::Cell::new(IdleTrimState {
+thread_local! {
+    static IDLE_TRIM_STATE: std::cell::Cell<IdleTrimState> = const {
+        std::cell::Cell::new(IdleTrimState {
             prev_draws: None,
             last_trimmed_draw: None,
             last_trimmed_at: None,
             last_route: None,
             pending_after_activity: false,
-        }) };
+        })
+    };
+}
+
+fn record_startup_baseline(state: &mut IdleTrimState, draws: u64, route: IdleRoute) {
+    state.prev_draws = Some(draws);
+    state.last_route = Some(route);
+}
+
+/// Evaluates whether the one-shot early startup quiet trim should run (at most once before steady-state
+/// periodic trimming takes over). Fires when at most [`GPUI_QUIET_MAX_DRAWS`] draws occurred since the
+/// preceding sample and at least one window frame has completed.
+fn startup_quiet_trim_due(
+    state: &mut IdleTrimState,
+    draws: u64,
+    last_draw: Option<Instant>,
+    route: IdleRoute,
+    now: Instant,
+) -> bool {
+    if state.last_trimmed_at.is_some() {
+        return false;
     }
+    if state.last_route.is_some_and(|prev| prev != route) {
+        state.pending_after_activity = true;
+    }
+    state.last_route = Some(route);
+
+    let delta_draws = state.prev_draws.map(|prev| draws.saturating_sub(prev));
+    state.prev_draws = Some(draws);
+
+    if delta_draws.is_some_and(|delta| delta > GPUI_QUIET_MAX_DRAWS) {
+        state.pending_after_activity = true;
+        return false;
+    }
+    if last_draw.is_none() || state.last_trimmed_draw == Some(draws) {
+        return false;
+    }
+    if delta_draws.is_some_and(|delta| delta <= GPUI_QUIET_MAX_DRAWS) {
+        state.last_trimmed_draw = Some(draws);
+        state.last_trimmed_at = Some(now);
+        state.pending_after_activity = false;
+        true
+    } else {
+        false
+    }
+}
+
+fn record_gpui_startup_baseline(route: IdleRoute) {
     let draws = gpui::draw_phase_totals().3;
-    let mut state = STATE.get();
+    let mut state = IDLE_TRIM_STATE.get();
+    record_startup_baseline(&mut state, draws, route);
+    IDLE_TRIM_STATE.set(state);
+}
+
+fn trim_gpui_buffers_startup_if_quiet(now: Instant, route: IdleRoute, cx: &mut gpui::App) -> bool {
+    let draws = gpui::draw_phase_totals().3;
+    let mut state = IDLE_TRIM_STATE.get();
+    let due = startup_quiet_trim_due(&mut state, draws, cx.last_draw_at(), route, now);
+    IDLE_TRIM_STATE.set(state);
+    if due {
+        cx.defer(|cx| {
+            trim_gpui_buffers(cx);
+            crate::heap_trim::wake();
+        });
+    }
+    due
+}
+
+fn trim_gpui_buffers_if_idle(now: Instant, route: IdleRoute, cx: &mut gpui::App) {
+    let draws = gpui::draw_phase_totals().3;
+    let mut state = IDLE_TRIM_STATE.get();
     let due = idle_trim_due(&mut state, draws, cx.last_draw_at(), route, now);
-    STATE.set(state);
+    IDLE_TRIM_STATE.set(state);
     if due {
         cx.defer(|cx| {
             trim_gpui_buffers(cx);
@@ -719,6 +1037,28 @@ fn shown_picker_ids(
         .filter(|key| crate::net::is_picker_image(key))
         .filter_map(|key| id_of(key))
         .collect()
+}
+
+/// Whether any GIF picker surface (the chat expression picker's GIFs tab or the stacked `Choose GIF` modal) is open.
+fn is_gif_picker_open(chat_tab_is_gifs: bool, crop_gif_picker_open: bool) -> bool {
+    chat_tab_is_gifs || crop_gif_picker_open
+}
+
+/// Image IDs kept pinned for the currently open GIF picker surfaces (chat tab and/or `Choose GIF` crop modal).
+fn active_gif_picker_shown_ids(
+    chat_tab_is_gifs: bool,
+    chat_shown: Option<&std::collections::HashSet<String>>,
+    crop_shown: Option<&std::collections::HashSet<String>>,
+    id_of: impl Fn(&str) -> Option<u64>,
+) -> Vec<u64> {
+    let mut ids = Vec::new();
+    if chat_tab_is_gifs && let Some(shown) = chat_shown {
+        ids.extend(shown_picker_ids(shown, &id_of));
+    }
+    if let Some(shown) = crop_shown {
+        ids.extend(shown_picker_ids(shown, &id_of));
+    }
+    ids
 }
 
 /// `EPHEMERAL` of the message flags.
@@ -764,10 +1104,49 @@ fn is_discover_catalog_key(key: &str) -> bool {
         || key.starts_with("discover:profile:")
 }
 
-/// Drops transient GIF search and trending-GIF result lists once the GIF picker has been closed.
-/// Keeps `gifs:trending` categories, account frecency favorites, and `GifCollections` intact.
-fn prune_idle_gif_search_json(fetched: &mut std::collections::HashMap<String, serde_json::Value>) {
-    fetched.retain(|key, _| key != "gifs:trending-gifs" && !key.starts_with("gifs:search:"));
+/// Prunes transient GIF search and trending-GIF result lists once the GIF picker is closed.
+/// On the short 30 s idle pass (`keep_trending_gifs = true`, `keep_recent_searches = 8`), keeps
+/// `gifs:trending-gifs` and the 8 most recent `gifs:search:*` payloads warm for instant re-open.
+/// After `GIF_JSON_IDLE` (5 min) or under memory pressure / `HiddenAgain`, drops all of them.
+/// Always keeps `gifs:trending` categories, account frecency favorites, and `GifCollections` intact.
+fn prune_idle_gif_search_json(
+    fetched: &mut std::collections::HashMap<String, serde_json::Value>,
+    lru: &mut ProfileLru,
+    keep_trending_gifs: bool,
+    keep_recent_searches: usize,
+) {
+    if !keep_trending_gifs {
+        fetched.remove("gifs:trending-gifs");
+    }
+    if keep_recent_searches == 0 {
+        fetched.retain(|key, _| !key.starts_with("gifs:search:"));
+        lru.order.clear();
+        super::image_retry::shrink_map_if_sparse(&mut lru.order);
+        return;
+    }
+    lru.order.retain(|key, _| fetched.contains_key(key));
+    let mut keys: Vec<String> = fetched
+        .keys()
+        .filter(|key| key.starts_with("gifs:search:"))
+        .cloned()
+        .collect();
+    keys.sort_unstable();
+    let mut tracked: Vec<(u64, String)> = keys
+        .into_iter()
+        .map(|key| {
+            let seq = lru.ensure_known(&key);
+            (seq, key)
+        })
+        .collect();
+    if tracked.len() > keep_recent_searches {
+        let excess = tracked.len() - keep_recent_searches;
+        tracked.sort_unstable();
+        for (_, key) in tracked.into_iter().take(excess) {
+            fetched.remove(&key);
+            lru.order.remove(&key);
+        }
+    }
+    super::image_retry::shrink_map_if_sparse(&mut lru.order);
 }
 
 /// Releases idle `shop:*` and `discover:*` catalog JSON from both `fetched` and `requested` after their parsed view
@@ -906,6 +1285,44 @@ mod tests {
         let mut ids = shown_picker_ids(&shown, held);
         ids.sort_unstable();
         assert_eq!(ids, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn open_crop_gif_modal_counts_as_active_gif_picker_and_pins_its_shown_tiles() {
+        assert!(!is_gif_picker_open(false, false));
+        assert!(is_gif_picker_open(true, false));
+        assert!(is_gif_picker_open(false, true));
+        assert!(is_gif_picker_open(true, true));
+
+        let chat_shown: std::collections::HashSet<String> =
+            ["gif:chat-1"].into_iter().map(str::to_owned).collect();
+        let crop_shown: std::collections::HashSet<String> = [
+            "gif:crop-1",
+            "gif-category:reactions",
+            "recent-avatar:ignored",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let held = |key: &str| match key {
+            "gif:chat-1" => Some(10),
+            "gif:crop-1" => Some(20),
+            "gif-category:reactions" => Some(21),
+            "recent-avatar:ignored" => Some(99),
+            _ => None,
+        };
+        // Chat GIF tab closed, crop GIF modal open: keeps crop modal tiles only.
+        let mut crop_only =
+            active_gif_picker_shown_ids(false, Some(&chat_shown), Some(&crop_shown), held);
+        crop_only.sort_unstable();
+        assert_eq!(crop_only, vec![20, 21]);
+        // Both closed: pins nothing.
+        assert!(active_gif_picker_shown_ids(false, Some(&chat_shown), None, held).is_empty());
+        // Both open: pins both.
+        let mut both =
+            active_gif_picker_shown_ids(true, Some(&chat_shown), Some(&crop_shown), held);
+        both.sort_unstable();
+        assert_eq!(both, vec![10, 20, 21]);
     }
 
     #[test]
@@ -1112,21 +1529,46 @@ mod tests {
     }
 
     #[test]
-    fn idle_gif_search_prune_keeps_categories_and_frecency() {
+    fn idle_gif_search_prune_keeps_recent_on_short_idle_and_drops_on_full_prune() {
         let mut fetched = std::collections::HashMap::from([
-            ("gifs:trending".to_owned(), serde_json::json!({"categories": []})),
+            (
+                "gifs:trending".to_owned(),
+                serde_json::json!({"categories": []}),
+            ),
             ("gifs:trending-gifs".to_owned(), serde_json::json!([])),
-            ("gifs:search:cats".to_owned(), serde_json::json!([])),
             (
                 super::super::actions::FRECENCY_KEY.to_owned(),
                 serde_json::json!({"settings": "abc"}),
             ),
         ]);
-        prune_idle_gif_search_json(&mut fetched);
+        let mut lru = ProfileLru::default();
+        for i in 0..10 {
+            let key = format!("gifs:search:q{i}");
+            fetched.insert(key.clone(), serde_json::json!([i]));
+            lru.touch(&key);
+        }
+        // Re-touch q0 so q1 and q2 become the two oldest searches.
+        lru.touch("gifs:search:q0");
+
+        // Short 30 s idle pass keeps trending-gifs and the 8 most recent searches.
+        prune_idle_gif_search_json(&mut fetched, &mut lru, true, GIF_SEARCH_JSON_CAP);
+        assert!(fetched.contains_key("gifs:trending"));
+        assert!(fetched.contains_key("gifs:trending-gifs"));
+        assert!(fetched.contains_key(super::super::actions::FRECENCY_KEY));
+        assert!(fetched.contains_key("gifs:search:q0"));
+        assert!(!fetched.contains_key("gifs:search:q1"));
+        assert!(!fetched.contains_key("gifs:search:q2"));
+        for i in 3..10 {
+            assert!(fetched.contains_key(&format!("gifs:search:q{i}")));
+        }
+
+        // Full 5 min idle or pressure/HiddenAgain pass drops trending-gifs and all searches, keeping categories/frecency.
+        prune_idle_gif_search_json(&mut fetched, &mut lru, false, 0);
         assert!(fetched.contains_key("gifs:trending"));
         assert!(fetched.contains_key(super::super::actions::FRECENCY_KEY));
         assert!(!fetched.contains_key("gifs:trending-gifs"));
-        assert!(!fetched.contains_key("gifs:search:cats"));
+        assert!(!fetched.keys().any(|key| key.starts_with("gifs:search:")));
+        assert!(lru.order.is_empty());
     }
 
     #[test]
@@ -1187,68 +1629,213 @@ mod tests {
 
     #[test]
     fn closed_surface_evictable_respects_open_surfaces_and_byte_read_exclusions() {
+        let all_open = OpenSurfaces {
+            shop: true,
+            stickers: true,
+            discover: true,
+            settings: true,
+            quests: true,
+            nitro: true,
+            profile: true,
+        };
+        let all_closed = OpenSurfaces::default();
+        let open_embeds = std::collections::HashSet::from([100u64, 200u64]);
+
         assert!(closed_surface_evictable(
             "sticker:7",
             "https://discord.com/stickers/7.json",
-            false,
-            true,
-            true,
-            true,
-            true,
+            OpenSurfaces {
+                stickers: false,
+                ..all_open
+            },
+            Some(&open_embeds),
         ));
         assert!(!closed_surface_evictable(
             "sticker:7",
             "https://discord.com/stickers/7.json",
-            true,
-            false,
-            false,
-            false,
-            false,
+            OpenSurfaces {
+                stickers: true,
+                ..all_closed
+            },
+            Some(&open_embeds),
         ));
         assert!(!closed_surface_evictable(
             super::super::nitro::home::BACKGROUND_KEY,
             "https://cdn.discordapp.com/assets/bg.png",
-            false,
-            false,
-            false,
-            false,
-            false,
+            all_closed,
+            Some(&open_embeds),
         ));
         assert!(!closed_surface_evictable(
             "nitro-home:wumpus",
             "https://cdn.discordapp.com/assets/wumpus.webp",
-            false,
-            false,
-            false,
-            false,
-            false,
+            all_closed,
+            Some(&open_embeds),
         ));
         assert!(!closed_surface_evictable(
             super::super::quests::HERO_VIDEO_KEY,
             "https://cdn.discordapp.com/assets/hero.mp4",
-            false,
-            false,
-            false,
-            false,
-            false,
+            all_closed,
+            Some(&open_embeds),
         ));
         assert!(closed_surface_evictable(
             "discover:img:https://cdn.discordapp.com/discovery-splashes/1/a.jpg",
             "https://cdn.discordapp.com/discovery-splashes/1/a.jpg",
-            true,
-            false,
-            true,
-            true,
-            true,
+            OpenSurfaces {
+                discover: false,
+                ..all_open
+            },
+            Some(&open_embeds),
         ));
+        let settings_closed = OpenSurfaces {
+            settings: false,
+            ..all_open
+        };
         assert!(closed_surface_evictable(
             "app_icon:3",
             "https://discord.com/assets/abc.webp",
-            true,
-            true,
-            false,
-            true,
-            true,
+            settings_closed,
+            Some(&open_embeds),
+        ));
+        // Tiny `app_icon:*` previews remain excluded from thinning and 60 s atlas release.
+        assert!(!thinnable(
+            "app_icon:3",
+            "https://discord.com/assets/abc.webp"
+        ));
+        assert!(!closed_surface_atlas_evictable(
+            "app_icon:3",
+            "https://discord.com/assets/abc.webp",
+            all_closed,
+        ));
+
+        // Eagerly prefetched Settings art is evictable when Settings is closed and disk-cacheable.
+        for (key, url) in [
+            (
+                "overlay_nux_first",
+                "https://cdn.discordapp.com/assets/content/10b8ab47f3371360233219f4b20fa86155553ddb810ceb8688654738bf7e15d0.png",
+            ),
+            (
+                "overlay_nux_settings",
+                "https://cdn.discordapp.com/assets/content/2aa57f16c71171fc8e0edb8cca60735f1192195344d17fa667de6d3ca8163ba0.png",
+            ),
+            (
+                "language-flag:en-US",
+                "https://discordapp.com/assets/e6c45ebabdae3967.png",
+            ),
+            (
+                "theme_upsell_banner",
+                "https://cdn.discordapp.com/assets/content/568728735ebc2ee3eb3a7ab29d37c1f698f413d29cee50f9a19ed2d2eefea27f.svg",
+            ),
+        ] {
+            assert!(
+                crate::net::disk_cacheable_raw_image_kind(key, url),
+                "{key} must be disk-cacheable"
+            );
+            assert!(closed_surface_evictable(key, url, settings_closed, None));
+            assert!(!closed_surface_evictable(key, url, all_open, None));
+            assert!(closed_surface_atlas_evictable(key, url, settings_closed));
+        }
+
+        // `connection-icon:*` is shared by Settings -> Connections and user profile modals.
+        let conn_url = "https://discord.com/assets/ac961aa8d4bb48a5.svg";
+        assert!(crate::net::disk_cacheable_raw_image_kind(
+            "connection-icon:github:dark",
+            conn_url
+        ));
+        assert!(!closed_surface_evictable(
+            "connection-icon:github:dark",
+            conn_url,
+            settings_closed,
+            None,
+        ));
+        assert!(closed_surface_evictable(
+            "connection-icon:github:dark",
+            conn_url,
+            OpenSurfaces {
+                settings: false,
+                profile: false,
+                ..all_open
+            },
+            None,
+        ));
+
+        // Closed-channel `embed:*` entries are evictable while open-channel embeds stay protected.
+        let embed_url = "https://media.discordapp.net/external/abc/https/example.com/pic.png";
+        assert!(crate::net::disk_cacheable_raw_image_kind(
+            "embed:999:0:image",
+            embed_url
+        ));
+        assert!(!closed_surface_evictable(
+            "embed:100:0:image",
+            embed_url,
+            all_closed,
+            Some(&open_embeds),
+        ));
+        assert!(closed_surface_evictable(
+            "embed:999:0:image",
+            embed_url,
+            all_closed,
+            Some(&open_embeds),
+        ));
+        assert!(!closed_surface_evictable(
+            "embed:not-a-snowflake:0:image",
+            embed_url,
+            all_closed,
+            Some(&open_embeds),
+        ));
+        assert!(!closed_surface_atlas_evictable(
+            "embed:999:0:image",
+            embed_url,
+            all_closed,
+        ));
+    }
+
+    #[test]
+    fn early_startup_quiet_trim_fires_once_when_settled_and_skips_bursts() {
+        let t0 = Instant::now();
+        let route = IdleRoute::default();
+        let mut state = IdleTrimState::default();
+
+        // Baseline sampled at t = 3 s.
+        record_startup_baseline(&mut state, 20, route);
+        // Active startup burst at t = 5 s (8 new draws > 3): must not trim.
+        assert!(!startup_quiet_trim_due(
+            &mut state,
+            28,
+            Some(t0 + Duration::from_secs(5)),
+            route,
+            t0 + Duration::from_secs(5),
+        ));
+        // Settled at t = 7 s (2 new draws <= 3): fires the one-shot startup trim before f0 (t = 9 s).
+        assert!(startup_quiet_trim_due(
+            &mut state,
+            30,
+            Some(t0 + Duration::from_secs(6)),
+            route,
+            t0 + Duration::from_secs(7),
+        ));
+        // Strictly one-shot: a subsequent startup check never fires again.
+        assert!(!startup_quiet_trim_due(
+            &mut state,
+            31,
+            Some(t0 + Duration::from_secs(8)),
+            route,
+            t0 + Duration::from_secs(8),
+        ));
+        // First regular 10 s periodic tick respects the 30 s cooldown after the startup trim.
+        assert!(!idle_trim_due(
+            &mut state,
+            32,
+            Some(t0 + Duration::from_secs(9)),
+            route,
+            t0 + Duration::from_secs(10),
+        ));
+        // Once the 30 s cooldown elapses at t = 37 s, regular quiet re-trimming resumes normally.
+        assert!(idle_trim_due(
+            &mut state,
+            34,
+            Some(t0 + Duration::from_secs(36)),
+            route,
+            t0 + Duration::from_secs(37),
         ));
     }
 
@@ -1441,5 +2028,174 @@ mod tests {
                 "nameplate:303".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn hidden_immediate_closed_surface_eviction_keeps_active_pins_and_app_icons() {
+        let mut images = super::super::image_retry::Images::default();
+        let mut requested = std::collections::HashSet::new();
+        let now_ms = super::super::image_retry::now_ms();
+        let payload = vec![0xCD; 64];
+        let mut insert = |key: &str, url: &str, byte: u8| -> u64 {
+            let mut bytes = payload.clone();
+            bytes[0] = byte;
+            let image =
+                std::sync::Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Webp, bytes));
+            let id = image.id;
+            images.remember_url(key, url);
+            images.insert(key.to_owned(), image);
+            requested.insert(key.to_owned());
+            id
+        };
+
+        let nitro_evict = "nitro-art:hero-banner";
+        let shop_evict = "shop:img:https://cdn.discordapp.com/collectibles-shop/1/static.png";
+        let shop_pinned_by_anim =
+            "shop:img:https://cdn.discordapp.com/avatar-decoration-presets/2/anim.png";
+        let nitro_tracked = "nitro-art:still-tracked";
+        let app_icon = "app_icon:3";
+        let open_embed = "embed:100:0:image";
+        let closed_embed = "embed:999:0:image";
+        let conn_icon = "connection-icon:github:dark";
+        let data_nitro = "nitro-art:inline";
+        let nameplate = "nameplate:777";
+        let avatar_live = "avatar-live:888";
+
+        insert(
+            nitro_evict,
+            "https://cdn.discordapp.com/assets/nitro_hero.webp",
+            1,
+        );
+        insert(
+            shop_evict,
+            "https://cdn.discordapp.com/collectibles-shop/1/static.png",
+            2,
+        );
+        let shop_anim_id = insert(
+            shop_pinned_by_anim,
+            "https://cdn.discordapp.com/avatar-decoration-presets/2/anim.png",
+            3,
+        );
+        let nitro_tracked_id = insert(
+            nitro_tracked,
+            "https://cdn.discordapp.com/assets/nitro_tracked.webp",
+            4,
+        );
+        insert(app_icon, "https://discord.com/assets/app_icon_3.webp", 5);
+        insert(
+            open_embed,
+            "https://media.discordapp.net/external/open/https/example.com/a.png",
+            6,
+        );
+        insert(
+            closed_embed,
+            "https://media.discordapp.net/external/closed/https/example.com/b.png",
+            7,
+        );
+        insert(conn_icon, "https://discord.com/assets/github.svg", 8);
+        insert(data_nitro, "data:image/png;base64,AAAA", 9);
+        let nameplate_id = insert(
+            nameplate,
+            "https://cdn.discordapp.com/collectibles-shop/777/nameplate.webp",
+            10,
+        );
+        let avatar_live_id = insert(
+            avatar_live,
+            "https://cdn.discordapp.com/avatars/888/a_live.gif",
+            11,
+        );
+
+        let open_embeds = std::collections::HashSet::from([100u64]);
+        // `protected` covers on-screen + AlwaysAnimate active pins (including composed nameplates and
+        // a `shop:img:*` reused by an active member-avatar decoration).
+        let protected =
+            std::collections::HashSet::from([shop_anim_id, nameplate_id, avatar_live_id]);
+        let tracked = std::collections::HashSet::from([nitro_tracked_id]);
+
+        // Periodic tick (`CLOSED_SURFACE_IDLE_MS`) keeps recently touched entries untouched.
+        let closed_except_profile = OpenSurfaces {
+            profile: true,
+            ..OpenSurfaces::default()
+        };
+        let periodic = evict_closed_surface_encoded_in(
+            &mut images,
+            &mut requested,
+            now_ms.saturating_add(5_000),
+            CLOSED_SURFACE_IDLE_MS,
+            closed_except_profile,
+            &open_embeds,
+            &protected,
+            &tracked,
+            true,
+        );
+        assert!(periodic.is_empty());
+
+        // When disk cache is disabled, nothing is dropped on immediate hide.
+        let no_disk = evict_closed_surface_encoded_in(
+            &mut images,
+            &mut requested,
+            now_ms,
+            0,
+            closed_except_profile,
+            &open_embeds,
+            &protected,
+            &tracked,
+            false,
+        );
+        assert!(no_disk.is_empty());
+
+        // Active Nitro/Shop routes keep their own route art even on immediate `Reason::Hidden` (`min_idle_ms = 0`).
+        let routes_open = OpenSurfaces {
+            nitro: true,
+            shop: true,
+            profile: true,
+            ..OpenSurfaces::default()
+        };
+        let mut active_route_dropped = evict_closed_surface_encoded_in(
+            &mut images,
+            &mut requested,
+            now_ms,
+            0,
+            routes_open,
+            &open_embeds,
+            &protected,
+            &tracked,
+            true,
+        );
+        active_route_dropped.sort();
+        assert_eq!(active_route_dropped, vec![closed_embed.to_owned()]);
+        assert!(!requested.contains(closed_embed));
+        assert!(images.contains_key(nitro_evict));
+        assert!(images.contains_key(shop_evict));
+
+        // Once off-route on `Reason::Hidden` (`min_idle_ms = 0`), disk-cacheable `nitro-art:*` and
+        // `shop:img:*` are evicted immediately without waiting 30 s, while active pins, tracked tiles,
+        // open-channel embeds, open-profile `connection-icon:*`, `data:` URLs, and `app_icon:*` stay.
+        let mut hidden_dropped = evict_closed_surface_encoded_in(
+            &mut images,
+            &mut requested,
+            now_ms,
+            0,
+            closed_except_profile,
+            &open_embeds,
+            &protected,
+            &tracked,
+            true,
+        );
+        hidden_dropped.sort();
+        assert_eq!(
+            hidden_dropped,
+            vec![nitro_evict.to_owned(), shop_evict.to_owned()]
+        );
+        assert!(!requested.contains(nitro_evict));
+        assert!(!requested.contains(shop_evict));
+        assert!(images.contains_key(shop_pinned_by_anim));
+        assert!(images.contains_key(nitro_tracked));
+        assert!(images.contains_key(app_icon));
+        assert!(images.contains_key(open_embed));
+        assert!(images.contains_key(conn_icon));
+        assert!(images.contains_key(data_nitro));
+        assert!(images.contains_key(nameplate));
+        assert!(images.contains_key(avatar_live));
     }
 }

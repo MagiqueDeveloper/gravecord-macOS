@@ -1558,6 +1558,7 @@ impl Root {
             div().w(px(300.)).flex_none().children(self.invite_preview(
                 open.guild,
                 open.color.as_deref().and_then(hex_rgb),
+                Some(open.custom_banner.as_deref()),
                 Some(name),
                 body,
                 cx,

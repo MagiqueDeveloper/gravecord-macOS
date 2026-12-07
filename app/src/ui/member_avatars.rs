@@ -484,14 +484,17 @@ fn mask_decoration_frame(mut frame: RgbaImage, spec: Spec) -> RgbaImage {
 }
 
 /// Official Discord decoration animation rule (module 338932 `T`) plus `AlwaysAnimate::Icons`.
+/// With `AlwaysAnimate::Icons` enabled, decorations keep animating while the window is visible (pausing only when hidden).
 pub(super) fn should_animate_decoration(
     focused: bool,
+    visible: bool,
     hovered: bool,
     reduced_motion: bool,
     only_animate_on_hover: bool,
     always_animate: bool,
 ) -> bool {
-    focused && (hovered || always_animate || (!reduced_motion && !only_animate_on_hover))
+    super::motion::effective_focus(focused, visible, always_animate)
+        && (hovered || always_animate || (!reduced_motion && !only_animate_on_hover))
 }
 
 pub(super) fn decoration_static_key(decoration: &AvatarDecoration) -> String {
@@ -696,10 +699,16 @@ impl Root {
                 (key, url)
             }
         };
-        if !super::avatar_play::should_animate(
+        // Not in the pinned client: AlwaysAnimate's `icons` (`plugin_hooks/always_animate.rs`).
+        let always = super::plugin_hooks::always_animate(super::plugin_hooks::AnimatePart::Icons);
+        let focused = super::motion::effective_focus(
             super::motion::window_active(),
-            // Not in the pinned client: AlwaysAnimate's `icons` (`plugin_hooks/always_animate.rs`).
-            hovered || super::plugin_hooks::always_animate(super::plugin_hooks::AnimatePart::Icons),
+            super::motion::window_visible(),
+            always && !super::voice_video::is_fake_unfocused(),
+        );
+        if !super::avatar_play::should_animate(
+            focused,
+            hovered || always,
             super::motion::reduced(),
             true,
             self.pref_on("animate_gifs", true),
@@ -1066,8 +1075,11 @@ impl Root {
             }
             None => equipped.and_then(|deco| self.decoration_static_image(deco, cdn_side, cx)),
         };
+        let visible =
+            super::motion::window_visible() && !super::voice_video::is_fake_unfocused();
         let want_anim = should_animate_decoration(
             super::motion::window_active(),
+            visible,
             playing,
             super::motion::reduced(),
             true,
@@ -1082,8 +1094,12 @@ impl Root {
         } else {
             equipped.and_then(|deco| self.decoration_animated_image(deco, cdn_side, true, cx))
         };
-        let anim_ready = want_anim && anim_deco.is_some() && self.gif_tiles.borrow().has_frame(&tile_key);
         let pixels = (art * scale).ceil() as u32;
+        let anim_ready = anim_deco.as_ref().is_some_and(|img| {
+            self.gif_tiles
+                .borrow()
+                .has_frame_for(&tile_key, img, (pixels, pixels), true)
+        });
         let anim_layer = if want_anim
             && let Some(anim_img) = anim_deco
         {
@@ -1195,8 +1211,11 @@ impl Root {
             }
             None => equipped.and_then(|deco| self.decoration_static_image(deco, cdn_side, cx)),
         };
+        let visible =
+            super::motion::window_visible() && !super::voice_video::is_fake_unfocused();
         let want_anim_deco = should_animate_decoration(
             super::motion::window_active(),
+            visible,
             hovered,
             super::motion::reduced(),
             opts.only_animate_decoration_on_hover,
@@ -1257,9 +1276,11 @@ impl Root {
             status.cutout_tag(),
             pixels
         );
-        let deco_anim_ready = want_anim_deco
-            && anim_deco.is_some()
-            && self.gif_tiles.borrow().has_frame(&deco_tile_key);
+        let deco_anim_ready = anim_deco.as_ref().is_some_and(|img| {
+            self.gif_tiles
+                .borrow()
+                .has_frame_for(&deco_tile_key, img, (pixels, pixels), true)
+        });
         let base_decoration = if deco_anim_ready {
             None
         } else {
@@ -1440,6 +1461,67 @@ impl Cache {
 }
 
 #[cfg(test)]
+impl Cache {
+    pub(super) fn paint_for_test(
+        &mut self,
+        user: Id,
+        avatar: &Image,
+        decoration: Option<&Image>,
+        size: Size,
+        now: Instant,
+    ) -> bool {
+        let key = (user, size, true);
+        let spec = Spec {
+            size,
+            pixels: 8,
+            status: Status::Online,
+            tint: [69, 163, 102, 255],
+            ring: None,
+        };
+        let decoration_id = decoration.map(Image::id);
+        self.touched.insert(key, now);
+        if let Some(frame) = self.frames.get(&key)
+            && frame.avatar == avatar.id()
+            && frame.decoration == decoration_id
+            && frame.spec == spec
+        {
+            return true;
+        }
+        let Some(base) = self.decode(avatar) else {
+            return false;
+        };
+        let artwork = decoration.and_then(|source| self.decode(source));
+        let mut buffer = compose(&base, artwork.as_deref(), spec);
+        for pixel in buffer.pixels_mut() {
+            pixel.0.swap(0, 2);
+        }
+        let image = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
+        self.frames.insert(
+            key,
+            CachedFrame {
+                avatar: avatar.id(),
+                decoration: decoration_id,
+                spec,
+                image,
+            },
+        );
+        true
+    }
+
+    pub(super) fn retain_at_for_test(&mut self, users: &HashSet<(Id, Size)>, now: Instant) -> usize {
+        self.retain_at(users, now).len()
+    }
+
+    pub(super) fn frame_count_for_test(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub(super) fn decoded_count_for_test(&self) -> usize {
+        self.decoded.len()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1496,12 +1578,33 @@ mod tests {
 
     #[test]
     fn animation_gate_matches_official_rule_and_always_animate_plugin() {
-        assert!(!should_animate_decoration(false, true, false, false, true));
-        assert!(should_animate_decoration(true, true, true, true, false));
-        assert!(should_animate_decoration(true, false, false, false, false));
-        assert!(!should_animate_decoration(true, false, false, true, false));
-        assert!(!should_animate_decoration(true, false, true, false, false));
-        assert!(should_animate_decoration(true, false, true, true, true));
+        // Hidden: never animate, even with AlwaysAnimate.
+        assert!(!should_animate_decoration(
+            false, false, true, false, false, true
+        ));
+        // Visible & unfocused: plays only when AlwaysAnimate::Icons is enabled.
+        assert!(should_animate_decoration(
+            false, true, false, true, true, true
+        ));
+        assert!(!should_animate_decoration(
+            false, true, true, false, false, false
+        ));
+        // Focused: official Discord rule plus AlwaysAnimate::Icons.
+        assert!(should_animate_decoration(
+            true, true, true, true, true, false
+        ));
+        assert!(should_animate_decoration(
+            true, true, false, false, false, false
+        ));
+        assert!(!should_animate_decoration(
+            true, true, false, false, true, false
+        ));
+        assert!(!should_animate_decoration(
+            true, true, false, true, false, false
+        ));
+        assert!(should_animate_decoration(
+            true, true, false, true, true, true
+        ));
     }
 
     #[test]

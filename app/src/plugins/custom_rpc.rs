@@ -188,8 +188,11 @@ pub(crate) fn length_error(value: &str, max: usize, required: bool) -> Option<St
         .then(|| format!("Must be not longer than {max} characters."))
 }
 
-/// `isAppIdValid`.
+/// `isAppIdValid` (optional in Vencord: empty falls back to `"0"` in `activity`).
 pub(crate) fn app_id_error(value: &str) -> Option<String> {
+    if value.is_empty() {
+        return None;
+    }
     let digits = value.len();
     (!(16..=21).contains(&digits) || !value.bytes().all(|byte| byte.is_ascii_digit()))
         .then(|| "Must be a valid Discord ID.".to_owned())
@@ -301,6 +304,7 @@ mod tests {
             length_error("", 128, true).as_deref(),
             Some("This field is required.")
         );
+        assert!(app_id_error("").is_none());
         assert!(app_id_error("1234567890123456").is_none());
         assert!(app_id_error("12a").is_some());
         assert!(stream_link_error("https://twitch.tv/me", true).is_none());

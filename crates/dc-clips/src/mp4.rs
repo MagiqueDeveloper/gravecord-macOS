@@ -257,7 +257,27 @@ fn avc1_entry(video: &VideoInput) -> Vec<u8> {
     entry.u32(0x0048_0000).u32(0x0048_0000).zeros(4).u16(1);
     entry.zeros(32).u16(0x0018).u16(0xFFFF);
     entry.extend(bx(b"avcC", &avcc));
+    if let Some(colr) = nclx_colr_box(&video.sps) {
+        entry.extend(colr);
+    }
     bx(b"avc1", &entry)
+}
+
+/// Builds an ISO/IEC 14496-12 `colr` (`nclx`) box from the H.264 SPS VUI colour description so MP4 readers
+/// (including `ffprobe`, Chromium, and system players) report exact `bt709` (1/1/1, tv range) for HD clips instead
+/// of guessing `bt470bg`.
+fn nclx_colr_box(sps: &[u8]) -> Option<Vec<u8>> {
+    let signal = dc_media::h264::video_signal(sps)?;
+    if signal.primaries.is_none() && signal.transfer.is_none() && signal.matrix.is_none() {
+        return None;
+    }
+    let mut body = Vec::with_capacity(11);
+    body.extend_from_slice(b"nclx");
+    body.u16(u16::from(signal.primaries.unwrap_or(2)));
+    body.u16(u16::from(signal.transfer.unwrap_or(2)));
+    body.u16(u16::from(signal.matrix.unwrap_or(2)));
+    body.push(if signal.full_range { 0x80 } else { 0x00 });
+    Some(bx(b"colr", &body))
 }
 
 fn opus_entry(audio: &AudioInput) -> Vec<u8> {
@@ -796,6 +816,111 @@ pub fn read_video_units(file: &mut (impl Read + Seek)) -> io::Result<Vec<Vec<u8>
     Err(bad("no moov box"))
 }
 
+/// Reads only `moov` and the first sync video sample as an Annex B access unit (with SPS and PPS prepended), so
+/// thumbnail generation does not load an entire clip file into memory.
+pub fn read_first_keyframe(file: &mut (impl Read + Seek)) -> io::Result<Vec<u8>> {
+    let size = file.seek(SeekFrom::End(0))?;
+    let mut at = 0u64;
+    while at < size {
+        file.seek(SeekFrom::Start(at))?;
+        let mut header = [0u8; 8];
+        file.read_exact(&mut header)?;
+        let mut length = u64::from(u32::from_be_bytes(header[..4].try_into().unwrap()));
+        let kind: [u8; 4] = header[4..8].try_into().unwrap();
+        let mut head = 8u64;
+        if length == 1 {
+            let mut big = [0u8; 8];
+            file.read_exact(&mut big)?;
+            length = u64::from_be_bytes(big);
+            head = 16;
+        } else if length == 0 {
+            length = size - at;
+        }
+        if length < head || at + length > size {
+            return Err(bad("top-level box size out of range"));
+        }
+        if &kind == b"moov" {
+            let mut body = vec![0u8; (length - head) as usize];
+            file.read_exact(&mut body)?;
+            for (kind, track) in children(&body)? {
+                if &kind != b"trak" {
+                    continue;
+                }
+                let trak = children(track)?;
+                let mdia = children(find(&trak, b"mdia").ok_or_else(|| bad("no mdia"))?)?;
+                let hdlr = find(&mdia, b"hdlr").ok_or_else(|| bad("no hdlr"))?;
+                if hdlr.get(8..12) != Some(b"vide") {
+                    continue;
+                }
+                let minf = children(find(&mdia, b"minf").ok_or_else(|| bad("no minf"))?)?;
+                let stbl = children(find(&minf, b"stbl").ok_or_else(|| bad("no stbl"))?)?;
+                let stsd = find(&stbl, b"stsd").ok_or_else(|| bad("no stsd"))?;
+                let entry = children(stsd.get(8..).ok_or_else(|| bad("short stsd"))?)?;
+                let avc1 = entry.first().ok_or_else(|| bad("no sample entry"))?.1;
+                let inner = children(avc1.get(78..).ok_or_else(|| bad("short avc1"))?)?;
+                let avcc = find(&inner, b"avcC").ok_or_else(|| bad("no avcC"))?;
+                let sps_len_bytes = avcc.get(6..8).ok_or_else(|| bad("short avcC"))?;
+                let sps_len = u16::from_be_bytes([sps_len_bytes[0], sps_len_bytes[1]]) as usize;
+                let sps = avcc
+                    .get(8..8 + sps_len)
+                    .ok_or_else(|| bad("truncated sps in avcC"))?;
+                let pps_len_bytes = avcc
+                    .get(9 + sps_len..11 + sps_len)
+                    .ok_or_else(|| bad("short avcC pps"))?;
+                let pps_len = u16::from_be_bytes([pps_len_bytes[0], pps_len_bytes[1]]) as usize;
+                let pps = avcc
+                    .get(11 + sps_len..11 + sps_len + pps_len)
+                    .ok_or_else(|| bad("truncated pps in avcC"))?;
+                let first_sync = match find(&stbl, b"stss") {
+                    Some(stss) => {
+                        let count = be32(stss, 4)? as usize;
+                        if count == 0 {
+                            return Err(bad("no sync sample"));
+                        }
+                        be32(stss, 8)?
+                            .checked_sub(1)
+                            .ok_or_else(|| bad("zero sync sample index"))?
+                            as usize
+                    }
+                    None => 0,
+                };
+                let locations = sample_locations(&stbl)?;
+                let &(offset, sample_len) = locations
+                    .get(first_sync)
+                    .ok_or_else(|| bad("sync sample out of range"))?;
+                if offset
+                    .checked_add(u64::from(sample_len))
+                    .is_none_or(|end| end > size)
+                {
+                    return Err(bad("sample offset out of range"));
+                }
+                file.seek(SeekFrom::Start(offset))?;
+                let mut sample = vec![0u8; sample_len as usize];
+                file.read_exact(&mut sample)?;
+                let mut unit = Vec::with_capacity(sps.len() + pps.len() + sample.len() + 16);
+                for nal in [sps, pps] {
+                    unit.extend_from_slice(&[0, 0, 0, 1]);
+                    unit.extend_from_slice(nal);
+                }
+                let mut rest = sample.as_slice();
+                while rest.len() >= 4 {
+                    let nal_len = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+                    let nal = rest
+                        .get(4..4 + nal_len)
+                        .ok_or_else(|| bad("sample NAL runs past its end"))?;
+                    unit.extend_from_slice(&[0, 0, 0, 1]);
+                    unit.extend_from_slice(nal);
+                    rest = &rest[4 + nal_len..];
+                }
+                return Ok(unit);
+            }
+            return Err(bad("no video track"));
+        }
+        at += length;
+    }
+    Err(bad("no moov box"))
+}
+
 // ----- reading a clip back whole -----
 
 /// A clip file read back: its video and audio as the writer takes them, and its metadata document. What the editor
@@ -1237,5 +1362,86 @@ mod tests {
         assert_eq!(folded.audio.len(), 1);
         let folded_mono = folded.decode_mixed_mono(None);
         assert!(rms(&folded_mono) > 0.05);
+    }
+
+    #[test]
+    fn read_first_keyframe_matches_first_sync_video_unit() {
+        let mut generator = dc_media::synthetic::Generator::new(128, 96, 30, 500_000).unwrap();
+        let kf = generator.next(true).unwrap().expect("keyframe");
+        let delta = generator.next(false).unwrap().expect("delta");
+        let sps = dc_media::h264::nals(&kf.data)
+            .find(|n| n[0] & 31 == 7)
+            .expect("sps")
+            .to_vec();
+        let pps = dc_media::h264::nals(&kf.data)
+            .find(|n| n[0] & 31 == 8)
+            .expect("pps")
+            .to_vec();
+        let info = crate::sps::parse(&sps).unwrap();
+        let video = VideoInput {
+            sps,
+            pps,
+            info,
+            samples: vec![
+                VideoSample {
+                    data: to_length_prefixed(&delta.data),
+                    duration: 3_000,
+                    sync: false,
+                },
+                VideoSample {
+                    data: to_length_prefixed(&kf.data),
+                    duration: 3_000,
+                    sync: true,
+                },
+            ],
+        };
+        let mut raw = Vec::new();
+        write(&mut raw, &video, &[], b"{}").unwrap();
+        let all_units = read_video_units(&mut Cursor::new(&raw)).unwrap();
+        let first_kf = read_first_keyframe(&mut Cursor::new(&raw)).unwrap();
+        assert_eq!(first_kf, all_units[1]);
+    }
+
+    #[test]
+    fn avc1_writes_nclx_colr_box_from_sps_vui() {
+        let mut generator = dc_media::synthetic::Generator::new(128, 96, 30, 500_000).unwrap();
+        let kf = generator.next(true).unwrap().expect("keyframe");
+        let sps = dc_media::h264::nals(&kf.data)
+            .find(|n| n[0] & 31 == 7)
+            .expect("sps")
+            .to_vec();
+        let pps = dc_media::h264::nals(&kf.data)
+            .find(|n| n[0] & 31 == 8)
+            .expect("pps")
+            .to_vec();
+        let info = crate::sps::parse(&sps).unwrap();
+        let video = VideoInput {
+            sps: sps.clone(),
+            pps,
+            info,
+            samples: vec![VideoSample {
+                data: to_length_prefixed(&kf.data),
+                duration: 3_000,
+                sync: true,
+            }],
+        };
+        let entry = avc1_entry(&video);
+        let signal = dc_media::h264::video_signal(&sps).expect("openh264 writes VUI colour");
+        let sub_boxes = children(&entry[86..]).expect("avc1 child boxes");
+        let colr = find(&sub_boxes, b"colr").expect("colr box inside avc1");
+        assert_eq!(&colr[0..4], b"nclx");
+        assert_eq!(
+            u16::from_be_bytes([colr[4], colr[5]]),
+            u16::from(signal.primaries.unwrap_or(2))
+        );
+        assert_eq!(
+            u16::from_be_bytes([colr[6], colr[7]]),
+            u16::from(signal.transfer.unwrap_or(2))
+        );
+        assert_eq!(
+            u16::from_be_bytes([colr[8], colr[9]]),
+            u16::from(signal.matrix.unwrap_or(2))
+        );
+        assert_eq!(colr[10], if signal.full_range { 0x80 } else { 0x00 });
     }
 }

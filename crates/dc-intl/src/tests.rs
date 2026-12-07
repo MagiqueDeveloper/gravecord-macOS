@@ -606,6 +606,18 @@ fn catalog_entry_stays_compact() {
     assert!(en_us().overflow.is_empty());
 }
 
+#[test]
+fn baked_en_us_entries_match_runtime_parse() {
+    let baked = en_us();
+    assert!(matches!(baked.entries, Cow::Borrowed(_)));
+    assert!(matches!(baked.sources, Cow::Borrowed(_)));
+    let runtime =
+        Catalog::from_static(DEFAULT_LOCALE, vec![EN_US_JSON]).expect("runtime en-US parses");
+    assert!(runtime.overflow.is_empty());
+    assert!(!baked.entries.is_empty());
+    assert_eq!(baked.entries.as_ref(), runtime.entries.as_ref());
+}
+
 /// `text-transform: uppercase` follows the root `lang`: a Turkish `i` keeps its dot, other locales use the default
 /// mapping.
 #[test]

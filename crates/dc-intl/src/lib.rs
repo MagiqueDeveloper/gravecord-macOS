@@ -67,6 +67,7 @@ const OVERFLOW_SOURCE: u8 = u8::MAX;
 /// Compact 12-byte index record referencing slices inside `Catalog::sources` (down from 56 bytes with an inline
 /// `Cow` + `&RawValue` + `OnceLock` per entry).
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 struct Entry {
     key_off: u32,
     raw_off: u32,
@@ -140,11 +141,11 @@ impl Drop for ParsedCache {
 struct Catalog {
     formatters: &'static locale_data::Formatters,
     /// The catalog JSONs, in the order they were given.
-    sources: Vec<&'static str>,
+    sources: Cow<'static, [&'static str]>,
     /// Rare entries with escaped keys, oversized slices, or source indices `>= 255`.
     overflow: Box<[OverflowEntry]>,
     /// Every key by name; of a key given twice, the last value that is a message.
-    entries: Box<[Entry]>,
+    entries: Cow<'static, [Entry]>,
     parsed: ParsedCache,
 }
 
@@ -315,11 +316,12 @@ impl Catalog {
                 .unwrap_or(last);
             kept.push(same.swap_remove(chosen));
         }
+        kept.shrink_to_fit();
         Ok(Catalog {
             formatters,
-            sources,
+            sources: Cow::Owned(sources),
             overflow: overflow.into_boxed_slice(),
-            entries: kept.into_boxed_slice(),
+            entries: Cow::Owned(kept),
             parsed: ParsedCache::default(),
         })
     }
@@ -375,11 +377,17 @@ impl Catalog {
 
 /// Uncompressed en-US catalog emitted by `build.rs` into `.rdata` (file-backed, read-only, zero private heap).
 const EN_US_JSON: &str = include_str!(concat!(env!("OUT_DIR"), "/en-US.json"));
+/// Pre-sorted compact entry index emitted by `build.rs` into `.rdata` so `en_us()` loads with zero heap allocation.
+static EN_US_ENTRIES: &[Entry] = include!(concat!(env!("OUT_DIR"), "/en-US-entries.rs"));
 
 fn en_us() -> &'static Catalog {
     static EN_US: OnceLock<Catalog> = OnceLock::new();
-    EN_US.get_or_init(|| {
-        Catalog::from_static(DEFAULT_LOCALE, vec![EN_US_JSON]).expect("the en-US catalog parses")
+    EN_US.get_or_init(|| Catalog {
+        formatters: locale_data::formatters(DEFAULT_LOCALE),
+        sources: Cow::Borrowed(&[EN_US_JSON]),
+        overflow: Box::default(),
+        entries: Cow::Borrowed(EN_US_ENTRIES),
+        parsed: ParsedCache::default(),
     })
 }
 

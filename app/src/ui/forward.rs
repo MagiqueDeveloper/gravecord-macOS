@@ -275,6 +275,7 @@ pub(crate) struct Forward {
     _events: [Subscription; 2],
     query: String,
     selected: Vec<Destination>,
+    scroll: gpui::ScrollHandle,
 }
 
 fn now_ms() -> u64 {
@@ -351,7 +352,10 @@ impl Root {
         let search_events = cx.subscribe(&search, |this, editor, event: &EditorEvent, cx| {
             if let Some(forward) = this.forward.as_mut() {
                 match event {
-                    EditorEvent::Edited => forward.query = editor.read(cx).text().to_owned(),
+                    EditorEvent::Edited => {
+                        forward.query = editor.read(cx).text().to_owned();
+                        forward.scroll.set_offset(gpui::point(px(0.), px(0.)));
+                    }
                     EditorEvent::Cancel => this.close_forward(cx),
                     EditorEvent::Submit(_) => {}
                 }
@@ -385,6 +389,7 @@ impl Root {
             _events: [search_events, note_events],
             query: String::new(),
             selected: Vec::new(),
+            scroll: gpui::ScrollHandle::new(),
         });
         cx.notify();
     }
@@ -415,7 +420,10 @@ impl Root {
         let search_events = cx.subscribe(&search, |this, editor, event: &EditorEvent, cx| {
             if let Some(forward) = this.forward.as_mut() {
                 match event {
-                    EditorEvent::Edited => forward.query = editor.read(cx).text().to_owned(),
+                    EditorEvent::Edited => {
+                        forward.query = editor.read(cx).text().to_owned();
+                        forward.scroll.set_offset(gpui::point(px(0.), px(0.)));
+                    }
                     EditorEvent::Cancel => this.close_forward(cx),
                     EditorEvent::Submit(_) => {}
                 }
@@ -449,6 +457,7 @@ impl Root {
             _events: [search_events, note_events],
             query: String::new(),
             selected: Vec::new(),
+            scroll: gpui::ScrollHandle::new(),
         });
         cx.notify();
     }
@@ -473,7 +482,10 @@ impl Root {
         let search_events = cx.subscribe(&search, |this, editor, event: &EditorEvent, cx| {
             if let Some(forward) = this.forward.as_mut() {
                 match event {
-                    EditorEvent::Edited => forward.query = editor.read(cx).text().to_owned(),
+                    EditorEvent::Edited => {
+                        forward.query = editor.read(cx).text().to_owned();
+                        forward.scroll.set_offset(gpui::point(px(0.), px(0.)));
+                    }
                     EditorEvent::Cancel => this.close_forward(cx),
                     EditorEvent::Submit(_) => {}
                 }
@@ -507,6 +519,7 @@ impl Root {
             _events: [search_events, note_events],
             query: String::new(),
             selected: Vec::new(),
+            scroll: gpui::ScrollHandle::new(),
         });
         cx.notify();
     }
@@ -556,7 +569,10 @@ impl Root {
         let search_events = cx.subscribe(&search, |this, editor, event: &EditorEvent, cx| {
             if let Some(forward) = this.forward.as_mut() {
                 match event {
-                    EditorEvent::Edited => forward.query = editor.read(cx).text().to_owned(),
+                    EditorEvent::Edited => {
+                        forward.query = editor.read(cx).text().to_owned();
+                        forward.scroll.set_offset(gpui::point(px(0.), px(0.)));
+                    }
                     EditorEvent::Cancel => this.forward = None,
                     EditorEvent::Submit(_) => {}
                 }
@@ -591,6 +607,7 @@ impl Root {
             _events: [search_events, note_events],
             query: String::new(),
             selected: Vec::new(),
+            scroll: gpui::ScrollHandle::new(),
         });
         cx.notify();
     }
@@ -1826,18 +1843,26 @@ impl Root {
             )
             .child(
                 div()
-                    .id("forward-list")
+                    .relative()
                     .flex_1()
                     .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .pt(px(12.))
-                    .pb(px(12.))
-                    .pl(px(24.))
-                    // `bodyList_dvN-MP`: 8px end padding beside the `auto` scroller's stable 16px gutter.
-                    .pr(px(24.))
-                    .flex()
-                    .flex_col()
-                    .children(rows),
+                    .child(
+                        div()
+                            .id("forward-list")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&forward.scroll)
+                            .pt(px(12.))
+                            .pb(px(12.))
+                            .pl(px(24.))
+                            // `bodyList_dvN-MP`: 8px end padding beside the `auto` scroller's stable 16px gutter.
+                            .pr(px(24.))
+                            .flex()
+                            .flex_col()
+                            .children(rows),
+                    )
+                    // `bodyList_dvN-MP` (`92961` via `404938.a` `475825.Ei`, `auto_tqapBM`).
+                    .child(super::scrollbar::auto_vertical(forward.scroll.clone())),
             )
             .child(
                 div()

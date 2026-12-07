@@ -188,6 +188,7 @@ impl Root {
                     if let Some(state) = this.clips_gallery_mut() {
                         state.facet = facet.clone();
                         state.menu = None;
+                        state.scroll.set_offset(gpui::point(px(0.), px(0.)));
                     }
                     cx.notify();
                 }))
@@ -239,6 +240,7 @@ impl Root {
                     if let Some(state) = this.clips_gallery_mut() {
                         state.facet = facet.clone();
                         state.menu = None;
+                        state.scroll.set_offset(gpui::point(px(0.), px(0.)));
                     }
                     cx.notify();
                 })),
@@ -274,11 +276,22 @@ impl Root {
             )
             .child(
                 div()
-                    .id("clips-rail-games")
+                    .relative()
+                    .w_full()
                     .flex_1()
                     .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .child(games),
+                    .child(
+                        div()
+                            .id("clips-rail-games")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&state.rail_scroll)
+                            .child(games),
+                    )
+                    // `railGames_ncTrRG` (`95362.Ip` with `fade: true`, `thin_tqapBM fade_tqapBM`).
+                    .child(crate::ui::scrollbar::thin_vertical_fade(
+                        state.rail_scroll.clone(),
+                    )),
             )
             .child(
                 // `3D5yo/` Settings: the Clips page of user settings.
@@ -459,12 +472,19 @@ impl Root {
             }
         }
         div()
-            .id("clips-grid")
+            .relative()
             .flex_1()
             .min_h(px(0.))
-            .overflow_y_scroll()
-            .track_scroll(&state.scroll)
-            .child(body)
+            .child(
+                div()
+                    .id("clips-grid")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&state.scroll)
+                    .child(body),
+            )
+            // `516521.Ch` with `fade: true` (`thin_tqapBM fade_tqapBM`).
+            .child(crate::ui::scrollbar::thin_vertical_fade(state.scroll.clone()))
             .into_any_element()
     }
 
@@ -472,15 +492,7 @@ impl Root {
     fn clips_card(&self, clip: &Clip, tile: f32, cx: &mut Context<Self>) -> AnyElement {
         let id = clip.meta.id.clone();
         let group = SharedString::from(format!("clips-card-{id}"));
-        let picture = self
-            .clips
-            .engine
-            .ui
-            .pictures
-            .borrow_mut()
-            .entry(id.clone())
-            .or_insert_with(|| super::panels::decode(&clip.meta.thumbnail))
-            .clone();
+        let picture = self.clip_picture(clip, cx);
         let is_new = self.clips.engine.new_clip_ids.contains(&id);
         let favourite = clip.meta.is_favorite.unwrap_or(false);
         let title = super::model::title(&clip.meta);

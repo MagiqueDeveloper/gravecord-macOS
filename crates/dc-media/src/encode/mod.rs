@@ -45,6 +45,7 @@ pub enum Backend {
 pub(crate) enum Profile {
     Baseline,
     Main,
+    High,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,6 +175,15 @@ pub(crate) struct Encoder {
     oversized_keyframe: bool,
     /// Optional GOP length override (`Some(0)` = encoder default, `Some(n)` = n frames).
     gop_override: Option<u32>,
+    /// Standalone archival Clips encoder preset (never enabled for live Go Live WebRTC streams).
+    clips_preset: bool,
+    #[cfg(windows)]
+    preferred_luid: Option<u64>,
+    #[cfg(windows)]
+    preferred_vendor: Option<u32>,
+    /// Raw `IMFDXGIDeviceManager` pointer while zero-copy D3D11 input is enabled for this session.
+    #[cfg(windows)]
+    d3d11_manager: Option<usize>,
 }
 
 /// A live rate change smaller than this share of the current rate (one twentieth) waits for a larger one. libwebrtc
@@ -197,35 +207,124 @@ impl Encoder {
 
     /// [`Self::new`] with an explicit GOP interval in frames (`Some(0)` keeps encoder default).
     pub(crate) fn new_with_gop(config: Config, gop_override: Option<u32>) -> Result<Self> {
-        config.validate()?;
-        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+        #[cfg(windows)]
         {
-            match hw::Encoder::new_with_gop(config, gop_override) {
-                Ok(hardware) => {
-                    return Ok(Self {
-                        config,
-                        target: config.bitrate,
-                        bitrate: config.bitrate,
-                        inputs: std::collections::VecDeque::new(),
-                        hardware: Some(hardware),
-                        software: None,
-                        empty_run: 0,
-                        last_output: std::time::Instant::now(),
-                        reopened_at: None,
-                        applied_target: config.bitrate,
-                        fell_back: false,
-                        retry_at: None,
-                        retry_interval: HARDWARE_RETRY,
-                        origin: std::time::Instant::now(),
-                        live_refused: false,
-                        oversized_keyframe: false,
-                        gop_override,
-                    });
-                }
-                Err(error) => tracing::debug!("hardware H.264 encoder unavailable: {error}"),
-            }
+            Self::new_with_d3d11(config, gop_override, None, None, None)
         }
-        Self::software_with_gop(config, gop_override)
+        #[cfg(not(windows))]
+        {
+            config.validate()?;
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            {
+                match hw::Encoder::new_with_gop(config, gop_override) {
+                    Ok(hardware) => {
+                        return Ok(Self {
+                            config,
+                            target: config.bitrate,
+                            bitrate: config.bitrate,
+                            inputs: std::collections::VecDeque::new(),
+                            hardware: Some(hardware),
+                            software: None,
+                            empty_run: 0,
+                            last_output: std::time::Instant::now(),
+                            reopened_at: None,
+                            applied_target: config.bitrate,
+                            fell_back: false,
+                            retry_at: None,
+                            retry_interval: HARDWARE_RETRY,
+                            origin: std::time::Instant::now(),
+                            live_refused: false,
+                            oversized_keyframe: false,
+                            gop_override,
+                            clips_preset: false,
+                        });
+                    }
+                    Err(error) => tracing::debug!("hardware H.264 encoder unavailable: {error}"),
+                }
+            }
+            Self::software_with_gop(config, gop_override)
+        }
+    }
+
+    /// Opens a Windows hardware encoder preferring `(preferred_luid, preferred_vendor)` and optionally binding
+    /// `d3d11_manager` (`IMFDXGIDeviceManager` raw pointer) for zero-copy D3D11 NV12 surface input.
+    ///
+    /// Falls back cleanly to CPU-memory Media Foundation encoding and then openh264 when D3D11 or hardware encoding is
+    /// unavailable; callers must inspect [`Self::uses_d3d11`] before feeding D3D11 textures.
+    #[cfg(windows)]
+    pub(crate) fn new_with_d3d11(
+        config: Config,
+        gop_override: Option<u32>,
+        preferred_luid: Option<u64>,
+        preferred_vendor: Option<u32>,
+        d3d11_manager: Option<usize>,
+    ) -> Result<Self> {
+        Self::new_with_d3d11_preset(
+            config,
+            gop_override,
+            preferred_luid,
+            preferred_vendor,
+            d3d11_manager,
+            false,
+        )
+    }
+
+    /// Like [`Self::new_with_d3d11`], with an explicit `clips_preset` flag for standalone archival Clips recording
+    /// (`false` keeps live Go Live WebRTC low-latency CBR untouched).
+    #[cfg(windows)]
+    pub(crate) fn new_with_d3d11_preset(
+        config: Config,
+        gop_override: Option<u32>,
+        preferred_luid: Option<u64>,
+        preferred_vendor: Option<u32>,
+        d3d11_manager: Option<usize>,
+        clips_preset: bool,
+    ) -> Result<Self> {
+        config.validate()?;
+        let options = mf::OpenOptions {
+            gop_override,
+            preferred: mf::AdapterPreference {
+                luid: preferred_luid,
+                vendor_id: preferred_vendor,
+            },
+            d3d11_manager,
+            clips_preset,
+            bt709: None,
+        };
+        match mf::Encoder::new_with_options(config, options) {
+            Ok(hardware) => {
+                let active_manager = hardware.uses_d3d11().then_some(d3d11_manager).flatten();
+                return Ok(Self {
+                    config,
+                    target: config.bitrate,
+                    bitrate: config.bitrate,
+                    inputs: std::collections::VecDeque::new(),
+                    hardware: Some(hardware),
+                    software: None,
+                    empty_run: 0,
+                    last_output: std::time::Instant::now(),
+                    reopened_at: None,
+                    applied_target: config.bitrate,
+                    fell_back: false,
+                    retry_at: None,
+                    retry_interval: HARDWARE_RETRY,
+                    origin: std::time::Instant::now(),
+                    live_refused: false,
+                    oversized_keyframe: false,
+                    gop_override,
+                    clips_preset,
+                    preferred_luid,
+                    preferred_vendor,
+                    d3d11_manager: active_manager,
+                });
+            }
+            Err(error) => tracing::debug!("hardware H.264 encoder unavailable: {error}"),
+        }
+        let mut sw = Self::software_with_gop(config, gop_override)?;
+        sw.clips_preset = clips_preset;
+        sw.preferred_luid = preferred_luid;
+        sw.preferred_vendor = preferred_vendor;
+        Ok(sw)
     }
 
     /// openh264 only, whatever the machine offers.
@@ -254,7 +353,76 @@ impl Encoder {
             live_refused: false,
             oversized_keyframe: false,
             gop_override,
+            clips_preset: false,
+            #[cfg(windows)]
+            preferred_luid: None,
+            #[cfg(windows)]
+            preferred_vendor: None,
+            #[cfg(windows)]
+            d3d11_manager: None,
         })
+    }
+
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    fn open_hw(&self, config: Config) -> Result<hw::Encoder> {
+        #[cfg(windows)]
+        {
+            mf::Encoder::new_with_options(
+                config,
+                mf::OpenOptions {
+                    gop_override: self.gop_override,
+                    preferred: mf::AdapterPreference {
+                        luid: self.preferred_luid,
+                        vendor_id: self.preferred_vendor,
+                    },
+                    d3d11_manager: self.d3d11_manager,
+                    clips_preset: self.clips_preset,
+                    bt709: None,
+                },
+            )
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            hw::Encoder::new_with_gop(config, self.gop_override)
+        }
+    }
+
+    /// Whether the active hardware encoder accepts GPU-resident D3D11 NV12 surfaces directly.
+    #[cfg(windows)]
+    pub(crate) fn uses_d3d11(&self) -> bool {
+        self.hardware.as_ref().is_some_and(mf::Encoder::uses_d3d11)
+    }
+
+    #[cfg(all(windows, test))]
+    pub(crate) fn d3d11_input_pool_stats(&self) -> Option<(usize, usize)> {
+        self.hardware.as_ref().map(mf::Encoder::input_pool_stats)
+    }
+
+    /// Permanently disables D3D11 surface mode for this encoder session and reopens in CPU hardware mode (or openh264
+    /// if unavailable) whenever the current transform is still D3D11-bound.
+    #[cfg(windows)]
+    pub(crate) fn disable_d3d11(&mut self) -> Result<()> {
+        self.d3d11_manager = None;
+        if !self.uses_d3d11() {
+            return Ok(());
+        }
+        self.hardware = None;
+        self.empty_run = 0;
+        let cfg = self.current_config();
+        match self.open_hw(cfg) {
+            Ok(hardware) => {
+                self.hardware = Some(hardware);
+                self.software = None;
+                self.last_output = std::time::Instant::now();
+                self.oversized_keyframe = true;
+                Ok(())
+            }
+            Err(_) => {
+                self.fall_back()?;
+                self.oversized_keyframe = true;
+                Ok(())
+            }
+        }
     }
 
     pub(crate) fn backend(&self) -> Backend {
@@ -307,9 +475,9 @@ impl Encoder {
     /// restarts it. A hardware encoder that refused a live change is kept at the target.
     fn update_rate(&mut self) -> Result<bool> {
         #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-        let paced = !(self.hardware.is_some() && self.live_refused);
+        let paced = !self.clips_preset && !(self.hardware.is_some() && self.live_refused);
         #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-        let paced = true;
+        let paced = !self.clips_preset;
         let bitrate = if paced {
             paced_rate(self.target, self.config.fps, self.input_fps())
         } else {
@@ -340,10 +508,21 @@ impl Encoder {
             // be beyond what it opens at; pacing is off from now on); release the scarce session first.
             self.hardware = None;
             let config = self.current_config();
-            match hw::Encoder::new_with_gop(config, self.gop_override) {
-
-                Ok(hardware) => self.hardware = Some(hardware),
-                Err(_) => self.fall_back()?,
+            match self.open_hw(config) {
+                Ok(hardware) => {
+                    #[cfg(windows)]
+                    if !hardware.uses_d3d11() {
+                        self.d3d11_manager = None;
+                    }
+                    self.hardware = Some(hardware);
+                }
+                Err(_) => {
+                    #[cfg(windows)]
+                    {
+                        self.d3d11_manager = None;
+                    }
+                    self.fall_back()?;
+                }
             }
             return Ok(true);
         }
@@ -430,12 +609,13 @@ impl Encoder {
                             self.hardware = None;
                             self.empty_run = 0;
                             self.reopened_at = Some(now);
-                            match hw::Encoder::new_with_gop(
-
-                                self.current_config(),
-                                self.gop_override,
-                            ) {
+                            let cfg = self.current_config();
+                            match self.open_hw(cfg) {
                                 Ok(hardware) => {
+                                    #[cfg(windows)]
+                                    if !hardware.uses_d3d11() {
+                                        self.d3d11_manager = None;
+                                    }
                                     self.hardware = Some(hardware);
                                     self.last_output = std::time::Instant::now();
                                     // The new session starts a new reference chain.
@@ -463,6 +643,114 @@ impl Encoder {
         self.encode_software(yuv, chroma, force_keyframe, at)
     }
 
+    /// Encodes one GPU-resident `DXGI_FORMAT_NV12` surface when [`Self::uses_d3d11`] is `true`.
+    ///
+    /// On D3D11 failure, stall fallback, or reopen into CPU mode, permanently clears D3D11 mode for this session,
+    /// switches this encoder to CPU hardware (or openh264), and returns `Err` so the caller can read back this frame
+    /// and continue on [`Self::encode_at`] without losing the stream.
+    #[cfg(windows)]
+    pub(crate) fn encode_d3d11_at(
+        &mut self,
+        texture: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+        force_keyframe: bool,
+        at: std::time::Duration,
+    ) -> Result<Option<Output>> {
+        self.record_input(at);
+        if self.update_rate()? {
+            self.oversized_keyframe = true;
+        }
+        if !self.uses_d3d11() {
+            self.d3d11_manager = None;
+            return Err(Error::unavailable(
+                "D3D11 hardware H.264 encoder switched to CPU mode",
+            ));
+        }
+        let force_keyframe = force_keyframe || std::mem::take(&mut self.oversized_keyframe);
+        let outcome = match self.hardware.as_mut() {
+            Some(hardware) => hardware.encode_d3d11_at(texture, force_keyframe, at),
+            None => Err(Error::unavailable("no hardware H.264 encoder is running")),
+        };
+        match outcome {
+            Ok(Some(output)) if output.data.len() <= self.config.max_bytes => {
+                self.empty_run = 0;
+                self.last_output = std::time::Instant::now();
+                Ok(Some(output))
+            }
+            Ok(Some(_)) => {
+                tracing::warn!(
+                    "hardware H.264 picture exceeded max_bytes; dropping and requesting keyframe"
+                );
+                self.oversized_keyframe = true;
+                Ok(None)
+            }
+            Ok(None) => {
+                self.empty_run += 1;
+                let now = std::time::Instant::now();
+                match stall_step(
+                    self.empty_run,
+                    now.saturating_duration_since(self.last_output),
+                    self.reopened_at.map(|at| now.saturating_duration_since(at)),
+                ) {
+                    None => {
+                        if force_keyframe {
+                            self.oversized_keyframe = true;
+                        }
+                        Ok(None)
+                    }
+                    Some(StallStep::Reopen) => {
+                        tracing::warn!("D3D11 hardware H.264 encoder stalled; reopening it");
+                        self.hardware = None;
+                        self.empty_run = 0;
+                        self.reopened_at = Some(now);
+                        let cfg = self.current_config();
+                        match self.open_hw(cfg) {
+                            Ok(hardware) if hardware.uses_d3d11() => {
+                                self.hardware = Some(hardware);
+                                self.last_output = std::time::Instant::now();
+                                self.oversized_keyframe = true;
+                                Ok(None)
+                            }
+                            Ok(hardware) => {
+                                self.d3d11_manager = None;
+                                self.hardware = Some(hardware);
+                                self.last_output = std::time::Instant::now();
+                                self.oversized_keyframe = true;
+                                Err(Error::unavailable(
+                                    "D3D11 hardware H.264 encoder reopened in CPU mode",
+                                ))
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    "D3D11 hardware H.264 encoder did not reopen ({error}); using openh264"
+                                );
+                                self.d3d11_manager = None;
+                                self.fall_back()?;
+                                self.oversized_keyframe = true;
+                                Err(error)
+                            }
+                        }
+                    }
+                    Some(StallStep::FallBack) => {
+                        tracing::warn!(
+                            "D3D11 hardware H.264 encoder stalled again after a reopen; using openh264"
+                        );
+                        self.d3d11_manager = None;
+                        self.fall_back()?;
+                        self.oversized_keyframe = true;
+                        Err(Error::failed("D3D11 hardware H.264 encoder stalled"))
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "D3D11 hardware H.264 encoder failed ({error}); falling back to CPU path"
+                );
+                self.disable_d3d11()?;
+                Err(error)
+            }
+        }
+    }
+
     /// Opens the running encoder again (a fresh session starts a new reference chain with a keyframe), or with
     /// `software` hands the stream to openh264. For an encoder that stopped answering keyframe requests.
     pub(crate) fn restart(&mut self, software: bool) -> Result<()> {
@@ -470,6 +758,10 @@ impl Encoder {
         #[cfg(any(windows, target_os = "linux"))]
         if self.hardware.is_some() {
             if software {
+                #[cfg(windows)]
+                {
+                    self.d3d11_manager = None;
+                }
                 self.fall_back()?;
                 self.oversized_keyframe = true;
                 return Ok(());
@@ -478,8 +770,13 @@ impl Encoder {
             self.hardware = None;
             self.empty_run = 0;
             self.reopened_at = Some(std::time::Instant::now());
-            match hw::Encoder::new_with_gop(self.current_config(), self.gop_override) {
+            let cfg = self.current_config();
+            match self.open_hw(cfg) {
                 Ok(hardware) => {
+                    #[cfg(windows)]
+                    if !hardware.uses_d3d11() {
+                        self.d3d11_manager = None;
+                    }
                     self.hardware = Some(hardware);
                     self.last_output = std::time::Instant::now();
                     self.oversized_keyframe = true;
@@ -489,6 +786,10 @@ impl Encoder {
                     tracing::warn!(
                         "hardware H.264 encoder did not reopen ({error}); using openh264"
                     );
+                    #[cfg(windows)]
+                    {
+                        self.d3d11_manager = None;
+                    }
                     self.fall_back()?;
                     self.oversized_keyframe = true;
                     return Ok(());
@@ -520,6 +821,10 @@ impl Encoder {
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     fn fall_back(&mut self) -> Result<()> {
         self.hardware = None;
+        #[cfg(windows)]
+        {
+            self.d3d11_manager = None;
+        }
         self.fell_back = true;
         self.empty_run = 0;
         self.oversized_keyframe = false;
@@ -540,9 +845,13 @@ impl Encoder {
         if !retry_due(self.fell_back, self.retry_at, now) {
             return;
         }
-        match hw::Encoder::new_with_gop(self.current_config(), self.gop_override) {
-
+        let cfg = self.current_config();
+        match self.open_hw(cfg) {
             Ok(hardware) => {
+                #[cfg(windows)]
+                if !hardware.uses_d3d11() {
+                    self.d3d11_manager = None;
+                }
                 tracing::debug!("hardware H.264 encoder reopened; leaving openh264");
                 self.hardware = Some(hardware);
                 self.software = None;
@@ -760,6 +1069,7 @@ fn software_encoder(
         .profile(match config.profile {
             Profile::Baseline => SoftwareProfile::Baseline,
             Profile::Main => SoftwareProfile::Main,
+            Profile::High => SoftwareProfile::High,
         });
     let settings = match config.content {
         Content::Camera => settings

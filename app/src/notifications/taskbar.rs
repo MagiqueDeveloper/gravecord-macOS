@@ -15,10 +15,10 @@
 use std::path::{Path, PathBuf};
 use windows::{
     Win32::{
-        Foundation::{E_FAIL, HWND},
+        Foundation::{E_FAIL, HWND, NO_ERROR, SetLastError},
         Graphics::Gdi::{
             BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
-            DIB_RGB_COLORS, DeleteDC, DeleteObject, HGDIOBJ, SelectObject,
+            DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, HBITMAP, HDC, HGDIOBJ, SelectObject,
         },
         System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
         UI::{
@@ -66,11 +66,138 @@ fn badge_file(index: usize) -> Option<PathBuf> {
 /// The size Electron loads an ICO path at (`GetHICON(256)`).
 pub(crate) const OVERLAY_SIZE: i32 = 256;
 
+fn stage_error(stage: &str, err: Error) -> Error {
+    let code = if err.code().is_ok() {
+        E_FAIL
+    } else {
+        err.code()
+    };
+    let message = err.message();
+    if message.is_empty() {
+        Error::new(code, stage)
+    } else {
+        Error::new(code, format!("{stage}: {message}"))
+    }
+}
+
+fn last_error_or_fail(stage: &str) -> Error {
+    let err = Error::from_thread();
+    if err.code().is_ok() {
+        Error::new(E_FAIL, format!("{stage}: GDI returned invalid handle"))
+    } else {
+        stage_error(stage, err)
+    }
+}
+
 struct Icon(HICON);
+impl Icon {
+    fn load(path: &Path, size: i32) -> Result<Self> {
+        let wide = HSTRING::from(path.as_os_str());
+        // Clear any stale thread-local error (e.g. ERROR_INVALID_HANDLE from prior pipe queries) so
+        // `Error::from_thread()` only reflects this call.
+        let handle = unsafe {
+            SetLastError(NO_ERROR);
+            LoadImageW(None, &wide, IMAGE_ICON, size, size, LR_LOADFROMFILE)
+                .map_err(|err| stage_error("LoadImageW", err))?
+        };
+        Ok(Self(HICON(handle.0)))
+    }
+}
 impl Drop for Icon {
     fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = DestroyIcon(self.0);
+            }
+        }
+    }
+}
+
+struct MemoryDc(HDC);
+impl MemoryDc {
+    fn create() -> Result<Self> {
+        let dc = unsafe {
+            SetLastError(NO_ERROR);
+            CreateCompatibleDC(None)
+        };
+        if dc.is_invalid() {
+            return Err(last_error_or_fail("CreateCompatibleDC"));
+        }
+        Ok(Self(dc))
+    }
+}
+impl Drop for MemoryDc {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = DeleteDC(self.0);
+            }
+        }
+    }
+}
+
+struct Bitmap(HBITMAP);
+impl Bitmap {
+    fn dib_32(dc: HDC, size: i32) -> Result<(Self, *mut u8)> {
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: size,
+                biHeight: -size,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let handle = unsafe {
+            SetLastError(NO_ERROR);
+            CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)
+                .map_err(|err| stage_error("CreateDIBSection", err))?
+        };
+        let bitmap = Self(handle);
+        if bits.is_null() {
+            return Err(Error::new(
+                E_FAIL,
+                "CreateDIBSection: overlay bitmap buffer unavailable",
+            ));
+        }
+        Ok((bitmap, bits.cast::<u8>()))
+    }
+}
+impl Drop for Bitmap {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(self.0.0));
+            }
+        }
+    }
+}
+
+struct SelectedObject {
+    dc: HDC,
+    previous: HGDIOBJ,
+}
+impl SelectedObject {
+    fn select(dc: HDC, bitmap: HBITMAP) -> Result<Self> {
+        let previous = unsafe {
+            SetLastError(NO_ERROR);
+            SelectObject(dc, HGDIOBJ(bitmap.0))
+        };
+        // `is_invalid` rejects both NULL and HGDI_ERROR (-1).
+        if previous.is_invalid() {
+            return Err(last_error_or_fail("SelectObject"));
+        }
+        Ok(Self { dc, previous })
+    }
+}
+impl Drop for SelectedObject {
+    fn drop(&mut self) {
         unsafe {
-            let _ = DestroyIcon(self.0);
+            let _ = SelectObject(self.dc, self.previous);
         }
     }
 }
@@ -80,74 +207,52 @@ impl Drop for Icon {
 /// colour, as `CreateHICONFromSkBitmap` does. Memory bitmaps only: no window or desktop surface is used.
 pub(crate) fn official_overlay(path: &Path) -> Result<Vec<u8>> {
     let size = OVERLAY_SIZE;
-    let icon = Icon(HICON(
-        unsafe {
-            LoadImageW(
-                None,
-                &HSTRING::from(path.as_os_str()),
-                IMAGE_ICON,
-                size,
-                size,
-                LR_LOADFROMFILE,
-            )?
-        }
-        .0,
-    ));
-    let info = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: size,
-            biHeight: -size,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let mut bits = std::ptr::null_mut();
-    let bitmap = unsafe { CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0)? };
-    let dc = unsafe { CreateCompatibleDC(None) };
-    let result = (|| {
-        if bits.is_null() || dc.is_invalid() {
-            return Err(Error::new(E_FAIL, "overlay bitmap unavailable"));
-        }
-        let length = (size * size * 4) as usize;
-        let previous = unsafe { SelectObject(dc, HGDIOBJ(bitmap.0)) };
-        // The bitmap's extent is exactly `length` bytes (32 bpp, `size` square).
-        let pixels = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), length) };
-        // First the AND mask, kept for a picture without alpha; then the picture itself over cleared pixels.
-        pixels.fill(0);
-        let masked = unsafe { DrawIconEx(dc, 0, 0, icon.0, size, size, 0, None, DI_MASK) };
-        let opaque: Vec<bool> = pixels
+    // Declaration order guarantees reverse cleanup: unselect bitmap -> delete bitmap -> delete DC -> destroy icon.
+    let icon = Icon::load(path, size)?;
+    let dc = MemoryDc::create()?;
+    let (bitmap, bits) = Bitmap::dib_32(dc.0, size)?;
+    let _selected = SelectedObject::select(dc.0, bitmap.0)?;
+    let length = (size as usize) * (size as usize) * 4;
+    // First the AND mask, kept for a picture without alpha; then the picture itself over cleared pixels.
+    // Keep DIB byte borrows strictly outside `DrawIconEx` and call `GdiFlush` before reading pixels back.
+    unsafe {
+        std::ptr::write_bytes(bits, 0, length);
+        SetLastError(NO_ERROR);
+        DrawIconEx(dc.0, 0, 0, icon.0, size, size, 0, None, DI_MASK)
+            .map_err(|err| stage_error("DrawIconEx(DI_MASK)", err))?;
+        let _ = GdiFlush();
+    }
+    let opaque: Vec<bool> = {
+        // SAFETY: `bits` spans `length` bytes of the live 32 bpp DIB, and GDI finished writing before `GdiFlush`.
+        let pixels = unsafe { std::slice::from_raw_parts(bits, length) };
+        pixels
             .as_chunks::<4>()
             .0
             .iter()
             .map(|p| *p == [0; 4])
-            .collect();
-        pixels.fill(0);
-        let drawn = unsafe { DrawIconEx(dc, 0, 0, icon.0, size, size, 0, None, DI_NORMAL) };
-        let mut rgba = pixels.to_vec();
-        unsafe {
-            SelectObject(dc, previous);
-        }
-        masked?;
-        drawn?;
-        if rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
-            for (pixel, opaque) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(opaque) {
-                pixel[3] = if opaque { 255 } else { 0 };
-            }
-        }
-        for pixel in rgba.as_chunks_mut::<4>().0 {
-            pixel.swap(0, 2);
-        }
-        Ok(rgba)
-    })();
+            .collect()
+    };
     unsafe {
-        let _ = DeleteDC(dc);
-        let _ = DeleteObject(HGDIOBJ(bitmap.0));
+        std::ptr::write_bytes(bits, 0, length);
+        SetLastError(NO_ERROR);
+        DrawIconEx(dc.0, 0, 0, icon.0, size, size, 0, None, DI_NORMAL)
+            .map_err(|err| stage_error("DrawIconEx(DI_NORMAL)", err))?;
+        let _ = GdiFlush();
     }
-    result
+    let mut rgba = {
+        // SAFETY: `bits` spans `length` bytes of the live 32 bpp DIB, and GDI finished writing before `GdiFlush`.
+        let pixels = unsafe { std::slice::from_raw_parts(bits, length) };
+        pixels.to_vec()
+    };
+    if rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
+        for (pixel, opaque) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(opaque) {
+            pixel[3] = if opaque { 255 } else { 0 };
+        }
+    }
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    Ok(rgba)
 }
 
 /// The pixels the overlay for `count` holds (None when it is cleared), for capture renders.
@@ -340,5 +445,75 @@ mod tests {
         }
         // The dot and "9+" are different pictures.
         assert_ne!(overlay(9), overlay(10));
+    }
+
+    #[test]
+    fn official_overlay_parallel_calls_match_reference_without_handle_leaks() {
+        use std::sync::{Arc, Barrier};
+        use windows::Win32::System::Threading::{
+            GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources,
+        };
+
+        let expected: Arc<Vec<Vec<u8>>> = Arc::new((0..11).map(overlay).collect());
+        let process = unsafe { GetCurrentProcess() };
+        let gdi_before = unsafe { GetGuiResources(process, GR_GDIOBJECTS) };
+        let user_before = unsafe { GetGuiResources(process, GR_USEROBJECTS) };
+
+        let threads = 8;
+        let rounds = 4;
+        let barrier = Arc::new(Barrier::new(threads));
+        std::thread::scope(|scope| {
+            for worker in 0..threads {
+                let expected = Arc::clone(&expected);
+                let barrier = Arc::clone(&barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    for round in 0..rounds {
+                        for step in 0..11 {
+                            let index = (worker + round + step) % 11;
+                            let pixels = overlay(index);
+                            assert_eq!(
+                                pixels, expected[index],
+                                "worker {worker} round {round} badge {index} differed"
+                            );
+                        }
+                    }
+                });
+            }
+        });
+
+        // 8 * 4 * 11 = 352 calls; leaking even 1 DC, bitmap, or HICON per call would exceed this headroom.
+        let gdi_after = unsafe { GetGuiResources(process, GR_GDIOBJECTS) };
+        let user_after = unsafe { GetGuiResources(process, GR_USEROBJECTS) };
+        assert!(
+            gdi_after <= gdi_before + 64,
+            "GDI object count grew sharply: {gdi_before} -> {gdi_after}"
+        );
+        assert!(
+            user_after <= user_before + 64,
+            "USER object count grew sharply: {user_before} -> {user_after}"
+        );
+    }
+
+    #[test]
+    fn official_overlay_clears_stale_last_error_and_reports_failing_stage() {
+        use windows::Win32::Foundation::ERROR_INVALID_HANDLE;
+
+        let missing = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets/branding/original/badges/badge-does-not-exist.ico");
+        unsafe {
+            SetLastError(ERROR_INVALID_HANDLE);
+        }
+        let err = official_overlay(&missing).expect_err("missing badge must fail");
+        assert!(
+            err.message().contains("LoadImageW"),
+            "unexpected error message: {}",
+            err.message()
+        );
+        assert_ne!(
+            err.code(),
+            ERROR_INVALID_HANDLE.to_hresult(),
+            "stale ERROR_INVALID_HANDLE leaked into failure"
+        );
     }
 }

@@ -127,7 +127,7 @@ pub(crate) fn mp4_first_frame_rgba(bytes: &[u8]) -> Option<RgbaImage> {
     }
     let dims = track.dimensions();
     let transform = track.transform();
-    let mut decoder = VodDecoder::new(VodConfig {
+    let mut decoder = VodDecoder::new_cpu(VodConfig {
         codec: track.codec(),
         width: dims.map(|(w, _)| w),
         height: dims.map(|(_, h)| h),

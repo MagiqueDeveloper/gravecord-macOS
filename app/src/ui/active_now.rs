@@ -455,34 +455,50 @@ impl Root {
             .border_color(color("--border-subtle"))
             .child(
                 div()
-                    .id("active-now-scroller")
+                    .relative()
                     .size_full()
-                    .overflow_y_scroll()
-                    .px(px(16.))
-                    .pt(px(14.))
-                    .pb(px(16.))
-                    .child(text(dc_intl::t!("F4Zggw"), 20., 24., 600., "--text-strong"))
-                    .when(empty, |column| {
-                        column.child(
-                            div()
-                                .parity("active-card")
-                                .mt(px(9.))
-                                .p(px(16.))
-                                .rounded(px(8.))
-                                .bg(color("--background-base-low"))
-                                .text_center()
-                                .child(text(dc_intl::t!("ngJ/5u"), 16., 20., 600., "--text-strong"))
-                                .child(
+                    .child(
+                        div()
+                            .id("active-now-scroller")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.active_now_scroll)
+                            .px(px(16.))
+                            .pt(px(14.))
+                            .pb(px(16.))
+                            .child(text(dc_intl::t!("F4Zggw"), 20., 24., 600., "--text-strong"))
+                            .when(empty, |column| {
+                                column.child(
                                     div()
-                                        .mt(px(4.))
-                                        .text_size(px(14.))
-                                        .line_height(px(18.))
-                                        .text_color(color("--interactive-text-default"))
-                                        .child(dc_intl::t!("99ZWxQ")),
-                                ),
-                        )
-                    })
-                    .children(cards),
+                                        .parity("active-card")
+                                        .mt(px(9.))
+                                        .p(px(16.))
+                                        .rounded(px(8.))
+                                        .bg(color("--background-base-low"))
+                                        .text_center()
+                                        .child(text(
+                                            dc_intl::t!("ngJ/5u"),
+                                            16.,
+                                            20.,
+                                            600.,
+                                            "--text-strong",
+                                        ))
+                                        .child(
+                                            div()
+                                                .mt(px(4.))
+                                                .text_size(px(14.))
+                                                .line_height(px(18.))
+                                                .text_color(color("--interactive-text-default"))
+                                                .child(dc_intl::t!("99ZWxQ")),
+                                        ),
+                                )
+                            })
+                            .children(cards),
+                    )
+                    // `scroller_GNEh_C` (`95362.Ip`, `thin_tqapBM`).
+                    .child(super::scrollbar::thin_vertical(
+                        self.active_now_scroll.clone(),
+                    )),
             )
             .children(menu)
             .into_any_element()

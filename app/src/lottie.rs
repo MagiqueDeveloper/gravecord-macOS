@@ -21,12 +21,14 @@ type Prepared = rasterlottie::PreparedAnimation;
 /// Render workers. A single worker caps total prepared animation memory at `WORKER_BUDGET`, saves a worker thread,
 /// and keeps every batch for a file on the thread holding its `!Send` prepared animation.
 const WORKERS: usize = 1;
-/// Estimated bytes of prepared animations one worker keeps (a prepared animation is about thirty times its JSON), and
-/// how long an unused one stays.
+/// Approximate memory expansion factor from raw Lottie JSON bytes to a `rasterlottie::PreparedAnimation`
+/// (measured ~69x parse expansion; `prepare_owned` resolves in place without cloning expression-free ASTs).
+const PREPARED_BYTES_MULTIPLIER: usize = 80;
+/// Estimated bytes of prepared animations one worker keeps, and how long an unused one stays.
 const WORKER_BUDGET: usize = 12 * 1024 * 1024;
 const PREPARED_IDLE: std::time::Duration = std::time::Duration::from_secs(10);
-/// Serializes `rasterlottie` `parse()` + `prepare()` across still decoders and the render worker so at most one
-/// thread holds the temporary multi-copy AST clone at once. Per-frame `render_frame()` runs outside this lock.
+/// Serializes `rasterlottie` `parse()` + `prepare_owned()` across still decoders and the render worker so at most one
+/// thread holds a transient parse/prepare spike at once. Per-frame `render_frame()` runs outside this lock.
 static LOTTIE_PREPARE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 type Reply = Vec<(usize, Option<image::RgbaImage>)>;
@@ -87,7 +89,7 @@ fn prepare_locked(json: &[u8]) -> Option<Prepared> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let animation = parse(json)?;
-    Renderer::default().prepare(&animation).ok()
+    Renderer::default().prepare_owned(animation).ok()
 }
 
 /// Drops the oldest cached entries until adding `needed` bytes fits within `budget` (or `kept` is empty when
@@ -124,39 +126,52 @@ fn worker(receive: std::sync::mpsc::Receiver<Job>) {
     }
 }
 
-fn render_task(kept: &mut Vec<Kept>, task: &Task) -> Reply {
+fn estimated_prepared_bytes(json_len: usize) -> usize {
+    json_len.saturating_mul(PREPARED_BYTES_MULTIPLIER)
+}
+
+fn render_task_with_budget(kept: &mut Vec<Kept>, task: &Task, budget: usize) -> Reply {
     use std::sync::atomic::Ordering::Relaxed;
     let now = std::time::Instant::now();
     kept.retain(|entry| now.duration_since(entry.used) < PREPARED_IDLE);
+    let mut transient: Option<Prepared> = None;
     let at = match kept.iter().position(|entry| entry.id == task.id) {
         Some(at) => {
             kept[at].used = now;
             Some(at)
         }
         None => {
-            let bytes = task.json.len().saturating_mul(30);
-            evict_before_prepare(kept, bytes, WORKER_BUDGET);
+            let bytes = estimated_prepared_bytes(task.json.len());
+            evict_before_prepare(kept, bytes, budget);
             let started = std::time::Instant::now();
             let built = prepare_locked(&task.json);
             PARSE_US.fetch_add(started.elapsed().as_micros() as u64, Relaxed);
             PARSES.fetch_add(1, Relaxed);
-            built.map(|prepared| {
-                kept.push(Kept {
-                    id: task.id,
-                    bytes,
-                    used: now,
-                    prepared,
-                });
-                kept.len() - 1
-            })
+            match built {
+                Some(prepared) if bytes <= budget => {
+                    kept.push(Kept {
+                        id: task.id,
+                        bytes,
+                        used: now,
+                        prepared,
+                    });
+                    Some(kept.len() - 1)
+                }
+                Some(prepared) => {
+                    transient = Some(prepared);
+                    None
+                }
+                None => None,
+            }
         }
     };
-    task.indices
+    let prepared_ref = at.map(|index| &kept[index].prepared).or(transient.as_ref());
+    let reply = task
+        .indices
         .iter()
         .map(|index| {
             let started = std::time::Instant::now();
-            let frame = at.and_then(|at| {
-                let prepared = &kept[at].prepared;
+            let frame = prepared_ref.and_then(|prepared| {
                 let animation = prepared.animation();
                 let frame_at = animation.in_point + (*index).min(task.frames - 1) as f32;
                 let rendered = prepared
@@ -169,13 +184,45 @@ fn render_task(kept: &mut Vec<Kept>, task: &Task) -> Reply {
             RENDERS.fetch_add(1, Relaxed);
             (*index, frame)
         })
-        .collect()
+        .collect();
+    if transient.take().is_some() {
+        crate::heap_trim::wake();
+    }
+    reply
 }
 
-/// The largest sticker file read (the official files are a few tens of KiB).
-const MAX_JSON: usize = 512 * 1024;
+fn render_task(kept: &mut Vec<Kept>, task: &Task) -> Reply {
+    render_task_with_budget(kept, task, WORKER_BUDGET)
+}
+
+/// The largest Lottie JSON read (stickers are a few tens of KiB; gift box animations can exceed 512 KiB).
+const MAX_JSON: usize = 2 * 1024 * 1024;
 /// The largest canvas an animation may declare.
 const MAX_DIMENSION: u32 = 1024;
+
+/// Removes Lottie merge-path shape entries (`ty == "mm"`) recursively so `rasterlottie` keeps the shapes' own fills
+/// and strokes (used for the `STANDARD_BOX` gift animations whose "Zipper" layer carries merge paths).
+pub fn strip_merge_paths(json: &[u8]) -> Option<Vec<u8>> {
+    use serde_json::Value;
+    fn strip(value: &mut Value) {
+        match value {
+            Value::Object(map) => {
+                if let Some(Value::Array(items)) = map.get_mut("it") {
+                    items.retain(|item| item["ty"] != "mm");
+                }
+                map.values_mut().for_each(strip);
+            }
+            Value::Array(list) => list.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    if json.len() > MAX_JSON {
+        return None;
+    }
+    let mut document: Value = serde_json::from_slice(json).ok()?;
+    strip(&mut document);
+    serde_json::to_vec(&document).ok()
+}
 
 /// The first frame of a Lottie file, `size` pixels on its longer side, as PNG bytes.
 pub fn first_frame_png(json: &[u8], size: u32) -> Option<Vec<u8>> {
@@ -426,5 +473,179 @@ mod tests {
         // An entry larger than the whole budget empties the cache before parsing.
         evict_before_prepare(&mut kept, 15, 12);
         assert!(kept.is_empty());
+    }
+
+    #[test]
+    fn oversized_prepared_animation_renders_without_being_retained() {
+        let json = std::sync::Arc::new(SQUARE.as_bytes().to_vec());
+        let estimated = estimated_prepared_bytes(json.len());
+        assert_eq!(estimated, json.len() * 80);
+        // A 463 KiB sticker (~37 MiB estimated) exceeds `WORKER_BUDGET` (12 MiB).
+        assert!(estimated_prepared_bytes(463 * 1024) > WORKER_BUDGET);
+
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let make_task = |id: u64| Task {
+            id,
+            json: json.clone(),
+            frames: 1,
+            indices: vec![0],
+            size: 32,
+            reply: tx.clone(),
+        };
+
+        // Within budget: entry stays cached in `kept`.
+        let mut kept = Vec::new();
+        let fit_reply = render_task_with_budget(&mut kept, &make_task(1), estimated);
+        assert_eq!(fit_reply.len(), 1);
+        assert!(fit_reply[0].1.is_some());
+        assert_eq!(kept.len(), 1);
+
+        // Over budget: evicts existing entries, renders the batch, and drops immediately without caching.
+        let over_reply = render_task_with_budget(&mut kept, &make_task(2), estimated - 1);
+        assert_eq!(over_reply.len(), 1);
+        assert!(over_reply[0].1.is_some());
+        assert!(
+            kept.is_empty(),
+            "oversized Lottie animation must not stay pinned in worker cache"
+        );
+    }
+
+    #[test]
+    fn prepare_owned_matches_prepare_for_expression_free_animation() {
+        let animation = parse(SQUARE.as_bytes()).expect("parses");
+        let renderer = Renderer::default();
+        let config = config_for(&animation, 64);
+        let layers_ptr = animation.layers.as_ptr();
+        let from_ref = renderer.prepare(&animation).expect("prepare");
+        let from_owned = renderer.prepare_owned(animation).expect("prepare_owned");
+        assert_eq!(
+            from_owned.animation().layers.as_ptr(),
+            layers_ptr,
+            "expression-free prepare_owned must move layers without cloning"
+        );
+        let ref_frame = from_ref.render_frame(0.0, config).expect("render ref");
+        let owned_frame = from_owned.render_frame(0.0, config).expect("render owned");
+        assert_eq!(ref_frame.width, owned_frame.width);
+        assert_eq!(ref_frame.height, owned_frame.height);
+        assert_eq!(ref_frame.pixels, owned_frame.pixels);
+    }
+
+    #[test]
+    fn prepare_owned_matches_prepare_for_supported_path_expression() {
+        const PATH_EXPR: &str = r#"{
+            "v":"5.7.6",
+            "fr":30,
+            "ip":0,
+            "op":60,
+            "w":64,
+            "h":64,
+            "layers":[
+                {
+                    "nm":"Head",
+                    "ind":1,
+                    "ty":4,
+                    "hd":true,
+                    "shapes":[
+                        {
+                            "ty":"gr",
+                            "nm":"Group 1",
+                            "it":[
+                                {
+                                    "ty":"sh",
+                                    "nm":"Path 1",
+                                    "ks":{
+                                        "a":0,
+                                        "k":{"c":true,"i":[[0,0],[0,0],[0,0],[0,0]],"o":[[0,0],[0,0],[0,0],[0,0]],"v":[[16,16],[48,16],[48,48],[16,48]]}
+                                    }
+                                }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "nm":"Mask",
+                    "ind":2,
+                    "ty":4,
+                    "shapes":[
+                        {
+                            "ty":"gr",
+                            "it":[
+                                {
+                                    "ty":"sh",
+                                    "nm":"Path 1",
+                                    "ks":{
+                                        "x":"var $bm_rt; $bm_rt = thisComp.layer('Head').content('Group 1').content('Path 1').path;"
+                                    }
+                                },
+                                {"ty":"fl","c":{"a":0,"k":[1,0,0,1]},"o":{"a":0,"k":100}},
+                                {"ty":"tr","a":{"a":0,"k":[0,0]},"p":{"a":0,"k":[0,0]},"s":{"a":0,"k":[100,100]},"r":{"a":0,"k":0},"o":{"a":0,"k":100}}
+                            ]
+                        }
+                    ]
+                }
+            ]
+        }"#;
+        let animation = parse(PATH_EXPR.as_bytes()).expect("parses");
+        let renderer = Renderer::default();
+        let config = config_for(&animation, 64);
+        let from_ref = renderer.prepare(&animation).expect("prepare");
+        let from_owned = renderer.prepare_owned(animation).expect("prepare_owned");
+        let ref_frame = from_ref.render_frame(0.0, config).expect("render ref");
+        let owned_frame = from_owned.render_frame(0.0, config).expect("render owned");
+        assert_eq!(ref_frame.width, owned_frame.width);
+        assert_eq!(ref_frame.height, owned_frame.height);
+        assert_eq!(ref_frame.pixels, owned_frame.pixels);
+        let center = (32 * 64 + 32) * 4;
+        assert!(owned_frame.pixels[center] > 240 && owned_frame.pixels[center + 3] == 255);
+    }
+
+    #[test]
+    fn unsupported_non_path_expression_still_rejected_identically() {
+        const UNSUPPORTED_EXPR: &str = r#"{
+            "v":"5.7.6",
+            "fr":30,
+            "ip":0,
+            "op":30,
+            "w":64,
+            "h":64,
+            "layers":[
+                {
+                    "nm":"Rect",
+                    "ind":1,
+                    "ty":4,
+                    "ks":{
+                        "a":{"a":0,"k":[0,0]},
+                        "p":{"a":0,"k":[32,32]},
+                        "s":{"a":0,"k":[100,100]},
+                        "r":{"a":0,"k":0},
+                        "o":{"a":0,"k":100,"x":"wiggle(2, 10)"}
+                    },
+                    "shapes":[
+                        {
+                            "ty":"rc",
+                            "p":{"a":0,"k":[0,0]},
+                            "s":{"a":0,"k":[32,32]},
+                            "r":{"a":0,"k":0}
+                        },
+                        {"ty":"fl","c":{"a":0,"k":[1,0,0,1]},"o":{"a":0,"k":100}}
+                    ]
+                }
+            ]
+        }"#;
+        let animation = parse(UNSUPPORTED_EXPR.as_bytes()).expect("parses");
+        let profile = rasterlottie::SupportProfile::target_corpus();
+        let analyzed = rasterlottie::analyze_animation_with_profile(&animation, profile);
+        assert!(!analyzed.is_supported());
+        let renderer = Renderer::new(profile);
+        let ref_report = match renderer.prepare(&animation) {
+            Err(rasterlottie::RasterlottieError::UnsupportedFeatures { report }) => report,
+            other => panic!("expected UnsupportedFeatures from prepare, got {other:?}"),
+        };
+        let owned_report = match renderer.prepare_owned(animation) {
+            Err(rasterlottie::RasterlottieError::UnsupportedFeatures { report }) => report,
+            other => panic!("expected UnsupportedFeatures from prepare_owned, got {other:?}"),
+        };
+        assert_eq!(analyzed.issues, ref_report.issues);
+        assert_eq!(ref_report.issues, owned_report.issues);
     }
 }

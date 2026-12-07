@@ -13,6 +13,8 @@ pub(super) const REACTORS_PREFIX: &str = "reactors:";
 pub(crate) struct ViewReactions {
     pub message: Message,
     pub selected: usize,
+    pub tabs_scroll: gpui::ScrollHandle,
+    pub reactors_scroll: gpui::ScrollHandle,
 }
 
 /// `name:id` for custom emoji, the character for unicode ones, as the reactions route names them.
@@ -37,6 +39,8 @@ impl Root {
         self.view_reactions = Some(ViewReactions {
             message,
             selected: 0,
+            tabs_scroll: gpui::ScrollHandle::new(),
+            reactors_scroll: gpui::ScrollHandle::new(),
         });
         self.load_reactors(cx);
     }
@@ -202,6 +206,8 @@ impl Root {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(view) = this.view_reactions.as_mut() {
                             view.selected = index;
+                            view.reactors_scroll
+                                .set_offset(gpui::point(px(0.), px(0.)));
                         }
                         this.load_reactors(cx);
                     }))
@@ -247,23 +253,45 @@ impl Root {
             .flex()
             .child(
                 div()
-                    .id("reaction-tabs")
+                    .relative()
                     .w(px(98.))
-                    .pt(px(16.))
+                    .h_full()
                     .border_r_1()
                     .border_color(color("--border-subtle"))
-                    .overflow_y_scroll()
-                    .children(pills),
+                    .child(
+                        div()
+                            .id("reaction-tabs")
+                            .size_full()
+                            .pt(px(16.))
+                            .overflow_y_scroll()
+                            .track_scroll(&view.tabs_scroll)
+                            .children(pills),
+                    )
+                    // `scroller_quI2qP` (`516521.Ch` with `fade: true`, `thin_tqapBM fade_tqapBM`).
+                    .child(super::scrollbar::thin_vertical_fade(
+                        view.tabs_scroll.clone(),
+                    )),
             )
             .child(
                 div()
-                    .id("reactors")
+                    .relative()
                     .flex_1()
-                    .pt(px(12.))
-                    // `reactors_quI2qP`: 24px end padding beside the `auto` scroller's stable 16px gutter.
-                    .pr(px(40.))
-                    .overflow_y_scroll()
-                    .children(rows),
+                    .h_full()
+                    .child(
+                        div()
+                            .id("reactors")
+                            .size_full()
+                            .pt(px(12.))
+                            // `reactors_quI2qP`: 24px end padding beside the `auto` scroller's stable 16px gutter.
+                            .pr(px(40.))
+                            .overflow_y_scroll()
+                            .track_scroll(&view.reactors_scroll)
+                            .children(rows),
+                    )
+                    // `reactors_quI2qP` (`475825.Ei` with `fade: true`, `auto_tqapBM fade_tqapBM`).
+                    .child(super::scrollbar::auto_vertical_fade(
+                        view.reactors_scroll.clone(),
+                    )),
             )
             .into_any_element();
         Some(modal::render(

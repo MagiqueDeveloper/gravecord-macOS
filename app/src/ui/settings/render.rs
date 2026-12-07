@@ -1092,12 +1092,18 @@ impl Root {
                 .child(self.anchor_probe(&format!("{key}-field")))
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.setting_choices.insert(open_key, Choice::On(!open));
+                    let next = !open;
+                    this.setting_choices.insert(open_key, Choice::On(next));
+                    if next && let Some(settings) = this.settings.as_ref() {
+                        settings.select_scroll.set_offset(gpui::point(px(0.), px(0.)));
+                    }
                     cx.notify();
                 })),
             )
             .when(open, |this| {
                 let anchor_key = format!("{key}-field");
+                let scrollable = (rows.len() as f32) * 40. > SELECT_LIST_MAX;
+                let scroll = self.settings.as_ref().map(|s| s.select_scroll.clone());
                 let est_h = ((rows.len() as f32) * 40. + 10.).min(SELECT_LIST_MAX + 10.);
                 let flip_up = self
                     .tip_anchors
@@ -1133,14 +1139,30 @@ impl Root {
                             spread_radius: px(0.),
                             inset: false,
                         }])
+                        // `listBox_b5PEJH` (`475825.Ei`, `auto_tqapBM`).
                         .child(
                             div()
-                                .id(SharedString::from(format!("{key}-rows")))
-                                .flex()
-                                .flex_col()
-                                .max_h(px(SELECT_LIST_MAX))
-                                .overflow_y_scroll()
-                                .children(rows),
+                                .relative()
+                                .w_full()
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("{key}-rows")))
+                                        .w_full()
+                                        .when(scrollable, |list| {
+                                            list.pr(px(crate::ui::scrollbar::AUTO.gutter))
+                                        })
+                                        .flex()
+                                        .flex_col()
+                                        .max_h(px(SELECT_LIST_MAX))
+                                        .overflow_y_scroll()
+                                        .when_some(scroll.as_ref(), |list, handle| {
+                                            list.track_scroll(handle)
+                                        })
+                                        .children(rows),
+                                )
+                                .when_some(scroll.filter(|_| scrollable), |box_, handle| {
+                                    box_.child(super::auto_scrollbar(handle))
+                                }),
                         ),
                     )
                     .with_priority(2),

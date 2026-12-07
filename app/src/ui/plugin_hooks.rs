@@ -378,7 +378,9 @@ mod who_reacted;
 mod zip_preview;
 
 pub(in crate::ui) use account_panel::ANCHOR as ACCOUNT_PANEL_ANCHOR;
-pub(in crate::ui) use always_animate::{Part as AnimatePart, always_animate};
+pub(in crate::ui) use always_animate::{
+    Part as AnimatePart, always_animate, always_animate_enabled,
+};
 pub(in crate::ui) use download_all::{DOWNLOAD_ALL, download_all};
 
 pub(super) use message_clicks::follow as follow_message_clicks;

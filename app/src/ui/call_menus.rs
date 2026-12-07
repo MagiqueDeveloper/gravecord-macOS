@@ -1472,10 +1472,16 @@ impl Root {
                 self.restart_stream_with(prefs, cx);
             }
             Run::Attenuation => self.toggle_stream_attenuation(),
-            Run::ShowOwnStream => set_own_stream_hidden(channel, !own_stream_hidden(channel)),
-            Run::PausePreview => super::voice_video::set_pause_own_preview_unfocused(
-                !super::voice_video::pause_own_preview_unfocused(),
-            ),
+            Run::ShowOwnStream => {
+                set_own_stream_hidden(channel, !own_stream_hidden(channel));
+                self.video_convert(cx);
+            }
+            Run::PausePreview => {
+                super::voice_video::set_pause_own_preview_unfocused(
+                    !super::voice_video::pause_own_preview_unfocused(),
+                );
+                self.video_convert(cx);
+            }
             Run::ShowNonVideo => {
                 super::voice_view::toggle_call_setting(super::voice_view::SHOW_NON_VIDEO)
             }

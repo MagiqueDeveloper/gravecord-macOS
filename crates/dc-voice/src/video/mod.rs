@@ -22,7 +22,7 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
 };
 
@@ -60,6 +60,33 @@ pub struct RemoteFrame {
 /// Receives decoded pictures on a decoder thread. It must return quickly and never block.
 pub type VideoSink = Arc<dyn Fn(RemoteFrame) + Send + Sync>;
 
+/// Lock-free `Option<u64>` for sharing the renderer's packed DXGI adapter LUID with decoder threads.
+#[derive(Default)]
+struct AtomicOptionU64 {
+    has_value: AtomicBool,
+    value: AtomicU64,
+}
+
+impl AtomicOptionU64 {
+    fn store(&self, next: Option<u64>) {
+        match next {
+            Some(v) => {
+                self.value.store(v, Ordering::Relaxed);
+                self.has_value.store(true, Ordering::Release);
+            }
+            None => {
+                self.has_value.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    fn load(&self) -> Option<u64> {
+        self.has_value
+            .load(Ordering::Acquire)
+            .then(|| self.value.load(Ordering::Relaxed))
+    }
+}
+
 /// The sink registration and the stream audio level, shared by a call connection and the stream connections the app
 /// starts next to it. Cheap to clone.
 #[derive(Clone)]
@@ -73,7 +100,7 @@ pub struct VideoHub {
     /// Stream attenuation (`setSidechainCompression`): the strength, 1 to 100, or 0 while it is off.
     sidechain: Arc<AtomicU32>,
     /// Numbers the stream connections that take a queue.
-    stream_connections: Arc<std::sync::atomic::AtomicU64>,
+    stream_connections: Arc<AtomicU64>,
     /// Shared call/stream low-latency audio playout bus attached by the active call.
     playout: Arc<Mutex<Option<Weak<crate::playout::CallPlayout>>>>,
     /// Active Go Live stream telemetry surfaced in [`crate::Controls::rtc_stats`].
@@ -81,6 +108,8 @@ pub struct VideoHub {
     /// Nothing can show a remote picture (the window is minimised or covered): received pictures are not decoded, and
     /// each source waits for a keyframe, asked for once decoding resumes.
     decode_paused: Arc<AtomicBool>,
+    /// Packed DXGI adapter LUID of the main presentation window, so Windows live D3D11VA decoders match it.
+    gpu_adapter_luid: Arc<AtomicOptionU64>,
     /// The call simulator's observer of delivered pictures (`sim` feature); it never changes what the sink gets.
     #[cfg(feature = "sim")]
     tap: Arc<Mutex<Option<crate::sim::Tap>>>,
@@ -103,9 +132,20 @@ impl VideoHub {
             playout: Arc::default(),
             stream_stats: crate::rtc_stats::StreamStatsMap::default(),
             decode_paused: Arc::default(),
+            gpu_adapter_luid: Arc::default(),
             #[cfg(feature = "sim")]
             tap: Arc::default(),
         }
+    }
+
+    /// Publishes the rendering window's packed DXGI adapter LUID so new live D3D11VA decoders open on the same GPU.
+    pub fn set_gpu_adapter_luid(&self, luid: Option<u64>) {
+        self.gpu_adapter_luid.store(luid);
+    }
+
+    /// Packed DXGI adapter LUID published for live D3D11VA decoders, if any.
+    pub fn gpu_adapter_luid(&self) -> Option<u64> {
+        self.gpu_adapter_luid.load()
     }
 
     /// Stops (or resumes) decoding the remote video of the call and of every watched stream; see `decode_paused`.

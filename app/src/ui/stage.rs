@@ -310,9 +310,11 @@ impl Root {
         channel.kind == STAGE
     }
 
-    /// The open channel is a Stage channel: its view replaces the chat column.
+    /// The open channel is a Stage channel: its view replaces the chat column unless opened in full-view chat.
     pub(super) fn stage_view_open(&self) -> bool {
-        self.current_channel().is_some_and(Self::is_stage_channel)
+        self.current_channel().is_some_and(|channel| {
+            Self::is_stage_channel(channel) && !self.vv.full_chat.contains(&channel.id)
+        })
     }
 
     /// `E.QY`: the right to start and edit a Stage (Stage moderator). Assumed to be Manage Channels, Mute Members and

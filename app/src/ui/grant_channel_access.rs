@@ -35,6 +35,7 @@ pub(crate) struct GrantChannelAccessModal {
     pub query: String,
     pub selected: HashSet<(AccessTargetKind, Id)>,
     pub error: Option<String>,
+    pub scroll: gpui::ScrollHandle,
 }
 
 /// `PUT /channels/{channelId}/permissions/{overwriteId}` (module 685374).
@@ -90,6 +91,7 @@ impl Root {
             query: String::new(),
             selected: HashSet::new(),
             error: None,
+            scroll: gpui::ScrollHandle::new(),
         });
         cx.notify();
     }
@@ -299,17 +301,23 @@ impl Root {
                                             ),
                                     ),
                             )
-                            // Roles & Members list
+                            // Roles & Members list (`070f2856` `eu.A.Modal` `listProps` -> `475825.Ei`, `auto_tqapBM`)
                             .child(
                                 div()
-                                    .id("grant-channel-access-list")
-                                    .px(px(20.))
-                                    .pb(px(12.))
-                                    .max_h(px(260.))
-                                    .overflow_y_scroll()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(4.))
+                                    .relative()
+                                    .w_full()
+                                    .child(
+                                        div()
+                                            .id("grant-channel-access-list")
+                                            .w_full()
+                                            .px(px(20.))
+                                            .pb(px(12.))
+                                            .max_h(px(260.))
+                                            .overflow_y_scroll()
+                                            .track_scroll(&modal.scroll)
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(4.))
                                     .when(!roles.is_empty(), |list| {
                                         list.child(
                                             div()
@@ -484,6 +492,8 @@ impl Root {
                                             },
                                         ))
                                     }),
+                                    )
+                                    .child(super::scrollbar::auto_vertical(modal.scroll.clone())),
                             )
                             // Footer
                             .child(
@@ -609,6 +619,7 @@ impl Root {
                     query: String::new(),
                     selected,
                     error: None,
+                    scroll: gpui::ScrollHandle::new(),
                 });
                 cx.notify();
                 "grant-access: stage".to_owned()
@@ -623,6 +634,7 @@ impl Root {
                     query: String::new(),
                     selected: HashSet::new(),
                     error: None,
+                    scroll: gpui::ScrollHandle::new(),
                 });
                 cx.notify();
                 "grant-access: skip".to_owned()
@@ -639,6 +651,7 @@ impl Root {
                     query: String::new(),
                     selected,
                     error: None,
+                    scroll: gpui::ScrollHandle::new(),
                 });
                 cx.notify();
                 "grant-access: text".to_owned()

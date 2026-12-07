@@ -16,7 +16,7 @@ pub const MAGIC: &[u8; 8] = b"GRVCDST2";
 /// The first format, which carried no hash. Only recognised so it can be refused.
 const LEGACY_MAGIC: &[u8; 8] = b"GRVCDSET";
 const ARCHIVE_MAGIC: &[u8; 4] = b"GCA1";
-const LEVEL: i32 = 10;
+const LEVEL: i32 = 19;
 const HASH_LEN: usize = 32;
 /// Hash, length and magic.
 const TAIL_LEN: usize = HASH_LEN + 8 + 8;

@@ -807,7 +807,13 @@ impl Root {
         });
         let hover_key = format!("onboarding-emoji:{option}");
         let hovered = self.avatar_hovered(&hover_key);
-        let play = motion::window_active() && (self.pref_on("animate_emojis", true) || hovered);
+        let focused = motion::effective_focus(
+            motion::window_active(),
+            motion::window_visible(),
+            super::plugin_hooks::always_animate_enabled()
+                && !super::voice_video::is_fake_unfocused(),
+        );
+        let play = focused && (self.pref_on("animate_emojis", true) || hovered);
         let picture = emoji_picture(emoji, known_animated, play)?;
         let boxed = div()
             .id(SharedString::from(hover_key.clone()))

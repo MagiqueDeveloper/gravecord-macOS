@@ -132,6 +132,9 @@ pub(in crate::ui) struct Engine {
     /// When each running game's process was first detected (`RUNNING_GAMES_CHANGE` `added`), by pid.
     #[cfg(any(windows, target_os = "macos"))]
     pub detected: std::collections::HashMap<u32, std::time::Instant>,
+    /// Debounces brief visible-game flaps while an active capture is still alive.
+    #[cfg(any(windows, target_os = "macos"))]
+    pub game_change_debounce: crate::clips_capture::GameChangeDebounce,
 }
 
 impl Engine {
@@ -186,23 +189,17 @@ fn epoch_ms() -> u64 {
 /// document allows an empty thumbnail).
 fn thumbnail(first_unit: &[u8]) -> String {
     use base64::Engine as _;
-    use image::{DynamicImage, RgbaImage, codecs::jpeg::JpegEncoder, imageops};
-    let picture = dc_media::decode::Decoder::software()
-        .ok()
-        .and_then(|mut decoder| decoder.decode(first_unit).ok().flatten());
-    let Some(picture) = picture else {
+    use image::{DynamicImage, RgbaImage, codecs::jpeg::JpegEncoder};
+    let Some(picture) = crate::ui::clips::decode_keyframe(first_unit) else {
         return String::new();
     };
-    let Some(rgba) = picture.to_rgba() else {
+    let Some((width, height, rgba)) = dc_clips::preview::scaled_rgba_area(&picture, 640, 360)
+    else {
         return String::new();
     };
-    let Some(image) = RgbaImage::from_raw(picture.width, picture.height, rgba) else {
+    let Some(image) = RgbaImage::from_raw(width, height, rgba) else {
         return String::new();
     };
-    let scale = (640.0 / f64::from(picture.width)).min(360.0 / f64::from(picture.height));
-    let width = ((f64::from(picture.width) * scale) as u32).max(1);
-    let height = ((f64::from(picture.height) * scale) as u32).max(1);
-    let image = imageops::resize(&image, width, height, imageops::FilterType::Triangle);
     let rgb = DynamicImage::ImageRgba8(image).to_rgb8();
     let mut jpeg = Vec::new();
     if JpegEncoder::new_with_quality(&mut jpeg, 90)
@@ -267,43 +264,63 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         if self.clips.engine.game != game {
-            // A game newly added to the running list waits 30 s from its detection before its window is captured; one
-            // that was already running starts at once (module 516130). A test game does not wait.
-            let new_process = self.clips.engine.game.as_ref().map(|game| game.pid)
-                != game.as_ref().map(|game| game.pid);
-            if new_process {
-                let now = std::time::Instant::now();
-                self.clips.engine.game_since = Some(
-                    game.as_ref()
-                        .and_then(|game| self.clips.engine.detected.get(&game.pid).copied())
-                        .unwrap_or(now),
-                );
-                self.clips.engine.game_delay = if self.clips.engine.test_game {
-                    Duration::ZERO
-                } else {
-                    crate::clips_capture::NEW_GAME_DELAY
-                };
+            let same_target = match (&self.clips.engine.game, &game) {
+                (Some(prev), Some(next)) => prev.same_target(next),
+                _ => false,
+            };
+            if same_target {
+                if let Some(ref next) = game {
+                    if let Some(capture) = self.clips.engine.capture.as_mut()
+                        && capture.game.same_target(next)
+                    {
+                        capture.game.name = next.name.clone();
+                        capture.game.application_id = next.application_id.clone();
+                        dc_clips::recorder().update_source(SourceInfo {
+                            name: next.name.clone(),
+                            application_id: next.application_id.clone(),
+                        });
+                    }
+                    self.clips.engine.game = game;
+                }
+            } else {
+                // A game newly added to the running list waits 30 s from its detection before its window is captured;
+                // one that was already running starts at once (module 516130). A test game does not wait.
+                let new_process = self.clips.engine.game.as_ref().map(|game| game.pid)
+                    != game.as_ref().map(|game| game.pid);
+                if new_process {
+                    let now = std::time::Instant::now();
+                    self.clips.engine.game_since = Some(
+                        game.as_ref()
+                            .and_then(|game| self.clips.engine.detected.get(&game.pid).copied())
+                            .unwrap_or(now),
+                    );
+                    self.clips.engine.game_delay = if self.clips.engine.test_game {
+                        Duration::ZERO
+                    } else {
+                        crate::clips_capture::NEW_GAME_DELAY
+                    };
+                }
+                self.clips.engine.note(match &game {
+                    Some(game) => format!(
+                        "visible game {} pid {} window {:#x}",
+                        game.name, game.pid, game.window
+                    ),
+                    None => "visible game none".to_owned(),
+                });
+                // `CLIPS_SESSION_STOP` / `CLIPS_SESSION_START` (module 516130): the game that was running offers its
+                // clips, and a session that starts with no game before it closes the panel.
+                let previous = self.clips.engine.game.take();
+                match previous.and_then(|previous| {
+                    crate::ui::clips::clip_session_key(
+                        previous.application_id.as_deref(),
+                        &previous.name,
+                    )
+                }) {
+                    Some(id) => self.clips_session_stop(Some(id), cx),
+                    None => self.clips_session_start(cx),
+                }
+                self.clips.engine.game = game;
             }
-            self.clips.engine.note(match &game {
-                Some(game) => format!(
-                    "visible game {} pid {} window {:#x}",
-                    game.name, game.pid, game.window
-                ),
-                None => "visible game none".to_owned(),
-            });
-            // `CLIPS_SESSION_STOP` / `CLIPS_SESSION_START` (module 516130): the game that was running offers its clips,
-            // and a session that starts with no game before it closes the panel.
-            let previous = self.clips.engine.game.take();
-            match previous.and_then(|previous| {
-                crate::ui::clips::clip_session_key(
-                    previous.application_id.as_deref(),
-                    &previous.name,
-                )
-            }) {
-                Some(id) => self.clips_session_stop(Some(id), cx),
-                None => self.clips_session_start(cx),
-            }
-            self.clips.engine.game = game;
         }
         self.clips_ensure_ticking(cx);
         self.clips_sync_capture(cx);
@@ -352,6 +369,7 @@ impl Root {
         {
             current.window = fresh;
         }
+        let now = std::time::Instant::now();
         let game = engine.game.clone();
         #[cfg(target_os = "macos")]
         if engine.capture_request.as_ref().is_some_and(|request| {
@@ -364,12 +382,18 @@ impl Root {
             engine.capture_request = None;
         }
         let ended = engine.capture.as_ref().and_then(|capture| capture.ended());
+        let planned_game = engine.game_change_debounce.resolve(
+            engine.capture.as_ref().map(|capture| &capture.game),
+            ended.is_some(),
+            game.as_ref(),
+            now,
+        );
         let plan = crate::clips_capture::plan(&crate::clips_capture::Situation {
             enabled,
             own_stream,
             location_set,
-            game: game.as_ref(),
-            game_age: crate::clips_capture::game_age(engine.game_since, std::time::Instant::now()),
+            game: planned_game,
+            game_age: crate::clips_capture::game_age(engine.game_since, now),
             delay: engine.game_delay,
             quality: wanted_quality,
             running: engine
@@ -379,13 +403,14 @@ impl Root {
                 .map(|(capture, quality)| (&capture.game, quality, ended)),
             starting: engine.capture_starting,
             exclusive_fullscreen: !engine.test_game
-                && game
-                    .as_ref()
+                && planned_game
                     .is_some_and(|game| crate::clips_capture::exclusive_fullscreen(game.window)),
         });
+        let mut capture_stopped = false;
         if let Some(why) = plan.stop
             && let Some(capture) = engine.capture.take()
         {
+            engine.game_change_debounce.clear();
             let (captured, encoded) = capture.counts();
             let line = format!(
                 "clip buffer stopped for {}: {why} ({captured} pictures captured, {encoded} encoded)",
@@ -395,10 +420,32 @@ impl Root {
             engine.note(line);
             #[cfg(target_os = "macos")]
             stop_game_capture(capture, cx.background_executor());
+            #[cfg(not(target_os = "macos"))]
+            drop(capture);
+            capture_stopped = true;
+        }
+        if let Some(capture) = engine.capture.as_mut() {
+            if let Some(latest) = game.as_ref()
+                && capture.game.same_target(latest)
+                && (capture.game.name != latest.name
+                    || capture.game.application_id != latest.application_id)
+            {
+                capture.game.name = latest.name.clone();
+                capture.game.application_id = latest.application_id.clone();
+                dc_clips::recorder().update_source(SourceInfo {
+                    name: latest.name.clone(),
+                    application_id: latest.application_id.clone(),
+                });
+            }
+            capture.tick_keyframe();
+        }
+        if capture_stopped {
+            self.update_power_mode(cx);
         }
         if !plan.start {
             return;
         }
+        let engine = &mut self.clips.engine;
         let Some(mut game) = game else { return };
         if !engine.test_game
             && let Some(fresh) = dc_detect::main_window(game.pid)
@@ -426,6 +473,7 @@ impl Root {
                 .await;
             let mut result = Some(result);
             let _ = this.update(cx, |this, cx| {
+                let mut started_ok = false;
                 #[cfg(target_os = "macos")]
                 let (wanted, wanted_quality) = {
                     let settings = &this.clips.store.settings;
@@ -435,59 +483,67 @@ impl Root {
                         && settings.storage_location != DEFAULT_LOCATION;
                     (wanted, capture_quality(settings))
                 };
-                let engine = &mut this.clips.engine;
-                engine.capture_starting = false;
-                let Some(result) = result.take() else { return };
-                #[cfg(target_os = "macos")]
-                let result = {
-                    if !engine.capture_request.take().is_some_and(|request| {
-                        request.still_wanted(wanted, engine.game.as_ref(), wanted_quality)
-                    }) {
-                        if let Ok(capture) = result {
-                            stop_game_capture(capture, cx.background_executor());
-                        }
-                        return;
-                    }
-                    match result {
-                        Ok(mut capture) => {
-                            if engine.game.as_ref() != Some(&capture.game)
-                                || !capture.claim_buffer(dc_clips::recorder())
-                            {
+                {
+                    let engine = &mut this.clips.engine;
+                    engine.capture_starting = false;
+                    let Some(result) = result.take() else { return };
+                    #[cfg(target_os = "macos")]
+                    let result = {
+                        if !engine.capture_request.take().is_some_and(|request| {
+                            request.still_wanted(wanted, engine.game.as_ref(), wanted_quality)
+                        }) {
+                            if let Ok(capture) = result {
                                 stop_game_capture(capture, cx.background_executor());
-                                return;
                             }
-                            Ok(capture)
+                            return;
                         }
-                        Err(error) => Err(error),
+                        match result {
+                            Ok(mut capture) => {
+                                if engine.game.as_ref() != Some(&capture.game)
+                                    || !capture.claim_buffer(dc_clips::recorder())
+                                {
+                                    stop_game_capture(capture, cx.background_executor());
+                                    return;
+                                }
+                                Ok(capture)
+                            }
+                            Err(error) => Err(error),
+                        }
+                    };
+                    match result {
+                        Ok(capture) => {
+                            let line = format!(
+                                "clip buffer started for {}: {}x{} at {} fps, {} b/s, encoder {}, game sound {}",
+                                capture.game.name,
+                                capture.settings.width,
+                                capture.settings.height,
+                                capture.settings.fps,
+                                capture.settings.bitrate,
+                                capture.backend(),
+                                capture.audio_error.as_deref().unwrap_or("recorded")
+                            );
+                            tracing::info!("{line}");
+                            engine.capture = Some(capture);
+                            engine.capture_quality = Some((height, fps, percent));
+                            engine.game_change_debounce.clear();
+                            engine.last_error = None;
+                            engine.note(line);
+                            started_ok = true;
+                        }
+                        Err(error) => {
+                            let line = format!("clip buffer could not start: {error}");
+                            tracing::info!("{line}");
+                            engine.note(line);
+                            engine.last_error = Some(error);
+                            // Try again in ten seconds, not every second.
+                            engine.game_since = Some(std::time::Instant::now());
+                            engine.game_delay = Duration::from_secs(10);
+                        }
                     }
-                };
-                match result {
-                    Ok(capture) => {
-                        let line = format!(
-                            "clip buffer started for {}: {}x{} at {} fps, {} b/s, encoder {}, game sound {}",
-                            capture.game.name,
-                            capture.settings.width,
-                            capture.settings.height,
-                            capture.settings.fps,
-                            capture.settings.bitrate,
-                            capture.backend(),
-                            capture.audio_error.as_deref().unwrap_or("recorded")
-                        );
-                        tracing::info!("{line}");
-                        engine.capture = Some(capture);
-                        engine.capture_quality = Some((height, fps, percent));
-                        engine.last_error = None;
-                        engine.note(line);
-                    }
-                    Err(error) => {
-                        let line = format!("clip buffer could not start: {error}");
-                        tracing::info!("{line}");
-                        engine.note(line);
-                        engine.last_error = Some(error);
-                        // Try again in ten seconds, not every second.
-                        engine.game_since = Some(std::time::Instant::now());
-                        engine.game_delay = Duration::from_secs(10);
-                    }
+                }
+                if started_ok {
+                    this.clips_ensure_ticking(cx);
+                    this.update_power_mode(cx);
                 }
                 cx.notify();
             });
@@ -933,5 +989,33 @@ mod tests {
             engine.trace.last().unwrap(),
             &format!("line {}", TRACE_LINES + 4)
         );
+    }
+
+    #[test]
+    fn thumbnail_decodes_profile_main_keyframe_to_jpeg_data_url() {
+        use base64::Engine as _;
+
+        let mut generator = dc_media::synthetic::Generator::new(160, 96, 30, 800_000).unwrap();
+        let keyframe = generator.next(true).unwrap().expect("encoded keyframe");
+        assert!(keyframe.keyframe);
+        let sps = dc_media::h264::nals(&keyframe.data)
+            .find(|nal| nal[0] & 31 == dc_media::h264::NAL_SPS)
+            .expect("SPS present in keyframe");
+        // `profile_idc = 77` is H.264 Main profile.
+        assert_eq!(sps[1], 77);
+
+        let url = thumbnail(&keyframe.data);
+        let payload = url
+            .strip_prefix("data:image/jpeg;base64,")
+            .expect("non-empty JPEG data URL");
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(payload)
+            .expect("valid base64");
+        let decoded = image::load_from_memory(&bytes).expect("valid JPEG");
+        assert_eq!((decoded.width(), decoded.height()), (160, 96));
+
+        // Invalid or non-keyframe input returns empty string cleanly.
+        assert!(thumbnail(&[]).is_empty());
+        assert!(thumbnail(&[0, 0, 0, 1, 0x41, 0x9a]).is_empty());
     }
 }

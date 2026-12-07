@@ -242,6 +242,7 @@ impl Root {
             self.mark_inbox_opened();
             self.inbox_read.clear();
             self.inbox = Some(InboxTab::default());
+            self.inbox_scroll.set_offset(gpui::point(px(0.), px(0.)));
             self.request_unreads();
             self.request_image("inbox:join".to_owned(), JOIN_ARROW.to_owned());
             if !self.saved_unavailable() {
@@ -264,6 +265,7 @@ impl Root {
 
     fn set_inbox_tab(&mut self, tab: InboxTab, cx: &mut Context<Self>) {
         self.inbox = Some(tab);
+        self.inbox_scroll.set_offset(gpui::point(px(0.), px(0.)));
         if tab == InboxTab::Unreads {
             self.request_unreads();
         }
@@ -2018,15 +2020,23 @@ impl Root {
             )
             .child(
                 div()
-                    .id("inbox-page")
+                    .relative()
                     .flex_1()
                     .min_h(px(0.))
-                    .overflow_y_scroll()
-                    // `scrollbarGutterStable`: 8px kept for the thin scrollbar on the right.
-                    .pl(px(16.))
-                    .pr(px(24.))
-                    .pt(px(16.))
-                    .children(page),
+                    .child(
+                        div()
+                            .id("inbox-page")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.inbox_scroll)
+                            // `scrollbarGutterStable`: 8px kept for the thin scrollbar on the right.
+                            .pl(px(16.))
+                            .pr(px(24.))
+                            .pt(px(16.))
+                            .children(page),
+                    )
+                    // `scroller_0JZW4Z` (`516521.Ch`, `thin_tqapBM`).
+                    .child(super::scrollbar::thin_vertical(self.inbox_scroll.clone())),
             );
         Some(
             deferred(div().absolute().top(px(36.)).right(px(right)).child(popout))

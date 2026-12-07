@@ -114,6 +114,7 @@ pub(crate) struct ChannelSettings {
     saved: Values,
     pub(super) open_select: Option<Select>,
     pub(super) scroll: gpui::ScrollHandle,
+    pub(super) select_scroll: gpui::ScrollHandle,
     pub(super) confirm_delete: bool,
     /// Advanced permissions: the role or member shown, and overwrites changed but not saved (allow, deny, type).
     pub(super) perm_target: Option<Id>,
@@ -202,6 +203,24 @@ fn channel_settings_patch_body(
         }),
     };
     (name, body)
+}
+
+/// Localized Overview name field label: `"Category Name"` (`OCAkGP`) for categories, `"Channel Name"` (`PVbHDl`) otherwise.
+fn overview_name_label(kind: ChannelKind) -> &'static str {
+    if kind == ChannelKind::Category {
+        dc_intl::t("OCAkGP")
+    } else {
+        dc_intl::t("PVbHDl")
+    }
+}
+
+/// Localized Overview topic field label: `"Post Guidelines"` (`yR6HwZ`) for forum/media channels, `"Channel Topic"` (`X8jMDh`) otherwise.
+fn overview_topic_label(kind: ChannelKind) -> &'static str {
+    if matches!(kind, ChannelKind::Other(15 | 16)) {
+        dc_intl::t("yR6HwZ")
+    } else {
+        dc_intl::t("X8jMDh")
+    }
 }
 
 /// Module 879631 `$(seconds, false)`: "Off", "N seconds", "N minutes", "N hours", "N days".
@@ -359,6 +378,7 @@ impl Root {
             saved,
             open_select: None,
             scroll: gpui::ScrollHandle::new(),
+            select_scroll: gpui::ScrollHandle::new(),
             confirm_delete: false,
             perm_target: None,
             perm_edits: std::collections::HashMap::new(),
@@ -599,6 +619,9 @@ impl Root {
                     settings.open_select = if settings.open_select == Some(which) {
                         None
                     } else {
+                        settings
+                            .select_scroll
+                            .set_offset(gpui::point(px(0.), px(0.)));
                         Some(which)
                     };
                 }
@@ -680,7 +703,7 @@ impl Root {
         let name_field = div()
             .flex()
             .flex_col()
-            .child(Self::field_label("Channel Name"))
+            .child(Self::field_label(overview_name_label(kind)))
             .child(
                 div()
                     .id("channel-settings-name-box")
@@ -716,7 +739,7 @@ impl Root {
             div()
                 .flex()
                 .flex_col()
-                .child(Self::field_label("Channel Topic"))
+                .child(Self::field_label(overview_topic_label(kind)))
                 .child(
                     // `staticToolbar_hPmUPu` keeps -4px under it, which the control's 4px gap cancels.
                     div()
@@ -1296,16 +1319,23 @@ impl Root {
                         },
                     ))
                     .child(
-                        // `auto_tqapBM`: a 16px gutter beside the rows for the scrollbar.
+                        // `listBox_b5PEJH` (`475825.Ei`, `auto_tqapBM`): a 16px gutter beside the rows for the scrollbar.
                         div()
-                            .id("channel-settings-select-list")
+                            .relative()
                             .size_full()
-                            .p(px(4.))
-                            .pr(px(20.))
-                            .overflow_y_scroll()
-                            .flex()
-                            .flex_col()
-                            .children(rows),
+                            .child(
+                                div()
+                                    .id("channel-settings-select-list")
+                                    .size_full()
+                                    .p(px(4.))
+                                    .pr(px(20.))
+                                    .overflow_y_scroll()
+                                    .track_scroll(&open.select_scroll)
+                                    .flex()
+                                    .flex_col()
+                                    .children(rows),
+                            )
+                            .child(super::scrollbar::auto_vertical(open.select_scroll.clone())),
                     ),
             )
             .with_priority(3)
@@ -1708,7 +1738,10 @@ impl Root {
 
 #[cfg(test)]
 mod tests {
-    use super::{Values, channel_settings_patch_body, should_slug_channel_name, slowmode_label};
+    use super::{
+        Values, channel_settings_patch_body, overview_name_label, overview_topic_label,
+        should_slug_channel_name, slowmode_label,
+    };
     use dc_state::ChannelKind;
 
     #[test]
@@ -1767,5 +1800,15 @@ mod tests {
         let (_, forum_body) = channel_settings_patch_body(ChannelKind::Other(15), &base, 0);
         assert_eq!(forum_body["default_forum_layout"], 2);
         assert_eq!(forum_body["default_sort_order"], 1);
+    }
+
+    #[test]
+    fn overview_labels_match_category_and_forum_intl_keys() {
+        assert_eq!(overview_name_label(ChannelKind::Category), dc_intl::t("OCAkGP"));
+        assert_eq!(overview_name_label(ChannelKind::Text), dc_intl::t("PVbHDl"));
+        assert_eq!(overview_name_label(ChannelKind::Other(15)), dc_intl::t("PVbHDl"));
+        assert_eq!(overview_topic_label(ChannelKind::Other(15)), dc_intl::t("yR6HwZ"));
+        assert_eq!(overview_topic_label(ChannelKind::Other(16)), dc_intl::t("yR6HwZ"));
+        assert_eq!(overview_topic_label(ChannelKind::Text), dc_intl::t("X8jMDh"));
     }
 }

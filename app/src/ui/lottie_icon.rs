@@ -627,16 +627,25 @@ fn load(anim: Anim) -> Option<Art> {
     {
         json["op"] = serde_json::Value::from(last + 1);
     }
-    let animation = Animation::from_json_str(&json.to_string()).ok()?;
-    let prepared = Renderer::default().prepare(&animation).ok()?;
+    let serialized = json.to_string();
+    drop(json);
+    let animation = Animation::from_json_str(&serialized).ok()?;
+    drop(serialized);
+    let width = animation.width;
+    let height = animation.height;
+    #[cfg(test)]
+    let in_point = animation.in_point.max(0.) as u32;
+    #[cfg(test)]
+    let fps = f64::from(animation.frame_rate);
+    let prepared = Renderer::default().prepare_owned(animation).ok()?;
     Some(Art {
         prepared,
-        width: animation.width,
-        height: animation.height,
+        width,
+        height,
         #[cfg(test)]
-        in_point: animation.in_point.max(0.) as u32,
+        in_point,
         #[cfg(test)]
-        fps: f64::from(animation.frame_rate),
+        fps,
     })
 }
 

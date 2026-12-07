@@ -1179,12 +1179,32 @@ pub(super) fn boost_count_text(applied: u64, goal: u64) -> String {
     }
 }
 
+/// `--space-xxs` (`var(--space-4)` = 4px) inline/top padding on `.container_BFMMcK`.
+const BOOST_BAR_PAD_X: f32 = 4.;
+/// `inset: 2px` on `.progress_BFMMcK` inside `.progressContainer_BFMMcK`.
+const BOOST_BAR_INSET: f32 = 2.;
+
 /// The progress fill's width as a fraction of the bar (`Math.min(applied / max * 100, 100)`).
 pub(super) fn boost_fraction(applied: u64, goal: u64) -> f32 {
     if goal == 0 {
         return 0.;
     }
     (applied as f32 / goal as f32).min(1.)
+}
+
+/// Inner width of `.progressContainer_BFMMcK` inside `.container_BFMMcK` (`padding-inline: 4px`).
+pub(super) fn boost_bar_width(row_width: f32) -> f32 {
+    (row_width - 2. * BOOST_BAR_PAD_X).max(0.)
+}
+
+/// Inner width of `.progress_BFMMcK` (`calc(${d}% - 4px)` in module 616740 `tf`), clamped to
+/// `[0, bar_width - 4]` so `left: 2px` + `width` keeps a 2px inset on the right edge at 100%.
+pub(super) fn boost_fill_width(bar_width: f32, fraction: f32) -> f32 {
+    let max_fill = (bar_width - 2. * BOOST_BAR_INSET).max(0.);
+    if max_fill == 0. || !fraction.is_finite() {
+        return 0.;
+    }
+    (bar_width * fraction.clamp(0., 1.) - 2. * BOOST_BAR_INSET).clamp(0., max_fill)
 }
 
 impl Root {
@@ -1226,8 +1246,12 @@ impl Root {
         let applied = guild.premium_subscription_count;
         let fraction = boost_fraction(applied, goal);
         let pink = super::hsla("--guild-boosting-pink-refresh");
-        // `.progress` is `inset: 2px` of the 26px bar; its width is `calc(d% - 4px)` of the bar.
-        let fill = gpui::relative(fraction);
+        // `.container_BFMMcK` has `margin-inline: 8px 0` inside `.scroller_ysO7Gy` (1px end margin + 8px
+        // scrollbar gutter = `sidebar_row_width()`) and `padding: var(--space-xxs) var(--space-xxs) var(--space-sm)`.
+        let row_width = self.sidebar_row_width();
+        let bar_width = boost_bar_width(row_width);
+        // `.progress_BFMMcK` is `inset: 2px` of the 26px bar; its width is `calc(d% - 4px)` of the bar.
+        let fill_width = boost_fill_width(bar_width, fraction);
         let id = guild.id;
         // `onContextMenu` of `tp`: Progress Bar Actions (module 709843) for an Administrator (module 363487).
         let admin = self
@@ -1258,8 +1282,9 @@ impl Root {
                     div()
                         .flex_none()
                         .ml(px(8.))
-                        .pt(px(2.))
-                        .px(px(2.))
+                        .w(px(row_width))
+                        .pt(px(BOOST_BAR_PAD_X))
+                        .px(px(BOOST_BAR_PAD_X))
                         .pb(px(12.))
                         .border_b_1()
                         .border_color(color("--border-subtle"))
@@ -1269,26 +1294,30 @@ impl Root {
                         .child(
                             div()
                                 .relative()
+                                .w_full()
                                 .h(px(26.))
                                 .rounded(px(9999.))
+                                .overflow_hidden()
                                 .bg(solid("--background-base-low"))
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .top(px(2.))
-                                        .left(px(2.))
-                                        .h(px(22.))
-                                        .w(fill)
-                                        .rounded(px(11.))
-                                        .when(fraction <= 0.05, |bar| {
-                                            bar.rounded_tr(px(0.)).rounded_br(px(0.))
-                                        })
-                                        .bg(gpui::linear_gradient(
-                                            270.,
-                                            linear_color_stop(pink.opacity(0.4), 0.),
-                                            linear_color_stop(pink.opacity(0.1), 1.),
-                                        )),
-                                )
+                                .when(fill_width > 0., |track| {
+                                    track.child(
+                                        div()
+                                            .absolute()
+                                            .top(px(BOOST_BAR_INSET))
+                                            .left(px(BOOST_BAR_INSET))
+                                            .h(px(22.))
+                                            .w(px(fill_width))
+                                            .rounded(px(11.))
+                                            .when(fraction <= 0.05, |bar| {
+                                                bar.rounded_tr(px(0.)).rounded_br(px(0.))
+                                            })
+                                            .bg(gpui::linear_gradient(
+                                                270.,
+                                                linear_color_stop(pink.opacity(0.4), 0.),
+                                                linear_color_stop(pink.opacity(0.1), 1.),
+                                            )),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .absolute()
@@ -1302,19 +1331,28 @@ impl Root {
                                         .line_height(px(16.))
                                         .font_weight(FontWeight(600.))
                                         .text_color(color("--text-default"))
-                                        .child("Boost Goal")
+                                        .child(div().min_w(px(0.)).truncate().child("Boost Goal"))
                                         .child(
                                             div()
+                                                .min_w(px(0.))
                                                 .flex()
                                                 .items_center()
                                                 .gap(px(2.))
                                                 .opacity(0.7)
-                                                .child(boost_count_text(applied, goal))
-                                                .child(icon(
-                                                    "menu_caret_right",
-                                                    12.,
-                                                    "--text-default",
-                                                )),
+                                                .child(
+                                                    div()
+                                                        .min_w(px(0.))
+                                                        .truncate()
+                                                        .child(boost_count_text(applied, goal)),
+                                                )
+                                                .child(
+                                                    icon(
+                                                        "menu_caret_right",
+                                                        12.,
+                                                        "--text-default",
+                                                    )
+                                                    .flex_none(),
+                                                ),
                                         ),
                                 ),
                         ),
@@ -1337,6 +1375,34 @@ mod tests {
         assert_eq!(boost_fraction(33, 33), 1.);
         assert_eq!(boost_fraction(40, 33), 1.);
         assert!((boost_fraction(2, 33) - 2. / 33.).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_channel_list_bar_stays_clear_of_scrollbar_and_track_edge() {
+        for sidebar_width in [192., 303., 339., 480.] {
+            let row_width = sidebar_width - 17.;
+            let bar_width = boost_bar_width(row_width);
+            let pill_right = 8. + BOOST_BAR_PAD_X + bar_width;
+            let scrollbar_thumb_left = sidebar_width - 10.;
+            assert!(
+                pill_right < scrollbar_thumb_left,
+                "sidebar_width={sidebar_width}: pill right ({pill_right}) overlaps scrollbar thumb ({scrollbar_thumb_left})"
+            );
+            for applied in [0, 1, 16, 33, 69] {
+                let fill = boost_fill_width(bar_width, boost_fraction(applied, 33));
+                assert!(fill >= 0.);
+                assert!(
+                    BOOST_BAR_INSET + fill <= bar_width - BOOST_BAR_INSET + 1e-4,
+                    "sidebar_width={sidebar_width}, applied={applied}: fill overflows 2px track inset"
+                );
+            }
+            assert_eq!(boost_fill_width(bar_width, 1.), bar_width - 4.);
+            assert_eq!(boost_fill_width(bar_width, 0.), 0.);
+            assert!((boost_fill_width(bar_width, 0.5) - (bar_width * 0.5 - 4.)).abs() < 1e-4);
+        }
+        assert_eq!(boost_bar_width(4.), 0.);
+        assert_eq!(boost_fill_width(3., 1.), 0.);
+        assert_eq!(boost_fill_width(278., f32::NAN), 0.);
     }
 
     #[test]

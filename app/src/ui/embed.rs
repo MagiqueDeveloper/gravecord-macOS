@@ -1711,10 +1711,16 @@ impl Root {
                 });
         }
         let visible = reason.is_none_or(|_| is_embed_revealed(message_id, index));
+        let focused = super::motion::effective_focus(
+            !super::voice_video::client_unfocused(cx),
+            super::motion::window_visible(),
+            super::plugin_hooks::always_animate_enabled()
+                && !super::voice_video::is_fake_unfocused(),
+        );
         let animate_icons = visible
             && self.pref_on("animate_gifs", true)
             && !super::motion::reduced()
-            && !super::voice_video::client_unfocused(cx);
+            && focused;
         let max_width = embed.max_width().map(|width| width as f32);
         let fixed = embed_layout::fixed_width(embed)
             .map(|width| (width as f32).min(self.effective_content_width()));

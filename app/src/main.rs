@@ -751,12 +751,29 @@ fn run() -> Result<()> {
     // An update is installed before the main window opens (`updater::launch`): a setup an earlier session staged at
     // once, else one the feed offers within the check's deadline. The setup starts the new version.
     #[cfg(feature = "capture")]
-    let launch = updater::launch::scripted()
-        .unwrap_or_else(|| updater::launch::begin(process_started, primary, carry.clone()));
+    let (launch, scripted_handover) = match updater::launch::scripted() {
+        Some(scripted) => {
+            let is_handover = matches!(scripted, updater::launch::Start::Installed);
+            (scripted, is_handover)
+        }
+        None => (
+            updater::launch::begin(process_started, primary, carry.clone()),
+            false,
+        ),
+    };
     #[cfg(not(feature = "capture"))]
-    let launch = updater::launch::begin(process_started, primary, carry.clone());
-    // A staged setup was started: the splash shows it until the setup closes the app; no session or cache is started.
+    let (launch, scripted_handover) = (
+        updater::launch::begin(process_started, primary, carry.clone()),
+        false,
+    );
+    // A real staged setup was already started: exit right away before spinning up Tokio, DirectWrite, or D3D11 so
+    // the single-instance claim and exe lock release immediately (scripted capture runs still exercise the splash).
     let handing_over = matches!(launch, updater::launch::Start::Installed);
+    if handing_over && !scripted_handover {
+        drop(instance);
+        storage::flush();
+        return Ok(());
+    }
     if storage::is_capture_run() {
         tracing::info!("single instance (capture no-op)");
         // A capture run plays voice messages without a speaker: nothing is audible.
@@ -1200,6 +1217,7 @@ fn run() -> Result<()> {
                 None => open_main(cx),
                 Some(progress) => {
                     let quit: ui::update_splash::Quit = Rc::new(move |cx: &mut App| {
+                        tracing::info!("launch update: exiting process for setup");
                         if let Some(session) = kept_session.borrow_mut().take() {
                             session.task.abort();
                         }

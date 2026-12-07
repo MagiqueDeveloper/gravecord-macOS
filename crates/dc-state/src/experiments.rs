@@ -39,20 +39,36 @@ pub fn hash(name: &str) -> u32 {
     h ^ (h >> 16)
 }
 
-/// `ExperimentFlags.UseAsEligibility`: the assignment only gates a dependent experiment.
+/// `ExperimentFlags.IsOverride` (module 967648 `fd`).
+const IS_OVERRIDE: u64 = 1;
+/// `ExperimentFlags.UseAsEligibility`: the assignment only gates a dependent experiment (module 967648 `fd`).
 const USE_AS_ELIGIBILITY: u64 = 8;
 
-/// One account's user-kind assignments: hashed name to `(variantId, flags)`; and the legacy user experiments of
+fn parse_assignment_list(list: Option<&Vec<Value>>) -> HashMap<u32, (i64, u64)> {
+    list.into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let entry = entry.as_array()?;
+            Some((
+                u32::try_from(entry.first()?.as_u64()?).ok()?,
+                (entry.get(1)?.as_i64()?, entry.get(2)?.as_u64().unwrap_or(0)),
+            ))
+        })
+        .collect()
+}
+
+/// One account's user-kind assignments: hashed name to `(variantId, flags)`; the legacy user experiments of
 /// READY's `experiments` (`ExperimentStore`, `[hash, revision, bucket, override, population, ...]`): hashed name to
-/// bucket. The third and fourth maps are the overrides set by hand, which win over both and outlive a READY: the apex
-/// store's client overrides (`APEX_EXPERIMENT_OVERRIDE_CREATE`, module 102609 `t$`) and `ExperimentStore`'s
-/// `userExperimentOverrides` (`EXPERIMENT_OVERRIDE_BUCKET`, module 343446).
+/// bucket; client overrides (`APEX_EXPERIMENT_OVERRIDE_CREATE`, module 102609 `t$`); `ExperimentStore`'s
+/// `userExperimentOverrides` (`EXPERIMENT_OVERRIDE_BUCKET`, module 343446); and per-guild Apex assignments from
+/// `READY.guilds[*].experiments` and `GUILD_CREATE.experiments` (module 340344 `setGuildExperimentAssignments`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Assignments(
     HashMap<u32, (i64, u64)>,
     HashMap<u32, i64>,
     HashMap<u32, i64>,
     HashMap<u32, i64>,
+    HashMap<u64, HashMap<u32, (i64, u64)>>,
 );
 
 impl Assignments {
@@ -60,20 +76,57 @@ impl Assignments {
     pub fn from_ready(apex_experiments: &Value, user_id: &str) -> Self {
         let list = apex_experiments["assignments"]["1"][user_id]["assignments"].as_array();
         Self(
-            list.into_iter()
-                .flatten()
-                .filter_map(|entry| {
-                    let entry = entry.as_array()?;
-                    Some((
-                        u32::try_from(entry.first()?.as_u64()?).ok()?,
-                        (entry.get(1)?.as_i64()?, entry.get(2)?.as_u64().unwrap_or(0)),
-                    ))
-                })
-                .collect(),
+            parse_assignment_list(list),
+            HashMap::new(),
             HashMap::new(),
             HashMap::new(),
             HashMap::new(),
         )
+    }
+
+    /// Loads per-guild Apex experiment assignments from `READY.guilds` (`guilds[*].experiments`).
+    pub fn with_guild_experiments(mut self, guilds: &Value) -> Self {
+        for guild in guilds.as_array().into_iter().flatten() {
+            let guild_id = guild["id"]
+                .as_str()
+                .and_then(|text| text.parse::<u64>().ok())
+                .or_else(|| guild["id"].as_u64());
+            if let Some(guild_id) = guild_id {
+                self.set_guild_assignments(guild_id, &guild["experiments"]);
+            }
+        }
+        self
+    }
+
+    /// Replaces one guild's Apex experiment assignments (`GUILD_CREATE.experiments` or `READY.guilds[*].experiments`).
+    pub fn set_guild_assignments(&mut self, guild_id: u64, experiments: &Value) {
+        if !experiments.is_object() {
+            return;
+        }
+        let parsed = parse_assignment_list(experiments["assignments"].as_array());
+        self.4.insert(guild_id, parsed);
+    }
+
+    /// Evaluates a `kind: "guild"` Apex experiment (`getEvaluationAndAssignment("guild", guildId, name, userId)` of
+    /// module 340344): client override wins, else the user assignment must exist; a user server override (`flags & 1`)
+    /// wins directly; otherwise the user assignment must carry `UseAsEligibility` (`flags & 8`) and the guild's own
+    /// assignment supplies `variant_id`.
+    pub fn guild_apex_variant(&self, name: &str, guild_id: u64) -> Option<i64> {
+        let hashed = hash(name);
+        if let Some(variant) = self.2.get(&hashed) {
+            return Some(*variant);
+        }
+        let (user_variant, user_flags) = *self.0.get(&hashed)?;
+        if user_flags & IS_OVERRIDE != 0 {
+            return Some(user_variant);
+        }
+        if user_flags & USE_AS_ELIGIBILITY == 0 {
+            return None;
+        }
+        self.4
+            .get(&guild_id)?
+            .get(&hashed)
+            .map(|(variant, _)| *variant)
     }
 
     /// The same assignments with `previous`'s overrides, which a new READY leaves in place.
@@ -674,5 +727,75 @@ mod tests {
             Assignments::from_ready(&json!(null), "42").variant(name),
             None
         );
+    }
+
+    #[test]
+    fn guild_apex_variant_handles_eligibility_user_override_client_override_and_updates() {
+        let admin = "2026-10-pinot-admin";
+        let notice = "2026-10-pinot-member-notice";
+        let user_override = "2026-10-user-override";
+        let no_eligibility = "2026-10-no-eligibility";
+        let ready_apex = json!({
+            "assignments": {
+                "1": {
+                    "42": {
+                        "assignments": [
+                            [hash(admin), 0, 8, 1],
+                            [hash(notice), 0, 8, 1],
+                            [hash(user_override), 2, 1, 1],
+                            [hash(no_eligibility), 1, 0, 1]
+                        ]
+                    }
+                }
+            }
+        });
+        let ready_guilds = json!([
+            {
+                "id": "100",
+                "experiments": {
+                    "evaluation_id": "eval-1",
+                    "assignments": [
+                        [hash(admin), 1, 0, 1, 1],
+                        [hash(notice), 0, 0, 1, 0],
+                        [hash(no_eligibility), 1, 0, 1, 1]
+                    ]
+                }
+            },
+            {
+                "id": "200",
+                "experiments": {
+                    "evaluation_id": "eval-2",
+                    "assignments": [
+                        [hash(admin), null, 0, 1, null]
+                    ]
+                }
+            }
+        ]);
+        let mut assignments =
+            Assignments::from_ready(&ready_apex, "42").with_guild_experiments(&ready_guilds);
+        // UseAsEligibility (flags & 8) paired with guild variant_id.
+        assert_eq!(assignments.guild_apex_variant(admin, 100), Some(1));
+        assert_eq!(assignments.guild_apex_variant(notice, 100), Some(0));
+        // Null guild variant_id or missing guild returns None.
+        assert_eq!(assignments.guild_apex_variant(admin, 200), None);
+        assert_eq!(assignments.guild_apex_variant(admin, 300), None);
+        // Without UseAsEligibility (or IsOverride), guild assignment is ignored.
+        assert_eq!(assignments.guild_apex_variant(no_eligibility, 100), None);
+        // User server override (flags & 1) wins even without a guild entry.
+        assert_eq!(assignments.guild_apex_variant(user_override, 300), Some(2));
+        // GUILD_CREATE update replaces per-guild assignments.
+        assignments.set_guild_assignments(
+            100,
+            &json!({"assignments": [[hash(admin), 1, 0, 2], [hash(notice), 1, 0, 2]]}),
+        );
+        assert_eq!(assignments.guild_apex_variant(notice, 100), Some(1));
+        // Client override wins over everything (including missing user assignment).
+        assignments.set_override("2026-10-unassigned", Some(1));
+        assert_eq!(
+            assignments.guild_apex_variant("2026-10-unassigned", 999),
+            Some(1)
+        );
+        assignments.set_override(admin, Some(0));
+        assert_eq!(assignments.guild_apex_variant(admin, 100), Some(0));
     }
 }
