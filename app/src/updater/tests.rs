@@ -1153,7 +1153,7 @@ async fn parallel_range_download_assembles_resumes_and_falls_back_on_200() {
 
     // 2. Resuming from an existing 512 KiB `.exe.part` fetches only the tail in parallel ranges.
     let dir_resume = Scratch::new("parallel-resume");
-    let part = dir_resume.0.join("gravecord-setup-0.9.0.exe.part");
+    let part = partial_name(&dir_resume.0.join(final_name(&manifest.version)));
     std::fs::write(&part, &data[..512 * 1024]).unwrap();
     let path = download(&client, &manifest, &dir_resume.0, &|_, _| {})
         .await
@@ -2197,7 +2197,7 @@ mod at_launch {
             .await;
         assert_eq!(kept, None);
         assert_eq!(launch.progress.phase(), Phase::Quit);
-        let path = launch.folder.0.join("gravecord-setup-0.5.0.exe");
+        let path = launch.folder.0.join(final_name(&version("0.5.0")));
         assert_eq!(std::fs::read(&path).unwrap(), setup);
         assert_eq!(
             launch.runs.lock().unwrap().clone(),
