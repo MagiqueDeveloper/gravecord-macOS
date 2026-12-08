@@ -73,6 +73,20 @@ pub fn decode_attachment(bytes: Vec<u8>) -> Result<Decoded, &'static str> {
     decode_with(bytes, &Hint::new(), ATTACHMENT_MAX_SECONDS)
 }
 
+/// Zero-copy wrapper around `Arc<Vec<u8>>` so `Cursor<SharedBytes>` satisfies `symphonia`'s `MediaSource`.
+struct SharedBytes(Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for SharedBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+/// Like [`decode_attachment`], without cloning an already-shared file buffer (e.g. a downloaded video attachment).
+pub fn decode_attachment_shared(bytes: Arc<Vec<u8>>) -> Result<Decoded, &'static str> {
+    decode_with(SharedBytes(bytes), &Hint::new(), ATTACHMENT_MAX_SECONDS)
+}
+
 /// Ogg Opus: symphonia reads the container but has no Opus decoder, so the packets go to libopus at 48 kHz.
 fn decode_opus(
     format: &mut Box<dyn symphonia::core::formats::FormatReader>,
@@ -111,8 +125,12 @@ fn decode_opus(
     })
 }
 
-fn decode_with(bytes: Vec<u8>, hint: &Hint, limit: usize) -> Result<Decoded, &'static str> {
-    let first: Vec<u8> = bytes.iter().copied().take(4).collect();
+fn decode_with<B: AsRef<[u8]> + Send + Sync + 'static>(
+    bytes: B,
+    hint: &Hint,
+    limit: usize,
+) -> Result<Decoded, &'static str> {
+    let first: Vec<u8> = bytes.as_ref().iter().copied().take(4).collect();
     let source = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
     let probed = symphonia::default::get_probe()
         .format(

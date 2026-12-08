@@ -3,7 +3,7 @@
 //! as the tooltip. Not part of the pinned client.
 
 use super::super::tooltip::{Body, Side, Tip};
-use super::super::{Root, avatar_source, color, typing_avatar};
+use super::super::{Root, color, typing_avatar};
 use crate::plugins::State;
 use dc_state::Id;
 use gpui::{AnyElement, Context, IntoElement, ParentElement, Styled, div, img, px};
@@ -141,11 +141,14 @@ impl Root {
             // `UserSummaryItem` at 16px, three at most, each over the one before.
             row = row.child(div().ml(px(6.)).flex().children(
                 users.iter().take(3).enumerate().map(|(index, user)| {
-                    let picture = self
-                        .stores
-                        .users
-                        .get(user)
-                        .and_then(|known| self.images.get(&avatar_source(known).0).cloned());
+                    let picture = self.stores.users.get(user).and_then(|known| {
+                        let (key, url) = self.guild_avatar_source_in(known, guild);
+                        let cached = self.images.get(&key).cloned();
+                        if cached.is_none() {
+                            self.want_image(key, url, cx);
+                        }
+                        cached
+                    });
                     div()
                         .size(px(16.))
                         .rounded_full()

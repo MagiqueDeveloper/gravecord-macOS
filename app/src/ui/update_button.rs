@@ -20,6 +20,8 @@ use std::time::Duration;
 
 /// Whether the "Briefly leave voice?" question is up.
 static CONFIRMING: AtomicBool = AtomicBool::new(false);
+/// Prevents spawning two setup processes if the user clicks "Update Ready!" repeatedly while waiting for handover.
+static INSTALLING: AtomicBool = AtomicBool::new(false);
 
 /// What the button reads from the updater's state: its tooltip and whether it is live.
 pub(super) fn presentation(state: &State) -> Option<(&'static str, bool)> {
@@ -100,12 +102,24 @@ impl Root {
         }
     }
 
-    /// `AUTO_UPDATER_QUIT_AND_INSTALL`: starts the verified setup file, then quits so it can replace the app.
+    /// `AUTO_UPDATER_QUIT_AND_INSTALL`: starts the verified setup file, then holds briefly so the
+    /// installer's own splash can open (even while antivirus scans it) and send `QuitForSetup` + `WM_CLOSE`.
     fn update_install(&mut self, cx: &mut Context<Self>) {
         CONFIRMING.store(false, Ordering::Relaxed);
+        if INSTALLING.swap(true, Ordering::AcqRel) {
+            return;
+        }
         match updater::quit_and_install() {
-            Ok(()) => cx.quit(),
+            Ok(()) => {
+                self.put_app_toast("Starting updater\u{2026}".to_owned(), true, cx);
+                cx.spawn(async move |_, cx| {
+                    cx.background_executor().timer(Duration::from_secs(4)).await;
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            }
             Err(error) => {
+                INSTALLING.store(false, Ordering::Release);
                 tracing::warn!(error = %format!("{error:#}"), "the update could not be started");
                 self.put_app_toast("The update could not be started.".to_owned(), false, cx);
             }

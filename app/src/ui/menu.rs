@@ -2694,8 +2694,9 @@ impl Root {
         window: &Window,
         width: f32,
     ) -> AnyElement {
-        let height = 2. + 16. + rows.iter().map(|(_, height)| height).sum::<f32>();
         let viewport = window.viewport_size();
+        let max_h = (f32::from(viewport.height) - 16.).max(120.);
+        let height = (2. + 16. + rows.iter().map(|(_, height)| height).sum::<f32>()).min(max_h);
         let right_side = f32::from(row.right()) + 4. + width <= f32::from(viewport.width) - 8.;
         let left = if right_side {
             f32::from(row.right()) + 4.
@@ -2714,6 +2715,8 @@ impl Root {
                 .left(px(left))
                 .top(px(top))
                 .w(px(width))
+                .max_h(px(max_h))
+                .overflow_y_scroll()
                 .rounded(px(8.))
                 .border_1()
                 .border_color(color(super::settings::client_theme::menu_border()))

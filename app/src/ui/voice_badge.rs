@@ -58,6 +58,8 @@ pub(super) struct VoiceHover {
     pub(super) avatar_list_popout: Option<AvatarListPopout>,
     /// The channel whose full list of people the card's "+N" opened (module 342952's user list popout).
     list: Option<Id>,
+    /// Refcounted op 37 presence subscription held while hovering a sidebar voice user row (module 772800).
+    subscribed_member: Option<(Id, Id)>,
 }
 
 /// Module 342952 (`661248` `*_NbMTpy`): official avatar stack sizes (`16/20/24/32px`).
@@ -244,6 +246,27 @@ impl Root {
         )
     }
 
+    /// Synchronizes the refcounted op 37 member presence subscription held for the hovered sidebar voice user row
+    /// (module 772800 `VoiceUserActivities`).
+    pub(super) fn sync_voice_hover_subscription(&mut self, desired: Option<(Id, Id)>) {
+        if self.voice_hover.subscribed_member == desired {
+            return;
+        }
+        if let Some((old_guild, old_user)) = self.voice_hover.subscribed_member.take() {
+            self.guild_subscriptions
+                .unsubscribe_member(old_guild, old_user);
+        }
+        if let Some((new_guild, new_user)) = desired
+            && new_guild != 0
+            && self.stores.guild(new_guild).is_some()
+        {
+            self.guild_subscriptions
+                .subscribe_member(new_guild, new_user);
+            self.voice_hover.subscribed_member = Some((new_guild, new_user));
+        }
+        self.flush_guild_subscriptions();
+    }
+
     /// The pointer reached a trigger: its card opens after `delay` unless it is open already; a pending close stops.
     pub(super) fn voice_hover_enter(
         &mut self,
@@ -252,6 +275,9 @@ impl Root {
         delay: u64,
         cx: &mut Context<Self>,
     ) {
+        if matches!(card, HoverCard::Channel { .. }) {
+            self.sync_voice_hover_subscription(None);
+        }
         let hover = &mut self.voice_hover;
         hover.over_target = Some(target.clone());
         hover.opening += 1;
@@ -269,6 +295,9 @@ impl Root {
                 .timer(Duration::from_millis(delay))
                 .await;
             let _ = this.update(cx, |this, cx| {
+                if this.context.open.is_some() || this.voice_drag.active.is_some() {
+                    return;
+                }
                 let hover = &this.voice_hover;
                 if hover.opening != generation || hover.over_target.as_ref() != Some(&target) {
                     return;
@@ -302,13 +331,13 @@ impl Root {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let hover = &mut this.voice_hover;
-                if hover.closing == generation
-                    && hover.over_target.is_none()
-                    && !hover.over_card
-                    && hover.open.take().is_some()
-                {
+                if hover.closing == generation && hover.over_target.is_none() && !hover.over_card {
+                    let had_open = hover.open.take().is_some();
                     hover.list = None;
-                    cx.notify();
+                    this.sync_voice_hover_subscription(None);
+                    if had_open {
+                        cx.notify();
+                    }
                 }
             });
         })
@@ -325,9 +354,12 @@ impl Root {
 
     /// A click in a card that goes elsewhere: the card (and the list it opened) closes at once.
     pub(super) fn voice_hover_dismiss(&mut self, cx: &mut Context<Self>) {
+        self.voice_hover.opening += 1;
+        self.voice_hover.closing += 1;
         self.voice_hover.open = None;
         self.voice_hover.list = None;
         self.voice_hover.over_card = false;
+        self.sync_voice_hover_subscription(None);
         cx.notify();
     }
 
@@ -340,6 +372,9 @@ impl Root {
     /// (`align: "center"`, the default 8px away), 772800 level with the row's top (the default `align: "top"`, 17px
     /// away), and not while the row's profile popout is open (`shouldShow: et && !em`).
     pub(super) fn voice_hover_layer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.context.open.is_some() || self.voice_drag.active.is_some() {
+            return None;
+        }
         let (card, _, anchor) = self.voice_hover.open.as_ref()?;
         let (body, at, corner) = match card {
             HoverCard::Channel {

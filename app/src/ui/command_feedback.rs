@@ -32,10 +32,36 @@ const AUTOMOD_BLOCKED_ARTICLE: &str = "https://support.discord.com/hc/en-us/arti
 pub(super) struct LocalCommand {
     pub message: Id,
     pub channel: Id,
+    pub guild: Option<Id>,
+    pub app_id: String,
     /// The application's name, for "{app} is thinking...".
     pub app_name: String,
     /// Set when the interaction failed: its error text, if the server gave one.
     pub failed: Option<Option<String>>,
+}
+
+/// Module 911929 `sW` / module 113267 `ReasonCodes`: maps gateway `INTERACTION_FAILURE.reason_code` to intl copy.
+pub(super) fn failure_reason_text(reason: u64, app_name: &str) -> Option<String> {
+    match reason {
+        2 => Some(if app_name.is_empty() {
+            dc_intl::t("vGU8+r").to_owned()
+        } else {
+            dc_intl::format(
+                "u2D2Uj",
+                &[("applicationName", dc_intl::Arg::from(app_name))],
+            )
+        }),
+        7 => Some(dc_intl::t("GyzcrS").to_owned()),
+        12 | 13 => Some(dc_intl::t("hHGrWz").to_owned()),
+        4 | 5 | 8 | 9 => Some(dc_intl::t("j29zCr").to_owned()),
+        11 => Some(dc_intl::t("4WuFRE").to_owned()),
+        10 => Some(dc_intl::t("RvkXdb").to_owned()),
+        15 | 16 => Some(dc_intl::t("uGDCcw").to_owned()),
+        18 => Some(dc_intl::t("WjNAAA").to_owned()),
+        19 => Some(dc_intl::t("PtobXW").to_owned()),
+        20 => Some(dc_intl::t("PrHIM5").to_owned()),
+        _ => None,
+    }
 }
 
 /// A user message type that is a command's reply (`isCommandType`: chat input and context menu commands).
@@ -93,6 +119,8 @@ impl Root {
                 LocalCommand {
                     message: id,
                     channel,
+                    guild: self.guild,
+                    app_id: app_id.to_owned(),
                     app_name: app_name.to_owned(),
                     failed: None,
                 },
@@ -100,7 +128,7 @@ impl Root {
             self.rebuild_rows();
         }
         if self.interaction_ui.hold_posts {
-            self.interaction_ui.held.insert(nonce.clone());
+            self.interaction_ui.held.insert(nonce);
         } else {
             let _ = self.requests.send(Request::Rest {
                 key: Some(format!("interaction:{nonce}")),
@@ -109,27 +137,43 @@ impl Root {
                 body: Some(body),
             });
         }
-        self.interaction_deadline(nonce, cx);
+        // `handleCommand` (module 870801) does not arm a 3s client timeout like `Gv` (components): HTTP failures
+        // report through `interaction_answered`, and bot ACK timeouts arrive via gateway `INTERACTION_FAILURE`.
         cx.notify();
     }
 
-    /// An interaction failed on this side (a refused post, the answer's error, three silent seconds).
-    pub(super) fn command_interaction_ended(&mut self, nonce: &str) {
-        self.command_failed(nonce, None);
+    /// An interaction failed on this side (a refused post or HTTP error response).
+    pub(super) fn command_interaction_ended(&mut self, nonce: &str, text: Option<String>) {
+        self.command_failed(nonce, text);
     }
 
-    /// A gateway event that concerns a command: the reply, the success and the failure.
+    /// A gateway event that concerns a command: the reply, modal, success, and failure (`436283`).
     pub(super) fn command_event(&mut self, name: &str, data: &Value) {
         let Some(nonce) = data["nonce"].as_str() else {
             return;
         };
         match name {
             "INTERACTION_FAILURE" => {
-                let text = data["error_message"].as_str().map(str::to_owned);
+                let text = data["error_message"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        let reason = data["reason_code"].as_u64()?;
+                        let app_name = self
+                            .interaction_ui
+                            .locals
+                            .get(nonce)
+                            .map_or("", |local| local.app_name.as_str());
+                        failure_reason_text(reason, app_name)
+                    });
                 self.command_failed(nonce, text);
             }
-            // The application took it, or its reply is here: the waiting message goes.
-            "INTERACTION_SUCCESS" | "MESSAGE_CREATE" => self.command_done(nonce),
+            // The application took it, opened a modal, or its reply is here: the waiting message goes.
+            "INTERACTION_SUCCESS"
+            | "MESSAGE_CREATE"
+            | "INTERACTION_MODAL_CREATE"
+            | "INTERACTION_IFRAME_MODAL_CREATE" => self.command_done(nonce),
             _ => {}
         }
     }
@@ -206,6 +250,11 @@ impl Root {
                 }
             },
             None => {
+                // `964363` `S()`: a settled non-local command reply (e.g. embed-only) carries no status line unless
+                // `FLAG_LOADING` is still set.
+                if message.flags & FLAG_LOADING == 0 {
+                    return None;
+                }
                 let sent_at = (message.id >> 22) as i64 + DISCORD_EPOCH_MS;
                 if chrono::Utc::now().timestamp_millis() > sent_at + REPLY_TIMEOUT_MS {
                     ("The application did not respond".to_owned(), false, true)
@@ -593,5 +642,19 @@ mod tests {
             text(&lines),
             ["Only Stage moderators can see this \u{2022} Dismiss message"]
         );
+    }
+
+    #[test]
+    fn failure_reason_codes_match_module_911929() {
+        assert_eq!(
+            failure_reason_text(2, "Helper"),
+            Some("Helper didn't respond in time".to_owned())
+        );
+        assert_eq!(
+            failure_reason_text(2, ""),
+            Some("The application didn't respond in time".to_owned())
+        );
+        assert!(failure_reason_text(13, "Helper").is_some());
+        assert_eq!(failure_reason_text(1, "Helper"), None);
     }
 }

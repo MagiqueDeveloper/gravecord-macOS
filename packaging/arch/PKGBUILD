@@ -12,7 +12,7 @@
 # The app is one very large crate, so the source build uses incremental release compilation, which sccache cannot
 # cache, so sccache is bypassed. Set _toolchain=nightly _threads=16 for nightly's parallel front end.
 pkgname=gravecord
-pkgver=0.4.0.r0
+pkgver=0.5.0.r0
 pkgrel=1
 pkgdesc='Unofficial native Discord client written in Rust on GPUI (experimental on Linux)'
 arch=('x86_64')

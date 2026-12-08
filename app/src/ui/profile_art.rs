@@ -4,7 +4,27 @@ use dc_state::Id;
 use serde_json::Value;
 use std::sync::Arc;
 
+/// CDN width requested for static user banners (`getUserBannerURL`, module 486020): `600` at 1x so
+/// full-profile modals never upscale a `300px` thumbnail, scaling up to `1024` on HiDPI displays.
+pub(super) fn banner_side(dpr: f32) -> u32 {
+    super::cdn::side_for(600., dpr).clamp(600, 1024)
+}
+
 pub(super) fn banner_source(user: Id, guild: Option<Id>, body: &Value) -> Option<(String, String)> {
+    banner_source_at(
+        user,
+        guild,
+        body,
+        banner_side(super::media_image::pixel_ratio()),
+    )
+}
+
+pub(super) fn banner_source_at(
+    user: Id,
+    guild: Option<Id>,
+    body: &Value,
+    side: u32,
+) -> Option<(String, String)> {
     let member = &body["guild_member_profile"];
     let member_guild = member["guild_id"]
         .as_str()
@@ -14,12 +34,12 @@ pub(super) fn banner_source(user: Id, guild: Option<Id>, body: &Value) -> Option
         .zip(member["banner"].as_str());
     let own = if let Some((guild, hash)) = scoped {
         Some(format!(
-            "https://cdn.discordapp.com/guilds/{guild}/users/{user}/banners/{hash}.png?size=300"
+            "https://cdn.discordapp.com/guilds/{guild}/users/{user}/banners/{hash}.png?size={side}"
         ))
     } else {
         body["user_profile"]["banner"]
             .as_str()
-            .map(|hash| format!("https://cdn.discordapp.com/banners/{user}/{hash}.png?size=300"))
+            .map(|hash| format!("https://cdn.discordapp.com/banners/{user}/{hash}.png?size={side}"))
     };
     // Not in the pinned client: USRBG's banner in its place (`plugin_hooks/usrbg.rs`).
     let url = super::plugin_hooks::usrbg_banner(user, own.is_some()).or(own)?;
@@ -133,8 +153,14 @@ impl Root {
         guild: Option<Id>,
     ) -> Option<Arc<gpui::Image>> {
         let body = self.fetched.get(&format!("profile:{user}"))?;
-        let (key, _) = banner_source(user, guild, body)?;
-        self.images.get(&key).cloned()
+        let side = banner_side(super::media_image::pixel_ratio());
+        let (key, _) = banner_source_at(user, guild, body, side)?;
+        self.images.get(&key).cloned().or_else(|| {
+            // Keep showing a previously fetched 1x/HiDPI variant while moving across monitors.
+            let fallback = if side == 600 { 1024 } else { 600 };
+            let (fb_key, _) = banner_source_at(user, guild, body, fallback)?;
+            self.images.get(&fb_key).cloned()
+        })
     }
 }
 
@@ -148,15 +174,18 @@ mod tests {
         let mut body = json!({"user_profile":{"banner":"global"},
             "guild_member_profile":{"guild_id":"9", "banner":"server"}});
         assert_eq!(
-            banner_source(3, Some(9), &body).unwrap().1,
-            "https://cdn.discordapp.com/guilds/9/users/3/banners/server.png?size=300"
+            banner_source_at(3, Some(9), &body, 600).unwrap().1,
+            "https://cdn.discordapp.com/guilds/9/users/3/banners/server.png?size=600"
         );
-        let global = "https://cdn.discordapp.com/banners/3/global.png?size=300";
-        assert_eq!(banner_source(3, Some(10), &body).unwrap().1, global);
-        assert_eq!(banner_source(3, None, &body).unwrap().1, global);
+        let global = "https://cdn.discordapp.com/banners/3/global.png?size=600";
+        assert_eq!(banner_source_at(3, Some(10), &body, 600).unwrap().1, global);
+        assert_eq!(banner_source_at(3, None, &body, 600).unwrap().1, global);
         body["guild_member_profile"]["banner"] = Value::Null;
-        assert_eq!(banner_source(3, Some(9), &body).unwrap().1, global);
+        assert_eq!(banner_source_at(3, Some(9), &body, 600).unwrap().1, global);
         body["user_profile"]["banner"] = Value::Null;
-        assert!(banner_source(3, Some(9), &body).is_none());
+        assert!(banner_source_at(3, Some(9), &body, 600).is_none());
+        assert_eq!(banner_side(1.0), 600);
+        assert_eq!(banner_side(1.25), 1024);
+        assert_eq!(banner_side(2.0), 1024);
     }
 }

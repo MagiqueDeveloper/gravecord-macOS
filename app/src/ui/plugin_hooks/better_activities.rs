@@ -195,14 +195,19 @@ fn tail(activities: &[Value], pictures: Vec<(String, usize)>, special_first: boo
         {
             continue;
         }
-        let app_id = activities.get(activity).and_then(|a| text(a, "application_id"));
+        let app_id = activities
+            .get(activity)
+            .and_then(|a| text(a, "application_id"));
         if app_id.is_some_and(|id| seen_apps.contains(id)) {
             continue;
         }
         let name_key = activities.get(activity).and_then(|a| {
             text(a, "name").map(|name| (a["type"].as_u64(), name.to_ascii_lowercase()))
         });
-        if name_key.as_ref().is_some_and(|key| seen_names.contains(key)) {
+        if name_key
+            .as_ref()
+            .is_some_and(|key| seen_names.contains(key))
+        {
             continue;
         }
         if let Some(id) = app_id {
@@ -379,8 +384,13 @@ impl Root {
             .then(|| ANCHORS.with(|anchors| anchors.borrow().get(&key).copied()))
             .flatten()
             .and_then(|anchor| {
-                let card =
-                    self.better_activities_card(user, guild, &activities[entry.activity], cx)?;
+                let card = self.better_activities_card(
+                    user,
+                    guild,
+                    key.clone(),
+                    &activities[entry.activity],
+                    cx,
+                )?;
                 Some(self.placed_card_reachable(key.clone(), anchor, card, cx))
             });
         let (stored, hover_key) = (key.clone(), key.clone());
@@ -418,6 +428,7 @@ impl Root {
         &self,
         user: Id,
         guild: Option<Id>,
+        hover_key: SharedString,
         activity: &Value,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -461,19 +472,27 @@ impl Root {
                 }
             }
         }
-        let palette = self.profile_palette(user, guild, false);
+        // `placed_card_reachable` mounts inside the viewer's `--background-surface-high` tooltip frame rather than
+        // the target user's Nitro profile gradient, so always use the viewer's foreground tokens for contrast.
         let card = self
-            .live_activity_cards_picked(
+            .live_activity_cards_in_hover(
                 user,
+                hover_key,
                 Surface::Popout,
-                palette.text,
-                palette.subtle,
+                color("--text-default").into(),
+                color("--interactive-text-default").into(),
                 Some(&[(index, true)]),
                 cx,
             )
             .into_iter()
             .next()?;
-        Some(div().w(px(252.)).overflow_hidden().child(card).into_any_element())
+        Some(
+            div()
+                .w(px(252.))
+                .overflow_hidden()
+                .child(card)
+                .into_any_element(),
+        )
     }
 
     /// `showAllActivitiesComponent`: the popout's cards when the plugin takes them.
@@ -756,10 +775,7 @@ mod tests {
         assert_eq!(
             found,
             vec![
-                (
-                    "https://i.scdn.co/image/ab67616d0000b2731234".to_owned(),
-                    0
-                ),
+                ("https://i.scdn.co/image/ab67616d0000b2731234".to_owned(), 0),
                 ("https://cdn.example/cover.png".to_owned(), 1),
             ]
         );

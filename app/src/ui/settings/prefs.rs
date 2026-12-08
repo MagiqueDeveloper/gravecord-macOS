@@ -43,13 +43,6 @@ pub(super) const LOCAL: &[(&str, bool)] = &[
     // `ThemeStore.syncedThemesEnabled` ("Same as Device Theme") and the theme sync switch of this device.
     ("appearance_same_as_device_theme", false),
     ("appearance_sync_theme", false),
-    // `StreamerModeStore`.
-    ("streamer_mode_hide_personal_information", false),
-    ("streamer_mode_hide_invite_links", false),
-    (
-        "streamer_mode_hide_discord_window_from_screen_capture",
-        false,
-    ),
     ("chat_favorites_toggle", false),
 ];
 
@@ -124,7 +117,11 @@ fn generic_choices(saved: &Value) -> HashMap<&'static str, Choice> {
     };
     page_keys()
         .keys()
-        .filter(|key| proto_spec(key).is_none() && local_spec(key).is_none())
+        .filter(|key| {
+            proto_spec(key).is_none()
+                && local_spec(key).is_none()
+                && !super::voice::extra::owns(key)
+        })
         .filter_map(|key| {
             let value = map.get(*key)?;
             let choice = if let Some(on) = value.as_bool() {
@@ -510,12 +507,14 @@ mod tests {
         // "Enable Family Center tab" is drawn by the Family Center panel's Settings tab (`account_nested.rs`).
         // Slash command suggestions are switched from the composer menu's Suggestions submenu (module 194400).
         // The shortcut switches are rows of the Library's Settings tab (`library.rs`, module 813662 `ez`).
+        // "Notify my friends in the server" lives in Go Live's Advanced submenu (`go_live.rs`, module 742527).
         const TILES: &[&str] = &[
             "library_install_shortcut_desktop",
             "library_install_shortcut_start_menu",
             "appearance_client_theme_preset",
             "family_center_enabled",
             "show_command_suggestions",
+            "notify_friends_on_go_live",
         ];
         for pref in PROTO_PREFS.iter().filter(|pref| !TILES.contains(&pref.key)) {
             assert!(
@@ -551,10 +550,16 @@ mod tests {
             "developer_mode": false,
             "underline_links": true,
             "hardware_acceleration": true,
+            "voice_bypass_system_input_processing_setting": false,
+            "voice_and_video_openh264": false,
+            "voice_and_video_stream_info_overlay": true,
         });
         let choices = generic_choices(&saved);
         assert!(!choices.contains_key("developer_mode"));
         assert!(!choices.contains_key("underline_links"));
         assert!(!choices.contains_key("hardware_acceleration"));
+        assert!(!choices.contains_key("voice_bypass_system_input_processing_setting"));
+        assert!(!choices.contains_key("voice_and_video_openh264"));
+        assert!(!choices.contains_key("voice_and_video_stream_info_overlay"));
     }
 }

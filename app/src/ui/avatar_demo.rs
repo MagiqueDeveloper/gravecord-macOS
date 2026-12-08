@@ -72,7 +72,8 @@ impl Root {
             body["user_profile"]["banner"] = json!(HASH);
             self.fetched.insert(format!("profile:{user}"), body);
             let base = format!("https://cdn.discordapp.com/banners/{user}/{HASH}");
-            self.demo_picture(format!("profile-banner:{base}.png?size=300"), &image);
+            self.demo_picture(format!("profile-banner:{base}.png?size=600"), &image);
+            self.demo_picture(format!("profile-banner:{base}.png?size=1024"), &image);
             for side in SIDES {
                 self.demo_picture(format!("banner-live:{base}:{side}"), &image);
             }

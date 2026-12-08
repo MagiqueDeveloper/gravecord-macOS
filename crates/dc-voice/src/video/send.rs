@@ -55,11 +55,11 @@ const REPAIR_WINDOW: Duration = Duration::from_millis(500);
 
 /// The most packets the pacer holds, a memory bound of ours: two of the largest access units.
 const MAX_QUEUED_PACKETS: usize = 2 * MAX_FRAGMENTS;
-/// The pacer may run up a debt of this much time at its rate before it waits for the debt to drain
-/// (`send_burst_interval_`, from the pacer config's `PacerConfig::kDefaultTimeInterval`, 40 ms), but never more than
-/// `kMaxBurstSize` (63 000 bytes) in one burst.
-const BURST_INTERVAL: Duration = Duration::from_millis(40);
-const MAX_BURST_BYTES: f64 = 63_000.0;
+/// Pace in compact 5 ms / 10 KB bursts (driven by our 1 ms `PacerClock`) instead of 40 ms / 63 KB
+/// sledgehammers that blow default OS UDP buffers and induce home-router queue spikes that starve voice
+/// and trip delay-based congestion control.
+const BURST_INTERVAL: Duration = Duration::from_millis(5);
+const MAX_BURST_BYTES: f64 = 10_000.0;
 /// `kMaxElapsedTime` of `pacing_controller.cc`: the longest gap one update accounts for.
 const MAX_ELAPSED: Duration = Duration::from_secs(2);
 
@@ -369,6 +369,18 @@ impl Rate {
     pub fn clear_delay_based(&mut self) {
         self.delay = None;
     }
+    /// Updates the rate bounds in place (live resolution / frame-rate switch), clamping the active target into the new
+    /// range without discarding the learned bandwidth estimate.
+    pub fn reconfigure(&mut self, minimum: u32, maximum: u32) {
+        let minimum = minimum.min(maximum);
+        self.minimum = minimum;
+        self.maximum = maximum;
+        self.target = self.target.clamp(minimum, maximum);
+        if let Some(delay) = self.delay.as_mut() {
+            *delay = (*delay).max(minimum);
+        }
+        self.reported = self.target;
+    }
     /// The rate the estimation starts from (`SetBitrates` with a start rate): the target until feedback moves it. The
     /// encoder hears it on the next [`Self::tick`].
     pub fn set_start(&mut self, start: u32) {
@@ -401,8 +413,9 @@ impl Rate {
         }
         if let Some(estimate) = estimate {
             self.last_remb = Some(estimate);
-            // REMB describes the wire rate; leave room for RTP/AEAD and bounded repairs.
-            let estimate = (u64::from(estimate) * 4 / 5) as u32;
+            // REMB describes the wire rate; `payload_bitrate` already subtracts RTP/AEAD/FU-A overhead, so reserve 10%
+            // for bounded RTX repairs rather than taxing the stream by 20%.
+            let estimate = (u64::from(estimate) * 9 / 10) as u32;
             self.estimate = Some(self.estimate.map_or(estimate, |old| old.min(estimate)));
         }
     }
@@ -855,7 +868,7 @@ mod tests {
         // No feedback, no growth; a REMB ceiling holds for five seconds; the floor is the official minimum.
         let mut rate = Rate::new(500_000, 9_000_000, start);
         rate.observe(None, Some(1_000_000));
-        assert_eq!(rate.tick(second(1)), Some(800_000));
+        assert_eq!(rate.tick(second(1)), Some(900_000));
         for n in 2..=5 {
             rate.observe(Some(0), None);
             assert_eq!(rate.tick(second(n)), None, "held under the ceiling");

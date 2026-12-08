@@ -2227,7 +2227,7 @@ mod tests {
                 "url": "https://example.com/loop.GIF?key=value",
                 "thumbnail": {
                     "url": "https://example.com/loop.GIF?key=value",
-                    "proxy_url": "https://media.example/preview.webp?format=webp",
+                    "proxy_url": "https://images-ext-1.discordapp.net/external/sig/https/example.com/preview.webp?format=webp",
                     "width": 360,
                     "height": 300
                 }
@@ -2238,7 +2238,7 @@ mod tests {
             wanted(&message, true),
             vec![(
                 image_key(message.id, 0, "image"),
-                "https://media.example/preview.webp?width=360&height=300".to_owned()
+                "https://images-ext-1.discordapp.net/external/sig/https/example.com/preview.webp?animated=true&width=360&height=300".to_owned()
             )]
         );
     }
@@ -2316,6 +2316,31 @@ mod tests {
         payload["embeds"][0]["video"]["proxy_url"] = json!("");
         let http = Message::from_value(&payload).unwrap();
         assert!(http.embeds[0].video.is_none());
+    }
+
+    #[test]
+    fn unproxied_external_webp_embed_is_fetched_verbatim() {
+        let url = "https://gif.fxtwitter.com/tweet_video/HVwdgUnXQAA-ACH.webp";
+        let message = Message::from_value(&json!({
+            "id": "1438000000000000001", "channel_id": "5",
+            "content": url,
+            "timestamp": "2026-11-11T08:28:00+00:00",
+            "author": {"id": "10", "username": "a"},
+            "embeds": [{
+                "type": "image",
+                "url": url,
+                "thumbnail": {
+                    "url": url,
+                    "width": 480,
+                    "height": 410
+                }
+            }]
+        }))
+        .unwrap();
+        assert_eq!(
+            wanted(&message, true),
+            vec![(image_key(message.id, 0, "image"), url.to_owned())]
+        );
     }
 
     #[test]

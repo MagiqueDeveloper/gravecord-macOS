@@ -30,6 +30,7 @@ impl Scale {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct Palette {
     pub window: COLORREF,
     pub panel: COLORREF,

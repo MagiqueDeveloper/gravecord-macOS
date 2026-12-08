@@ -548,7 +548,7 @@ impl Root {
                     w.anchor_message_id = None;
                 }
             } else {
-                let page = self.page();
+                let page = self.page().max(dc_state::message_window::INITIAL_PAGE);
                 self.jump_to_present_with(page);
             }
         }

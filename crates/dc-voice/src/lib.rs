@@ -404,6 +404,7 @@ impl StreamControls {
                 paused: false,
                 previews: true,
                 local_preview: true,
+                reconfigure: None,
             })
             .0,
         ))
@@ -429,6 +430,16 @@ impl StreamControls {
             std::mem::replace(&mut state.local_preview, enabled) != enabled
         });
     }
+    /// Replaces the running sender's source, resolution, frame rate, or audio in place without tearing down the stream
+    /// session or kicking viewers.
+    pub fn reconfigure(&self, source: StreamSource) {
+        self.0.send_modify(|state| {
+            let next_seq = state
+                .reconfigure
+                .map_or(1, |(seq, _)| seq.wrapping_add(1).max(1));
+            state.reconfigure = Some((next_seq, source));
+        });
+    }
     /// Ends the connection these controls drive and returns controls for its replacement, paused and previews as
     /// they were (the stream moved to another server).
     pub fn renew(&self) -> Self {
@@ -437,6 +448,7 @@ impl StreamControls {
         Self(Arc::new(
             watch::channel(stream_conn::StreamControlState {
                 stop: false,
+                reconfigure: None,
                 ..current
             })
             .0,

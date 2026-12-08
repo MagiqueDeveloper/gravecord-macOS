@@ -826,6 +826,7 @@ pub(super) fn adopt_bytes(full: &std::sync::Arc<gpui::Image>, cx: &mut App) {
     if full.bytes().is_empty() {
         return;
     }
+    gpui::clear_failed_image_asset(full, cx);
     let adopted = CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         ingest_painted(&mut cache, Instant::now());

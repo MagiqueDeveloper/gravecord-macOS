@@ -1147,8 +1147,10 @@ fn run(
         }
         match output {
             Some(output) => {
-                if force && !output.keyframe {
-                    // The encoder did not honor it (a fallback in progress); ask again.
+                if force && !output.keyframe && encoder.backend() == Backend::Software {
+                    // Synchronous software encoder did not honor it; ask again. Asynchronous HW
+                    // encoders (`mf::Encoder`) may emit the preceding delta frame `N-1` while frame
+                    // `N`'s forced IDR is still in flight—re-arming here triggers 2-3 back-to-back IDRs.
                     state.keyframe.store(true, Ordering::Release);
                 }
                 state.encoded.fetch_add(1, Ordering::AcqRel);
@@ -1159,7 +1161,7 @@ fn run(
                 });
             }
             None => {
-                if force {
+                if force && encoder.backend() == Backend::Software {
                     state.keyframe.store(true, Ordering::Release);
                 }
             }

@@ -232,6 +232,40 @@ impl Root {
         let _ = self.requests.send(Request::Fetch { key, route });
     }
 
+    /// Drops cached command indexes so the next `/` or launcher view reloads them (`264322`
+    /// `APPLICATION_COMMAND_EXECUTE_BAD_VERSION` and `GUILD_APPLICATION_COMMAND_INDEX_UPDATE`).
+    pub(super) fn invalidate_command_index(
+        &mut self,
+        guild: Option<Id>,
+        channel: Option<Id>,
+        app_id: Option<&str>,
+    ) {
+        let context_key = match (guild, channel) {
+            (Some(guild), _) => Some(format!("command-index:guild:{guild}")),
+            (None, Some(channel)) => Some(format!("command-index:channel:{channel}")),
+            (None, None) => None,
+        };
+        if let Some(key) = context_key {
+            self.requested.remove(&key);
+            self.fetched.remove(&key);
+        }
+        if let Some(app_id) = app_id {
+            let app_key = format!("{}{app_id}", super::launcher_home::APP_INDEX_PREFIX);
+            self.requested.remove(&app_key);
+            self.fetched.remove(&app_key);
+            let user_has_app = self
+                .fetched
+                .get(super::profile_commands::USER_INDEX_KEY)
+                .and_then(|index| index["applications"].as_array())
+                .is_some_and(|apps| apps.iter().any(|app| app["id"].as_str() == Some(app_id)));
+            if user_has_app {
+                self.requested
+                    .remove(super::profile_commands::USER_INDEX_KEY);
+                self.fetched.remove(super::profile_commands::USER_INDEX_KEY);
+            }
+        }
+    }
+
     /// Ensures the shared "Search commands" (`m1UwbP`) editor exists for the Apps submenu (`173500`).
     pub(super) fn ensure_apps_search(&mut self, cx: &mut Context<Self>) {
         if self.context.apps_search.is_some() {
@@ -291,25 +325,33 @@ impl Root {
         let Some(channel) = self.channel else {
             return;
         };
-        let body = json!({
+        let me = self.stores.current_user.as_ref().map(|u| u.id);
+        let normalized = super::slash::normalize_index_command(command, me);
+        let mut data = json!({
+            "version": normalized["version"],
+            "id": normalized["id"],
+            "name": normalized["name"],
+            "type": 2,
+            "options": [],
+            "application_command": normalized,
+            "attachments": [],
+            "target_id": user.to_string(),
+        });
+        if let Some(cmd_guild) = command["guild_id"].as_str() {
+            data["guild_id"] = json!(cmd_guild);
+        }
+        let mut body = json!({
             "type": 2,
             "application_id": command["application_id"],
-            "guild_id": self.guild.map(|guild| guild.to_string()),
             "channel_id": channel.to_string(),
             "session_id": session,
-            "data": {
-                "version": command["version"],
-                "id": command["id"],
-                "name": command["name"],
-                "type": 2,
-                "options": [],
-                "application_command": command,
-                "attachments": [],
-                "target_id": user.to_string(),
-            },
+            "data": data,
             "nonce": crate::net::nonce(),
             "analytics_location": "user_context_menu",
         });
+        if let Some(guild) = self.guild {
+            body["guild_id"] = json!(guild.to_string());
+        }
         let _ = self.requests.send(Request::Interaction { body });
     }
 
@@ -318,25 +360,33 @@ impl Root {
             record_command_use(id);
         }
         let session = self.stores.session_id.clone().unwrap_or_default();
-        let body = json!({
+        let me = self.stores.current_user.as_ref().map(|u| u.id);
+        let normalized = super::slash::normalize_index_command(command, me);
+        let mut data = json!({
+            "version": normalized["version"],
+            "id": normalized["id"],
+            "name": normalized["name"],
+            "type": 3,
+            "options": [],
+            "application_command": normalized,
+            "attachments": [],
+            "target_id": message.to_string(),
+        });
+        if let Some(cmd_guild) = command["guild_id"].as_str() {
+            data["guild_id"] = json!(cmd_guild);
+        }
+        let mut body = json!({
             "type": 2,
             "application_id": command["application_id"],
-            "guild_id": self.guild.map(|guild| guild.to_string()),
             "channel_id": channel.to_string(),
             "session_id": session,
-            "data": {
-                "version": command["version"],
-                "id": command["id"],
-                "name": command["name"],
-                "type": 3,
-                "options": [],
-                "application_command": command,
-                "attachments": [],
-                "target_id": message.to_string(),
-            },
+            "data": data,
             "nonce": crate::net::nonce(),
             "analytics_location": "message_context_menu",
         });
+        if let Some(guild) = self.guild {
+            body["guild_id"] = json!(guild.to_string());
+        }
         let _ = self.requests.send(Request::Interaction { body });
     }
 

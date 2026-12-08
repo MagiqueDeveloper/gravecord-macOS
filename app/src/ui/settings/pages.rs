@@ -1523,6 +1523,18 @@ const VOICEVIDEO: &[Node] = &[
                 default_mark: None,
                 value: 1.0,
             },
+            Node::Slider {
+                key: "soundmoji_volume_setting",
+                label: "Soundmoji Volume",
+                badge: false,
+                description: &[(
+                    "Control how loud Soundmoji sounds are for you personally.",
+                    false,
+                )],
+                marks: &[],
+                default_mark: None,
+                value: 1.0,
+            },
             Node::Select {
                 key: "entrance_sounds_setting",
                 label: "",
@@ -1544,6 +1556,16 @@ const VOICEVIDEO: &[Node] = &[
         gap: 8.0,
         description: &[],
         children: &[
+            Node::Switch {
+                key: "voice_and_video_openh264",
+                label: "OpenH264 Video Codec provided by Cisco Systems, Inc.",
+                badge: false,
+                description: &[(
+                    "Turning this off will disable use of OpenH264 for video calls and media playback. This may result in some media being unplayable.",
+                    false,
+                )],
+                on: true,
+            },
             Node::Accordion {
                 key: "voice_and_video_diagnostics_accordion",
                 label: "Show Diagnostic Settings",
@@ -1552,6 +1574,16 @@ const VOICEVIDEO: &[Node] = &[
                     false,
                 )],
                 children: &[
+                    Node::Switch {
+                        key: "voice_and_video_stream_info_overlay",
+                        label: "Stream Info Overlay",
+                        badge: false,
+                        description: &[(
+                            "Display stream information on video tiles on mouseover",
+                            false,
+                        )],
+                        on: false,
+                    },
                     Node::Switch {
                         key: "voice_and_video_audio_recording",
                         label: "Diagnostic Audio Recording",

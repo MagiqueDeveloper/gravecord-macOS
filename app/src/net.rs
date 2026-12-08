@@ -28,6 +28,10 @@ pub enum Update {
         drift_ms: Option<i64>,
     },
     GatewayConnected(bool),
+    /// Gateway dropped or could not connect and will retry after `delay_ms` (from `Event::Reconnecting`).
+    GatewayReconnecting {
+        delay_ms: u64,
+    },
     /// The network came or went, or the machine woke (`system_events`).
     System(dc_gateway::SystemEvent),
     /// The gateway forgot its session (`CONNECTION_CLOSED` of the official client): the voice connection ends.
@@ -3233,6 +3237,34 @@ async fn installation_id(identity: &Identity) -> Option<String> {
     Some(known)
 }
 
+/// First schema key path and error code inside Discord's `50035` `errors` tree (no user values).
+fn first_form_error_location(errors: &Value, prefix: &mut Vec<String>) -> Option<(String, String)> {
+    let obj = errors.as_object()?;
+    if let Some(first) = obj
+        .get("_errors")
+        .and_then(Value::as_array)
+        .and_then(|list| list.first())
+    {
+        let path = if prefix.is_empty() {
+            "_root".to_owned()
+        } else {
+            prefix.join(".")
+        };
+        let code = first["code"].as_str().unwrap_or("UNKNOWN").to_owned();
+        return Some((path, code));
+    }
+    for (key, value) in obj {
+        if key != "_errors" && value.is_object() {
+            prefix.push(key.clone());
+            if let Some(found) = first_form_error_location(value, prefix) {
+                return Some(found);
+            }
+            prefix.pop();
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch_rest_request(
     client: &Arc<Client>,
@@ -3318,10 +3350,20 @@ fn dispatch_rest_request(
                 if expected_empty_reply(&expected_method, &route, status.as_u16()) {
                     debug!("{} found nothing: {status}", dc_http::redact::url(&route));
                 } else if let Some(code) = body["code"].as_u64() {
-                    warn!(
-                        "{} failed: {status} (code {code}, msg={safe_msg:?})",
-                        dc_http::redact::url(&route)
-                    );
+                    if code == 50035
+                        && let Some((field, err_code)) =
+                            first_form_error_location(&body["errors"], &mut Vec::new())
+                    {
+                        warn!(
+                            "{} failed: {status} (code {code}, field={field}, err_code={err_code}, msg={safe_msg:?})",
+                            dc_http::redact::url(&route)
+                        );
+                    } else {
+                        warn!(
+                            "{} failed: {status} (code {code}, msg={safe_msg:?})",
+                            dc_http::redact::url(&route)
+                        );
+                    }
                 } else if body.get("captcha_key").is_some() {
                     let service = body["captcha_service"].as_str().unwrap_or("unknown");
                     let has_sitekey = body["captcha_sitekey"]
@@ -3465,6 +3507,9 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                     disconnected = true;
                     GATEWAY_STATE.store(2, std::sync::atomic::Ordering::Relaxed);
                     let _ = forward.send(Update::GatewayConnected(false));
+                    let _ = forward.send(Update::GatewayReconnecting {
+                        delay_ms: delay.as_millis() as u64,
+                    });
                 }
                 Event::Connected => crate::start_trace::mark("gw_hello"),
                 Event::Reset => {
@@ -5271,11 +5316,25 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                             // and its picture would never arrive. It fails after `timeout` instead (`IMAGE_PICKER_TIMEOUT`
                             // for picker tiles, `IMAGE_TIMEOUT` elsewhere), and the UI asks again.
                             let timeout = image_fetch_timeout(&key);
-                            let answer = tokio::time::timeout(
+                            let mut answer = tokio::time::timeout(
                                 timeout,
                                 client.fetch_public_hedged(&url, IMAGE_HEADER_HEDGE),
                             )
                             .await;
+                            // Signed Discord CDN attachment URLs (`?ex=...`) expire after hours in a long-running
+                            // session: refresh via `POST /attachments/refresh-urls` once on 403/404 and retry.
+                            if let Ok(Err(ref error)) = answer
+                                && matches!(http_status(error), 403 | 404)
+                                && is_refreshable_discord_attachment_url(&url)
+                                && let Some(refreshed) =
+                                    refresh_discord_attachment_url(&client, &url).await
+                            {
+                                answer = tokio::time::timeout(
+                                    timeout,
+                                    client.fetch_public_hedged(&refreshed, IMAGE_HEADER_HEDGE),
+                                )
+                                .await;
+                            }
                             #[cfg(feature = "capture")]
                             note_image_timing(&key, &url, asked, started, &answer);
                             let raw_fetched = match answer {
@@ -5513,6 +5572,68 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
             }
         }
     }
+}
+
+/// Whether `url` is a Discord signed CDN attachment URL that `POST /attachments/refresh-urls` can re-sign
+/// when its `ex=` token expires during a long-running session.
+pub(crate) fn is_refreshable_discord_attachment_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("https://cdn.discordapp.com/attachments/")
+        || lower.starts_with("https://media.discordapp.net/attachments/")
+        || lower.starts_with("https://cdn.discordapp.com/ephemeral-attachments/")
+        || lower.starts_with("https://media.discordapp.net/ephemeral-attachments/")
+}
+
+/// Applies refreshed `ex`/`is`/`hm` signature params from `POST /attachments/refresh-urls` while preserving
+/// any `media.discordapp.net` proxy host and resize/format query parameters from `original`.
+pub(crate) fn apply_refreshed_attachment_url(original: &str, refreshed: &str) -> String {
+    let orig_no_frag = original.split('#').next().unwrap_or(original);
+    let orig_query = orig_no_frag.split('?').nth(1).unwrap_or("");
+    let extra_params: Vec<&str> = orig_query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .filter(|pair| {
+            let key = pair.split('=').next().unwrap_or("");
+            matches!(key, "width" | "height" | "format" | "quality" | "animated")
+        })
+        .collect();
+    let mut out = refreshed.trim_end_matches('&').to_owned();
+    if original
+        .to_ascii_lowercase()
+        .starts_with("https://media.discordapp.net/")
+        && !extra_params.is_empty()
+        && let Some(rest) = out.strip_prefix("https://cdn.discordapp.com/")
+    {
+        out = format!("https://media.discordapp.net/{rest}");
+    }
+    let existing_query = out.split('?').nth(1).unwrap_or("").to_owned();
+    for pair in extra_params {
+        let key = pair.split('=').next().unwrap_or("");
+        let has_key = existing_query
+            .split('&')
+            .any(|p| p.split('=').next() == Some(key));
+        if !has_key {
+            out.push(if out.contains('?') { '&' } else { '?' });
+            out.push_str(pair);
+        }
+    }
+    out
+}
+
+async fn refresh_discord_attachment_url(client: &dc_http::Client, url: &str) -> Option<String> {
+    let body = serde_json::json!({ "attachment_urls": [url] });
+    let reply = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        client.post("/attachments/refresh-urls", &body),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let refreshed = reply["refreshed_urls"]
+        .as_array()?
+        .iter()
+        .find_map(|entry| entry["refreshed"].as_str().filter(|s| !s.is_empty()))?;
+    Some(apply_refreshed_attachment_url(url, refreshed))
 }
 
 /// The body of an `Update::Fetched` for a failed `Request::Fetch`, one shape for every key: `fetch_failed` marks

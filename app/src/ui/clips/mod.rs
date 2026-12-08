@@ -16,8 +16,8 @@ mod widgets;
 use super::*;
 pub(in crate::ui) use actions::ShareClip;
 pub(in crate::ui) use gallery::Facet;
-pub(in crate::ui) use player::decode_keyframe;
 use gpui::deferred;
+pub(in crate::ui) use player::decode_keyframe;
 #[cfg(any(windows, target_os = "macos"))]
 pub(in crate::ui) use reminder::clip_session_key;
 use std::cell::RefCell;
@@ -846,6 +846,14 @@ impl Root {
                                                     let (enabled, auto) = mode.to_settings();
                                                     this.clips
                                                         .set_clips_capture_mode(enabled, auto);
+                                                    this.clips_sync_engine();
+                                                    this.sync_clips_hook();
+                                                    if let Some(call) = this.call.as_ref() {
+                                                        this.send_voice_state(
+                                                            call.guild,
+                                                            Some(call.channel),
+                                                        );
+                                                    }
                                                     this.clips.engine.ui.coachmark = None;
                                                 } else if is_expressive {
                                                     this.clips.engine.ui.coachmark = None;

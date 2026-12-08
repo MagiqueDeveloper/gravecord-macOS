@@ -412,6 +412,13 @@ impl Root {
     /// A setting took its new value: what has to happen right away besides the pages reading it.
     pub(in crate::ui) fn setting_applied(&mut self, key: &'static str) {
         self.theme_switch_changed(key);
+        if key == "clips_allow_voice_recording_setting" {
+            self.clips.engine.ui.menu.allow_voice_in_others_clips =
+                self.pref_on("clips_allow_voice_recording_setting", true);
+            if let Some(call) = self.call.as_ref() {
+                self.send_voice_state(call.guild, Some(call.channel));
+            }
+        }
     }
 }
 

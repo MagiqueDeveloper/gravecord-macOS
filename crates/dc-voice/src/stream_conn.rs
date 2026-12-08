@@ -146,7 +146,7 @@ pub enum StreamEvent {
     Ended { reason: DisconnectReason },
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct StreamControlState {
     pub stop: bool,
     pub paused: bool,
@@ -154,6 +154,8 @@ pub(crate) struct StreamControlState {
     pub previews: bool,
     /// Whether the sender reads back frames for its own local preview tile.
     pub local_preview: bool,
+    /// Pending in-place source/quality/audio switch tagged with a monotonic sequence number.
+    pub reconfigure: Option<(u64, StreamSource)>,
 }
 
 enum Capture {
@@ -449,6 +451,7 @@ fn stream_start_bitrate(max_bitrate: u32) -> u32 {
 
 fn start_capture(
     source: StreamSource,
+    initial_bitrate: Option<u32>,
     frames: mpsc::Sender<CapturedFrame>,
     audio: mpsc::Sender<AudioChunk>,
     clips: dc_clips::Tap,
@@ -471,15 +474,24 @@ fn start_capture(
     };
     match source {
         StreamSource::Screen(settings) => {
-            let start = settings.overrides.start_bitrate.map_or_else(
-                || stream_start_bitrate(settings.bitrate),
-                |s| {
-                    s.clamp(
-                        settings.effective_min_bitrate().min(settings.bitrate),
+            let start = initial_bitrate
+                .map(|bps| {
+                    bps.clamp(
+                        screen::BITRATE_OVERRIDE_MIN.min(settings.bitrate),
                         settings.bitrate,
                     )
-                },
-            );
+                })
+                .unwrap_or_else(|| {
+                    settings.overrides.start_bitrate.map_or_else(
+                        || stream_start_bitrate(settings.bitrate),
+                        |s| {
+                            s.clamp(
+                                settings.effective_min_bitrate().min(settings.bitrate),
+                                settings.bitrate,
+                            )
+                        },
+                    )
+                });
             #[cfg(target_os = "macos")]
             let worker = screen::Worker::start_at_tagged(settings, start, video, sound);
             #[cfg(any(windows, target_os = "linux"))]
@@ -600,9 +612,47 @@ impl Drop for ForgetAudio {
     }
 }
 
+/// Applies or clears Windows qWAVE `QosFlow::voice` on the Go Live UDP socket to match `wanted`.
+fn sync_stream_qos(
+    udp: Option<&UdpSocket>,
+    qos_flow: &mut Option<dc_winaudio::QosFlow>,
+    qos_wanted: &mut Option<bool>,
+    wanted: bool,
+) {
+    if *qos_wanted == Some(wanted) {
+        return;
+    }
+    let Some(socket) = udp else {
+        return;
+    };
+    *qos_wanted = Some(wanted);
+    match dc_winaudio::qos::plan(wanted, qos_flow.is_some()) {
+        dc_winaudio::Plan::Add => {
+            #[cfg(windows)]
+            {
+                use std::os::windows::io::AsRawSocket;
+                match dc_winaudio::QosFlow::voice(socket.as_raw_socket()) {
+                    Ok(flow) => {
+                        debug!("stream packets marked as high priority");
+                        *qos_flow = Some(flow);
+                    }
+                    Err(error) => warn!("stream packet priority not set: {error}"),
+                }
+            }
+            #[cfg(not(windows))]
+            let _ = socket;
+        }
+        dc_winaudio::Plan::Remove => {
+            *qos_flow = None;
+            debug!("stream packets back to normal priority");
+        }
+        dc_winaudio::Plan::Keep => {}
+    }
+}
+
 pub(crate) async fn run(
     join: StreamJoin,
-    source: Option<StreamSource>,
+    mut source: Option<StreamSource>,
     mut controls: watch::Receiver<StreamControlState>,
     hub: VideoHub,
     events: mpsc::UnboundedSender<StreamEvent>,
@@ -661,6 +711,9 @@ pub(crate) async fn run(
     let mut transport: Option<Transport> = None;
     let mut secured_at: Option<Instant> = None;
     let mut udp: Option<UdpSocket> = None;
+    // Dropped before `udp` so `QOSRemoveSocketFromFlow` sees a still-open socket handle.
+    let mut qos_flow: Option<dc_winaudio::QosFlow> = None;
+    let mut qos_wanted: Option<bool> = None;
     let mut udp_peer: Option<SocketAddr> = None;
     let mut udp_failures = UdpFailures::default();
     let mut next_udp_ping = Instant::now();
@@ -715,10 +768,13 @@ pub(crate) async fn run(
     // One picture in this many the capture drops for the sender's congestion window.
     let mut cwnd_drop: Option<u32> = None;
     let mut sender: Option<VideoSender> = None;
-    let overrides = source_overrides(source);
+    let mut overrides = source_overrides(source);
     // The server's keyframe interval (op 4 or 14) or plugin override, applied to the sender when it starts.
     let mut keyframe_interval = overrides.keyframe_interval_ms.unwrap_or(0);
     let mut announced = false;
+    let mut announce_update_pending = false;
+    let mut last_reconfigure_seq = 0u64;
+    let mut pending_capture_bitrate: Option<u32> = None;
     let mut awaiting_keyframe = true;
     let mut live_announced = false;
     let mut sent_keyframe = false;
@@ -790,7 +846,7 @@ pub(crate) async fn run(
     let mut last_sr_audio_packets = 0u64;
     let mut last_sr_video_packets = 0u64;
     let mut next_sr_at = Instant::now() + Duration::from_secs(2);
-    let sent_dims = source.map(|s| {
+    let mut sent_dims = source.map(|s| {
         let l = s.limits();
         (l.width, l.height)
     });
@@ -866,7 +922,15 @@ pub(crate) async fn run(
                             && let Some(fresh_udp) = rebind_udp(peer).await
                         {
                             debug!("stream fast UDP reconnect refreshed local socket");
+                            qos_flow = None;
+                            qos_wanted = None;
                             udp = Some(fresh_udp);
+                            sync_stream_qos(
+                                udp.as_ref(),
+                                &mut qos_flow,
+                                &mut qos_wanted,
+                                crate::prefs().qos(),
+                            );
                             udp_failures.reset();
                         }
                         if text(&mut reopened.ws, signal::resume(&ids(), seq_ack)).await.is_ok() {
@@ -913,7 +977,7 @@ pub(crate) async fn run(
             frame = frames.recv(), if sender.as_ref().is_some_and(|sender| sender.accepts(Instant::now())) => {
                 let Some(CapturedFrame { epoch, frame }) = frame else { return Err(SCREEN_CAPTURE_ENDED) };
                 if let Some(capture) = &capture {
-                    capture.hold(frames.len() >= HOLD_AT);
+                    capture.hold(!overrides.prevent_frame_drop && frames.len() >= HOLD_AT);
                     let current = capture.frame_epoch();
                     if epoch != current || epoch != capture_epoch {
                         if epoch == current {
@@ -1030,6 +1094,13 @@ pub(crate) async fn run(
                     udp_failures.send_best_effort(socket, &rtp::keepalive(udp_ping_sequence));
                     next_udp_ping = now + UDP_KEEPALIVE;
                 }
+                // Quality of Service follows the setting while the stream runs.
+                sync_stream_qos(
+                    udp.as_ref(),
+                    &mut qos_flow,
+                    &mut qos_wanted,
+                    crate::prefs().qos(),
+                );
                 if ws.is_some() && let Some(interval) = heartbeat_ms && now >= heartbeat_at {
                     // One unacknowledged heartbeat by the next tick is a dead socket (`handleHeartbeatTimeout`).
                     if awaiting_ack.is_some() {
@@ -1065,9 +1136,83 @@ pub(crate) async fn run(
                 let secure = enabled && dave.session.is_ready() && !dave.transitioning();
 
                 if sending {
+                    if capture_task.as_ref().is_some_and(|task| task.is_finished()) {
+                        let task = capture_task.take().ok_or("Capture task missing")?;
+                        let started = task.await.map_err(|_| "Capture task failed")??;
+                        #[cfg(target_os = "macos")]
+                        if started.soundshare_failed() {
+                            let _ = events.send(StreamEvent::ScreenAudioUnavailable);
+                        }
+                        shown_locally = started.show_locally(hub.clone(), owner);
+                        last_local_preview = controls.borrow().local_preview;
+                        started.set_local_preview_enabled(last_local_preview);
+                        capture = Some(started);
+                    }
+                    // Apply any live source / quality / audio switch once no capture open is in flight, coalescing
+                    // rapid clicks and releasing the old encoder session before spawning its replacement.
+                    if capture_task.is_none()
+                        && let Some((seq, new_source)) = controls.borrow().reconfigure
+                        && seq != last_reconfigure_seq
+                    {
+                        last_reconfigure_seq = seq;
+                        source = Some(new_source);
+                        overrides = source_overrides(source);
+                        if let Some(interval) = overrides.keyframe_interval_ms {
+                            keyframe_interval = interval;
+                        }
+                        let limits = new_source.limits();
+                        sent_dims = Some((limits.width, limits.height));
+                        capture = None;
+                        _clip_guard = None;
+                        shown_locally = false;
+                        last_preview = None;
+                        while frames.try_recv().is_ok() {}
+                        dropped.store(false, Ordering::Release);
+                        while sound.try_recv().is_ok() {}
+                        pending_audio.clear();
+                        if matches!(new_source, StreamSource::Screen(s) if !s.audio) && audio_speaking {
+                            if !resuming && ws.is_some() {
+                                text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::speaking_flags(0, ssrc)).await?;
+                            }
+                            audio_speaking = false;
+                        }
+                        if announced && let Some(sender) = sender.as_mut() {
+                            let min_bitrate = overrides
+                                .min_bitrate
+                                .unwrap_or(STREAM_MIN_BITRATE)
+                                .clamp(screen::BITRATE_OVERRIDE_MIN, screen::BITRATE_OVERRIDE_MAX)
+                                .min(limits.bitrate);
+                            let keep_bitrate = sender.reconfigure_limits(
+                                min_bitrate,
+                                limits.bitrate,
+                                limits.framerate,
+                                now,
+                            );
+                            sender.set_keyframe_interval(keyframe_interval);
+                            pending_capture_bitrate = Some(keep_bitrate);
+                            awaiting_keyframe = true;
+                            sent_keyframe = false;
+                            clip_keyframe_asked = None;
+                            cwnd_drop = None;
+                            announce_update_pending = true;
+                        }
+                        debug!(
+                            width = limits.width,
+                            height = limits.height,
+                            fps = limits.framerate,
+                            bitrate = limits.bitrate,
+                            keep_bitrate = ?pending_capture_bitrate,
+                            "stream source reconfigured in place"
+                        );
+                    }
+                    if announce_update_pending && announced && ws.is_some() && !discovering && !resuming && let Some(source) = source {
+                        text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::video(ssrc, Some((video_ssrc, rtx_ssrc, Context::Stream, Some(source.limits()))))).await?;
+                        announce_update_pending = false;
+                    }
                     // Capture starts once the connection is secured or waiting; the blocking start runs off the loop.
                     if (enabled || waiting) && capture.is_none() && capture_task.is_none() && let Some(source) = source {
                         let (frames, audio, dropped) = (frame_send.clone(), audio_send.clone(), dropped.clone());
+                        let initial_bitrate = pending_capture_bitrate.take();
                         let tap = dc_clips::recorder().attach();
                         _clip_guard = Some(dc_clips::TapGuard(tap.clone()));
                         #[cfg(feature = "sim")]
@@ -1081,6 +1226,7 @@ pub(crate) async fn run(
                             }
                             start_capture(
                                 source,
+                                initial_bitrate,
                                 frames,
                                 audio,
                                 tap,
@@ -1089,18 +1235,6 @@ pub(crate) async fn run(
                                 &capture_events,
                             )
                         }));
-                    }
-                    if capture_task.as_ref().is_some_and(|task| task.is_finished()) {
-                        let task = capture_task.take().ok_or("Capture task missing")?;
-                        let started = task.await.map_err(|_| "Capture task failed")??;
-                        #[cfg(target_os = "macos")]
-                        if started.soundshare_failed() {
-                            let _ = events.send(StreamEvent::ScreenAudioUnavailable);
-                        }
-                        shown_locally = started.show_locally(hub.clone(), owner);
-                        last_local_preview = controls.borrow().local_preview;
-                        started.set_local_preview_enabled(last_local_preview);
-                        capture = Some(started);
                     }
                     if let Some(capture) = &capture {
                         let want_local = controls.borrow().local_preview;
@@ -1249,7 +1383,15 @@ pub(crate) async fn run(
                                         && let Some(fresh_udp) = rebind_udp(peer).await
                                     {
                                         debug!("stream audio UDP send outage triggered fast UDP reconnect");
+                                        qos_flow = None;
+                                        qos_wanted = None;
                                         udp = Some(fresh_udp);
+                                        sync_stream_qos(
+                                            udp.as_ref(),
+                                            &mut qos_flow,
+                                            &mut qos_wanted,
+                                            crate::prefs().qos(),
+                                        );
                                         udp_failures.reset();
                                     } else {
                                         return Err("Stream audio UDP send failed");
@@ -1988,13 +2130,22 @@ pub(crate) async fn run(
                                 let socket = UdpSocket::bind(if ready.ip.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" })
                                     .await
                                     .map_err(|_| "Could not bind stream UDP socket")?;
+                                crate::session::tune_udp_socket(&socket);
                                 socket
                                     .connect(peer)
                                     .await
                                     .map_err(|_| "Could not connect stream UDP socket")?;
                                 let _ = socket.try_send(&rtp::discovery_request(ssrc));
                                 udp_peer = Some(peer);
+                                qos_flow = None;
+                                qos_wanted = None;
                                 udp = Some(socket);
+                                sync_stream_qos(
+                                    udp.as_ref(),
+                                    &mut qos_flow,
+                                    &mut qos_wanted,
+                                    crate::prefs().qos(),
+                                );
                                 discovering = true;
                                 discovery_started = Instant::now();
                                 discovery_retry_at = discovery_started + DISCOVERY_RETRY;
@@ -2292,10 +2443,12 @@ pub(crate) async fn run(
     }
 }
 
-/// How far apart the clip buffer wants keyframes while clipping is on: a clip's window starts on the last keyframe
-/// before it, and the buffer drops nothing newer than the oldest keyframe a clip needs. The screen encoder makes none
-/// of its own, so the stream asks for them. Two seconds, the group of pictures the encoder had before.
-const CLIP_KEYFRAME_INTERVAL: Duration = Duration::from_secs(2);
+/// How far apart the live stream injects keyframes for the clip buffer while clipping is on: a clip's window starts on
+/// the last keyframe at or before it, and the buffer drops nothing newer than the oldest keyframe a clip needs. The
+/// screen encoder makes none of its own, so the stream asks for them. Ten seconds keeps clip cuts aligned cleanly for
+/// 15–120 s buffers without flooding still screen shares with periodic IDR bursts every two seconds (which spike
+/// queuing delay and overwrite crisp static text whenever bitrate dips).
+const CLIP_KEYFRAME_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Whether the clip buffer needs a keyframe now: clipping records, the last keyframe left at least
 /// [`CLIP_KEYFRAME_INTERVAL`] ago (or none did), and the last request for one is that old too.
@@ -2407,18 +2560,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn keyframes_are_asked_for_the_clip_buffer_only_while_clipping_and_at_most_every_two_seconds() {
+    fn keyframes_are_asked_for_the_clip_buffer_only_while_clipping_and_at_most_every_ten_seconds() {
         let s = Duration::from_secs;
         let ms = Duration::from_millis;
         // Clipping off: the screen encoder's own keyframes (on request only) are all there is.
         assert!(!clip_keyframe_due(false, Some(s(30)), None));
-        // Clipping on: a keyframe two seconds after the last, and none before.
-        assert!(clip_keyframe_due(true, Some(s(2)), None));
-        assert!(!clip_keyframe_due(true, Some(ms(1999)), None));
+        // Clipping on: a keyframe ten seconds after the last, and none before.
+        assert!(clip_keyframe_due(true, Some(s(10)), None));
+        assert!(!clip_keyframe_due(true, Some(ms(9_999)), None));
         assert!(clip_keyframe_due(true, None, None));
         // Asked already: not again on every tick while the encoder makes it.
-        assert!(!clip_keyframe_due(true, Some(ms(2100)), Some(ms(100))));
-        assert!(clip_keyframe_due(true, Some(s(4)), Some(s(2))));
+        assert!(!clip_keyframe_due(true, Some(ms(10_100)), Some(ms(100))));
+        assert!(!clip_keyframe_due(true, Some(s(20)), Some(ms(9_999))));
+        assert!(clip_keyframe_due(true, Some(s(20)), Some(s(10))));
     }
 
     #[test]
@@ -2592,5 +2746,17 @@ mod tests {
             stream_round_trip(&tracker, video_ssrc, audio_ssrc, at_audio_refresh),
             Some(Duration::from_millis(62))
         );
+    }
+
+    #[test]
+    fn sync_stream_qos_defers_until_udp_socket_exists() {
+        let mut flow = None;
+        let mut wanted = None;
+        sync_stream_qos(None, &mut flow, &mut wanted, true);
+        assert_eq!(wanted, None);
+        assert!(flow.is_none());
+        sync_stream_qos(None, &mut flow, &mut wanted, false);
+        assert_eq!(wanted, None);
+        assert!(flow.is_none());
     }
 }

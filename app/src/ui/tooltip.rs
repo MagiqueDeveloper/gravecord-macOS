@@ -480,7 +480,14 @@ impl Root {
                 .hover_popout_region(key.clone(), Region::Body, body, cx)
                 .into_any_element(),
             caret: self
-                .hover_popout_region(key.clone(), Region::Caret, caret(Side::Top), cx)
+                .hover_popout_region(
+                    key.clone(),
+                    Region::Caret,
+                    // Extend the hit area 3px downward to meet `anchor.top()` (body.bottom + 8 + 3 = SPACING 11)
+                    // without shifting the SVG caret or overlapping the icon below it.
+                    div().pb(px(3.)).child(caret(Side::Top)),
+                    cx,
+                )
                 .into_any_element(),
             scale: 1.,
             shake: (0., 0.),
@@ -1281,7 +1288,7 @@ impl Root {
                         inverted: None,
                         flipped: false,
                     })
-                    .with_priority(200)
+                    .with_priority(230)
                     .into_any_element(),
                 )
             })
@@ -1378,15 +1385,13 @@ mod layout_tests {
                     div()
                         .relative()
                         .child(
-                            frame_unbounded()
-                                .p(px(7.))
-                                .child(
-                                    div()
-                                        .relative()
-                                        .w(px(252.))
-                                        .h(px(120.))
-                                        .child(probe(self.card_inner.clone())),
-                                ),
+                            frame_unbounded().p(px(7.)).child(
+                                div()
+                                    .relative()
+                                    .w(px(252.))
+                                    .h(px(120.))
+                                    .child(probe(self.card_inner.clone())),
+                            ),
                         )
                         .child(probe(self.card_outer.clone())),
                 )

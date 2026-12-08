@@ -320,6 +320,39 @@ pub(super) fn label_is_premium(label: &str) -> bool {
     quality_is_premium(height, fps)
 }
 
+/// `StreamNotificationsGuildMaxSize` (module 55010 `G1`) and minimum server size (`> 30`, modules 742527 and 505293)
+/// for Go Live's Advanced > "Notify my friends in the server" (`stream-option-notify`).
+pub(super) const STREAM_NOTIFY_MIN_MEMBERS: u64 = 31;
+pub(super) const STREAM_NOTIFY_MAX_MEMBERS: u64 = 50;
+/// Synced proto preference key (`notifications.notify_friends_on_go_live`, field `7.2`).
+const NOTIFY_FRIENDS_PREF: &str = "notify_friends_on_go_live";
+
+/// `m` in module 742527: show "Notify my friends in the server" in a guild call when its member count is unknown or in
+/// `31..=50`.
+pub(super) fn show_notify_friends(
+    guild_id: Option<dc_state::Id>,
+    member_count: Option<u64>,
+) -> bool {
+    guild_id.is_some()
+        && member_count.is_none_or(|count| {
+            (STREAM_NOTIFY_MIN_MEMBERS..=STREAM_NOTIFY_MAX_MEMBERS).contains(&count)
+        })
+}
+
+/// `handleStreamCreate` in module 505293: send `POST /streams/{key}/notify` only for our own guild stream when the
+/// guild member count is strictly in `31..=50` and `notifyFriendsOnGoLive` is enabled.
+pub(super) fn should_notify_friends_on_stream_create(
+    guild_id: Option<dc_state::Id>,
+    member_count: Option<u64>,
+    enabled: bool,
+) -> bool {
+    enabled
+        && guild_id.is_some()
+        && member_count.is_some_and(|count| {
+            (STREAM_NOTIFY_MIN_MEMBERS..=STREAM_NOTIFY_MAX_MEMBERS).contains(&count)
+        })
+}
+
 /// The stored choices of `ApplicationStreamingSettingsStore`: preset Video, 720p, 30 fps and the sound by default.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Prefs {
@@ -328,8 +361,6 @@ pub(super) struct Prefs {
     pub fps: u32,
     /// `soundshareEnabled`: "Mute stream audio" is its inverse.
     pub sound: bool,
-    /// "Hide stream preview" (Advanced). The official keeps it in the synced user settings; here it stays local.
-    pub hide_preview: bool,
 }
 
 impl Default for Prefs {
@@ -339,7 +370,6 @@ impl Default for Prefs {
             resolution: Resolution::P720,
             fps: 30,
             sound: true,
-            hide_preview: false,
         }
     }
 }
@@ -358,7 +388,6 @@ impl Prefs {
                 "resolution": self.resolution.height(),
                 "fps": self.fps,
                 "soundshareEnabled": self.sound,
-                "hide_preview": self.hide_preview,
             }),
         );
     }
@@ -392,9 +421,6 @@ impl Prefs {
             .or_else(|| value["soundshare"].as_bool())
         {
             prefs.sound = on;
-        }
-        if let Some(on) = value["hide_preview"].as_bool() {
-            prefs.hide_preview = on;
         }
         prefs
     }
@@ -1576,7 +1602,7 @@ impl Root {
         .save();
         let icon = LISTING.with(|listing| listing.borrow().icons.get(&id).cloned());
         self.close_go_live(cx);
-        // Change Stream: the old stream ends first (the official switches the source of the running one).
+        // Change Stream: switches the running stream's capture source in place when connected.
         let focus = self.vv.focus.tile;
         self.stream_restart(
             dc_voice::StreamSource::Screen(settings),
@@ -1591,9 +1617,8 @@ impl Root {
         );
     }
 
-    /// Stream Quality or Share Stream Audio changed while streaming: the store takes the new choices; the capture's
-    /// size, rate and audio are fixed when it starts, so the stream restarts from the same source, keeping the call
-    /// view's focus.
+    /// Stream Quality or Share Stream Audio changed while streaming: saves the new preferences and reconfigures the
+    /// active stream capture in place without tearing down the session or kicking viewers.
     pub(super) fn restart_stream_with(&mut self, prefs: Prefs, cx: &mut Context<Self>) {
         prefs.save();
         let Some(started) = self.own_started() else {
@@ -1617,6 +1642,20 @@ impl Root {
             focus,
             cx,
         );
+    }
+
+    /// `notifications.notifyFriendsOnGoLive` (7.2, default false).
+    pub(super) fn notify_friends_on_go_live(&self) -> bool {
+        self.pref_on(NOTIFY_FRIENDS_PREF, false)
+    }
+
+    fn toggle_notify_friends_on_go_live(&mut self) {
+        let next = !self.notify_friends_on_go_live();
+        self.toggle_pref(NOTIFY_FRIENDS_PREF, false);
+        if !self.stores.settings_loaded() {
+            self.setting_choices
+                .insert(NOTIFY_FRIENDS_PREF, super::settings::Choice::On(next));
+        }
     }
 
     /// The modal over a dimmed window, and the streaming upsell over it when it is open.
@@ -3304,18 +3343,40 @@ impl Root {
                         check_row(
                             "stream-option-share-preview",
                             dc_intl::tr("Hide stream preview"),
-                            state.prefs.hide_preview,
+                            !self.stream_previews_on(),
                             tint,
                             cx,
                             |this, cx| {
-                                if let Some(state) = this.go_live.as_mut() {
-                                    state.prefs.hide_preview = !state.prefs.hide_preview;
-                                }
+                                let show = !this.stream_previews_on();
+                                this.set_stream_previews(show);
                                 cx.notify();
                             },
                         )
                         .into_any_element(),
                     );
+                    let guild_id = self
+                        .call
+                        .as_ref()
+                        .map(|call| call.guild)
+                        .filter(|&id| id != 0);
+                    let member_count =
+                        guild_id.and_then(|id| self.stores.member_counts.get_member_count(id));
+                    if show_notify_friends(guild_id, member_count) {
+                        items.push(
+                            check_row(
+                                "stream-option-notify",
+                                dc_intl::t("SiHtXy"),
+                                self.notify_friends_on_go_live(),
+                                tint,
+                                cx,
+                                |this, cx| {
+                                    this.toggle_notify_friends_on_go_live();
+                                    cx.notify();
+                                },
+                            )
+                            .into_any_element(),
+                        );
+                    }
                 }
             }
             let offset = row_tops.get(&sub).copied().unwrap_or(9.) - 9.;
@@ -3832,7 +3893,7 @@ mod tests {
         let prefs = Prefs::default();
         assert_eq!(prefs.preset, Preset::Video);
         assert_eq!((prefs.resolution, prefs.fps), (Resolution::P720, 30));
-        assert!(prefs.sound && !prefs.hide_preview);
+        assert!(prefs.sound);
         assert_eq!(Prefs::from_value(None), prefs);
     }
 
@@ -3843,11 +3904,10 @@ mod tests {
             resolution: Resolution::P1080,
             fps: 60,
             sound: false,
-            hide_preview: true,
         };
-        let value = json!({"preset": 3, "resolution": 1080, "fps": 60, "soundshareEnabled": false, "hide_preview": true});
+        let value = json!({"preset": 3, "resolution": 1080, "fps": 60, "soundshareEnabled": false});
         assert_eq!(Prefs::from_value(Some(&value)), prefs);
-        // The key this client wrote before still reads.
+        // The key this client wrote before still reads (and legacy unpersisted hide_preview is ignored).
         let old = json!({"preset": 3, "resolution": 1080, "fps": 60, "soundshare": false, "hide_preview": true});
         assert_eq!(Prefs::from_value(Some(&old)), prefs);
         // Source is stored as 0, like `RESOLUTION_SOURCE`.
@@ -4284,5 +4344,44 @@ mod tests {
             assert_eq!(listing.thumbs.capacity(), 0);
         });
         assert!(drain_listing_thumbs().is_empty());
+    }
+
+    #[test]
+    fn notify_friends_visibility_and_send_follow_31_to_50_member_rule() {
+        // DM calls (no guild) neither show nor send.
+        assert!(!show_notify_friends(None, None));
+        assert!(!show_notify_friends(None, Some(40)));
+        assert!(!should_notify_friends_on_stream_create(
+            None,
+            Some(40),
+            true
+        ));
+        // Unknown member count shows the checkbox (742527) but does not trigger POST /notify (505293).
+        assert!(show_notify_friends(Some(1), None));
+        assert!(!should_notify_friends_on_stream_create(Some(1), None, true));
+        // Boundaries around 31..=50.
+        for (count, allowed) in [
+            (0, false),
+            (30, false),
+            (31, true),
+            (40, true),
+            (50, true),
+            (51, false),
+        ] {
+            assert_eq!(
+                show_notify_friends(Some(1), Some(count)),
+                allowed,
+                "show {count}"
+            );
+            assert_eq!(
+                should_notify_friends_on_stream_create(Some(1), Some(count), true),
+                allowed,
+                "send on {count}"
+            );
+            assert!(
+                !should_notify_friends_on_stream_create(Some(1), Some(count), false),
+                "send off {count}"
+            );
+        }
     }
 }

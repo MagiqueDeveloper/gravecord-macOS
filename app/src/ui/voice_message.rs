@@ -1084,8 +1084,12 @@ impl Root {
                 MouseButton::Left,
                 cx.listener(move |_, event: &MouseDownEvent, _, cx| {
                     let mut hub = down_hub.borrow_mut();
-                    hub.volume_drag = Some(down_key.clone());
                     let track = hub.pill(&down_key).track;
+                    if f32::from(track.size.height) <= 0.0 {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    hub.volume_drag = Some(down_key.clone());
                     let value = position_of(event.position.y, track);
                     hub.set_volume(slider_to_volume(value * 100.) / 100.);
                     cx.stop_propagation();

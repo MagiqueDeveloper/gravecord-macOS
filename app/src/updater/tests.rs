@@ -533,19 +533,26 @@ fn handle(
     if reader.read_line(&mut first).is_err() {
         return;
     }
-    let mut range = None;
+    let mut range: Option<(usize, Option<usize>)> = None;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
             break;
         }
         if let Some(value) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
-            range = value.trim().trim_end_matches('-').parse::<usize>().ok();
+            let trimmed = value.trim();
+            if let Some((start, end)) = trimmed.split_once('-')
+                && let Ok(from) = start.parse::<usize>()
+            {
+                let to = (!end.is_empty()).then(|| end.parse::<usize>().ok()).flatten();
+                range = Some((from, to));
+            }
         }
     }
     let path = first.split_whitespace().nth(1).unwrap_or("/").to_owned();
     log.lock().unwrap().push(match range {
-        Some(from) => format!("{path} range={from}"),
+        Some((from, Some(to))) => format!("{path} range={from}-{to}"),
+        Some((from, None)) => format!("{path} range={from}"),
         None => path.clone(),
     });
     let head = |status: &str, extra: &str, length: usize| {
@@ -571,15 +578,17 @@ fn handle(
             let _ = stream.write_all(body);
         }
         Some(Route::Ranged(body)) => match range {
-            Some(from) if from < body.len() => {
-                let extra = format!(
-                    "Content-Range: bytes {from}-{}/{}\r\n",
-                    body.len() - 1,
-                    body.len()
-                );
-                let _ = stream
-                    .write_all(head("206 Partial Content", &extra, body.len() - from).as_bytes());
-                let _ = stream.write_all(&body[from..]);
+            Some((from, to)) if from < body.len() => {
+                let end = to.map_or(body.len() - 1, |t| t.min(body.len() - 1));
+                if end < from {
+                    let _ = stream.write_all(head("416 Range Not Satisfiable", "", 0).as_bytes());
+                } else {
+                    let slice = &body[from..=end];
+                    let extra = format!("Content-Range: bytes {from}-{end}/{}\r\n", body.len());
+                    let _ =
+                        stream.write_all(head("206 Partial Content", &extra, slice.len()).as_bytes());
+                    let _ = stream.write_all(slice);
+                }
             }
             Some(_) => {
                 let _ = stream.write_all(head("416 Range Not Satisfiable", "", 0).as_bytes());
@@ -1104,6 +1113,85 @@ async fn a_truncated_download_keeps_its_part_and_the_next_try_resumes_it() {
             .contains(&"/package.bin range=50000".to_owned())
     );
     assert!(!part.exists());
+}
+
+#[tokio::test]
+async fn parallel_range_download_assembles_resumes_and_falls_back_on_200() {
+    let size: usize = 5 * 1024 * 1024 + 12345;
+    let data: Vec<u8> = (0..size)
+        .map(|n| ((n.wrapping_mul(31) ^ (n >> 7)) & 0xff) as u8)
+        .collect();
+    let json = feed_json("0.9.0", "gravecord-setup.exe", &data);
+
+    // 1. Fresh 5 MiB download over Range-capable server uses parallel 2 MiB ranges and verifies SHA-256.
+    let server = Server::start(HashMap::from([
+        ("/update.json", Route::Body(json.clone().into_bytes())),
+        ("/gravecord-setup.exe", Route::Ranged(data.clone())),
+    ]));
+    let feed = server.url("/update.json");
+    let client = client_for(&feed);
+    let Check::Available(manifest) =
+        check(&client, &feed, Policy::loopback_for_tests(), &version("0.1.0"))
+            .await
+            .unwrap()
+    else {
+        panic!("expected update");
+    };
+    let dir = Scratch::new("parallel-fresh");
+    let path = download(&client, &manifest, &dir.0, &|_, _| {})
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), data);
+    assert!(
+        server
+            .requests()
+            .iter()
+            .filter(|r| r.starts_with("/gravecord-setup.exe range="))
+            .count()
+            >= 3
+    );
+
+    // 2. Resuming from an existing 512 KiB `.exe.part` fetches only the tail in parallel ranges.
+    let dir_resume = Scratch::new("parallel-resume");
+    let part = dir_resume.0.join("gravecord-setup-0.9.0.exe.part");
+    std::fs::write(&part, &data[..512 * 1024]).unwrap();
+    let path = download(&client, &manifest, &dir_resume.0, &|_, _| {})
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), data);
+    assert!(!part.exists());
+
+    // 3. Server ignoring Range (200 OK) streams cleanly from byte 0 with zero wasted requests.
+    let plain_server = Server::start(HashMap::from([
+        ("/update.json", Route::Body(json.into_bytes())),
+        ("/gravecord-setup.exe", Route::Body(data.clone())),
+    ]));
+    let plain_feed = plain_server.url("/update.json");
+    let plain_client = client_for(&plain_feed);
+    let Check::Available(plain_manifest) = check(
+        &plain_client,
+        &plain_feed,
+        Policy::loopback_for_tests(),
+        &version("0.1.0"),
+    )
+    .await
+    .unwrap()
+    else {
+        panic!("expected update");
+    };
+    let dir_plain = Scratch::new("parallel-fallback");
+    let path = download(&plain_client, &plain_manifest, &dir_plain.0, &|_, _| {})
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), data);
+    assert_eq!(
+        plain_server
+            .requests()
+            .iter()
+            .filter(|r| r.starts_with("/gravecord-setup.exe"))
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]

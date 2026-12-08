@@ -3,7 +3,7 @@
 //! Stream Audio) and the camera button's (the devices and Video Settings). The Share menu is measured in
 //! `design/dom/popouts/stream-chevron-menu-darker-cozy.json`: 182.34px wide, centred over the button, 8px above it.
 //!
-//! Report Problem (module 74329) opens a feedback form this client has no counterpart for, so its group is left out.
+//! Report Problem (module 74329) sits in its own bottom group, opening `stream_report` (module 956215).
 //!
 //! Every row is the menu component of `go_live` (`MenuItem`, `MenuCheckboxItem`, `MenuRadioItem`, the group labels and
 //! separators) in the call view's `midnight` palette. A press inside the menu or its submenu stays there: the panels
@@ -177,7 +177,7 @@ impl Root {
                 }
             })
         }
-        let rows: Vec<AnyElement> = vec![
+        let mut rows: Vec<AnyElement> = vec![
             go_live::icon_row(
                 "vmenu-stop-stream",
                 "menu_stop_stream",
@@ -230,7 +230,27 @@ impl Root {
             .on_hover(leave_submenu(cx))
             .into_any_element(),
         ];
-        let height = 36. * rows.len() as f32 + 18.;
+        let mut height = 36. * rows.len() as f32 + 18.;
+        if let Some(me) = self.stores.current_user.as_ref().map(|user| user.id) {
+            rows.push(go_live::separator(tint));
+            rows.push(
+                go_live::icon_row(
+                    "vmenu-report-stream",
+                    "shop_circle_error",
+                    dc_intl::tr("Report Problem"),
+                    true,
+                    tint,
+                    cx,
+                    move |this, cx| {
+                        this.close_share_menu(cx);
+                        this.open_stream_report(me, cx);
+                    },
+                )
+                .on_hover(leave_submenu(cx))
+                .into_any_element(),
+            );
+            height += 17. + 36.;
+        }
         let Some((left, top)) = self.menu_at("call-screen-group", 640., height) else {
             return Vec::new();
         };

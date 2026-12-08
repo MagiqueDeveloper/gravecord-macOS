@@ -62,6 +62,10 @@ pub(super) struct EdgeQuery {
     pub scroll_into: f32,
     /// Index of the first non-`SkeletonBefore` row (`0` when no leading skeleton is present).
     pub first_real_row: usize,
+    /// Pixels from `first_real_row`'s top edge to the viewport top (`viewport.top() - bounds.top()`), when measured.
+    /// Negative when `first_real_row` sits visibly inside the viewport (meaning leading skeletons are on screen).
+    /// `None` when unmeasured or beyond the list's leading overdraw (more than 1000 px above).
+    pub first_real_distance_above_top: Option<f32>,
     /// Index of the last row before any trailing `SkeletonAfter` / `Spacer` rows.
     pub last_real_row: Option<usize>,
     /// Pixels from the viewport bottom to the bottom of `last_real_row`, when measured.
@@ -74,6 +78,22 @@ pub(super) struct EdgeQuery {
 pub(super) enum EdgeLoadPlan {
     Load { truncate: bool },
     Skip,
+}
+
+/// Whether enough of the list has been measured to run an edge fetch.
+///
+/// Unmeasured rows report zero height right after a rebuild, so normally we wait for `max_offset > viewport_height`.
+/// When the first real row *has* already been measured and lies within `trigger` px above (or visibly inside,
+/// negative distance) the viewport top, allow loading immediately so visible `SkeletonBefore` placeholders auto-fill
+/// without requiring a manual scroll nudge.
+pub(super) fn can_edge_load(
+    max_offset: f32,
+    viewport_height: f32,
+    first_real_distance_above_top: Option<f32>,
+    trigger: f32,
+) -> bool {
+    max_offset > viewport_height
+        || first_real_distance_above_top.is_some_and(|above| above <= trigger)
 }
 
 /// Decides whether the current scroll position is within `TRIGGER` of a loadable window edge
@@ -98,6 +118,13 @@ pub(super) fn edge_to_load_with(query: EdgeQuery, trigger: f32) -> Option<EdgeLo
     }
     let near_before = if !query.has_more_before || query.history_blocked {
         false
+    } else if query
+        .first_real_distance_above_top
+        .is_some_and(|above| above <= trigger)
+    {
+        // Covers bottom-aligned lists pinned to the end (`top_ix == rows.len()`) where
+        // `logical_scroll_top` sits past the last row even when leading skeletons are on screen.
+        true
     } else if first_real > 0 {
         query.top_ix < first_real
             || (query.top_ix == first_real && query.top_offset_in_item <= trigger)
@@ -209,6 +236,8 @@ pub(super) struct JumpUi {
     flash: Option<Flash>,
     /// The channel a route with a message opens: its first page is the jump's, not the newest.
     route: Option<(Id, Id)>,
+    /// Post-rebuild animation frames reserved to re-check edge loading once visible rows are measured.
+    edge_recheck_frames: u8,
 }
 
 struct Pending {
@@ -302,6 +331,7 @@ impl Root {
         super::motion::reactions::clear();
         self.jump.pending = None;
         self.jump.flash = None;
+        self.jump.edge_recheck_frames = 0;
         // Mark Unread holds a channel only while it stays open: coming back to it reads it again (module 218461,
         // `eZ` takes the channel out of the held set when another one is selected).
         if let Some(state) = self.stores.read_states.states.get_mut(&channel) {
@@ -515,6 +545,7 @@ impl Root {
             self.read_current_channel();
         }
         self.rebuild_rows();
+        let needs_recheck = window.has_more_before || window.has_more_after;
         if window.jumped_to_present && !window.has_more_after {
             self.list.scroll_to_end();
             self.jump.pending = None;
@@ -535,6 +566,7 @@ impl Root {
         } else if self.jump.pending.is_none() {
             self.restore_scroll_anchor(anchor);
         }
+        self.jump.edge_recheck_frames = if needs_recheck { 2 } else { 0 };
         self.request_images();
         self.ready = true;
     }
@@ -677,7 +709,12 @@ impl Root {
             self.advance_jump(window);
             return;
         }
-        self.load_when_near_the_edge(channel);
+        if self.load_when_near_the_edge(channel) {
+            self.jump.edge_recheck_frames = 0;
+        } else if self.jump.edge_recheck_frames > 0 {
+            self.jump.edge_recheck_frames -= 1;
+            window.request_animation_frame();
+        }
         self.better_backreading_on_pump(channel);
     }
 
@@ -723,12 +760,10 @@ impl Root {
         };
         pending.message = target_id;
         if !pending.anchored {
-            if let Some(saved_offset) =
-                super::plugin_hooks::better_backreading::take_opening_offset(
-                    pending.channel,
-                    pending.message,
-                )
-            {
+            if let Some(saved_offset) = super::plugin_hooks::better_backreading::take_opening_offset(
+                pending.channel,
+                pending.message,
+            ) {
                 self.list.scroll_to(ListOffset {
                     item_ix: row,
                     offset_in_item: px(saved_offset),
@@ -800,35 +835,45 @@ impl Root {
 
     /// `handleScroll` of the scroll manager: near the top of the content `before` loads, near the bottom of a
     /// window that stops short of the newest message `after` loads (limit `min(30, 2 * page)`).
-    fn load_when_near_the_edge(&mut self, channel: Id) {
+    /// Returns `true` when the list was either settled/ineligible or measured enough to decide without waiting
+    /// for another frame; returns `false` only while waiting for freshly rebuilt rows to be measured.
+    fn load_when_near_the_edge(&mut self, channel: Id) -> bool {
         let state = self.stores.window(channel);
         if !state.ready || state.loading_more || state.error || self.list.is_scrollbar_dragging() {
-            return;
+            return true;
         }
         let Some(messages) = self.stores.messages.get(&channel) else {
-            return;
+            return true;
         };
         let (Some(first), Some(last)) = (messages.first(), messages.last()) else {
-            return;
+            return true;
         };
         let viewport = self.list.viewport_bounds();
         let viewport_height = f32::from(viewport.size.height);
         if viewport_height <= 0. {
-            return;
+            return false;
         }
         // `is_scrolled_to_end` is `None` while rows are still unmeasured, so the offsets (which estimate) decide.
         let into = -f32::from(self.list.scroll_px_offset_for_scrollbar().y);
         let max = f32::from(self.list.max_offset_for_scrollbar().y);
-        // Rows that are not measured yet count as zero pixels, which would read as "at the edge" right after every
-        // rebuild: wait until the list has measured at least one viewport of content.
-        if max <= viewport_height {
-            return;
-        }
         let first_real_row = self
             .rows
             .iter()
             .take_while(|row| matches!(row, Row::SkeletonBefore(_)))
             .count();
+        let history_blocked = self.impersonate_history_cutoff(channel).is_some();
+        let trigger = super::plugin_hooks::better_backreading::load_buffer().unwrap_or(TRIGGER);
+        let first_real_distance_above_top = (state.has_more_before && !history_blocked)
+            .then(|| self.list.bounds_for_item(first_real_row))
+            .flatten()
+            .map(|bounds| f32::from(viewport.top() - bounds.top()));
+        // Wait until the list measures > 1 viewport of content, UNLESS `first_real_row` is already measured
+        // inside or within `trigger` px of the viewport top (so visible `SkeletonBefore` rows auto-load!).
+        if !can_edge_load(max, viewport_height, first_real_distance_above_top, trigger) {
+            return !(state.has_more_before
+                && !history_blocked
+                && first_real_distance_above_top.is_none());
+        }
         // `Row::Spacer` always sits at the very end after any `Row::SkeletonAfter` rows, so find
         // the last real content row by skipping both.
         let last_real_row = self
@@ -839,8 +884,6 @@ impl Root {
         let last_real_distance_from_viewport_bottom = last_real_row
             .and_then(|row| self.list.bounds_for_item(row))
             .map(|bounds| f32::from(bounds.bottom() - viewport.bottom()));
-        let history_blocked = self.impersonate_history_cutoff(channel).is_some();
-        let trigger = super::plugin_hooks::better_backreading::load_buffer().unwrap_or(TRIGGER);
         let Some(direction) = edge_to_load_with(
             EdgeQuery {
                 has_more_before: state.has_more_before,
@@ -851,24 +894,37 @@ impl Root {
                 top_offset_in_item: f32::from(top.offset_in_item),
                 scroll_into: into,
                 first_real_row,
+                first_real_distance_above_top,
                 last_real_row,
                 last_real_distance_from_viewport_bottom,
             },
             trigger,
         ) else {
-            return;
+            // While pinned to the end of a bottom-aligned list, if prepaint hasn't measured even the
+            // trailing row yet after a rebuild, ask for the next frame before concluding we're settled.
+            let waiting_on_bottom_layout = state.has_more_before
+                && !history_blocked
+                && top.item_ix >= self.rows.len()
+                && first_real_distance_above_top.is_none()
+                && last_real_distance_from_viewport_bottom.is_none();
+            return !waiting_on_bottom_layout;
         };
         let limit = super::plugin_hooks::better_backreading::message_count(
             message_window::load_more_limit(self.page()),
         );
-        let anchor_msg_index = self
-            .rows
-            .iter()
-            .skip(top.item_ix)
-            .find_map(|row| match row {
-                Row::Message { index, .. } => Some(*index),
-                _ => None,
-            });
+        let anchor_msg_index = if top.item_ix >= self.rows.len() && !state.has_more_after {
+            // Pinned to present: keep the newest message anchored so a `Before` load on a very tall
+            // viewport cannot truncate the bottom out of the window.
+            messages.len().checked_sub(1)
+        } else {
+            self.rows
+                .iter()
+                .skip(top.item_ix)
+                .find_map(|row| match row {
+                    Row::Message { index, .. } => Some(*index),
+                    _ => None,
+                })
+        };
         let projected = messages.len().saturating_add(limit as usize);
         let custom_bounds = super::plugin_hooks::better_backreading::truncate_bounds(projected);
         let (truncate_limit, truncate_keep) = custom_bounds.unwrap_or((
@@ -883,7 +939,7 @@ impl Root {
             truncate_limit,
             truncate_keep,
         ) else {
-            return;
+            return true;
         };
         let (before, after) = match direction {
             EdgeLoad::Before => (Some(first.id), None),
@@ -907,6 +963,7 @@ impl Root {
         } else {
             self.after_window_change(channel, Some(anchor));
         }
+        true
     }
 
     /// The layers `ts` puts in a flashed message: the background, which is also the first child of the row, and the
@@ -1023,7 +1080,7 @@ impl Root {
                 }
             }
             ["present"] => {
-                let page = self.page();
+                let page = self.page().max(message_window::INITIAL_PAGE);
                 self.jump_to_present_with(page);
                 "jump: present".to_owned()
             }
@@ -1367,6 +1424,7 @@ mod tests {
             top_offset_in_item: 0.,
             scroll_into: 1200.,
             first_real_row: 25,
+            first_real_distance_above_top: None,
             last_real_row: Some(74),
             last_real_distance_from_viewport_bottom: None,
         }
@@ -1449,6 +1507,50 @@ mod tests {
             }),
             None
         );
+        // Bottom-aligned list pinned to the end (`top_ix == rows.len()`) still triggers `Before`
+        // when the measured first real row sits visibly inside or within `TRIGGER` of the top.
+        assert_eq!(
+            edge_to_load(EdgeQuery {
+                has_more_after: false,
+                top_ix: 76,
+                first_real_distance_above_top: Some(-240.),
+                ..query
+            }),
+            Some(EdgeLoad::Before)
+        );
+        assert_eq!(
+            edge_to_load(EdgeQuery {
+                has_more_after: false,
+                top_ix: 76,
+                first_real_distance_above_top: Some(500.),
+                ..query
+            }),
+            Some(EdgeLoad::Before)
+        );
+        assert_eq!(
+            edge_to_load(EdgeQuery {
+                has_more_after: false,
+                top_ix: 76,
+                first_real_distance_above_top: Some(501.),
+                ..query
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn can_edge_load_allows_measured_visible_skeletons_below_viewport_height() {
+        // Fresh unmeasured rebuild with short max offset stays guarded.
+        assert!(!can_edge_load(0., 1200., None, 500.));
+        assert!(!can_edge_load(800., 1200., None, 500.));
+        // Measured first real row still far above the viewport top does not trigger early.
+        assert!(!can_edge_load(800., 1200., Some(800.), 500.));
+        // Measured first real row within trigger above viewport top or visibly inside viewport
+        // (negative distance: leading skeletons on screen) loads without requiring a scroll nudge.
+        assert!(can_edge_load(800., 1200., Some(200.), 500.));
+        assert!(can_edge_load(400., 1200., Some(-300.), 500.));
+        // Tall measured list always passes.
+        assert!(can_edge_load(1400., 1200., None, 500.));
     }
 
     #[test]
@@ -1576,8 +1678,7 @@ mod tests {
             &serde_json::json!([{ "type": "rich", "title": "t" }]),
             Some(1),
         );
-        let with_embed =
-            super::super::estimate_message_height(&plain, true, false, 16., 16., 600.);
+        let with_embed = super::super::estimate_message_height(&plain, true, false, 16., 16., 600.);
         assert!(with_embed > multiline);
     }
 

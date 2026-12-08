@@ -2232,6 +2232,7 @@ dependencies = [
  "rtrb",
  "rustls",
  "serde_json",
+ "socket2",
  "sonora",
  "sonora-agc2",
  "sonora-simd",

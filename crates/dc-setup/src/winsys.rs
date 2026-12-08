@@ -824,9 +824,176 @@ pub fn dark_caption(hwnd: HWND, caption: u32, text: u32) {
     set(36, text); // caption text colour
 }
 
+/// Requests rounded window corners on Windows 11 (`DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND`).
+/// Silently ignored on Windows 10 where the attribute is unavailable.
+pub fn round_corners(hwnd: HWND) {
+    use windows::Win32::Graphics::Dwm::{DWMWINDOWATTRIBUTE, DwmSetWindowAttribute};
+    let value: u32 = 2; // DWMWCP_ROUND
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(33),
+            (&value as *const u32).cast(),
+            4,
+        );
+    }
+}
+
+/// Reveals and raises `hwnd` in front of other windows without leaving it pinned always-on-top.
+pub fn bring_to_front(hwnd: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, SW_RESTORE, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE,
+        SetForegroundWindow, SetWindowPos, ShowWindow,
+    };
+    unsafe {
+        let cmd = if IsIconic(hwnd).as_bool() {
+            SW_RESTORE
+        } else {
+            SW_SHOW
+        };
+        let _ = ShowWindow(hwnd, cmd);
+        let flags = SWP_NOMOVE | SWP_NOSIZE;
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+        let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+/// Waits briefly until `exe` has a running process (plus a short paint grace), so the updater splash
+/// hands off seamlessly without a blank desktop flash.
+pub fn wait_for_app_start(exe: &Path, max_wait: Duration) {
+    let start = Instant::now();
+    while start.elapsed() < max_wait {
+        if !running_pids(exe).is_empty() {
+            let remaining = max_wait.saturating_sub(start.elapsed());
+            std::thread::sleep(remaining.min(Duration::from_millis(450)));
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+struct OwnedEvent(windows::Win32::Foundation::HANDLE);
+unsafe impl Send for OwnedEvent {}
+unsafe impl Sync for OwnedEvent {}
+impl OwnedEvent {
+    fn raw(&self) -> windows::Win32::Foundation::HANDLE {
+        self.0
+    }
+}
+impl Drop for OwnedEvent {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// Single-installer kernel claim for one install directory. Releasing or killing the process frees the
+/// named event immediately in the Windows kernel so an End-Tasked update never leaves a stale lockfile.
+pub struct SetupLock {
+    stop: std::sync::Arc<OwnedEvent>,
+    _active: OwnedEvent,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SetupLock {
+    /// Claims the active-setup event for `install_dir`. Returns `None` when another setup already holds it,
+    /// after signalling that setup's `show` event so its progress window comes to the front.
+    pub fn try_claim(install_dir: &Path, on_wake: impl Fn() + Send + 'static) -> Option<Self> {
+        let canonical = crate::paths::canonical_lenient(install_dir);
+        let (active_name, show_name) = dc_release::setup_event_names(&canonical);
+        Self::try_claim_named(&active_name, &show_name, on_wake)
+    }
+
+    fn try_claim_named(
+        active_name: &str,
+        show_name: &str,
+        on_wake: impl Fn() + Send + 'static,
+    ) -> Option<Self> {
+        use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{
+            CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
+        use windows::core::HSTRING;
+
+        let active_h = unsafe { CreateEventW(None, true, false, &HSTRING::from(active_name)) }.ok()?;
+        let existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        let active = OwnedEvent(active_h);
+        let show_h = unsafe { CreateEventW(None, false, false, &HSTRING::from(show_name)) }.ok()?;
+        let show = OwnedEvent(show_h);
+        if existed {
+            unsafe {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+                let _ = SetEvent(show.0);
+            }
+            return None;
+        }
+        let stop_h = unsafe { CreateEventW(None, true, false, None) }.ok()?;
+        let stop = std::sync::Arc::new(OwnedEvent(stop_h));
+        let cancel = stop.clone();
+        let worker = std::thread::Builder::new()
+            .name("setup-wake".into())
+            .spawn(move || {
+                let handles = [cancel.raw(), show.raw()];
+                loop {
+                    let result = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+                    if result.0 != WAIT_OBJECT_0.0 + 1 {
+                        break;
+                    }
+                    on_wake();
+                }
+            })
+            .ok();
+        Some(Self {
+            stop,
+            _active: active,
+            worker,
+        })
+    }
+}
+
+impl Drop for SetupLock {
+    fn drop(&mut self) {
+        use windows::Win32::System::Threading::SetEvent;
+        unsafe {
+            let _ = SetEvent(self.stop.0);
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_lock_excludes_second_claim_and_wakes_owner() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let active = format!("Local\\gravecord-test-setup-{}-{suffix}.active", std::process::id());
+        let show = format!("Local\\gravecord-test-setup-{}-{suffix}.show", std::process::id());
+        let wakes = std::sync::Arc::new(AtomicUsize::new(0));
+        let wakes_cb = wakes.clone();
+        let first = SetupLock::try_claim_named(&active, &show, move || {
+            wakes_cb.fetch_add(1, Ordering::SeqCst);
+        })
+        .expect("first claim succeeds");
+        assert!(SetupLock::try_claim_named(&active, &show, || {}).is_none());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while wakes.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        drop(first);
+        assert!(SetupLock::try_claim_named(&active, &show, || {}).is_some());
+    }
 
     #[test]
     fn a_startup_command_is_matched_to_its_install_folder() {

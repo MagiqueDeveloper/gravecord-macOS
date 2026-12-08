@@ -20,8 +20,8 @@ use crate::spinner::{self, Clip};
 use crate::updater::launch::{Phase, Progress};
 use gpui::{
     AnyElement, App, AppContext as _, Bounds, Context, FontWeight, IntoElement, MouseButton,
-    Render, RenderImage, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions, div,
-    img, prelude::*, px, rgb, rgba, size,
+    Render, RenderImage, TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowHandle,
+    WindowOptions, div, img, prelude::*, px, rgb, rgba, size, svg,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -36,10 +36,13 @@ pub const HEIGHT: f32 = 350.;
 const CLOSE_AFTER_MAIN: Duration = Duration::from_millis(100);
 /// How often the splash reads the launch's progress.
 const POLL: Duration = Duration::from_millis(50);
-/// How long the splash stays after the setup was started, unless the setup closes it first. Chosen here (the official
-/// host quits at once): the setup gives a running app 8 s to exit after asking, so this ends well within that even
-/// when the setup asked before the splash existed.
-pub const HOLD_FOR_SETUP: Duration = Duration::from_secs(5);
+/// How long the splash stays after the setup was started, unless the setup closes it first (`dc-setup` waits up to
+/// 10 s after opening its own splash). Long enough to cover Windows Defender scanning a fresh setup exe on first run.
+pub const HOLD_FOR_SETUP: Duration = Duration::from_secs(8);
+/// Seconds with no incoming download bytes before offering an explicit "Open anyway" escape hatch.
+const STALL_AFTER: Duration = Duration::from_secs(6);
+const SUBTLE_TEXT: u32 = 0xb5bac1;
+const BRAND_RING: u32 = 0x5865f22e;
 
 /// `--account-grey`, the window and `#splash`.
 const ACCOUNT_GREY: u32 = 0x282b30;
@@ -149,26 +152,128 @@ impl Status {
 
 pub struct UpdateSplash {
     status: Status,
+    bytes: Option<(u64, u64)>,
+    speed_anchor: Option<(Instant, u64)>,
+    speed_bps: Option<f64>,
+    last_byte_change: Instant,
+    stalled: bool,
+    progress_handle: Option<Arc<Progress>>,
     clip: Option<Arc<Clip>>,
     shown: Option<(usize, Arc<RenderImage>)>,
     started: Instant,
 }
 
 impl UpdateSplash {
-    fn new(status: Status) -> Self {
+    fn new(status: Status, progress_handle: Option<Arc<Progress>>) -> Self {
+        let now = Instant::now();
         Self {
             status,
+            bytes: None,
+            speed_anchor: None,
+            speed_bps: None,
+            last_byte_change: now,
+            stalled: false,
+            progress_handle,
             clip: None,
             shown: None,
-            started: Instant::now(),
+            started: now,
         }
     }
 
-    fn set_status(&mut self, status: Status, cx: &mut Context<Self>) {
-        if self.status != status {
-            self.status = status;
+    fn sync_phase(&mut self, phase: Phase, now: Instant, cx: &mut Context<Self>) {
+        let next_status = Status::from_phase(phase);
+        let next_bytes = match phase {
+            Phase::Downloading { done, total } if total > 0 => Some((done.min(total), total)),
+            _ => None,
+        };
+        let mut dirty = self.status != next_status || self.bytes != next_bytes;
+        if let Some((done, _)) = next_bytes {
+            match self.speed_anchor {
+                Some((at, start_bytes)) if done >= start_bytes => {
+                    let elapsed = now.saturating_duration_since(at).as_secs_f64();
+                    if elapsed >= 0.5 && done > start_bytes {
+                        let instant = (done - start_bytes) as f64 / elapsed;
+                        self.speed_bps = Some(match self.speed_bps {
+                            Some(prev) => prev * 0.5 + instant * 0.5,
+                            None => instant,
+                        });
+                        if elapsed >= 1.0 {
+                            self.speed_anchor = Some((now, done));
+                        }
+                        dirty = true;
+                    }
+                }
+                _ => {
+                    self.speed_anchor = Some((now, done));
+                    self.speed_bps = None;
+                }
+            }
+            if self.bytes.map(|(prev, _)| prev) != Some(done) {
+                self.last_byte_change = now;
+                if self.stalled {
+                    self.stalled = false;
+                    dirty = true;
+                }
+            } else if !self.stalled
+                && now.saturating_duration_since(self.last_byte_change) >= STALL_AFTER
+            {
+                self.stalled = true;
+                self.speed_bps = None;
+                dirty = true;
+            }
+        } else if matches!(phase, Phase::Checking) {
+            self.speed_anchor = None;
+            self.speed_bps = None;
+            if !matches!(self.status, Status::Checking) {
+                self.last_byte_change = now;
+                self.stalled = false;
+            } else if !self.stalled
+                && now.saturating_duration_since(self.last_byte_change) >= STALL_AFTER
+            {
+                self.stalled = true;
+                dirty = true;
+            }
+        } else {
+            self.speed_anchor = None;
+            self.speed_bps = None;
+            self.last_byte_change = now;
+            if self.stalled {
+                self.stalled = false;
+                dirty = true;
+            }
+        }
+        self.status = next_status;
+        self.bytes = next_bytes;
+        if dirty {
             cx.notify();
         }
+    }
+
+    fn detail_line(&self) -> Option<String> {
+        if self.stalled {
+            return Some("Connection slow \u{2014} waiting\u{2026}".to_owned());
+        }
+        if let Some((done, total)) = self.bytes {
+            let pct = done.saturating_mul(100) / total.max(1);
+            let base = format!(
+                "{pct}% \u{2022} {:.1} / {:.1} MB",
+                done as f64 / 1_000_000.,
+                total as f64 / 1_000_000.,
+            );
+            return Some(match self.speed_bps {
+                Some(bps) if bps >= 1_000_000. => {
+                    format!("{base} \u{2022} {:.1} MB/s", bps / 1_000_000.)
+                }
+                Some(bps) if bps >= 1_000. => {
+                    format!("{base} \u{2022} {:.0} KB/s", bps / 1_000.)
+                }
+                _ => base,
+            });
+        }
+        if matches!(self.status, Status::Installing { .. }) {
+            return Some("Preparing installer\u{2026}".to_owned());
+        }
+        None
     }
 
     /// The spinner's frame for now, made into a picture when it changes; the one before is released.
@@ -244,6 +349,56 @@ impl Render for UpdateSplash {
                 .h(px(8.))
                 .into_any_element(),
         };
+        let artwork: AnyElement = match frame {
+            Some(frame) => img(frame).size(px(200.)).into_any_element(),
+            None => div()
+                .size(px(200.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .size(px(96.))
+                        .rounded_full()
+                        .bg(rgba(BRAND_RING))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            svg()
+                                .path("icons/sb_discord.svg")
+                                .size(px(52.))
+                                .text_color(rgb(WHITE)),
+                        ),
+                )
+                .into_any_element(),
+        };
+        let detail = self.detail_line();
+        let skip_button = (self.stalled && self.progress_handle.is_some()).then(|| {
+            let handle = self.progress_handle.clone();
+            div()
+                .id("update-splash-skip")
+                .occlude()
+                .mt(px(8.))
+                .px(px(12.))
+                .py(px(4.))
+                .rounded(px(6.))
+                .bg(rgba(BAR_TRACK))
+                .hover(|s| s.bg(rgba(0xffffff2e)))
+                .cursor_pointer()
+                .font_family(SANS)
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .font_weight(FontWeight(500.))
+                .text_color(rgb(WHITE))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, _| {
+                    if let Some(progress) = &handle {
+                        progress.skip();
+                    }
+                })
+                .child("Open anyway")
+        });
         div()
             .parity("update-splash")
             .size_full()
@@ -252,6 +407,7 @@ impl Render for UpdateSplash {
             .items_center()
             .justify_center()
             .pb(px(10.))
+            .window_control_area(WindowControlArea::Drag)
             .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
             .child(
                 div()
@@ -265,7 +421,7 @@ impl Render for UpdateSplash {
                             .parity("update-splash-image")
                             .size(px(200.))
                             .flex_none()
-                            .children(frame.map(|frame| img(frame).size(px(200.)))),
+                            .child(artwork),
                     )
                     // The rest of the picture's line box, below its baseline.
                     .child(div().h(px(IMAGE_LINE - 200.)).flex_none())
@@ -293,7 +449,21 @@ impl Render for UpdateSplash {
                                     .whitespace_nowrap()
                                     .child(self.status.text()),
                             )
-                            .child(progress),
+                            .child(progress)
+                            .children(detail.map(|text| {
+                                div()
+                                    .mt(px(8.))
+                                    .w(px(260.))
+                                    .font_family(SANS)
+                                    .text_size(px(12.))
+                                    .line_height(px(16.))
+                                    .font_features(super::voice_message::tnum())
+                                    .text_color(rgb(SUBTLE_TEXT))
+                                    .text_center()
+                                    .whitespace_nowrap()
+                                    .child(text)
+                            }))
+                            .children(skip_button),
                     ),
             )
     }
@@ -303,7 +473,9 @@ impl Render for UpdateSplash {
 fn open(
     cx: &mut App,
     status: Status,
+    progress_handle: Option<Arc<Progress>>,
     show: bool,
+    focus: bool,
     fonts: &RefCell<Option<std::thread::JoinHandle<anyhow::Result<()>>>>,
     spinner_clip: bool,
 ) -> Option<WindowHandle<UpdateSplash>> {
@@ -317,7 +489,7 @@ fn open(
                 appears_transparent: true,
                 ..Default::default()
             }),
-            focus: false,
+            focus,
             show,
             is_resizable: false,
             app_id: Some("gravecord".into()),
@@ -325,7 +497,7 @@ fn open(
         },
         |_, cx| {
             crate::join_fonts(fonts);
-            cx.new(|_| UpdateSplash::new(status))
+            cx.new(|_| UpdateSplash::new(status, progress_handle))
         },
     );
     let window = match opened {
@@ -390,6 +562,7 @@ pub(crate) type Quit = Rc<dyn Fn(&mut App)>;
 /// Shows the splash while the launch update runs: quits once the setup is started (and has closed the splash, or
 /// [`HOLD_FOR_SETUP`] passed), or opens the main window (`open_main`) when there is nothing to install after all,
 /// closing the splash after it.
+#[cfg(all(test, feature = "capture"))]
 pub(crate) fn run(
     cx: &mut App,
     progress: Arc<Progress>,
@@ -399,11 +572,36 @@ pub(crate) fn run(
     open_main: Box<dyn FnOnce(&mut App)>,
     quit: Quit,
 ) {
-    let Some(window) = open(cx, Status::from_phase(progress.phase()), show, fonts, true) else {
+    run_with_focus(cx, progress, show, show, fonts, restore, open_main, quit);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_with_focus(
+    cx: &mut App,
+    progress: Arc<Progress>,
+    show: bool,
+    focus: bool,
+    fonts: &RefCell<Option<std::thread::JoinHandle<anyhow::Result<()>>>>,
+    restore: crate::RestoreTarget,
+    open_main: Box<dyn FnOnce(&mut App)>,
+    quit: Quit,
+) {
+    let Some(window) = open(
+        cx,
+        Status::from_phase(progress.phase()),
+        Some(progress.clone()),
+        show,
+        focus && show,
+        fonts,
+        true,
+    ) else {
         // No splash: the update goes on without one.
         wait_without_window(cx, progress, open_main, quit);
         return;
     };
+    if show && focus {
+        cx.activate(true);
+    }
     *restore.borrow_mut() = Some((window.into(), None));
     let launched = Rc::new(Cell::new(false));
     let quit_called = Rc::new(Cell::new(false));
@@ -430,10 +628,10 @@ pub(crate) fn run(
         loop {
             cx.background_executor().timer(POLL).await;
             let phase = progress.phase();
+            // The executor's clock (a test's fake one), not the wall clock.
+            let now = cx.background_executor().now();
             if window
-                .update(cx, |view, _, cx| {
-                    view.set_status(Status::from_phase(phase), cx)
-                })
+                .update(cx, |view, _, cx| view.sync_phase(phase, now, cx))
                 .is_err()
             {
                 // The splash is gone (closed, or by the setup): guarantee exit if main never opened.
@@ -442,8 +640,6 @@ pub(crate) fn run(
                 }
                 break;
             }
-            // The executor's clock (a test's fake one), not the wall clock.
-            let now = cx.background_executor().now();
             if matches!(phase, Phase::Quit | Phase::Handover) && held_since.is_none() {
                 held_since = Some(now);
             }
@@ -523,7 +719,7 @@ pub(crate) fn preview(
     capture: Option<(std::path::PathBuf, u64)>,
     fonts: &RefCell<Option<std::thread::JoinHandle<anyhow::Result<()>>>>,
 ) {
-    let Some(window) = open(cx, status, true, fonts, false) else {
+    let Some(window) = open(cx, status, None, true, false, fonts, false) else {
         cx.quit();
         return;
     };
@@ -809,5 +1005,28 @@ mod run_tests {
         assert!(!open(cx, window));
         assert!(open(cx, main));
         assert_eq!(run.seen.quit_at.get(), None);
+    }
+
+    #[test]
+    fn detail_line_formats_live_download_speed() {
+        let mut splash = UpdateSplash::new(
+            Status::Downloading {
+                current: 1,
+                total: 1,
+                progress: Some(42.),
+            },
+            None,
+        );
+        splash.bytes = Some((18_900_000, 44_600_000));
+        splash.speed_bps = Some(95_000.);
+        assert_eq!(
+            splash.detail_line().as_deref(),
+            Some("42% \u{2022} 18.9 / 44.6 MB \u{2022} 95 KB/s")
+        );
+        splash.speed_bps = Some(2_400_000.);
+        assert_eq!(
+            splash.detail_line().as_deref(),
+            Some("42% \u{2022} 18.9 / 44.6 MB \u{2022} 2.4 MB/s")
+        );
     }
 }

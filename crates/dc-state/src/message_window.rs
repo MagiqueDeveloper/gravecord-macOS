@@ -544,15 +544,23 @@ impl<T: Windowed> ChannelWindow<T> {
 
     /// `jumpToPresent(limit)` from the caches, when `has_present`.
     pub fn jump_to_present(&mut self, array: &mut Vec<T>, limit: usize) {
-        let mut newer = self.after.extract_all();
+        let had_more_before = self.has_more_before;
+        let before_at_edge = !had_more_before;
+        let newer = self.after.extract_all();
+        self.after.was_at_edge = false;
         self.has_more_after = false;
-        let split = newer.len().saturating_sub(limit);
-        let keep = newer.split_off(split);
-        let window = std::mem::take(array);
-        self.before.cache(true, window, false);
-        self.before.cache(true, newer, false);
+        // Combine the live window with `after` (contiguous tail) before slicing the newest `limit` messages so
+        // jumping to present when `after` is empty (already at present) or smaller than `limit` never wipes the
+        // window or leaves it under-filled with leading skeletons.
+        let mut combined = std::mem::take(array);
+        combined.extend(newer);
+        let split = combined.len().saturating_sub(limit);
+        let keep = combined.split_off(split);
+        if !combined.is_empty() {
+            self.before.cache(true, combined, before_at_edge);
+        }
         self.merge(array, keep, false, false);
-        self.has_more_before = !self.before.is_empty();
+        self.has_more_before = had_more_before || !self.before.is_empty();
         self.jumped = true;
         self.jump_target_id = None;
         self.jump_target_offset = 0;
@@ -1127,6 +1135,45 @@ mod tests {
         assert!(window.has_more_before);
         assert!(window.jumped_to_present && !window.jump_flash);
         assert_eq!(window.jump_target_id, None);
+    }
+
+    #[test]
+    fn jump_to_present_with_empty_or_short_after_cache_keeps_full_window_and_edge() {
+        // Already at present (`after` empty, e.g. scrolled up slightly within loaded history): never empties `array`.
+        let mut window = ready();
+        window.has_more_before = false;
+        let mut array = range(1, 50);
+        assert!(window.has_present());
+        window.jump_to_present(&mut array, 30);
+        assert_eq!(ids(&array), (21..=50).collect::<Vec<_>>());
+        assert!(window.has_more_before);
+        assert!(window.before_cache().was_at_edge());
+        assert_eq!(
+            ids(window.before_cache().messages()),
+            (1..=20).collect::<Vec<_>>()
+        );
+
+        // Short complete channel: does not invent `has_more_before` skeletons.
+        let mut short_win = ready();
+        short_win.has_more_before = false;
+        let mut short_arr = range(1, 12);
+        short_win.jump_to_present(&mut short_arr, 50);
+        assert_eq!(ids(&short_arr), (1..=12).collect::<Vec<_>>());
+        assert!(!short_win.has_more_before);
+        assert!(short_win.before_cache().is_empty());
+
+        // Short `after` cache (< limit): backfills from the live window to keep a full `limit` page.
+        let mut partial_win = ready();
+        partial_win.has_more_before = true;
+        let mut partial_arr = range(1, 60);
+        partial_win.after.cache(false, range(61, 70), true);
+        partial_win.has_more_after = true;
+        assert!(partial_win.has_present());
+        partial_win.jump_to_present(&mut partial_arr, 30);
+        assert_eq!(ids(&partial_arr), (41..=70).collect::<Vec<_>>());
+        assert!(!partial_win.has_more_after);
+        assert!(partial_win.has_more_before);
+        assert!(!partial_win.after_cache().was_at_edge());
     }
 
     #[test]

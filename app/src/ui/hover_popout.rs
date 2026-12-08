@@ -37,12 +37,14 @@ pub(super) struct Wait {
     pub millis: u64,
 }
 
-/// The parts of a popout that count as over it: its body, and the caret that points at the trigger (either side).
+/// The parts of a popout that count as over it: its body, the caret that points at the trigger (either side),
+/// or an expanded submenu spawned from inside the body (such as "Store options" under "Play").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Region {
     Body,
     Caret,
     FlippedCaret,
+    Submenu,
 }
 
 impl Region {
@@ -51,6 +53,7 @@ impl Region {
             Region::Body => 1,
             Region::Caret => 2,
             Region::FlippedCaret => 4,
+            Region::Submenu => 8,
         }
     }
 }
@@ -65,6 +68,8 @@ pub(super) struct HoverPopout {
     /// The regions of the popout under the pointer, one bit each, so leaving one for another in the same move does
     /// not read as leaving the popout.
     over_popout: u8,
+    /// Held open while a clicked nested popover (e.g. Play -> Store options) belongs to this hover popout.
+    pinned: bool,
     /// Bumped by every event: a wait that was started before the latest event is stale.
     generation: u64,
 }
@@ -93,8 +98,49 @@ impl HoverPopout {
         self.shown
     }
 
+    /// Whether a DM-list BetterActivities hover popout (`dm-{user}-*` or `dm-peek-{user}-*`) is currently shown.
+    /// Keeps the owning DM row in its hovered layout while the pointer visits the occluding caret, card, or submenu
+    /// so the close button does not unmount and shift the truncated status icon horizontally under the cursor.
+    pub fn shown_for_dm_user(&self, user: dc_state::Id) -> bool {
+        if !self.shown {
+            return false;
+        }
+        let Some(key) = self.key.as_deref() else {
+            return false;
+        };
+        let Some(rest) = key
+            .strip_prefix("dm-peek-")
+            .or_else(|| key.strip_prefix("dm-"))
+        else {
+            return false;
+        };
+        let Some((id_part, _)) = rest.split_once('-') else {
+            return false;
+        };
+        id_part.parse::<dc_state::Id>().ok() == Some(user)
+    }
+
+    /// Pins or unpins the open popout of `key` (for example while a clicked dropdown inside it is expanded).
+    /// Unpinning clears any stale submenu hover bit and schedules closing if the pointer is already outside.
+    pub fn set_pinned(&mut self, key: &str, pinned: bool) -> Option<Wait> {
+        if !self.shown || self.key.as_deref() != Some(key) {
+            return None;
+        }
+        if self.pinned == pinned {
+            return None;
+        }
+        self.pinned = pinned;
+        if pinned {
+            self.bump();
+            None
+        } else {
+            self.over_popout &= !Region::Submenu.bit();
+            self.leave()
+        }
+    }
+
     fn hovered(&self) -> bool {
-        self.over_trigger || self.over_popout != 0
+        self.pinned || self.over_trigger || self.over_popout != 0
     }
 
     /// The pointer entered the trigger `key`. Another trigger's popout gives way to it.
@@ -193,9 +239,11 @@ impl HoverPopout {
 }
 
 /// Where a view keeps its [`HoverPopout`].
+#[cfg(all(test, feature = "capture"))]
 pub(super) type Slot<V> = fn(&mut V) -> &mut HoverPopout;
 
 /// Runs `wait`, then applies it.
+#[cfg(all(test, feature = "capture"))]
 fn schedule<V: 'static>(wait: Option<Wait>, slot: Slot<V>, cx: &mut Context<V>) {
     let Some(wait) = wait else {
         return;
@@ -214,6 +262,7 @@ fn schedule<V: 'static>(wait: Option<Wait>, slot: Slot<V>, cx: &mut Context<V>) 
 }
 
 /// For a trigger's `on_hover`: the pointer entered or left the trigger `key`.
+#[cfg(all(test, feature = "capture"))]
 pub(super) fn trigger<V: 'static>(
     view: &mut V,
     slot: Slot<V>,
@@ -233,6 +282,7 @@ pub(super) fn trigger<V: 'static>(
 
 /// Wraps a region of the popout of `key`: it takes the pointer (nothing under it reacts) and keeps the popout open
 /// while the pointer is over it.
+#[cfg(all(test, feature = "capture"))]
 pub(super) fn region<V: 'static>(
     slot: Slot<V>,
     key: SharedString,
@@ -256,11 +306,91 @@ pub(super) fn region<V: 'static>(
         .child(child)
 }
 
-fn root_slot(root: &mut Root) -> &mut HoverPopout {
-    &mut root.hover_popout
-}
-
 impl Root {
+    pub(super) fn schedule_root_hover_popout(&mut self, wait: Option<Wait>, cx: &mut Context<Self>) {
+        let Some(wait) = wait else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(wait.millis))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.hover_popout.fire(wait.generation) {
+                    this.sync_distributor_menu_to_hover_popout();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Clears any nested menu owned by a hover popout that is no longer shown.
+    pub(super) fn sync_distributor_menu_to_hover_popout(&mut self) {
+        if let Some(owner) = self.distributor_menu_hover_owner.as_deref()
+            && !self.hover_popout.shown(owner)
+        {
+            self.distributor_menu = None;
+            self.distributor_menu_hover_owner = None;
+        }
+        if let Some(owner) = self
+            .context
+            .open
+            .as_ref()
+            .and_then(|open| open.hover_owner.as_deref())
+            && !self.hover_popout.shown(owner)
+        {
+            self.context.open = None;
+        }
+    }
+
+    /// Dismisses the active hover popout immediately and clears any nested distributor menu it owned.
+    pub(super) fn dismiss_hover_popout(&mut self) {
+        self.hover_popout.dismiss();
+        self.sync_distributor_menu_to_hover_popout();
+    }
+
+    /// Opens a Play-on-Distributor "Store options" menu, pinning its owning hover popout when opened inside one.
+    pub(super) fn open_distributor_menu(
+        &mut self,
+        menu_key: String,
+        hover_owner: Option<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(prev_menu) = self.context.open.take()
+            && let Some(prev_owner) = prev_menu.hover_owner
+            && hover_owner.as_ref() != Some(&prev_owner)
+        {
+            let wait = self.hover_popout.set_pinned(&prev_owner, false);
+            self.schedule_root_hover_popout(wait, cx);
+        }
+        if let Some(prev_owner) = self.distributor_menu_hover_owner.take()
+            && hover_owner.as_ref() != Some(&prev_owner)
+        {
+            let wait = self.hover_popout.set_pinned(&prev_owner, false);
+            self.schedule_root_hover_popout(wait, cx);
+        }
+        if let Some(owner) = hover_owner.as_ref() {
+            let _ = self.hover_popout.set_pinned(owner, true);
+        }
+        self.distributor_menu = Some(menu_key);
+        self.distributor_menu_hover_owner = hover_owner;
+        cx.notify();
+    }
+
+    /// Closes the open Play-on-Distributor "Store options" menu and unpins its owning hover popout (if any).
+    pub(super) fn close_distributor_menu(&mut self, cx: &mut Context<Self>) -> bool {
+        let had = self.distributor_menu.take().is_some();
+        if let Some(owner) = self.distributor_menu_hover_owner.take() {
+            let wait = self.hover_popout.set_pinned(&owner, false);
+            self.schedule_root_hover_popout(wait, cx);
+        }
+        if had {
+            cx.notify();
+        }
+        had
+    }
+
     /// For a trigger's `on_hover`: the pointer entered or left the trigger `key`.
     pub(super) fn hover_popout_trigger(
         &mut self,
@@ -269,7 +399,14 @@ impl Root {
         inside: bool,
         cx: &mut Context<Self>,
     ) {
-        trigger(self, root_slot, key, timing, inside, cx);
+        let wait = if inside {
+            self.hover_popout.enter_trigger(key, timing)
+        } else {
+            self.hover_popout.leave_trigger(&key)
+        };
+        self.sync_distributor_menu_to_hover_popout();
+        self.schedule_root_hover_popout(wait, cx);
+        cx.notify();
     }
 
     /// A region of the popout of `key` (see [`region`]).
@@ -280,7 +417,20 @@ impl Root {
         child: impl IntoElement,
         cx: &mut Context<Self>,
     ) -> Stateful<gpui::Div> {
-        region(root_slot, key, part, child, cx)
+        div()
+            .id(ElementId::Name(format!("hover-popout-{part:?}").into()))
+            .flex()
+            .flex_none()
+            .occlude()
+            .on_hover(cx.listener(move |this, inside: &bool, _, cx| {
+                if *inside {
+                    this.hover_popout.enter_popout(&key, part);
+                } else {
+                    let wait = this.hover_popout.leave_popout(&key, part);
+                    this.schedule_root_hover_popout(wait, cx);
+                }
+            }))
+            .child(child)
     }
 
     /// Whether the popout of the trigger `key` is open.
@@ -421,6 +571,54 @@ mod tests {
         assert!(!hover.shown("icon"));
         assert!(!hover.fire(close.generation));
         assert!(!hover.dismiss());
+    }
+
+    #[test]
+    fn dm_user_prefix_matches_dm_and_dm_peek_keys_only() {
+        let mut hover = HoverPopout::default();
+        assert!(!hover.shown_for_dm_user(42));
+        hover.enter_trigger("dm-peek-42-0".into(), super::INTERACTIVE_TOOLTIP);
+        assert!(hover.shown_for_dm_user(42));
+        assert!(!hover.shown_for_dm_user(4));
+        assert!(!hover.shown_for_dm_user(420));
+        hover.enter_trigger("dm-99-1".into(), super::INTERACTIVE_TOOLTIP);
+        assert!(hover.shown_for_dm_user(99));
+        assert!(!hover.shown_for_dm_user(42));
+        hover.enter_trigger("member-99-0".into(), super::INTERACTIVE_TOOLTIP);
+        assert!(!hover.shown_for_dm_user(99));
+    }
+
+    #[test]
+    fn pinned_submenu_holds_popout_open_and_unpinning_closes_when_outside() {
+        let mut hover = opened();
+        assert_eq!(hover.set_pinned("icon", true), None);
+        // Leaving trigger while Store options is open does NOT schedule a close.
+        assert_eq!(hover.leave_trigger("icon"), None);
+        hover.enter_popout("icon", Region::Body);
+        hover.enter_popout("icon", Region::Submenu);
+        assert_eq!(hover.leave_popout("icon", Region::Body), None);
+        assert_eq!(hover.leave_popout("icon", Region::Submenu), None);
+        assert!(hover.shown("icon"));
+        // Unpinning while pointer is outside immediately yields the close wait.
+        let wait = hover
+            .set_pinned("icon", false)
+            .expect("close wait after unpinning outside");
+        assert!(hover.fire(wait.generation));
+        assert!(!hover.shown("icon"));
+    }
+
+    #[test]
+    fn switching_triggers_resets_pinned_submenu_state() {
+        let mut hover = HoverPopout::default();
+        hover.enter_trigger("dm-1-0".into(), super::INTERACTIVE_TOOLTIP);
+        hover.set_pinned("dm-1-0", true);
+        hover.enter_trigger("dm-2-0".into(), super::INTERACTIVE_TOOLTIP);
+        assert!(hover.shown("dm-2-0"));
+        let wait = hover
+            .leave_trigger("dm-2-0")
+            .expect("new trigger must not inherit old pin");
+        assert!(hover.fire(wait.generation));
+        assert!(!hover.shown("dm-2-0"));
     }
 }
 

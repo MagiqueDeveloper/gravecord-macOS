@@ -459,6 +459,8 @@ type RestoreTarget =
     Rc<RefCell<Option<(gpui::AnyWindowHandle, Option<gpui::Entity<shell::Shell>>)>>>;
 
 /// Answers later launches (`instance`): restores the window `target` names and tells the launch it was handled.
+/// If a second click arrives during early startup before any window is registered, waits briefly so the request
+/// is never dropped silently.
 fn serve_restore_requests(
     mut requests: tokio::sync::mpsc::Receiver<()>,
     target: RestoreTarget,
@@ -467,7 +469,18 @@ fn serve_restore_requests(
 ) {
     cx.spawn(async move |cx| {
         while requests.recv().await.is_some() {
-            let current = target.borrow().clone();
+            let mut current = target.borrow().clone();
+            if current.is_none() {
+                for _ in 0..100 {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(25))
+                        .await;
+                    current = target.borrow().clone();
+                    if current.is_some() {
+                        break;
+                    }
+                }
+            }
             if let Some((window, shell)) = current {
                 let main = shell.is_some();
                 if window
@@ -494,29 +507,75 @@ fn serve_restore_requests(
     .detach();
 }
 
-/// Brings back the window a later launch asked for: the main window through its own restore (tray, minimized), the
-/// update splash, which has neither, by activating it.
+/// Brings back the window a later launch asked for: un-hides and focuses on Windows (including a splash that
+/// started hidden via `--start-minimized`), and activates normally in tests / other platforms.
 fn restore_target_window(window: &mut gpui::Window, main: bool) {
-    if main {
+    if main || (!storage::is_capture_run() && cfg!(windows)) {
         notifications::restore_window(window);
     } else {
         window.activate_window();
     }
 }
 
-/// Waits for the core faces to be registered; the first window to paint calls it, later calls do nothing.
+/// Set when core `gg sans` fonts could not be downloaded at launch (e.g. first run with no internet),
+/// so we can fetch and apply them automatically once the gateway comes online.
+static CORE_FONTS_MISSING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static CORE_FONTS_RETRYING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static CORE_FONT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// Waits for the core faces to be registered; on offline cold starts falls back to system fonts
+/// instead of aborting with no window, and marks them for background retry on reconnect.
 pub(crate) fn join_fonts(fonts: &RefCell<Option<std::thread::JoinHandle<Result<()>>>>) {
     let Some(task) = fonts.borrow_mut().take() else {
         return;
     };
     match task.join() {
-        Ok(Ok(())) => {}
-        #[cfg(target_os = "macos")]
-        Ok(Err(error)) => tracing::warn!(%error, "using system fonts"),
-        #[cfg(not(target_os = "macos"))]
-        Ok(Err(error)) => panic!("gg sans must load: {error:#}"),
-        Err(_) => panic!("gg sans must load"),
+        Ok(Ok(())) => {
+            CORE_FONTS_MISSING.store(false, std::sync::atomic::Ordering::Release);
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "gg sans unavailable at launch; falling back to system font until online");
+            CORE_FONTS_MISSING.store(true, std::sync::atomic::Ordering::Release);
+        }
+        Err(_) => {
+            tracing::warn!("font loader thread failed; falling back to system font until online");
+            CORE_FONTS_MISSING.store(true, std::sync::atomic::Ordering::Release);
+        }
     }
+}
+
+/// Retries loading core `gg sans` fonts in the background after an offline startup once connectivity returns.
+pub(crate) fn retry_missing_core_fonts(cx: &mut App) {
+    use std::sync::atomic::Ordering;
+    if !CORE_FONTS_MISSING.load(Ordering::Acquire)
+        || CORE_FONTS_RETRYING.swap(true, Ordering::AcqRel)
+    {
+        return;
+    }
+    let text_system = cx.text_system().clone();
+    cx.spawn(async move |cx| {
+        let loaded = cx
+            .background_executor()
+            .spawn(async move {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .ok()?;
+                let client = dc_http::Client::new(Token::new(""), Identity::new()).ok()?;
+                rt.block_on(fonts::load_core_paths(&client)).ok()
+            })
+            .await;
+        if let Some(paths) = loaded
+            && text_system.add_font_files(paths).is_ok()
+        {
+            CORE_FONTS_MISSING.store(false, Ordering::Release);
+            cx.update(|cx| cx.refresh_windows());
+        }
+        CORE_FONTS_RETRYING.store(false, Ordering::Release);
+    })
+    .detach();
 }
 
 fn main() -> std::process::ExitCode {
@@ -700,6 +759,11 @@ fn run() -> Result<()> {
     }
     // A copy started by Reload waits for the old one to release the single instance.
     relaunch::wait_for_predecessor();
+    // If an in-place update installer is already running (e.g. the user End-Tasked gravecord mid-update
+    // and relaunched right away), surface its live progress splash instead of locking files or exiting blindly.
+    if updater::wake_running_setup_for_current_exe() {
+        return Ok(());
+    }
     let (mut instance, instance_error) = match instance::claim() {
         Ok(instance::Launch::Forwarded) => return Ok(()),
         Ok(instance::Launch::Unresponsive) => {
@@ -766,10 +830,10 @@ fn run() -> Result<()> {
         updater::launch::begin(process_started, primary, carry.clone()),
         false,
     );
-    // A real staged setup was already started: exit right away before spinning up Tokio, DirectWrite, or D3D11 so
-    // the single-instance claim and exe lock release immediately (scripted capture runs still exercise the splash).
+    // A staged setup launched during a minimized autostart needs no splash: exit right away to release locks.
+    // Interactive launches keep the update splash visible until `dc-setup`'s own splash opens and sends WM_CLOSE.
     let handing_over = matches!(launch, updater::launch::Start::Installed);
-    if handing_over && !scripted_handover {
+    if handing_over && carry.minimized && !scripted_handover {
         drop(instance);
         storage::flush();
         return Ok(());
@@ -894,21 +958,18 @@ fn run() -> Result<()> {
                     Some(paths) => paths,
                     None => {
                         // The fonts are public files: no login is needed (or known) yet.
+                        // Cap the wait so an offline first start shows the window cleanly instead of hanging.
                         let font_client = dc_http::Client::new(Token::new(""), Identity::new())?;
-                        if cfg!(feature = "capture") {
-                            font_handle.block_on(fonts::load_all_paths(&font_client))?
-                        } else {
-                            font_handle.block_on(async {
-                                let download = fonts::load_core_paths(&font_client);
-                                if cfg!(target_os = "macos") {
-                                    tokio::time::timeout(std::time::Duration::from_secs(8), download)
-                                        .await
-                                        .context("font download timed out")?
-                                } else {
-                                    download.await
-                                }
-                            })?
-                        }
+                        let fetch = async {
+                            if cfg!(feature = "capture") {
+                                fonts::load_all_paths(&font_client).await
+                            } else {
+                                fonts::load_core_paths(&font_client).await
+                            }
+                        };
+                        font_handle
+                            .block_on(tokio::time::timeout(CORE_FONT_TIMEOUT, fetch))
+                            .context("timed out fetching core fonts")??
                     }
                 };
                 start_trace::mark("fonts_read");
@@ -923,12 +984,15 @@ fn run() -> Result<()> {
                 perf::checkpoint("fonts_added");
                 Ok(())
             });
-            // The launch check ran beside the work above; the main window waits for its answer until the deadline.
+            // The launch check ran beside the work above. Wait only briefly without a window so fast LAN
+            // answers / immediate offline errors skip any flash, while anything longer surfaces the
+            // "Checking for updates..." / "Installing updates..." splash right away.
             let updating = match launch {
                 updater::launch::Start::Checking { progress, until } => {
-                    let decided = progress.wait_decided(until);
+                    let brief_until = (process_started + updater::launch::FAST_CHECK_WAIT).min(until);
+                    let current = progress.wait_brief(brief_until);
                     start_trace::mark("launch_check_decided");
-                    match decided {
+                    match current {
                         updater::launch::Phase::Start => None,
                         _ => Some(progress),
                     }
@@ -1223,10 +1287,11 @@ fn run() -> Result<()> {
                         }
                         cx.quit();
                     });
-                    ui::update_splash::run(
+                    ui::update_splash::run_with_focus(
                         cx,
                         progress,
                         !hidden,
+                        !hidden && !flags.inactive,
                         &fonts_added,
                         restore_target,
                         Box::new(open_main),

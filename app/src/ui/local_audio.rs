@@ -187,6 +187,8 @@ pub(super) struct AudioSync {
     outbox: Arc<Mutex<Outbox>>,
     /// The Soundboard Volume, sent a second after the last move (`r().debounce(e => updateSetting({volume: e}), 1e3)`).
     soundboard: Debounced,
+    /// The Soundmoji Volume (`voice_and_video.soundmoji_volume`, 5.11), debounced like Soundboard Volume.
+    soundmoji: Debounced,
 }
 
 /// One settings write that waits for its control to rest: each change replaces the PATCH value and moves the time it
@@ -433,6 +435,14 @@ impl Root {
                 super::settings::set_soundboard_volume(volume);
             }
         }
+        // `soundmojiVolume` (5.11 `FloatValue`, default 100), unless a local move is queued to send.
+        if !self.context.audio_sync.soundmoji.pending() {
+            let volume = self.stores.soundmoji_volume().unwrap_or(100.);
+            if super::settings::soundmoji_volume() != volume.clamp(0., 100.) {
+                super::settings::set_soundmoji_volume(volume);
+            }
+        }
+        self.sync_account_voice_proto_prefs();
         if mix == self.context.mix {
             return;
         }
@@ -479,6 +489,26 @@ impl Root {
         let patch = self.stores.set_soundboard_volume(volume);
         if !patch.is_empty() {
             self.context.audio_sync.soundboard.schedule(
+                patch,
+                Duration::from_secs(1),
+                &self.requests,
+            );
+        }
+    }
+
+    /// The Soundmoji Volume was moved (Voice & Video, or the soundmoji popout): synced to `voice_and_video` (5.11)
+    /// a second after the last move, with `audio.soundmoji_volume` keeping it locally meanwhile.
+    pub(in crate::ui) fn soundmoji_volume_moved(&mut self) {
+        if crate::storage::settings_writes_blocked() {
+            return;
+        }
+        let volume = super::settings::soundmoji_volume();
+        if self.stores.soundmoji_volume().unwrap_or(100.) == volume {
+            return;
+        }
+        let patch = self.stores.set_soundmoji_volume(volume);
+        if !patch.is_empty() {
+            self.context.audio_sync.soundmoji.schedule(
                 patch,
                 Duration::from_secs(1),
                 &self.requests,

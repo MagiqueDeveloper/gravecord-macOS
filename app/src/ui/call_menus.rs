@@ -997,6 +997,19 @@ pub(super) fn stream_tile_items(facts: &StreamFacts) -> Vec<Item> {
                 .check(facts.pause_preview),
             ));
         }
+        // 304006: View Stream Privacy Code (active streams); 479335: View Verification Code (other users only).
+        more.push(Item::Line(Line::new(
+            "secure-frames-stream-verification",
+            dc_intl::t("tjbJbf"),
+            Run::OverlayPrivacyCode(owner),
+        )));
+        if !facts.own {
+            more.push(Item::Line(Line::new(
+                "secure-frames-user-verification",
+                dc_intl::t("8ErYvY"),
+                Run::OverlayVerifyUser(owner),
+            )));
+        }
         // 74329: Report Problem opens the stream's report (module 956215).
         more.push(Item::Line(
             Line::new(
@@ -1019,12 +1032,14 @@ pub(super) fn stream_tile_items(facts: &StreamFacts) -> Vec<Item> {
 fn quality_items(facts: &StreamFacts) -> Vec<Item> {
     let mut out = vec![Item::Label(dc_intl::tr("Frame Rate").to_owned())];
     // Not in the pinned client: LimitlessScreenshare's slider and presets (`plugin_hooks/limitless_screenshare.rs`).
-    out.extend(super::plugin_hooks::limitless_tile_slider(false).map(|(key, label)| Item::Slider {
-        key,
-        label,
-        fraction: 0.,
-        slide: Slide::PluginStreamQuality(false),
-    }));
+    out.extend(
+        super::plugin_hooks::limitless_tile_slider(false).map(|(key, label)| Item::Slider {
+            key,
+            label,
+            fraction: 0.,
+            slide: Slide::PluginStreamQuality(false),
+        }),
+    );
     for fps in super::plugin_hooks::limitless_fpss().unwrap_or_else(|| vec![15, 30, 60]) {
         let line = Line::new(
             format!("stream-settings-fps-{fps}"),
@@ -1036,14 +1051,20 @@ fn quality_items(facts: &StreamFacts) -> Vec<Item> {
     }
     out.push(Item::Label(dc_intl::tr("Resolution").to_owned()));
     // Not in the pinned client: LimitlessScreenshare (`plugin_hooks/limitless_screenshare.rs`).
-    out.extend(super::plugin_hooks::limitless_tile_slider(true).map(|(key, label)| Item::Slider {
-        key,
-        label,
-        fraction: 0.,
-        slide: Slide::PluginStreamQuality(true),
-    }));
+    out.extend(
+        super::plugin_hooks::limitless_tile_slider(true).map(|(key, label)| Item::Slider {
+            key,
+            label,
+            fraction: 0.,
+            slide: Slide::PluginStreamQuality(true),
+        }),
+    );
     let resolutions = super::plugin_hooks::limitless_resolutions()
-        .map(|list| list.into_iter().map(|resolution| resolution.height()).collect())
+        .map(|list| {
+            list.into_iter()
+                .map(|resolution| resolution.height())
+                .collect()
+        })
         .unwrap_or_else(|| vec![480, 720, 1080, 1440, 0]);
     for resolution in resolutions {
         let label = if resolution == 0 {
@@ -2554,7 +2575,8 @@ mod tests {
         assert_eq!(
             describe(&stream_tile_items(&facts)),
             "Stop Watching; | Mute [x]; Stream Volume <0.50>; | ~Pop Out Stream; | Stream Attenuation [x]; \
-             Stream Attenuation Strength <0.30>; | More Options > {Report Problem}"
+             Stream Attenuation Strength <0.30>; | More Options > {View Stream Privacy Code; \
+             View Verification Code; Report Problem}"
         );
         let stage = StreamFacts {
             stage: true,
@@ -2589,7 +2611,7 @@ mod tests {
                 "Stop Streaming; Change Stream; Stream Quality > {{#Frame Rate; 15 FPS ( ); 30 FPS (o); \
                  60 FPS ( ); #Resolution; 480p ( ); 720p (o); 1080p ( ); 1440p ( ); Source ( )}}; \
                  Share Stream Audio [x];{settings} | ~Pop Out Stream; | More Options > {{Show My Screen Share [x]; \
-                 Pause Preview When Discord Isn\u{2019}t Focused [x]; Report Problem}}"
+                 Pause Preview When Discord Isn\u{2019}t Focused [x]; View Stream Privacy Code; Report Problem}}"
             )
         );
     }

@@ -457,7 +457,8 @@ impl Root {
     /// `jumpToPresent(channelId, lX.h("renderStream.jumpToPresent"))`: drops the window and loads the newest page,
     /// then the view scrolls to its end.
     pub(super) fn jump_to_present(&mut self, cx: &mut Context<Self>) {
-        let page = message_window::page_size(self.viewport.1, false, 16.);
+        let page = message_window::page_size(self.viewport.1, false, 16.)
+            .max(message_window::INITIAL_PAGE);
         self.jump_to_present_with(page);
         self.list.scroll_to_end();
         cx.notify();

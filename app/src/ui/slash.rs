@@ -87,8 +87,16 @@ impl Opt {
 
     fn from_value(value: &Value) -> Self {
         Self {
-            name: value["name"].as_str().unwrap_or_default().to_owned(),
-            description: value["description"].as_str().unwrap_or_default().to_owned(),
+            name: value["name_default"]
+                .as_str()
+                .or_else(|| value["name"].as_str())
+                .unwrap_or_default()
+                .to_owned(),
+            description: value["description_localized"]
+                .as_str()
+                .or_else(|| value["description"].as_str())
+                .unwrap_or_default()
+                .to_owned(),
             kind: value["type"].as_u64().unwrap_or(STRING),
             required: value["required"].as_bool().unwrap_or(false),
             choices: value["choices"]
@@ -97,7 +105,11 @@ impl Opt {
                 .flatten()
                 .map(|choice| {
                     (
-                        choice["name"].as_str().unwrap_or_default().to_owned(),
+                        choice["name_localized"]
+                            .as_str()
+                            .or_else(|| choice["name"].as_str())
+                            .unwrap_or_default()
+                            .to_owned(),
                         choice["value"].clone(),
                     )
                 })
@@ -343,8 +355,174 @@ pub(super) fn built_in_commands(ctx: CommandScope) -> Vec<Cmd> {
     out
 }
 
+impl Cmd {
+    /// Localized name for display and search (`displayName` of module 168186), falling back to canonical `name`.
+    pub(super) fn display_name(&self) -> &str {
+        self.raw["name_localized"].as_str().unwrap_or(&self.name)
+    }
+}
+
+/// `ed` of module 264322: restores canonical `name_default` and records `name_localized` when distinct.
+fn normalize_choice(value: &Value) -> Value {
+    let Some(obj) = value.as_object() else {
+        return value.clone();
+    };
+    let mut out = obj.clone();
+    let orig_name = obj.get("name").and_then(Value::as_str);
+    let default_name = obj.get("name_default").and_then(Value::as_str);
+    if let Some(name) = default_name.or(orig_name) {
+        out.insert("name".to_owned(), json!(name));
+    }
+    if orig_name != default_name
+        && let Some(localized) = orig_name
+        && (default_name.is_some() || !obj.contains_key("name_localized"))
+    {
+        out.insert("name_localized".to_owned(), json!(localized));
+    }
+    Value::Object(out)
+}
+
+/// `eo` of module 264322: recursively normalizes an index command option's localized names, descriptions, choices,
+/// and nested options.
+fn normalize_option(value: &Value) -> Value {
+    let Some(obj) = value.as_object() else {
+        return value.clone();
+    };
+    let mut out = obj.clone();
+    match obj.get("choices") {
+        Some(Value::Array(list)) => {
+            out.insert(
+                "choices".to_owned(),
+                Value::Array(list.iter().map(normalize_choice).collect()),
+            );
+        }
+        Some(Value::Null) => {
+            out.remove("choices");
+        }
+        _ => {}
+    }
+    match obj.get("options") {
+        Some(Value::Array(list)) => {
+            out.insert(
+                "options".to_owned(),
+                Value::Array(list.iter().map(normalize_option).collect()),
+            );
+        }
+        Some(Value::Null) => {
+            out.remove("options");
+        }
+        _ => {}
+    }
+    let orig_name = obj.get("name").and_then(Value::as_str);
+    let default_name = obj.get("name_default").and_then(Value::as_str);
+    if let Some(name) = default_name.or(orig_name) {
+        out.insert("name".to_owned(), json!(name));
+    }
+    if orig_name != default_name
+        && let Some(localized) = orig_name
+        && (default_name.is_some() || !obj.contains_key("name_localized"))
+    {
+        out.insert("name_localized".to_owned(), json!(localized));
+    }
+    let orig_desc = obj.get("description").and_then(Value::as_str);
+    let default_desc = obj.get("description_default").and_then(Value::as_str);
+    if let Some(desc) = default_desc.or(orig_desc) {
+        out.insert("description".to_owned(), json!(desc));
+    }
+    if orig_desc != default_desc
+        && let Some(localized) = orig_desc
+        && (default_desc.is_some() || !obj.contains_key("description_localized"))
+    {
+        out.insert("description_localized".to_owned(), json!(localized));
+    }
+    Value::Object(out)
+}
+
+/// `ec` of module 264322: turns an index command's `{user, channels, roles}` permission object into the
+/// `[{type, id, permission}]` array `POST /interactions` expects (`ROLE=1, USER=2, CHANNEL=3` of module 392054).
+fn normalize_permissions(value: &Value, current_user: Option<Id>) -> Option<Value> {
+    match value {
+        Value::Array(_) => Some(value.clone()),
+        Value::Object(map) => {
+            let mut out = Vec::new();
+            if let Some(perm) = map.get("user").filter(|v| !v.is_null())
+                && let Some(uid) = current_user
+            {
+                out.push(json!({"type": 2, "id": uid.to_string(), "permission": perm}));
+            }
+            if let Some(channels) = map.get("channels").and_then(Value::as_object) {
+                for (id, perm) in channels {
+                    out.push(json!({"type": 3, "id": id, "permission": perm}));
+                }
+            }
+            if let Some(roles) = map.get("roles").and_then(Value::as_object) {
+                for (id, perm) in roles {
+                    out.push(json!({"type": 1, "id": id, "permission": perm}));
+                }
+            }
+            Some(Value::Array(out))
+        }
+        _ => None,
+    }
+}
+
+/// Normalizes a raw `application-command-index` entry to the `rootCommand` shape built by module 264322 (`q`/`eo`/
+/// `ed`/`ec`) and sent as `data.application_command` in `POST /interactions`.
+pub(super) fn normalize_index_command(value: &Value, current_user: Option<Id>) -> Value {
+    let Some(obj) = value.as_object() else {
+        return value.clone();
+    };
+    let mut out = obj.clone();
+    let orig_desc = obj.get("description").and_then(Value::as_str);
+    let default_desc = obj.get("description_default").and_then(Value::as_str);
+    out.insert(
+        "description".to_owned(),
+        json!(default_desc.or(orig_desc).unwrap_or("")),
+    );
+    if orig_desc != default_desc
+        && let Some(localized) = orig_desc
+        && (default_desc.is_some() || !obj.contains_key("description_localized"))
+    {
+        out.insert("description_localized".to_owned(), json!(localized));
+    }
+    let orig_name = obj.get("name").and_then(Value::as_str);
+    let default_name = obj.get("name_default").and_then(Value::as_str);
+    if let Some(name) = default_name.or(orig_name) {
+        out.insert("name".to_owned(), json!(name));
+    }
+    if orig_name != default_name
+        && let Some(localized) = orig_name
+        && (default_name.is_some() || !obj.contains_key("name_localized"))
+    {
+        out.insert("name_localized".to_owned(), json!(localized));
+    }
+    let options = obj
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|list| list.iter().map(normalize_option).collect())
+        .unwrap_or_default();
+    out.insert("options".to_owned(), Value::Array(options));
+    match obj
+        .get("permissions")
+        .and_then(|perms| normalize_permissions(perms, current_user))
+    {
+        Some(perms) => {
+            out.insert("permissions".to_owned(), perms);
+        }
+        None => {
+            out.remove("permissions");
+        }
+    }
+    Value::Object(out)
+}
+
 /// The chat-input commands of an index body, with their applications (`type: 1` or absent).
 pub(super) fn index_commands(index: &Value) -> Vec<Cmd> {
+    index_commands_for(index, None)
+}
+
+/// Like [`index_commands`], with `current_user` for normalizing `{user: bool}` command permissions (`264322` `ec`).
+pub(super) fn index_commands_for(index: &Value, current_user: Option<Id>) -> Vec<Cmd> {
     let applications = index["applications"]
         .as_array()
         .cloned()
@@ -355,15 +533,17 @@ pub(super) fn index_commands(index: &Value) -> Vec<Cmd> {
         .flatten()
         .filter(|command| command["type"].as_u64().unwrap_or(1) == 1)
         .map(|command| {
-            let app_id = command["application_id"].as_str().unwrap_or_default();
+            let normalized = normalize_index_command(command, current_user);
+            let app_id = normalized["application_id"].as_str().unwrap_or_default();
             let application = applications
                 .iter()
                 .find(|application| application["id"].as_str() == Some(app_id));
             Cmd {
-                id: command["id"].as_str().unwrap_or_default().to_owned(),
-                name: command["name"].as_str().unwrap_or_default().to_owned(),
-                description: command["description"]
+                id: normalized["id"].as_str().unwrap_or_default().to_owned(),
+                name: normalized["name"].as_str().unwrap_or_default().to_owned(),
+                description: normalized["description_localized"]
                     .as_str()
+                    .or_else(|| normalized["description"].as_str())
                     .unwrap_or_default()
                     .to_owned(),
                 app_id: app_id.to_owned(),
@@ -375,13 +555,13 @@ pub(super) fn index_commands(index: &Value) -> Vec<Cmd> {
                     .and_then(|application| application["icon"].as_str())
                     .map(str::to_owned),
                 built_in: None,
-                options: command["options"]
+                options: normalized["options"]
                     .as_array()
                     .into_iter()
                     .flatten()
                     .map(Opt::from_value)
                     .collect(),
-                raw: command.clone(),
+                raw: normalized,
             }
         })
         .collect()
@@ -398,16 +578,19 @@ pub(super) fn answers_mention(command: &Value, name: &str, id: u64) -> bool {
         .as_str()
         .and_then(|known| known.parse::<u64>().ok())
         == Some(id);
-    if !same_id
-        || command["type"].as_u64().unwrap_or(1) != 1
-        || command["name"].as_str() != words.next()
-    {
+    let canonical_name = command["name_default"]
+        .as_str()
+        .or_else(|| command["name"].as_str());
+    if !same_id || command["type"].as_u64().unwrap_or(1) != 1 || canonical_name != words.next() {
         return false;
     }
     let mut options = &command["options"];
     for word in words {
         let Some(found) = options.as_array().into_iter().flatten().find(|option| {
-            option["name"].as_str() == Some(word)
+            option["name_default"]
+                .as_str()
+                .or_else(|| option["name"].as_str())
+                == Some(word)
                 && matches!(
                     option["type"].as_u64(),
                     Some(SUB_COMMAND | SUB_COMMAND_GROUP)
@@ -426,9 +609,10 @@ pub(super) fn matching(commands: &[Cmd], query: &str) -> Vec<Cmd> {
     let query = query.to_lowercase();
     let rank = |command: &Cmd| -> Option<u8> {
         let name = command.name.to_lowercase();
-        if query.is_empty() || name.starts_with(&query) {
+        let display = command.display_name().to_lowercase();
+        if query.is_empty() || name.starts_with(&query) || display.starts_with(&query) {
             Some(0)
-        } else if name.contains(&query) {
+        } else if name.contains(&query) || display.contains(&query) {
             Some(1)
         } else if command.app_name.to_lowercase().contains(&query) {
             Some(2)
@@ -639,6 +823,13 @@ pub(super) fn active_options<'a>(cmd: &'a Cmd, filled: &[Filled]) -> &'a [Opt] {
     options
 }
 
+fn leaf_filled(filled: &[Filled]) -> &[Filled] {
+    filled
+        .iter()
+        .rposition(|step| matches!(step.opt.kind, SUB_COMMAND | SUB_COMMAND_GROUP))
+        .map_or(filled, |index| &filled[index + 1..])
+}
+
 /// The option to ask next: a sub-command to choose, or the first option not filled yet.
 pub(super) fn current_option(cmd: &Cmd, filled: &[Filled]) -> Option<Opt> {
     let options = active_options(cmd, filled);
@@ -661,6 +852,7 @@ pub(super) fn current_option(cmd: &Cmd, filled: &[Filled]) -> Option<Opt> {
             options: Vec::new(),
         });
     }
+    let filled = leaf_filled(filled);
     options
         .iter()
         .find(|option| !filled.iter().any(|step| step.opt.name == option.name))
@@ -675,6 +867,7 @@ fn missing_required(cmd: &Cmd, filled: &[Filled]) -> Option<Opt> {
     {
         return current_option(cmd, filled);
     }
+    let filled = leaf_filled(filled);
     options
         .iter()
         .find(|option| option.required && !filled.iter().any(|step| step.opt.name == option.name))
@@ -791,7 +984,7 @@ pub(super) fn filter_channel_choices(
         .collect()
 }
 
-/// The body of `POST /interactions` for a chat-input command (module 12115's `runCommand` path).
+/// The body of `POST /interactions` for a chat-input command (modules 545152 and 870801).
 pub(super) fn interaction_body(
     cmd: &Cmd,
     filled: &[Filled],
@@ -800,24 +993,65 @@ pub(super) fn interaction_body(
     session: &str,
     nonce: &str,
 ) -> Value {
-    json!({
+    let mut data = json!({
+        "version": cmd.raw["version"],
+        "id": cmd.id,
+        "name": cmd.name,
+        "type": cmd.raw["type"].as_u64().unwrap_or(1),
+        "options": nested_options(filled),
+        "application_command": cmd.raw,
+        "attachments": [],
+    });
+    if let Some(cmd_guild) = cmd.raw["guild_id"].as_str() {
+        data["guild_id"] = json!(cmd_guild);
+    }
+    let mut body = json!({
         "type": 2,
         "application_id": cmd.app_id,
-        "guild_id": guild.map(|guild| guild.to_string()),
         "channel_id": channel.to_string(),
         "session_id": session,
-        "data": {
-            "version": cmd.raw["version"],
-            "id": cmd.id,
-            "name": cmd.name,
-            "type": 1,
-            "options": nested_options(filled),
-            "application_command": cmd.raw,
-            "attachments": [],
-        },
+        "data": data,
         "nonce": nonce,
         "analytics_location": "slash_ui",
-    })
+    });
+    if let Some(guild) = guild {
+        body["guild_id"] = json!(guild.to_string());
+    }
+    body
+}
+
+/// The body of `POST /interactions` for dynamic option autocomplete (type 4, modules 545152 and 721768 `WL`).
+pub(super) fn autocomplete_body(
+    cmd: &Cmd,
+    options: Vec<Value>,
+    guild: Option<Id>,
+    channel: Id,
+    session: &str,
+    nonce: &str,
+) -> Value {
+    let mut data = json!({
+        "version": cmd.raw["version"],
+        "id": cmd.id,
+        "name": cmd.name,
+        "type": cmd.raw["type"].as_u64().unwrap_or(1),
+        "options": options,
+        "application_command": cmd.raw,
+    });
+    if let Some(cmd_guild) = cmd.raw["guild_id"].as_str() {
+        data["guild_id"] = json!(cmd_guild);
+    }
+    let mut body = json!({
+        "type": 4,
+        "application_id": cmd.app_id,
+        "channel_id": channel.to_string(),
+        "session_id": session,
+        "data": data,
+        "nonce": nonce,
+    });
+    if let Some(guild) = guild {
+        body["guild_id"] = json!(guild.to_string());
+    }
+    body
 }
 
 pub(in crate::ui) fn string_value(filled: &[Filled], name: &str) -> String {
@@ -936,9 +1170,10 @@ impl Root {
 
     /// Everything the `/` list can offer here: the index's app commands, then the built-ins.
     pub(super) fn all_commands(&self) -> Vec<Cmd> {
+        let me = self.stores.current_user.as_ref().map(|user| user.id);
         let mut commands = self
             .command_index_body()
-            .map(|index| index_commands(&index))
+            .map(|index| index_commands_for(&index, me))
             .unwrap_or_default();
         commands.extend(built_in_commands(self.slash_context()));
         // Not in the pinned client: the plugins' commands (`plugin_hooks/plugin_commands.rs`).
@@ -1003,10 +1238,10 @@ impl Root {
             return false;
         };
         let commands = self.all_commands();
-        let Some(found) = commands
-            .into_iter()
-            .find(|command| command.name.eq_ignore_ascii_case(name))
-        else {
+        let Some(found) = commands.into_iter().find(|command| {
+            command.name.eq_ignore_ascii_case(name)
+                || command.display_name().eq_ignore_ascii_case(name)
+        }) else {
             return false;
         };
         self.begin_command(found, remainder, cx);
@@ -1127,21 +1362,7 @@ impl Root {
         let options = autocomplete_options(&pending.filled, &opt, &query);
         let nonce = crate::net::nonce();
         self.slash.autocomplete_nonce = Some(nonce.clone());
-        let body = json!({
-            "type": 4,
-            "application_id": pending.cmd.app_id,
-            "guild_id": self.guild.map(|g| g.to_string()),
-            "channel_id": channel.to_string(),
-            "session_id": session,
-            "nonce": nonce,
-            "data": {
-                "version": pending.cmd.raw["version"],
-                "id": pending.cmd.id,
-                "name": pending.cmd.name,
-                "type": 1,
-                "options": options,
-            },
-        });
+        let body = autocomplete_body(&pending.cmd, options, self.guild, channel, &session, &nonce);
         let _ = self.requests.send(Request::Rest {
             key: None,
             method: reqwest::Method::POST,
@@ -2513,7 +2734,7 @@ impl Root {
                                             .line_height(px(20.))
                                             .font_weight(FontWeight(600.))
                                             .text_color(color("--text-strong"))
-                                            .child(format!("/{}", command.name)),
+                                            .child(format!("/{}", command.display_name())),
                                     )
                                     .children(required_pills)
                                     .when(optional_count > 0, |row| {
@@ -3427,7 +3648,7 @@ impl Root {
                                 .line_height(px(20.))
                                 .font_weight(FontWeight(500.))
                                 .text_color(color("--text-strong"))
-                                .child(format!("/{}", command.name)),
+                                .child(format!("/{}", command.display_name())),
                         )
                         .child(
                             div()
@@ -3929,5 +4150,142 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["silent"]
         );
+    }
+
+    #[test]
+    fn index_commands_normalize_permissions_localizations_and_defaults_per_module_264322() {
+        let index = json!({
+            "applications": [{"id": "55", "name": "Bot"}],
+            "application_commands": [{
+                "id": "100",
+                "application_id": "55",
+                "guild_id": "777",
+                "version": "200",
+                "type": 1,
+                "name": "hj\u{00e6}lp",
+                "name_default": "help",
+                "description": "Vis hj\u{00e6}lp",
+                "description_default": "Show help",
+                "permissions": {
+                    "user": true,
+                    "channels": {"300": false},
+                    "roles": {"400": true}
+                },
+                "options": [{
+                    "type": 3,
+                    "name": "emne",
+                    "name_default": "topic",
+                    "description": "V\u{00e6}lg emne",
+                    "description_default": "Pick topic",
+                    "required": true,
+                    "choices": [{
+                        "name": "Generel",
+                        "name_default": "General",
+                        "value": "general"
+                    }]
+                }]
+            }, {
+                "id": "101",
+                "application_id": "55",
+                "version": "201",
+                "type": 1,
+                "name": "ping",
+                "description": "Pong!",
+                "permissions": null
+            }]
+        });
+        let commands = index_commands_for(&index, Some(999));
+        let help = &commands[0];
+        assert_eq!(help.name, "help");
+        assert_eq!(help.display_name(), "hj\u{00e6}lp");
+        assert_eq!(help.description, "Vis hj\u{00e6}lp");
+        assert_eq!(help.options[0].name, "topic");
+        assert_eq!(help.options[0].choices[0].0, "Generel");
+        assert_eq!(help.raw["name"], "help");
+        assert_eq!(help.raw["name_localized"], "hj\u{00e6}lp");
+        assert_eq!(help.raw["description"], "Show help");
+        assert_eq!(help.raw["description_localized"], "Vis hj\u{00e6}lp");
+        assert_eq!(help.raw["options"][0]["name"], "topic");
+        assert_eq!(help.raw["options"][0]["name_localized"], "emne");
+        assert_eq!(help.raw["options"][0]["choices"][0]["name"], "General");
+        assert_eq!(
+            help.raw["options"][0]["choices"][0]["name_localized"],
+            "Generel"
+        );
+        assert_eq!(
+            help.raw["permissions"],
+            json!([
+                {"type": 2, "id": "999", "permission": true},
+                {"type": 3, "id": "300", "permission": false},
+                {"type": 1, "id": "400", "permission": true},
+            ])
+        );
+        // Searching matches both localized and canonical names.
+        assert_eq!(matching(&commands, "hj\u{00e6}").len(), 1);
+        assert_eq!(matching(&commands, "help").len(), 1);
+        // Guild-scoped command includes data.guild_id and canonical option names.
+        let filled = vec![Filled {
+            opt: help.options[0].clone(),
+            value: json!("general"),
+            shown: "Generel".to_owned(),
+        }];
+        let body = interaction_body(help, &filled, Some(777), 888, "sess", "nonce");
+        assert_eq!(body["guild_id"], "777");
+        assert_eq!(body["data"]["guild_id"], "777");
+        assert_eq!(body["data"]["name"], "help");
+        assert_eq!(body["data"]["options"][0]["name"], "topic");
+        assert!(body["data"]["application_command"]["permissions"].is_array());
+        // DM command omits top-level guild_id (never null), omits data.guild_id for global commands,
+        // removes null permissions, and defaults options to [].
+        let ping = &commands[1];
+        assert_eq!(ping.raw["options"], json!([]));
+        assert!(ping.raw.get("permissions").is_none());
+        let dm_body = interaction_body(ping, &[], None, 888, "sess", "nonce");
+        assert!(dm_body.get("guild_id").is_none());
+        assert!(dm_body["data"].get("guild_id").is_none());
+        // Autocomplete includes application_command, guild_id on guild commands, and omits top-level guild_id in DMs.
+        let ac_dm = autocomplete_body(ping, vec![], None, 888, "sess", "n2");
+        assert!(ac_dm.get("guild_id").is_none());
+        assert_eq!(ac_dm["data"]["application_command"]["name"], "ping");
+        let ac_guild = autocomplete_body(help, vec![], Some(777), 888, "sess", "n3");
+        assert_eq!(ac_guild["guild_id"], "777");
+        assert_eq!(ac_guild["data"]["guild_id"], "777");
+        assert_eq!(ac_guild["data"]["application_command"]["name"], "help");
+        // Re-normalizing an already-normalized command is idempotent.
+        assert_eq!(normalize_index_command(&help.raw, Some(999)), help.raw);
+    }
+
+    #[test]
+    fn subcommand_option_sharing_parent_subcommand_name_is_not_skipped() {
+        let index = json!({
+            "applications": [{"id": "5", "name": "Tags"}],
+            "application_commands": [{
+                "id": "10",
+                "application_id": "5",
+                "version": "1",
+                "type": 1,
+                "name": "tag",
+                "description": "Manage tags",
+                "options": [{
+                    "type": 1,
+                    "name": "tag",
+                    "description": "Show a tag",
+                    "options": [{
+                        "type": 3,
+                        "name": "tag",
+                        "description": "Tag name",
+                        "required": true
+                    }]
+                }]
+            }]
+        });
+        let cmd = &index_commands(&index)[0];
+        let filled = vec![Filled {
+            opt: cmd.options[0].clone(),
+            value: json!("tag"),
+            shown: "tag".to_owned(),
+        }];
+        assert_eq!(current_option(cmd, &filled).unwrap().name, "tag");
+        assert!(missing_required(cmd, &filled).is_some());
     }
 }

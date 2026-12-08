@@ -28,8 +28,9 @@ use tokio::time::Instant;
 pub(crate) const MAX_SOURCES: usize = 16;
 /// Decoder threads one connection runs (Serein's `MAX_DECODERS`).
 const MAX_DECODERS: usize = 8;
-/// Access units waiting for one decoder.
-const DECODER_QUEUE: usize = 8;
+/// Access units waiting for one decoder: sized to match `MAX_HELD` (32) so 60 fps RTX repair bursts
+/// up to `MAX_REPAIR_AGE` (400 ms = 24 frames) never overflow the queue and trigger keyframe freeze loops.
+const DECODER_QUEUE: usize = 32;
 /// Access units a decoder thread holds for their playout time; past this the oldest is decoded at once.
 const MAX_HELD: usize = 32;
 /// The longest a decoder thread sleeps before it looks for new access units again.

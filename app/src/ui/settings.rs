@@ -47,6 +47,7 @@ mod soundboard;
 pub(super) mod streamer;
 mod streamer_cover;
 mod tester;
+pub(in crate::ui) use render::plain_switch_with;
 pub(crate) use render::radio_dot;
 mod high_contrast_tokens;
 mod swatches;
@@ -59,7 +60,8 @@ pub(super) use actions::State as ActionsState;
 pub(super) use clips::ClipsState;
 pub(super) use keybinds::Source as KeybindSource;
 pub(super) use voice::{
-    Profile, RawModifierTrack, VoiceState, set_soundboard_volume, soundboard_volume,
+    Profile, RawModifierTrack, VoiceState, set_soundboard_volume, set_soundmoji_volume,
+    soundboard_volume, soundmoji_volume,
 };
 
 use super::motion::Transitions as _;
@@ -2325,56 +2327,49 @@ impl Root {
             .and_then(|body| body["user_sessions"].as_array())
             .map(|list| devices(list.len()));
         let mut security_rows = vec![
-                Row::new(dc_intl::tr("Password")).trailing(opens(
-                    "password",
-                    "settings-edit-password",
-                    dc_intl::tr("Edit"),
-                    ButtonKind::Secondary,
-                    cx,
-                )),
-                Row::new(dc_intl::tr("Multi-Factor Authentication"))
-                    .link(Some(
-                        if account.mfa_enabled {
-                            dc_intl::tr("Enabled")
-                        } else {
-                            dc_intl::tr("Set up")
-                        }
-                        .to_owned(),
-                    ))
-                    .press(
-                        "account-mfa",
-                        cx.listener(|this, _, _, cx| {
-                            this.account_panel_open(account_panels::Panel::Mfa, cx);
-                            let _ = this.requests.send(mfa::credentials());
-                            cx.notify();
-                        }),
-                    ),
-                Row::new(dc_intl::tr("Logged-in Devices"))
-                    .link(sessions)
-                    .press(
-                        "account-sessions",
-                        cx.listener(|this, _, _, cx| {
-                            this.account_panel_open(account_panels::Panel::Sessions, cx);
-                        }),
-                    ),
+            Row::new(dc_intl::tr("Password")).trailing(opens(
+                "password",
+                "settings-edit-password",
+                dc_intl::tr("Edit"),
+                ButtonKind::Secondary,
+                cx,
+            )),
+            Row::new(dc_intl::tr("Multi-Factor Authentication"))
+                .link(Some(
+                    if account.mfa_enabled {
+                        dc_intl::tr("Enabled")
+                    } else {
+                        dc_intl::tr("Set up")
+                    }
+                    .to_owned(),
+                ))
+                .press(
+                    "account-mfa",
+                    cx.listener(|this, _, _, cx| {
+                        this.account_panel_open(account_panels::Panel::Mfa, cx);
+                        let _ = this.requests.send(mfa::credentials());
+                        cx.notify();
+                    }),
+                ),
+            Row::new(dc_intl::tr("Logged-in Devices"))
+                .link(sessions)
+                .press(
+                    "account-sessions",
+                    cx.listener(|this, _, _, cx| {
+                        this.account_panel_open(account_panels::Panel::Sessions, cx);
+                    }),
+                ),
         ];
         if super::plugin_hooks::login_with_qr::on() {
-            security_rows.push(
-                Row::new(dc_intl::t("RC0kJz"))
-                    .link(None)
-                    .press(
-                        "account-scan-qr",
-                        cx.listener(|this, _, _, cx| {
-                            this.open_login_with_qr_modal(cx);
-                        }),
-                    ),
-            );
+            security_rows.push(Row::new(dc_intl::t("RC0kJz")).link(None).press(
+                "account-scan-qr",
+                cx.listener(|this, _, _, cx| {
+                    this.open_login_with_qr_modal(cx);
+                }),
+            ));
         }
-        let security = category_marked(
-            dc_intl::tr("Password & Security"),
-            marker(1),
-            security_rows,
-        );
+        let security =
+            category_marked(dc_intl::tr("Password & Security"), marker(1), security_rows);
         let standing = self.standing();
         let (tile_icon, tile_tint, tile_background) = account_nested::tile_look(standing);
         let root = cx.weak_entity();
@@ -2400,7 +2395,10 @@ impl Root {
         };
         let age_description: &[(&str, bool)] = match age_group {
             dc_state::AccountAgeGroup::Adult => &[
-                ("You\u{2019}re in the adult age group (18+) and have access to ", false),
+                (
+                    "You\u{2019}re in the adult age group (18+) and have access to ",
+                    false,
+                ),
                 ("age-restricted content, spaces, and settings", true),
                 (".", false),
             ],
@@ -2418,7 +2416,10 @@ impl Root {
                 (".", false),
             ],
             dc_state::AccountAgeGroup::Unverified => &[
-                ("Your age group hasn\u{2019}t been confirmed yet, so ", false),
+                (
+                    "Your age group hasn\u{2019}t been confirmed yet, so ",
+                    false,
+                ),
                 ("some content and settings", true),
                 (
                     " meant for adults aren\u{2019}t available until you ",
@@ -3042,7 +3043,12 @@ impl Root {
                 let modal_width = (width - 2. * pad).min(1400.);
                 let left = (width - modal_width) / 2.;
                 super::video_tiles::Cover {
-                    rect: (left + 1., pad + 1., left + modal_width - 1., height - pad - 1.),
+                    rect: (
+                        left + 1.,
+                        pad + 1.,
+                        left + modal_width - 1.,
+                        height - pad - 1.,
+                    ),
                     radius: 12.,
                 }
             });

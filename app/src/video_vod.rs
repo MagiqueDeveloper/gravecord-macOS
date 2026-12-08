@@ -197,6 +197,9 @@ pub(crate) struct TickResult {
 struct WorkerShared {
     status: LoadStatus,
     preloaded: Option<Arc<Vec<u8>>>,
+    /// Weak reference to the worker's downloaded file buffer so another player for the same URL (e.g. Lightbox)
+    /// can reuse the bytes without re-downloading or extending their lifetime.
+    live_bytes: std::sync::Weak<Vec<u8>>,
     adapter_luid: Option<u64>,
     #[cfg(windows)]
     nv12_surface: Option<u64>,
@@ -207,6 +210,7 @@ struct WorkerShared {
     dimensions: Option<(u32, u32)>,
     duration_secs: Option<f64>,
     audio: Option<Arc<Clip>>,
+    audio_done: bool,
     /// What "Stats for Nerds" shows of the file, read once its bytes are in.
     media: Option<Arc<MediaInfo>>,
     /// Frames decoded into the ring (`getVideoPlaybackQuality().totalVideoFrames`).
@@ -232,6 +236,7 @@ impl WorkerShared {
         Self {
             status: LoadStatus::Idle,
             preloaded,
+            live_bytes: std::sync::Weak::new(),
             adapter_luid: None,
             #[cfg(windows)]
             nv12_surface: None,
@@ -242,6 +247,7 @@ impl WorkerShared {
             dimensions: None,
             duration_secs: None,
             audio: None,
+            audio_done: false,
             media: None,
             decoded_frames: 0,
             dropped_frames: 0,
@@ -508,6 +514,14 @@ impl VodPlayer {
         self.ended
     }
 
+    pub(crate) fn live_bytes(&self) -> Option<Arc<Vec<u8>>> {
+        self.sync
+            .shared
+            .lock()
+            .ok()
+            .and_then(|shared| shared.live_bytes.upgrade())
+    }
+
     /// Shuts down an idle paused `dc-video-vod` worker, its decoder, decoded lookahead ring, and decoded audio clip
     /// while preserving `current_frame`, `position_secs`, duration, dimensions, and `media_info` so the paused tile
     /// keeps painting without a blank flash and transparently restarts on Play or Seek.
@@ -537,6 +551,7 @@ impl VodPlayer {
                 WorkerShared {
                     status,
                     preloaded: shared.preloaded.clone(),
+                    live_bytes: std::sync::Weak::new(),
                     adapter_luid: shared.adapter_luid,
                     #[cfg(windows)]
                     nv12_surface: shared.nv12_surface,
@@ -547,6 +562,7 @@ impl VodPlayer {
                     dimensions: shared.dimensions,
                     duration_secs: shared.duration_secs,
                     audio: None,
+                    audio_done: false,
                     media: shared.media.clone(),
                     decoded_frames: shared.decoded_frames,
                     dropped_frames: shared.dropped_frames,
@@ -1259,11 +1275,13 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
             return;
         }
     };
+    let codec = crate::mp4_info::read(&bytes);
     if let Ok(mut shared) = sync.shared.lock() {
         shared.media = Some(Arc::new(MediaInfo {
-            codec: crate::mp4_info::read(&bytes),
+            codec,
             file_size: bytes.len(),
         }));
+        shared.live_bytes = Arc::downgrade(&bytes);
         if shared.shutdown {
             return;
         }
@@ -1286,6 +1304,41 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
             return;
         }
     };
+    // Decode the audio track in parallel on a separate thread using zero-copy `Arc<Vec<u8>>` so opening the
+    // video decoder and rendering frame 0 never wait on full-track audio decode.
+    {
+        let audio_bytes = Arc::clone(&bytes);
+        let audio_sync = Arc::clone(&sync);
+        if std::thread::Builder::new()
+            .name("dc-video-vod-audio".to_owned())
+            .spawn(move || {
+                let audio =
+                    dc_clips::mp4::read_clip(&mut std::io::Cursor::new(audio_bytes.as_slice()))
+                        .ok()
+                        .filter(|clip| !clip.audio.is_empty())
+                        .map(|clip| clip.decode_mixed_mono(None))
+                        .filter(|samples| !samples.is_empty())
+                        .map(|samples| Arc::new(Clip::from_samples(samples)))
+                        .or_else(|| Clip::from_shared_file(audio_bytes).ok().map(Arc::new));
+                if let Ok(mut shared) = audio_sync.shared.lock()
+                    && !shared.shutdown
+                {
+                    if let Some(clip) = audio {
+                        let clip_secs = clip.seconds();
+                        if let Some(dur) = shared.duration_secs {
+                            shared.duration_secs = Some(dur.max(clip_secs));
+                        }
+                        shared.audio = Some(clip);
+                    }
+                    shared.audio_done = true;
+                }
+            })
+            .is_err()
+            && let Ok(mut shared) = sync.shared.lock()
+        {
+            shared.audio_done = true;
+        }
+    }
     let (samples, total_100ns, reorder_depth) = {
         let (samples, total_100ns, reorder_depth) = track.vod_timing();
         (samples.to_vec(), total_100ns, reorder_depth)
@@ -1334,21 +1387,13 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
         "VOD video decoder started"
     );
     let video_secs = (total_100ns as f64) / 10_000_000.0;
-    let audio = dc_clips::mp4::read_clip(&mut std::io::Cursor::new(bytes.as_slice()))
-        .ok()
-        .filter(|clip| !clip.audio.is_empty())
-        .map(|clip| clip.decode_mixed_mono(None))
-        .filter(|samples| !samples.is_empty())
-        .map(|samples| Arc::new(Clip::from_samples(samples)))
-        .or_else(|| Clip::from_file(bytes.as_ref().clone()).ok().map(Arc::new));
-    let duration_secs = audio
-        .as_ref()
-        .map_or(video_secs, |clip| video_secs.max(clip.seconds()));
-
     if let Ok(mut shared) = sync.shared.lock() {
+        let duration_secs = shared
+            .audio
+            .as_ref()
+            .map_or(video_secs, |clip| video_secs.max(clip.seconds()));
         shared.dimensions = display_dimensions;
         shared.duration_secs = Some(duration_secs);
-        shared.audio = audio;
         shared.loaded_at = Some(Instant::now());
         shared.status = LoadStatus::Ready;
     }
@@ -1790,7 +1835,7 @@ fn fetch_video_bytes(url: &str) -> Result<Vec<u8>, String> {
     let runtime = RUNTIME
         .get_or_init(|| {
             tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(1)
+                .worker_threads(2)
                 .enable_all()
                 .build()
                 .ok()
@@ -2037,7 +2082,12 @@ mod tests {
     fn wait_ready(player: &mut VodPlayer) -> TickResult {
         for _ in 0..200 {
             let tick = player.tick();
-            if matches!(tick.status, LoadStatus::Ready) && tick.frame.is_some() {
+            let audio_done = player
+                .sync
+                .shared
+                .lock()
+                .is_ok_and(|shared| shared.audio_done);
+            if matches!(tick.status, LoadStatus::Ready) && tick.frame.is_some() && audio_done {
                 return tick;
             }
             if let LoadStatus::Failed(ref err) = tick.status

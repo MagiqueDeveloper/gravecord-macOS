@@ -52,8 +52,8 @@ const HOVER_OPACITY: f32 = 0.35;
 const CLIP_BUDGET: usize = 8 * 1024 * 1024;
 /// Most decoded bytes of all clips together.
 const DECODED_BUDGET: usize = 12 * 1024 * 1024;
-/// Most downloaded bytes kept for reuse.
-const ENCODED_BUDGET: usize = 4 * 1024 * 1024;
+/// Most downloaded bytes kept for reuse across an active multi-layer effect (dropped after [`IDLE_RELEASE`]).
+const ENCODED_BUDGET: usize = 16 * 1024 * 1024;
 /// With no effect on screen for this long, the downloaded layers are let go as well; they are fetched again when an
 /// effect is shown.
 const IDLE_RELEASE: Duration = Duration::from_secs(10);
@@ -319,6 +319,38 @@ fn decode_width(info: Sniff, wanted: u32, budget: usize) -> u32 {
     (fits.floor() as u32).min(wanted).min(info.width).max(1)
 }
 
+/// Multi-frame live layers whose full-resolution decoded loop exceeds `budget` stream frame-by-frame
+/// through `gif_tiles` instead of crushing `decode_width` down to blurry low-res thumbnails.
+fn should_stream_layer(info: Sniff, wanted: u32, budget: usize) -> bool {
+    info.frames > 1 && decode_width(info, wanted, budget.max(64 * 1024)) < wanted.min(info.width)
+}
+
+fn stream_pixels(info: Sniff, wanted: u32) -> (u32, u32) {
+    // Keep native pixels up to 2x drawn width so `gif_tiles::fit` avoids straight-alpha CPU resizing
+    // and lets GPU bilinear filtering sample translucent edges sharply; cap giant sources cleanly.
+    let target_w = if info.width <= wanted.saturating_mul(2).max(1) {
+        info.width
+    } else {
+        wanted.max(1)
+    };
+    let target_h = ((f64::from(target_w) * f64::from(info.height) / f64::from(info.width)).round()
+        as u32)
+        .max(1);
+    (target_w, target_h)
+}
+
+fn stream_format(bytes: &[u8]) -> Option<gpui::ImageFormat> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some(gpui::ImageFormat::Png)
+    } else if bytes.starts_with(b"RIFF") {
+        Some(gpui::ImageFormat::Webp)
+    } else if bytes.starts_with(b"GIF8") {
+        Some(gpui::ImageFormat::Gif)
+    } else {
+        None
+    }
+}
+
 /// Scales straight-alpha pixels by averaging premultiplied ones, so transparent edges do not darken.
 pub(super) fn scale(image: RgbaImage, width: u32, height: u32) -> RgbaImage {
     if image.width() == width && image.height() == height {
@@ -473,6 +505,8 @@ struct Instance {
     view: Option<EntityId>,
     /// Clip keys held by this instance during its last render.
     clips: Vec<ClipKey>,
+    /// URLs streamed via `gif_tiles` by this instance during its last render.
+    stream_urls: Vec<String>,
 }
 
 struct Override {
@@ -493,6 +527,8 @@ pub(super) struct Cache {
     /// Transient download failures per layer URL before giving up until the next session/idle reset.
     art_failures: HashMap<String, u32>,
     clips: HashMap<ClipKey, Slot>,
+    /// Encoded image handles for oversized live layers streamed frame-by-frame via `gif_tiles`.
+    stream_images: HashMap<String, (Sniff, Arc<gpui::Image>, u64)>,
     decoding: HashMap<ClipKey, usize>,
     pass: u64,
     scale: f32,
@@ -547,8 +583,13 @@ impl Cache {
         let idle = self
             .last_shown
             .is_some_and(|at| now.saturating_duration_since(at) >= IDLE_RELEASE);
-        if idle && self.instances.is_empty() && self.clips.is_empty() {
+        if idle
+            && self.instances.is_empty()
+            && self.clips.is_empty()
+            && self.stream_images.is_empty()
+        {
             self.encoded.clear();
+            self.stream_images.clear();
             self.requested.clear();
             self.art_failures.clear();
             self.failed.clear();
@@ -566,6 +607,7 @@ impl Cache {
                 .map(|(url, _)| url.clone());
             let Some(url) = oldest else { break };
             self.encoded.remove(&url);
+            self.stream_images.remove(&url);
             self.requested.remove(&url);
         }
     }
@@ -585,9 +627,18 @@ fn art_key(url: &str) -> String {
     format!("{ART_PREFIX}{url}")
 }
 
+enum PaintedLayer {
+    Frame(Arc<RenderImage>),
+    Stream {
+        tile_key: String,
+        image: Arc<gpui::Image>,
+        pixels: (u32, u32),
+    },
+}
+
 /// The pieces an element needs, copied out of the cache so painting does not hold its borrow.
 struct Painted {
-    layers: Vec<(f32, f32, f32, f32, Arc<RenderImage>)>,
+    layers: Vec<(f32, f32, f32, f32, PaintedLayer)>,
     opacity: f32,
 }
 
@@ -696,6 +747,11 @@ impl Root {
                         slot.pass = pass;
                     }
                 }
+                for url in &instance.stream_urls {
+                    if let Some(entry) = cache.stream_images.get_mut(url) {
+                        entry.2 = pass;
+                    }
+                }
                 instance.wake = None;
                 let opacity = instance.fade.as_ref().map_or(1., |fade| fade.value(now));
                 let layers: Vec<_> = effect
@@ -713,7 +769,7 @@ impl Root {
                             layer.position.1 as f32 - surface.banner_adjustment,
                             surface.width,
                             height,
-                            frame.clone(),
+                            PaintedLayer::Frame(frame.clone()),
                         ))
                     })
                     .collect();
@@ -790,18 +846,21 @@ impl Root {
                 .iter()
                 .map(|(_, url, width)| (url.clone(), *width))
                 .collect();
+            instance.stream_urls.clear();
             let per_clip_budget = (DECODED_BUDGET / sources.len().max(1)).min(CLIP_BUDGET);
+            let allow_stream = wanted_mode == Mode::Live && instance.frozen_ms.is_none();
+            let mut streamed: HashMap<usize, (Sniff, Arc<gpui::Image>)> = HashMap::new();
             let mut all_ready = wanted_mode != Mode::Hidden;
             let mut any_ready = false;
-            for (_, url, width) in &sources {
+            for (index, url, width) in &sources {
                 let clip_key = (url.clone(), *width);
                 if let Some(slot) = cache.clips.get_mut(&clip_key) {
                     slot.pass = pass;
                     any_ready = true;
                     continue;
                 }
-                all_ready = false;
                 if cache.failed.contains(url) {
+                    all_ready = false;
                     continue;
                 }
                 let known = cache.encoded.get_mut(url).map(|(bytes, used)| {
@@ -809,6 +868,29 @@ impl Root {
                     bytes.clone()
                 });
                 if let Some(bytes) = known {
+                    if allow_stream
+                        && let Some(info) = sniff(&bytes)
+                        && should_stream_layer(info, *width, per_clip_budget)
+                        && super::gif_tiles::animated(&bytes)
+                        && let Some(fmt) = stream_format(&bytes)
+                    {
+                        let image = if let Some(entry) = cache.stream_images.get_mut(url) {
+                            entry.2 = pass;
+                            entry.1.clone()
+                        } else {
+                            let img_handle =
+                                Arc::new(gpui::Image::from_bytes(fmt, bytes.as_ref().clone()));
+                            cache
+                                .stream_images
+                                .insert(url.clone(), (info, img_handle.clone(), pass));
+                            img_handle
+                        };
+                        instance.stream_urls.push(url.clone());
+                        streamed.insert(*index, (info, image));
+                        any_ready = true;
+                        continue;
+                    }
+                    all_ready = false;
                     if !cache.decoding.contains_key(&clip_key) {
                         let available = DECODED_BUDGET
                             .saturating_sub(cache.decoded_bytes())
@@ -829,8 +911,11 @@ impl Root {
                             decode_jobs.push((clip_key, bytes, available));
                         }
                     }
-                } else if cache.requested.insert(url.clone()) {
-                    needs_art.push(url.clone());
+                } else {
+                    all_ready = false;
+                    if cache.requested.insert(url.clone()) {
+                        needs_art.push(url.clone());
+                    }
                 }
             }
             // Layers that start later are downloaded now so their frames can be decoded in time.
@@ -848,8 +933,10 @@ impl Root {
 
             // Once playback has started (or when a lookahead/failed layer is pending alongside ready layers),
             // keep painting the decoded layers instead of blanking out the entire profile effect.
-            let pending_initial = sources.iter().any(|(_, url, width)| {
-                !cache.clips.contains_key(&(url.clone(), *width)) && !cache.failed.contains(url)
+            let pending_initial = sources.iter().any(|(index, url, width)| {
+                !streamed.contains_key(index)
+                    && !cache.clips.contains_key(&(url.clone(), *width))
+                    && !cache.failed.contains(url)
             });
             let ready = wanted_mode != Mode::Hidden
                 && (all_ready
@@ -878,7 +965,7 @@ impl Root {
                                 -surface.banner_adjustment,
                                 surface.width,
                                 height,
-                                clip.frames[0].clone(),
+                                PaintedLayer::Frame(clip.frames[0].clone()),
                             )],
                             opacity,
                         });
@@ -900,9 +987,44 @@ impl Root {
                             if time_ms < layer.start_ms - LOOKAHEAD_MS {
                                 soonest(layer.start_ms - LOOKAHEAD_MS - time_ms);
                             }
-                            let (Some(clip), Some(local)) =
-                                (clips.get(&index), layer.local_time(time_ms))
-                            else {
+                            let Some(local) = layer.local_time(time_ms) else {
+                                continue;
+                            };
+                            if let Some((info, image)) = streamed.get(&index) {
+                                let run_index = if layer.looping {
+                                    layer.loop_delay_ms.filter(|delay| *delay > 0.).map_or(
+                                        0u64,
+                                        |delay| {
+                                            let cycle = layer.duration_ms + delay;
+                                            if cycle > 0. {
+                                                ((time_ms - layer.start_ms).max(0.) / cycle).floor()
+                                                    as u64
+                                            } else {
+                                                0
+                                            }
+                                        },
+                                    )
+                                } else {
+                                    0
+                                };
+                                let width = surface.width;
+                                let height = width * info.height as f32 / info.width as f32;
+                                layers.push((
+                                    layer.position.0 as f32,
+                                    layer.position.1 as f32 - surface.banner_adjustment,
+                                    width,
+                                    height,
+                                    PaintedLayer::Stream {
+                                        tile_key: format!(
+                                            "pe-stream:{key}:{sku}:{index}:{run_index}"
+                                        ),
+                                        image: image.clone(),
+                                        pixels: stream_pixels(*info, pixel_width),
+                                    },
+                                ));
+                                continue;
+                            }
+                            let Some(clip) = clips.get(&index) else {
                                 continue;
                             };
                             let frame_index = clip.frame_at(local);
@@ -927,7 +1049,7 @@ impl Root {
                                 layer.position.1 as f32 - surface.banner_adjustment,
                                 width,
                                 height,
-                                frame,
+                                PaintedLayer::Frame(frame),
                             ));
                         }
                         let gone: Vec<usize> = instance
@@ -957,7 +1079,7 @@ impl Root {
             cache.instances.insert(key.to_owned(), instance);
             if let Some(wake) = wake {
                 let deadline = now + wake;
-                if cache.deadline.is_none_or(|old| deadline < old) {
+                if super::gif_tiles::should_reschedule_deadline(cache.deadline, deadline, now) {
                     cache.generation += 1;
                     cache.deadline = Some(deadline);
                     let generation = cache.generation;
@@ -1012,14 +1134,37 @@ impl Root {
                     painted
                         .layers
                         .into_iter()
-                        .map(|(x, y, width, height, frame)| {
-                            img(frame)
+                        .map(|(x, y, width, height, layer)| match layer {
+                            PaintedLayer::Frame(frame) => img(frame)
                                 .absolute()
                                 .left(px(x))
                                 .top(px(y))
                                 .w(px(width))
                                 .h(px(height))
                                 .object_fit(ObjectFit::Fill)
+                                .into_any_element(),
+                            PaintedLayer::Stream {
+                                tile_key,
+                                image,
+                                pixels,
+                            } => div()
+                                .absolute()
+                                .left(px(x))
+                                .top(px(y))
+                                .w(px(width))
+                                .h(px(height))
+                                .child(self.media_tile_weak(
+                                    &tile_key,
+                                    image,
+                                    super::gif_tiles::TileLook {
+                                        pixels,
+                                        radius: 0.,
+                                        cover: false,
+                                        post: None,
+                                        wanted: true,
+                                    },
+                                ))
+                                .into_any_element(),
                         }),
                 )
                 .into_any_element(),
@@ -1192,11 +1337,16 @@ impl Root {
     pub(super) fn profile_effects_sweep(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut cache = self.profile_effects.borrow_mut();
         cache.scale = window.scale_factor();
-        if !cache.instances.is_empty() || !cache.clips.is_empty() {
+        if !cache.instances.is_empty() || !cache.clips.is_empty() || !cache.stream_images.is_empty()
+        {
             cache.last_shown = Some(Instant::now());
         }
-        if cache.instances.is_empty() && cache.clips.is_empty() {
+        if cache.instances.is_empty() && cache.clips.is_empty() && cache.stream_images.is_empty() {
             cache.hovered.clear();
+            if cache.deadline.is_some() {
+                cache.generation += 1;
+                cache.deadline = None;
+            }
             cache.pass += 1;
             return;
         }
@@ -1204,15 +1354,22 @@ impl Root {
         let reused = super::regions::reused();
         if !reused.is_empty() {
             let mut kept_clips = Vec::new();
+            let mut kept_streams = Vec::new();
             for instance in cache.instances.values_mut() {
                 if instance.view.is_some_and(|view| reused.contains(&view)) {
                     instance.pass = current;
                     kept_clips.extend(instance.clips.iter().cloned());
+                    kept_streams.extend(instance.stream_urls.iter().cloned());
                 }
             }
             for clip_key in kept_clips {
                 if let Some(slot) = cache.clips.get_mut(&clip_key) {
                     slot.pass = current;
+                }
+            }
+            for url in kept_streams {
+                if let Some(entry) = cache.stream_images.get_mut(&url) {
+                    entry.2 = current;
                 }
             }
         }
@@ -1233,6 +1390,10 @@ impl Root {
         // their hover state.
         let live: HashSet<String> = cache.instances.keys().cloned().collect();
         cache.hovered.retain(|key| live.contains(key));
+        if cache.instances.is_empty() && cache.deadline.is_some() {
+            cache.generation += 1;
+            cache.deadline = None;
+        }
         let unused: Vec<ClipKey> = cache
             .clips
             .iter()
@@ -1244,6 +1405,7 @@ impl Root {
                 images.extend(slot.clip.frames.iter().cloned());
             }
         }
+        cache.stream_images.retain(|_, entry| entry.2 == current);
         cache.retired_textures += images.len() as u64;
         cache.pass += 1;
         drop(cache);
@@ -1553,6 +1715,38 @@ mod tests {
         // Frames are never made larger than the source.
         assert_eq!(decode(animated, 64).unwrap().size, (8, 16));
         assert_eq!(decode_width(info, 1000, 3 * 4 * 4 * 8), 4);
+    }
+
+    #[test]
+    fn oversized_multi_frame_layers_stream_at_native_resolution() {
+        let large = Sniff {
+            width: 450,
+            height: 880,
+            frames: 60,
+            plays: 0,
+        };
+        assert!(should_stream_layer(large, 400, CLIP_BUDGET));
+        assert_eq!(stream_pixels(large, 400), (450, 880));
+        assert_eq!(stream_pixels(large, 600), (450, 880));
+
+        let still = Sniff { frames: 1, ..large };
+        assert!(!should_stream_layer(still, 400, CLIP_BUDGET));
+
+        let tiny = Sniff {
+            width: 8,
+            height: 16,
+            frames: 3,
+            plays: 0,
+        };
+        assert!(!should_stream_layer(tiny, 400, CLIP_BUDGET));
+
+        let huge = Sniff {
+            width: 1800,
+            height: 3600,
+            frames: 60,
+            plays: 0,
+        };
+        assert_eq!(stream_pixels(huge, 400), (400, 800));
     }
 
     #[test]

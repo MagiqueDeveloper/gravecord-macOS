@@ -2,16 +2,23 @@
 
 # gravecord-macOS
 
-**A native macOS Discord client fork of [gravecord](https://github.com/LoreanXavier/gravecord). No Electron, no browser engine for the interface, the same look.**
+<img src="docs/media/icon.svg" alt="gravecord icon" width="128" height="128">
 
+**A native macOS Discord client fork of [gravecord](https://github.com/LoreanXavier/gravecord).**<br>
+No Electron and no browser engine behind the interface. It looks and behaves like the official client, and it ships with 328 Vencord and Equicord plugins built in.
+
+<a href="https://github.com/MagiqueDeveloper/gravecord-macOS/releases/latest"><img src="https://img.shields.io/badge/Download%20for%20macOS-5865F2?style=for-the-badge&logo=apple&logoColor=white" alt="Download gravecord for macOS"></a>
 <a href="https://www.patreon.com/loreanxavier"><img src="https://img.shields.io/badge/Support%20upstream%20gravecord%20on%20Patreon-F96854?style=for-the-badge&logo=patreon&logoColor=white" alt="Support upstream gravecord on Patreon"></a>
 
-![Status](https://img.shields.io/badge/status-pre--1.0-e0a030?style=for-the-badge)
-![Platform](https://img.shields.io/badge/platform-Apple%20Silicon%20macOS-5865F2?style=for-the-badge)
-![Built with](https://img.shields.io/badge/Rust%20%2B%20GPUI-2b2b2b?style=for-the-badge&logo=rust&logoColor=white)
-![License](https://img.shields.io/badge/license-GPL--3.0--or--later-2b2b2b?style=for-the-badge)
+![Release](https://img.shields.io/github/v/release/MagiqueDeveloper/gravecord-macOS?style=flat-square&label=release&color=5865F2)
+![Downloads](https://img.shields.io/github/downloads/MagiqueDeveloper/gravecord-macOS/total?style=flat-square&color=2b2b2b)
+![Platform](https://img.shields.io/badge/platform-Apple%20Silicon%20macOS-2b2b2b?style=flat-square)
+![Built with](https://img.shields.io/badge/Rust%20%2B%20GPUI-2b2b2b?style=flat-square&logo=rust&logoColor=white)
+![License](https://img.shields.io/badge/license-GPL--3.0--or--later-2b2b2b?style=flat-square)
 
-**[What it is](#what-it-is) · [Your data](#your-account-and-your-data) · [Plugins](#built-in-plugins) · [Status](#status) · [Features](#features) · [Install](#install) · [Updates](#automatic-updates) · [Building](#building-from-source) · [Layout](#project-layout) · [Contributing](#contributing) · [License](#license) · [Support](#support)**
+<img src="docs/media/demo.gif" alt="gravecord running: switching servers, opening a chat, a profile and the plugin list" width="100%">
+
+**[Why](#why-gravecord) · [Screenshots](#screenshots) · [Install](#install) · [Features](#features) · [Plugins](#built-in-plugins) · [Your data](#your-account-and-your-data) · [Status](#status) · [Building](#building-from-source) · [Support](#support)**
 
 </div>
 
@@ -19,21 +26,94 @@
 > **gravecord-macOS is a fork of [gravecord](https://github.com/LoreanXavier/gravecord) focused on native Apple Silicon macOS.** Upstream gravecord is made by one person in their spare time; if you want to see that project finished, please consider supporting it on [**Patreon**](https://www.patreon.com/loreanxavier).
 
 > [!WARNING]
-> **Early release (0.4.1).** Parts of it work well, others are not built yet. It is an unofficial client, not made or endorsed by Discord, and third-party clients are against Discord's terms: using one is your own decision, on your own account.
+> gravecord-macOS is an unofficial client. It is not made or endorsed by Discord, and third-party clients are against Discord's terms: using one is your own decision, on your own account. It is pre-1.0, so some screens are still missing (see [Status](#status)).
 
-## What it is
+## Why gravecord
 
 gravecord-macOS is a native Rust Discord client for Apple Silicon Macs, forked from
 [gravecord](https://github.com/LoreanXavier/gravecord). It draws the interface on the GPU with
 [GPUI](https://github.com/zed-industries/zed), the UI framework of the Zed editor.
 
-The goal is not a Discord-like app with its own ideas. Each screen is meant to match a pinned official build (desktop
-1.0.9267, web build 667580), and each control is meant to do what it does there:
-
-- **Pixel by pixel:** screens are compared element by element against captures of that build.
-- **Same behaviour:** stores, actions, routes and strings keep their official names and come from that build.
+- **Native, not a wrapper.** One program and a ~45 MB installer (down from 61.1 MB). No Chromium, no Node, no web page
+  behind the interface.
+- **Low memory use, measured locally.** No `SetProcessWorkingSetSize` page-out tricks. On a recorded account replay
+  (untrimmed focused working set, 0 plugins), 0.5.0 starts at **30.9 MiB** (`32.4 MB`) and settles at **40.8 MiB**
+  (`42.8 MB`) idle, compared to **74.7 MB** on Discord Phoenix 2.0.2 and **141.6 MB** on gravecord 0.4. On a real
+  logged-in 19-server account (901 channels, 19k member rows, photo browsing, Shop and Discover), 0.5.0 stays around
+  **60.7 to 66.1 MiB** with 0 plugins and **73.7 to 85.7 MiB** with **155 plugins enabled**, and occluded windows draw
+  **0 frames/min**.
+- **It looks like Discord, because it is measured against Discord.** Every screen is compared element by element
+  against captures of a pinned official build (desktop 1.0.9267, web build 667580). Stores, actions, routes and
+  strings keep their official names.
+- **Calls that work with everyone else.** Voice, camera and Go Live with end-to-end encryption (DAVE), zero-copy D3D11
+  NV12 hardware H.264 encode and decode on isolated capture and encode devices, noise suppression and echo cancellation.
+- **Spotify Listen Along.** Launches Spotify if it is closed, stays in sync with clock-skew and drift correction,
+  supports podcasts and shared-server listeners, and includes a native status bar with re-sync and device picker controls.
+- **328 plugins built in.** Vencord and Equicord plugins rewritten in Rust and compiled into the client. Nothing is
+  injected and nothing is patched, so a Discord update cannot break them. All of them are off until you turn them on.
+- **Nothing phones home.** There is no gravecord server, account or analytics. It talks to Discord, and to GitHub
+  for updates.
 
 Activities, captcha and embedded video run in WebView2 on Windows and WKWebView on macOS.
+
+### Memory and footprint (measured locally)
+
+All numbers below were measured directly on the same Windows machine using `GetProcessMemoryInfo`, `VirtualQueryEx` and
+`Win32_PerfRawData_PerfProc_Process.WorkingSetPrivate`. Windows Task Manager displays binary `MiB` labeled as "MB".
+Both replay and real multi-server account figures are shown separately below with no `SetProcessWorkingSetSize(-1, -1)`
+trimming.
+
+**1. Real multi-server account (19 servers, 901 channels, ~19k member rows, untrimmed `MiB`):**
+
+| Stage | 0 plugins (PWS) | 0 plugins (Commit / Heap) | 155 plugins enabled (PWS) | 155 plugins (Commit / Heap) |
+| - | -: | -: | -: | -: |
+| Fresh start (1 channel) | **62.0 MiB** *(was 72.2)* | 120.6 / 27.3 MiB | **73.7 MiB** *(was 83.5)* | 136.1 / 33.1 MiB |
+| Active browse (4 photo channels) | **60.7 MiB** *(was 93.2, -35%)* | 125.0 / 21.7 MiB | **85.7 MiB** *(was 137.4, -38%)* | 156.9 / 50.4 MiB |
+| Live Shop open (peak screen) | 114.4 MiB *(was 121.5)* | 192.2 / 61.8 MiB | 136.4 MiB *(was 199.8, -32%)* | 220.0 / 93.5 MiB |
+| After Shop + Discover | **76.4 MiB** *(was 116.9, -35%)* | 140.1 / 36.5 MiB | **92.6 MiB** *(was 173.8, -47%)* | 180.3 / 63.0 MiB |
+| Idle 30 s | **66.1 MiB** *(was 95.2, -31%)* | 134.7 / 34.5 MiB | **80.2 MiB** *(was 143.1, -44%)* | 154.7 / 49.1 MiB |
+| Unfocused | **65.3 MiB** *(was 90.4, -28%)* | 131.3 / 30.7 MiB | **82.1 MiB** *(was 136.8, -40%)* | 151.6 / 45.0 MiB |
+| Session peak commit | - | **297.4 MiB** *(was 375.4)* | - | **312.2 MiB** *(was 457.2, -32%)* |
+
+**2. Recorded account replay (0 plugins, focused, untrimmed):**
+
+| Client | Private Working Set | Private Commit (`PrivateUsage`) | `MEM_PRIVATE` | Peak Commit |
+| - | -: | -: | -: | -: |
+| **gravecord 0.5.0** (fresh start) | **30.9 MiB** *(32.4 MB)* | - | - | - |
+| **gravecord 0.5.0** (post-browse idle) | **40.8 MiB** *(42.8 MB)* | **100.2 MiB** *(105.1 MB)* | **59.0 MiB** *(61.8 MB)* | **218.5 MiB** *(229.1 MB)* |
+| **Discord Phoenix 2.0.2** (focused) | 74.7 MB | - | - | - |
+| **gravecord before 0.5.0 memory work** | 97.0 MiB *(101.7 MB)* | 219.3 MiB *(230.0 MB)* | 176.2 MiB *(184.8 MB)* | 633.8 MiB *(664.6 MB)* |
+| **gravecord 0.4** (focused) | 141.6 MB | - | - | - |
+
+**3. Unauthenticated login screen (isolated `AppData`, 60 s open) and package size:**
+
+| Metric | **gravecord 0.5.0** | **RustCord v0.4.45** *(tested locally)* |
+| - | -: | -: |
+| Installer (`.exe`) | ~44.7 MB *(42.6 MiB)* | **19.6 MB** |
+| Unpacked `.exe` *(gravecord includes 7 MiB DeepFilterNet 3 model)* | 146.7 MB *(139.9 MiB)* | **48.5 MB** |
+| Built-in plugins *(counted in source)* | **328** | 22 |
+| First visible window *(warm / cold)* | **0.23 s** / 1.63 s | 0.74 s / **1.18 s** |
+| Child processes on login | **0** *(native login)* | **7** `msedgewebview2.exe` *(266.2 to 268.7 MiB PWS, 365.5 to 367.1 MiB commit)* |
+| Main process Private Working Set (60 s) | 46.5 MiB *(48.8 MB, untrimmed)* | 3.8 to 4.0 MiB *(calls `SetProcessWorkingSetSize(-1, -1)`)* |
+| Main process `MEM_PRIVATE` (60 s, excl. children) | **64.4 MiB** *(67.5 MB)* | 78.5 MiB *(82.3 MB)* |
+| Main process `PrivateUsage` commit (60 s, excl. children) | 105.7 MiB *(110.8 MB)* | **90.3 MiB** *(94.7 MB)* |
+| **Total process-tree Private Working Set (60 s)** | **46.5 MiB** *(48.8 MB)* | 270.1 to 272.5 MiB *(5.8x higher)* |
+| **Total process-tree Commit (60 s)** | **105.7 MiB** *(110.8 MB)* | 455.8 to 457.4 MiB *(4.3x higher)* |
+
+*(RustCord uses WebView2 for its login screen, captchas and embeds; its login WebView2 closes after sign-in. Logged-in RAM numbers for RustCord are omitted because it has no local replay server and this table only lists numbers measured directly on identical workloads.)*
+
+## Screenshots
+
+| | |
+| - | - |
+| <img src="docs/media/dm-profile.webp" alt="A direct message with the profile panel open"> | <img src="docs/media/voice-call.webp" alt="A voice channel with several people in a call"> |
+| **Direct messages and profiles** | **Voice and video calls** |
+| <img src="docs/media/go-live.webp" alt="Sharing a screen with Go Live"> | <img src="docs/media/plugins.webp" alt="The built-in plugin list in settings"> |
+| **Go Live** | **328 built-in plugins** |
+| <img src="docs/media/pickers.webp" alt="The emoji picker open over a chat"> | <img src="docs/media/settings.webp" alt="The appearance settings with the theme list"> |
+| **Emoji picker with server emoji** | **Settings and themes** |
+| <img src="docs/media/quick-switcher.webp" alt="The quick switcher listing recent channels, mentions and unread channels"> | <img src="docs/media/hero-light.webp" alt="A server text channel in the light theme"> |
+| **Quick switcher (Ctrl+K)** | **Light, dark and Midnight themes** |
 
 ## Your account and your data
 
@@ -502,7 +582,7 @@ Plugin names are the ones the Plugins page shows. Plugins marked † can reach a
 
 ## Status
 
-gravecord-macOS is **pre-1.0**. It is a fork of [gravecord](https://github.com/LoreanXavier/gravecord) for macOS 15 and later on Apple Silicon.
+gravecord-macOS is **pre-1.0**. It is a fork of [gravecord](https://github.com/LoreanXavier/gravecord) for macOS 15 and later on Apple Silicon. The current release is 0.5.0.
 
 - **Parity:** no screen is formally green yet. Pixel differences and layout probes are measured per screen; matching
   probes alone do not count as full parity.
@@ -514,8 +594,8 @@ gravecord-macOS is **pre-1.0**. It is a fork of [gravecord](https://github.com/L
   so instead.
 - **Voice and video:**
   - Krisp noise suppression only loads in Discord's own signed app, so gravecord-macOS uses DeepFilterNet instead.
-  - Several Go Live cases are open: games in exclusive fullscreen, lowering resolution on a weak connection, GPU colour
-    conversion.
+  - Several Go Live cases are open: games in exclusive fullscreen, lowering resolution on a weak connection, and native
+    HDR display output (HDR capture and HDR10/HLG video decode are tone-mapped to SDR).
 - **Game Overlay:** some widgets and menus are not built.
 - **Activities:** launching works; most SDK commands beyond the basics are not exercised.
 - **Nitro:** subscriber layouts (Settings > Nitro, Nitro home) are partial.
@@ -525,10 +605,6 @@ gravecord-macOS is **pre-1.0**. It is a fork of [gravecord](https://github.com/L
   - There is no screen reader support yet.
 - **macOS:** Game Overlay, automatic updates and security-key or passkey sign-in are currently Windows features.
   Sign in on macOS with a password or QR code. Linux support is experimental.
-
-## Screenshots
-
-Screenshots are on the way.
 
 ## Features
 
@@ -558,7 +634,8 @@ Screenshots are on the way.
 - **Controls:** push to talk that works while another window has focus, per-user volume, and the soundboard.
 - **Video:** watching Go Live, sending Go Live, and camera, with hardware H.264 encode and decode through Media
   Foundation.
-- **Clips:** saving the last seconds of your own stream with a keybind.
+- **Clips:** hardware H.264 High-profile VBR (BT.709) rolling buffer up to 1080p60 / 1440p60 with a built-in clip
+  editor and keybind.
 - **Diagnostics:** the voice connection popout shows live ping and packet loss.
 
 ### Settings
@@ -626,14 +703,15 @@ that folder (keeping is the default). See [docs/installer.md](docs/installer.md)
 
 ### Portable
 
-A portable copy is the folder with `gravecord.exe` next to its `app\assets` folder. `cargo xtask package` produces
-one in `gravecord-dist` next to the setup (see [Building from source](#building-from-source)). Releases carry only the
-setup file, so for now the portable folder is something you build yourself. A portable copy does not update itself.
+A portable copy is the folder with `gravecord.exe` next to its `app\assets` folder. Download `gravecord-portable.zip`
+from the [Releases](https://github.com/LoreanXavier/gravecord/releases) page, unpack it and run `gravecord.exe` (or
+build one yourself with `cargo xtask package --portable-zip`). A portable copy does not update itself.
 
 ### Linux
 
-Linux is experimental. Releases carry three files for x86_64, each listed in `SHA256SUMS`; check them with
-`sha256sum -c SHA256SUMS --ignore-missing`.
+Linux is experimental. Prebuilt Linux binaries are not attached to GitHub releases yet. Windows binaries are on the
+Releases page, and Linux can be built and packaged from source with `cargo xtask package-linux` (`--arch`, `--appimage`)
+or `packaging/arch/PKGBUILD`. The packaging task produces three x86_64 outputs:
 
 - **AppImage** (`gravecord-<version>-x86_64.AppImage`), for any distribution. Make it executable and run it:
 

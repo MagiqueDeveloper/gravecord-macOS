@@ -93,6 +93,8 @@ pub(super) fn pending_member_notice_guild(
 /// The notice types this client shows, in the order of the table in module 596339 (`H.kqX`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Notice {
+    /// Gateway connection lost / offline with live retry countdown and immediate retry action.
+    Offline,
     /// `VOICE_DISABLED`: the voice call was taken over by another session of this account; (guild, channel).
     VoiceDisabled(Id, Id),
     /// Discover server preview mode (`isLurking`): Back to Discover + preview notice + Join server button.
@@ -121,6 +123,30 @@ pub(super) struct State {
     pub uncancel_demo: Option<(i64, dc_state::premium::PremiumType)>,
     /// Active Gift Promotion Reminder nagbar body (module 823901), cleared when dismissed.
     pub gift_promo_body: Option<String>,
+    /// Next scheduled gateway reconnect instant when offline / disconnected (`None` while connected).
+    pub reconnect_at: Option<Instant>,
+    /// True after the user clicked "Retry now" until the gateway either connects or schedules the next backoff.
+    pub retrying_now: bool,
+    /// Generation counter so at most one 1-second countdown tick task stays alive while offline.
+    pub reconnect_tick_gen: u64,
+}
+
+/// Plain-language status for the offline banner and connecting splash countdown.
+pub(super) fn offline_status_text(
+    reconnect_at: Instant,
+    now: Instant,
+    retrying_now: bool,
+) -> String {
+    if retrying_now {
+        return "Reconnecting to Discord\u{2026}".to_owned();
+    }
+    let remaining = reconnect_at.saturating_duration_since(now);
+    let secs = remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0);
+    if secs == 0 {
+        "No internet connection \u{2014} reconnecting\u{2026}".to_owned()
+    } else {
+        format!("No internet connection \u{2014} reconnecting in {secs}s\u{2026}")
+    }
 }
 
 impl State {
@@ -145,6 +171,9 @@ impl State {
 impl Root {
     /// The notice shown now, prioritized per module 596339 (`PendingMember` after `GiftPromotionReminder`, before `StreamerMode`).
     pub(super) fn shown_notice(&self) -> Option<Notice> {
+        if self.vv.notices.reconnect_at.is_some() && !self.splash_active() {
+            return Some(Notice::Offline);
+        }
         if let Some(notice) = self.vv.notices.shown() {
             return Some(notice);
         }
@@ -248,6 +277,7 @@ impl Root {
             return Some(bar);
         }
         let (guild, channel) = match self.shown_notice()? {
+            Notice::Offline => return Some(self.offline_bar(cx)),
             Notice::VoiceDisabled(guild, channel) => (guild, channel),
             Notice::LurkingGuild(guild) => return Some(self.lurking_guild_bar(guild, cx)),
             Notice::StreamerMode => return Some(self.streamer_mode_bar(cx)),
@@ -328,6 +358,68 @@ impl Root {
                 )
                 .into_any_element(),
         )
+    }
+
+    /// Resets the gateway reconnect backoff immediately when the user clicks "Retry now".
+    pub(super) fn retry_gateway_reconnect(&mut self, cx: &mut Context<Self>) {
+        self.vv.notices.retrying_now = true;
+        let _ = self
+            .requests
+            .send(crate::net::Request::System(dc_gateway::SystemEvent::NetworkOnline));
+        cx.notify();
+    }
+
+    fn offline_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let text = color("--notice-text-warning");
+        let label = self
+            .vv
+            .notices
+            .reconnect_at
+            .map(|at| offline_status_text(at, Instant::now(), self.vv.notices.retrying_now))
+            .unwrap_or_else(|| "Reconnecting to Discord\u{2026}".to_owned());
+        div()
+            .id("app-notice-offline")
+            .relative()
+            .flex_none()
+            .w_full()
+            .h(px(36.))
+            .px(px(12.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(8.))
+            .bg(color("--notice-background-warning"))
+            .border_t_1()
+            .border_l_1()
+            .border_color(color("--app-frame-border"))
+            .rounded_tl(px(8.))
+            .text_size(px(14.))
+            .line_height(px(36.))
+            .font_weight(FontWeight(500.))
+            .text_color(text)
+            .child(icon("warning_triangle", 16., "--notice-text-warning"))
+            .child(label)
+            .child(
+                div()
+                    .id("app-notice-offline-retry")
+                    .ml(px(4.))
+                    .h(px(24.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .border_1()
+                    .border_color(text)
+                    .rounded(px(4.))
+                    .text_size(px(12.))
+                    .line_height(px(20.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(color("--background-mod-subtle")))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.retry_gateway_reconnect(cx);
+                    }))
+                    .child("Retry now"),
+            )
+            .into_any_element()
     }
 
     fn lurking_guild_bar(&self, guild: Id, cx: &mut Context<Self>) -> AnyElement {
@@ -900,5 +992,22 @@ mod tests {
         assert_eq!(dc_intl::t("8RrsHr"), "Learn more");
         assert_eq!(dc_intl::t("uneDIi"), "Discoverable");
         assert!(!dc_intl::t("01KOls").is_empty());
+    }
+
+    #[test]
+    fn offline_status_text_counts_down_and_shows_retrying() {
+        let now = Instant::now();
+        assert_eq!(
+            offline_status_text(now + Duration::from_secs(5), now, true),
+            "Reconnecting to Discord\u{2026}"
+        );
+        assert_eq!(
+            offline_status_text(now + Duration::from_millis(2100), now, false),
+            "No internet connection \u{2014} reconnecting in 3s\u{2026}"
+        );
+        assert_eq!(
+            offline_status_text(now, now, false),
+            "No internet connection \u{2014} reconnecting\u{2026}"
+        );
     }
 }

@@ -251,7 +251,7 @@ fn run_save(dir: PathBuf, mut meta: ClipMetadata) -> Result<Saved, SaveFailure> 
 impl Root {
     /// The account's tier decides whether the recorder may keep anything; it is read where it can change (the
     /// connection opening, a stream starting, a setting changing).
-    pub(super) fn clips_sync_engine(&mut self) {
+    pub(in crate::ui) fn clips_sync_engine(&mut self) {
         self.clips.engine.listed.set(self.clips_listed());
         self.clips.engine.configure(&self.clips.store.settings);
     }
@@ -657,7 +657,7 @@ impl Root {
 
     /// The system-wide `SAVE_CLIP` keybind (module 596339): watched while Enable Clipping is on, never in a capture run,
     /// and not while the keybind is being recorded. It fires on key down only.
-    pub(super) fn sync_clips_hook(&mut self) {
+    pub(in crate::ui) fn sync_clips_hook(&mut self) {
         let wanted = !storage::is_capture_run()
             && !self.clips.recording
             && self.clips_enabled()

@@ -45,6 +45,8 @@ pub(super) const INPUT_VOLUME: &str = "voice_input_volume_setting";
 pub(super) const OUTPUT_VOLUME: &str = "voice_output_volume_setting";
 /// Soundboard Volume (`aU` in 158935): `soundboardSettings.volume`, 0 to 100, default 100.
 pub(super) const SOUNDBOARD_VOLUME: &str = "soundboard_volume_setting";
+/// Soundmoji Volume (`ak` in 158935): `voiceAndVideo.soundmojiVolume`, 0 to 100, default 100.
+pub(super) const SOUNDMOJI_VOLUME: &str = "soundmoji_volume_setting";
 const MIC_TEST: &str = "voice_microphone_test_setting";
 pub(super) const ADVANCED_ACCORDION: &str = "input_profile_voice_advanced_accordion";
 
@@ -64,6 +66,7 @@ const SHORTCUT_STORED: &str = "audio.push_to_talk_shortcut";
 const HIDE_BUTTON_STORED: &str = "audio.push_to_talk_hide_mouse_button";
 const AGC_STORED: &str = "audio.automatic_gain_control";
 const SOUNDBOARD_VOLUME_STORED: &str = "audio.soundboard_volume";
+const SOUNDMOJI_VOLUME_STORED: &str = "audio.soundmoji_volume";
 
 /// A stored soundboard volume as the setting reads it (`H()`: `volume ?? 100`), kept inside 0 to 100.
 fn soundboard_volume_from(stored: Option<&serde_json::Value>) -> f32 {
@@ -96,6 +99,26 @@ fn soundboard_volume_at(fraction: f32) -> f32 {
 fn store_soundboard_volume(fraction: f32) {
     storage::set(
         SOUNDBOARD_VOLUME_STORED,
+        json!(soundboard_volume_at(fraction)),
+    );
+}
+
+/// The soundmoji volume, 0 to 100 (default 100), synced with `voice_and_video.soundmoji_volume` (5.11).
+pub fn soundmoji_volume() -> f32 {
+    soundboard_volume_from(storage::get(SOUNDMOJI_VOLUME_STORED).as_ref())
+}
+
+/// Stores the soundmoji volume (0 to 100, whole-percent rounded) locally.
+pub fn set_soundmoji_volume(volume: f32) {
+    storage::set(
+        SOUNDMOJI_VOLUME_STORED,
+        json!(volume.clamp(0., 100.).round()),
+    );
+}
+
+fn store_soundmoji_volume(fraction: f32) {
+    storage::set(
+        SOUNDMOJI_VOLUME_STORED,
         json!(soundboard_volume_at(fraction)),
     );
 }
@@ -898,8 +921,7 @@ impl VoiceState {
         let Some(combo) = push_recorded_part(&mut self.recording_held, kind, code) else {
             return false;
         };
-        self.stored
-            .set_mode(true, |stored| stored.shortcut = combo);
+        self.stored.set_mode(true, |stored| stored.shortcut = combo);
         true
     }
 
@@ -1114,6 +1136,8 @@ impl Root {
             extra::ATTENUATION_SET => extra::attenuation_shown(),
             // `usePredicate`: the strength only while Stream Attenuation is on.
             extra::STREAM_ATTEN_STRENGTH => self.voice.extra.stream_attenuation,
+            // `usePredicate` of Stream Info Overlay (module 158935 `rg`): Developer Mode only.
+            extra::STREAM_INFO_OVERLAY => self.developer_mode(),
             // `usePredicate` of the Video Background row (module 463951): the engine has the video filter (here: the
             // segmentation model is present, see voice_camera/background.rs) and there is a camera.
             "camera_background_setting" => self.video_background_shown(),
@@ -1185,10 +1209,8 @@ impl Root {
             self.refresh_notification_badge();
             return;
         }
-        if key == "streaming_show_stream_previews" {
-            // Read by the engine: the stream we send uploads previews only while it is on.
-            crate::storage::set("audio.stream_previews", json!(on));
-            self.stream_apply_previews(on);
+        if key == extra::STREAM_PREVIEWS {
+            self.set_stream_previews(on);
             return;
         }
         if self.extra_setting_changed(key, on) {
@@ -2104,6 +2126,7 @@ impl Root {
             OUTPUT_VOLUME => volume_to_slider(prefs.output_gain() * 100.) / 200.,
             RELEASE_DELAY => self.voice.stored.delay / 2000.,
             SOUNDBOARD_VOLUME => volume_to_slider(soundboard_volume()) / 100.,
+            SOUNDMOJI_VOLUME => volume_to_slider(soundmoji_volume()) / 100.,
             SENSITIVITY => (self.voice.stored.threshold + 100.) / 100.,
             extra::ATTENUATION => self.attenuation_fraction(),
             extra::STREAM_ATTEN_STRENGTH => self.stream_attenuation_fraction(),
@@ -2119,7 +2142,9 @@ impl Root {
             INPUT_VOLUME => format!("{}%", to_fixed(fraction * 100., 0)),
             OUTPUT_VOLUME => format!("{}%", to_fixed((fraction * 200.).round(), 0)),
             RELEASE_DELAY => delay_bubble((fraction * 2000.).round()),
-            SOUNDBOARD_VOLUME => format!("{}%", to_fixed((fraction * 100.).round(), 0)),
+            SOUNDBOARD_VOLUME | SOUNDMOJI_VOLUME => {
+                format!("{}%", to_fixed((fraction * 100.).round(), 0))
+            }
             SENSITIVITY => sensitivity_bubble(fraction * 100.),
             // The default `formatValue`: the position as a percentage.
             extra::ATTENUATION => format!("{}%", to_fixed(fraction * 100., 0)),
@@ -2364,6 +2389,8 @@ impl Root {
         store_slider_volume(key, fraction);
         if key == SOUNDBOARD_VOLUME {
             self.soundboard_volume_moved();
+        } else if key == SOUNDMOJI_VOLUME {
+            self.soundmoji_volume_moved();
         }
         self.show_slider_bubble(key);
         cx.notify();
@@ -2389,6 +2416,8 @@ impl Root {
         store_slider_volume(key, fraction);
         if key == SOUNDBOARD_VOLUME {
             self.soundboard_volume_moved();
+        } else if key == SOUNDMOJI_VOLUME {
+            self.soundmoji_volume_moved();
         }
         self.commit_slider(key, fraction);
         cx.notify();
@@ -3089,6 +3118,7 @@ fn store_slider_volume(key: &str, fraction: f32) {
             audio_menu::store_gain(Side::Output, slider_to_volume(fraction * 200.) / 100.)
         }
         SOUNDBOARD_VOLUME => store_soundboard_volume(fraction),
+        SOUNDMOJI_VOLUME => store_soundmoji_volume(fraction),
         _ => {}
     }
 }
@@ -3430,10 +3460,7 @@ mod tests {
             assert_eq!(shortcut_text(&[[KEYBOARD_KEY, code, WINDOWS]]), label);
         }
         assert_eq!(
-            shortcut_text(&[
-                [KEYBOARD_KEY, 163, WINDOWS],
-                [KEYBOARD_KEY, 161, WINDOWS]
-            ]),
+            shortcut_text(&[[KEYBOARD_KEY, 163, WINDOWS], [KEYBOARD_KEY, 161, WINDOWS]]),
             "RIGHT CTRL + RIGHT SHIFT"
         );
     }

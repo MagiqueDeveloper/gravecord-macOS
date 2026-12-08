@@ -4342,6 +4342,9 @@ pub(super) struct Open {
     pub sub: Option<(Act, gpui::Bounds<Pixels>)>,
     /// The nested list open from a submenu row (a channel's Move to > Category): the row's index and where it is.
     pub nested: Option<(usize, gpui::Bounds<Pixels>)>,
+    /// Owning interactive `hover_popout` key when this menu opened from inside a hover card (pins the card open
+    /// and lifts the menu layer above the card).
+    pub hover_owner: Option<SharedString>,
 }
 
 #[derive(Default)]
@@ -4369,6 +4372,8 @@ pub(super) struct State {
     pub omit_mention: bool,
     /// The game of the card whose "..." is open (`detected` of the Report Issue dialog).
     pub game_activity: Option<super::report_issue::Detected>,
+    /// Owning interactive `hover_popout` key passed to the next [`Root::open_context_menu`] call.
+    pub pending_hover_owner: Option<SharedString>,
     /// The outbox entry of the Recent activity card whose "..." is open.
     pub recent_entry: Option<serde_json::Value>,
     /// Label of the badge whose customization menu (module 842810) is open.
@@ -4553,7 +4558,12 @@ fn level_label(level: u64) -> &'static str {
 impl Root {
     /// Module 468389 (`useActivityMenuItems`) for `user`'s menu: Join / Ask to Join / Invite / Spotify rows, each
     /// action queued in `activity_actions` (the caller clears it).
-    fn activity_menu_rows(&mut self, user: Id, guild: Option<Id>, from_voice_row: bool) -> Vec<Entry> {
+    fn activity_menu_rows(
+        &mut self,
+        user: Id,
+        guild: Option<Id>,
+        from_voice_row: bool,
+    ) -> Vec<Entry> {
         let me_id = self.stores.current_user.as_ref().map_or(0, |u| u.id);
         let own_activities: Vec<serde_json::Value> = self
             .stores
@@ -4848,7 +4858,12 @@ impl Root {
         }
     }
 
-    pub(super) fn my_permission_any(&self, guild: Id, channel: Option<&Channel>, bits: u64) -> bool {
+    pub(super) fn my_permission_any(
+        &self,
+        guild: Id,
+        channel: Option<&Channel>,
+        bits: u64,
+    ) -> bool {
         let Some(me) = self.stores.me() else {
             return false;
         };
@@ -4995,6 +5010,7 @@ impl Root {
                     items,
                     sub: None,
                     nested: None,
+                    hover_owner: None,
                 });
                 cx.notify();
                 return "menu open for GameShopSku".to_owned();
@@ -5376,6 +5392,7 @@ impl Root {
         let activity_voice = std::mem::take(&mut self.context.activity_voice);
         let title_menu = self.context.title_menu.take();
         let thread_surface = std::mem::take(&mut self.context.thread_surface);
+        let hover_owner = self.context.pending_hover_owner.take();
         let items = match target {
             Target::AccountPanel => self.account_panel_items(),
             Target::Role { role, guild } => self.better_role_items(role, guild),
@@ -5677,7 +5694,9 @@ impl Root {
                     rows.insert(1, Entry::Row(Row::new(Act::PluginGcCopyUrl, copy_lbl)));
                 }
                 rows.push(Entry::Separator);
-                rows.push(Entry::Row(Row::new(Act::PluginGcRemoveGif, remove_lbl).danger()));
+                rows.push(Entry::Row(
+                    Row::new(Act::PluginGcRemoveGif, remove_lbl).danger(),
+                ));
                 rows
             }
             Target::PickerEmoji => {
@@ -6292,7 +6311,9 @@ impl Root {
                     if !activity_rows.is_empty() {
                         let at = items
                             .iter()
-                            .position(|entry| matches!(entry, Entry::Row(row) if row.act == Act::CloseDm))
+                            .position(
+                                |entry| matches!(entry, Entry::Row(row) if row.act == Act::CloseDm),
+                            )
                             .map_or(items.len(), |at| at + 1);
                         let mut group = vec![Entry::Separator];
                         group.extend(activity_rows);
@@ -6352,15 +6373,20 @@ impl Root {
                 guild,
                 channel,
             } => {
-                let Some(known) = self
-                    .stores
-                    .users
-                    .get(&user)
-                    .cloned()
-                    .or_else(|| self.stores.current_user.clone().filter(|me| me.id == user))
-                else {
+                let Some(known) = resolve_context_user(&self.stores, user, guild, true) else {
                     return;
                 };
+                if known.username.is_empty()
+                    && let Some(gid) = guild.filter(|&g| g != 0)
+                    && self.requested.insert(format!("ctx-member:{gid}:{user}"))
+                {
+                    let _ = self.requests.send(Request::GuildMembers {
+                        guilds: vec![gid],
+                        query: String::new(),
+                        limit: 0,
+                        user_ids: vec![user],
+                    });
+                }
                 let me = self
                     .stores
                     .current_user
@@ -6409,14 +6435,25 @@ impl Root {
             Target::User { user, guild } => {
                 // The Apps submenu lists the user commands of the channel's index (module 173500).
                 self.request_command_index();
-                let Some(known) = self
-                    .stores
-                    .users
-                    .get(&user)
-                    .cloned()
-                    .or_else(|| self.stores.current_user.clone().filter(|me| me.id == user))
+                let Some(known) = resolve_context_user(&self.stores, user, guild, from_voice_row)
                 else {
                     return;
+                };
+                if known.username.is_empty()
+                    && let Some(gid) = guild.filter(|&g| g != 0)
+                    && self.requested.insert(format!("ctx-member:{gid}:{user}"))
+                {
+                    let _ = self.requests.send(Request::GuildMembers {
+                        guilds: vec![gid],
+                        query: String::new(),
+                        limit: 0,
+                        user_ids: vec![user],
+                    });
+                }
+                let display_username = if known.username.is_empty() {
+                    user.to_string()
+                } else {
+                    known.username.clone()
                 };
                 let me = self
                     .stores
@@ -6429,7 +6466,7 @@ impl Root {
                         && !self.member_is_admin(guild, user)
                 });
                 let facts = UserFacts {
-                    name: known.username.clone(),
+                    name: display_username,
                     me,
                     bot: known.bot,
                     in_guild: guild.is_some(),
@@ -6610,7 +6647,11 @@ impl Root {
         let items = self.with_voice_chat_utilities_row(items, target);
         let items = self.with_wait_for_slot_row(items, target);
         let items = self.with_target_plugin_rows(items, target);
-        self.close_all_context_menus();
+        self.close_all_context_menus_keeping_hover(hover_owner.as_deref());
+        let hover_owner = hover_owner.filter(|owner| self.hover_popout.shown(owner));
+        if let Some(owner) = hover_owner.as_ref() {
+            let _ = self.hover_popout.set_pinned(owner, true);
+        }
         self.menu_scroll.set_offset(gpui::point(px(0.), px(0.)));
         let at = flip_above(at, menu_height(&items), self.viewport.1);
         self.context.open = Some(Open {
@@ -6619,6 +6660,7 @@ impl Root {
             items,
             sub: None,
             nested: None,
+            hover_owner,
         });
         cx.notify();
     }
@@ -6809,6 +6851,10 @@ impl Root {
             if matches!(open.target, Target::Dm(_)) {
                 self.hovered_dm = None;
             }
+            if let Some(owner) = open.hover_owner {
+                let wait = self.hover_popout.set_pinned(&owner, false);
+                self.schedule_root_hover_popout(wait, cx);
+            }
             self.context.apps_active_section = None;
             self.context.apps_active_bounds = None;
             cx.notify();
@@ -6849,6 +6895,7 @@ impl Root {
         spotify: bool,
         game: Option<(super::report_issue::Detected, bool)>,
         popout: bool,
+        hover_owner: Option<SharedString>,
         anchor: &SharedString,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -6903,6 +6950,7 @@ impl Root {
             }
             _ => Target::SpotifyActivity { user, popout },
         };
+        self.context.pending_hover_owner = hover_owner;
         self.open_context_menu(target, gpui::point(x, bounds.top()), cx);
     }
 
@@ -7343,6 +7391,7 @@ impl Root {
                 Target::SpotifyActivity { user, .. } | Target::GameActivity { user, .. },
             ) => {
                 self.profile = None;
+                self.dismiss_hover_popout();
                 self.open_full_profile_tab(user, super::full_profile::Tab::Activity, window, cx);
             }
             (Act::ManageSpotifyPrivacy, Target::SpotifyActivity { user, .. }) => {
@@ -7353,6 +7402,7 @@ impl Root {
                     .is_some_and(|me| me.id == user)
                 {
                     self.profile = None;
+                    self.dismiss_hover_popout();
                     self.close_full_profile(cx);
                     self.open_settings_category(
                         dc_intl::tr("Connected Apps"),
@@ -7460,6 +7510,7 @@ impl Root {
                     .take()
                     .and_then(|game| game.application_id)
                 {
+                    self.dismiss_hover_popout();
                     self.open_game_profile(app, cx);
                 }
             }
@@ -7595,8 +7646,7 @@ impl Root {
                     0,
                 );
                 if let Some(ed) = self.profile_editor.as_mut() {
-                    ed.pending.badge_display_order =
-                        Some(self.context.badge_display_order.clone());
+                    ed.pending.badge_display_order = Some(self.context.badge_display_order.clone());
                 } else {
                     let _ = self.requests.send(Request::Rest {
                         key: None,
@@ -7615,8 +7665,7 @@ impl Root {
                     len,
                 );
                 if let Some(ed) = self.profile_editor.as_mut() {
-                    ed.pending.badge_display_order =
-                        Some(self.context.badge_display_order.clone());
+                    ed.pending.badge_display_order = Some(self.context.badge_display_order.clone());
                 } else {
                     let _ = self.requests.send(Request::Rest {
                         key: None,
@@ -7638,10 +7687,8 @@ impl Root {
                     .badge_display_order
                     .retain(|&id| id != badge_id);
                 if let Some(ed) = self.profile_editor.as_mut() {
-                    ed.pending.badge_hidden_badges =
-                        Some(self.context.badge_hidden_badges.clone());
-                    ed.pending.badge_display_order =
-                        Some(self.context.badge_display_order.clone());
+                    ed.pending.badge_hidden_badges = Some(self.context.badge_hidden_badges.clone());
+                    ed.pending.badge_display_order = Some(self.context.badge_display_order.clone());
                 } else {
                     let _ = self.requests.send(Request::Rest {
                         key: None,
@@ -7660,10 +7707,8 @@ impl Root {
                     self.context.badge_display_order.push(badge_id);
                 }
                 if let Some(ed) = self.profile_editor.as_mut() {
-                    ed.pending.badge_hidden_badges =
-                        Some(self.context.badge_hidden_badges.clone());
-                    ed.pending.badge_display_order =
-                        Some(self.context.badge_display_order.clone());
+                    ed.pending.badge_hidden_badges = Some(self.context.badge_hidden_badges.clone());
+                    ed.pending.badge_display_order = Some(self.context.badge_display_order.clone());
                 } else {
                     let _ = self.requests.send(Request::Rest {
                         key: None,
@@ -7675,6 +7720,7 @@ impl Root {
             }
             (Act::ReportGameIssue, Target::GameActivity { .. }) => {
                 let detected = self.context.game_activity.take();
+                self.dismiss_hover_popout();
                 self.open_report_issue(detected, window, cx);
             }
             (Act::ManageSpotifyPrivacy, Target::GameActivity { user, .. }) => {
@@ -7685,6 +7731,7 @@ impl Root {
                     .is_some_and(|me| me.id == user)
                 {
                     self.profile = None;
+                    self.dismiss_hover_popout();
                     self.close_full_profile(cx);
                     self.open_settings_page("activity_privacy", cx);
                 }
@@ -7879,12 +7926,10 @@ impl Root {
                 Act::EditProfile,
                 Target::Guild(guild)
                 | Target::User {
-                    guild: Some(guild),
-                    ..
+                    guild: Some(guild), ..
                 }
                 | Target::OverlayUser {
-                    guild: Some(guild),
-                    ..
+                    guild: Some(guild), ..
                 },
             ) => self.open_profile_editor_for(Some(guild), None, cx),
             (Act::EditProfile, _) => self.open_profile_editor_for(None, None, cx),
@@ -9338,6 +9383,14 @@ impl Root {
                     ..SubRow::default()
                 })
                 .collect(),
+            Act::ServerSettings => match target {
+                Target::Guild(guild) => self
+                    .server_settings_submenu_pages(guild)
+                    .into_iter()
+                    .map(|(_, label)| plain(dc_intl::tr(label), false))
+                    .collect(),
+                _ => Vec::new(),
+            },
             Act::Mute => MUTE_FOR
                 .iter()
                 .map(|(_, label)| plain(dc_intl::tr(label), false))
@@ -9709,6 +9762,27 @@ impl Root {
                     cx.notify();
                 }
             }
+            Act::ServerSettings => {
+                if let Target::Guild(guild) = target
+                    && let Some((page, _)) = self
+                        .server_settings_submenu_pages(guild)
+                        .into_iter()
+                        .nth(index)
+                {
+                    match page {
+                        super::server_settings::Page::AppDirectory => {
+                            cx.open_url(&format!(
+                                "https://discord.com/application-directory?guild_id={guild}"
+                            ));
+                        }
+                        super::server_settings::Page::Members => {
+                            self.guild = Some(guild);
+                            self.open_member_view(guild, cx);
+                        }
+                        _ => self.open_server_settings_at(guild, page, cx),
+                    }
+                }
+            }
             Act::Suggestions => {
                 if row.is_some() {
                     self.toggle_pref("show_command_suggestions", true);
@@ -9935,6 +10009,68 @@ impl Root {
                 ),
             }
         }
+        let menu_priority = if open.hover_owner.is_some() { 210 } else { 100 };
+        let menu_card = div()
+            .parity_with_border("context-menu", 1.)
+            .id("context-menu-generic")
+            .when_some(menu_aria_label(target), |menu, label| {
+                menu.aria_label(label)
+            })
+            .relative()
+            .child(self.anchor_probe("context-menu-generic"))
+            // Official `.menu_M3qk4j` computed `min-width: 144px` (`476662.132d13bdf8dde1b6.css`).
+            .when(
+                !matches!(target, Target::InventoryFeed | Target::AppDirectory(_)),
+                |d| d.min_w(px(144.)),
+            )
+            .occlude()
+            .rounded(px(8.))
+            .bg(color("--background-surface-higher"))
+            .border_1()
+            .border_color(color(super::settings::client_theme::menu_border()))
+            .shadow(vec![super::shadow_high()])
+            .on_mouse_down_out(cx.listener(
+                |this, event: &gpui::MouseDownEvent, _, cx| {
+                    let in_sub = ["submenu", "submenu2"].iter().any(|key| {
+                        this.tip_anchors
+                            .borrow()
+                            .get(*key)
+                            .is_some_and(|bounds| bounds.contains(&event.position))
+                    });
+                    if !in_sub
+                        && this.press_outside(super::keyboard::Layer::ContextMenu, cx)
+                        && event.button != gpui::MouseButton::Right
+                    {
+                        cx.stop_propagation();
+                    }
+                },
+            ))
+            // `flexible_M3qk4j`: the menu grows with its labels up to 320 wide.
+            .max_w(px(320.))
+            // A menu taller than the window stops 96px short of its height and scrolls (user-guild: 624 of 720).
+            .max_h(px(
+                (f32::from(window.viewport_size().height) - 96.).max(120.)
+            ))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id("context-menu-scroll")
+                    .track_scroll(&self.menu_scroll)
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .p(px(8.))
+                    .flex()
+                    .flex_col()
+                    .children(rows.into_iter().map(|row| div().flex_none().child(row))),
+            )
+            .child(super::menu::menu_scrollbar(self.menu_scroll.clone()));
+        let menu_body = if let Some(owner) = open.hover_owner.clone() {
+            self.hover_popout_region(owner, super::hover_popout::Region::Submenu, menu_card, cx)
+                .into_any_element()
+        } else {
+            menu_card.into_any_element()
+        };
         let menu = deferred(
             anchored()
                 .anchor(
@@ -9948,65 +10084,9 @@ impl Root {
                 // member-menu/user-guild, self-guild: a menu that would pass the right edge opens to the left of the
                 // pointer (right edge at the pointer); vertically it keeps 8px from the window.
                 .flip_horizontal_snap_with_margin(px(8.))
-                .child(
-                    div()
-                        .parity_with_border("context-menu", 1.)
-                        .id("context-menu-generic")
-                        .when_some(menu_aria_label(target), |menu, label| {
-                            menu.aria_label(label)
-                        })
-                        .relative()
-                        .child(self.anchor_probe("context-menu-generic"))
-                        // Official `.menu_M3qk4j` computed `min-width: 144px` (`476662.132d13bdf8dde1b6.css`).
-                        .when(
-                            !matches!(target, Target::InventoryFeed | Target::AppDirectory(_)),
-                            |d| d.min_w(px(144.)),
-                        )
-                        .occlude()
-                        .rounded(px(8.))
-                        .bg(color("--background-surface-higher"))
-                        .border_1()
-                        .border_color(color(super::settings::client_theme::menu_border()))
-                        .shadow(vec![super::shadow_high()])
-                        .on_mouse_down_out(cx.listener(
-                            |this, event: &gpui::MouseDownEvent, _, cx| {
-                                let in_sub = ["submenu", "submenu2"].iter().any(|key| {
-                                    this.tip_anchors
-                                        .borrow()
-                                        .get(*key)
-                                        .is_some_and(|bounds| bounds.contains(&event.position))
-                                });
-                                if !in_sub
-                                    && this.press_outside(super::keyboard::Layer::ContextMenu, cx)
-                                    && event.button != gpui::MouseButton::Right
-                                {
-                                    cx.stop_propagation();
-                                }
-                            },
-                        ))
-                        // `flexible_M3qk4j`: the menu grows with its labels up to 320 wide.
-                        .max_w(px(320.))
-                        // A menu taller than the window stops 96px short of its height and scrolls (user-guild: 624 of 720).
-                        .max_h(px(
-                            (f32::from(window.viewport_size().height) - 96.).max(120.)
-                        ))
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .id("context-menu-scroll")
-                                .track_scroll(&self.menu_scroll)
-                                .min_h(px(0.))
-                                .overflow_y_scroll()
-                                .p(px(8.))
-                                .flex()
-                                .flex_col()
-                                .children(rows.into_iter().map(|row| div().flex_none().child(row))),
-                        )
-                        .child(super::menu::menu_scrollbar(self.menu_scroll.clone())),
-                ),
+                .child(menu_body),
         )
-        .with_priority(100)
+        .with_priority(menu_priority)
         .into_any_element();
         let sub = open.sub.and_then(|(act, row)| {
             if act == Act::Apps
@@ -10341,7 +10421,7 @@ impl Root {
                         .flex_col()
                         .children(rows),
                 )
-                .with_priority(101)
+                .with_priority(menu_priority + 1)
                 .into_any_element(),
             )
         });
@@ -10503,6 +10583,14 @@ impl Root {
                 return;
             }
             if has_sub {
+                // Phoenix `871638`: "Server Settings" has both a submenu (`children`) and a direct click `action`
+                // that opens Server Settings immediately.
+                if matches!(act, Act::ServerSettings) && matches!(target, Target::Guild(_)) {
+                    this.close_context_menu(cx);
+                    this.run_context(act, target, window, cx);
+                    cx.notify();
+                    return;
+                }
                 // A click opens the submenu, as the hover does.
                 let bounds = this
                     .tip_anchors
@@ -10714,7 +10802,11 @@ impl super::Root {
             Target::User { user, .. } => {
                 let rdb = super::plugin_hooks::review_db::config().is_some();
                 let sc = super::plugin_hooks::sidebar_chat::on()
-                    && self.stores.current_user.as_ref().is_none_or(|me| me.id != user);
+                    && self
+                        .stores
+                        .current_user
+                        .as_ref()
+                        .is_none_or(|me| me.id != user);
                 if rdb || sc {
                     items.push(Entry::Separator);
                 }
@@ -10732,10 +10824,15 @@ impl super::Root {
                         .iter()
                         .find(|dm| dm.recipients == [user])
                         .map(|dm| dm.id);
-                    let open = existing_dm.is_some_and(super::plugin_hooks::sidebar_chat::has_popout_open);
+                    let open =
+                        existing_dm.is_some_and(super::plugin_hooks::sidebar_chat::has_popout_open);
                     items.push(Entry::Row(Row::new(
                         Act::PluginSidebarChatPopout,
-                        if open { "Close Popout Chat" } else { "Popout Chat" },
+                        if open {
+                            "Close Popout Chat"
+                        } else {
+                            "Popout Chat"
+                        },
                     )));
                 }
             }
@@ -10763,7 +10860,11 @@ impl super::Root {
                     let open = super::plugin_hooks::sidebar_chat::has_popout_open(id);
                     items.push(Entry::Row(Row::new(
                         Act::PluginSidebarChatPopout,
-                        if open { "Close Popout Chat" } else { "Popout Chat" },
+                        if open {
+                            "Close Popout Chat"
+                        } else {
+                            "Popout Chat"
+                        },
                     )));
                 }
             }
@@ -10849,7 +10950,11 @@ impl super::Root {
                     let open = super::plugin_hooks::sidebar_chat::has_popout_open(id);
                     items.push(Entry::Row(Row::new(
                         Act::PluginSidebarChatPopout,
-                        if open { "Close Popout Chat" } else { "Popout Chat" },
+                        if open {
+                            "Close Popout Chat"
+                        } else {
+                            "Popout Chat"
+                        },
                     )));
                 }
             }
@@ -10863,7 +10968,11 @@ impl super::Root {
                     let open = super::plugin_hooks::sidebar_chat::has_popout_open(id);
                     items.push(Entry::Row(Row::new(
                         Act::PluginSidebarChatPopout,
-                        if open { "Close Popout Chat" } else { "Popout Chat" },
+                        if open {
+                            "Close Popout Chat"
+                        } else {
+                            "Popout Chat"
+                        },
                     )));
                 }
             }
@@ -10874,9 +10983,7 @@ impl super::Root {
                     added_sep = true;
                     items.push(Entry::Row(Row::new(Act::PluginRemixImage, "Remix")));
                 }
-                if super::plugin_hooks::file_upload::on()
-                    && self.context.image_target.is_some()
-                {
+                if super::plugin_hooks::file_upload::on() && self.context.image_target.is_some() {
                     if !added_sep {
                         items.push(Entry::Separator);
                     }
@@ -10900,8 +11007,7 @@ impl super::Root {
                     added_sep = true;
                     items.push(Entry::Row(Row::new(Act::PluginFavoriteFile, label)));
                 }
-                if super::plugin_hooks::file_upload::on()
-                    && self.context.attachment_link.is_some()
+                if super::plugin_hooks::file_upload::on() && self.context.attachment_link.is_some()
                 {
                     if !added_sep {
                         items.push(Entry::Separator);
@@ -10916,6 +11022,34 @@ impl super::Root {
         }
         tidy(items)
     }
+}
+
+/// Resolves a context-menu user target across `stores.users`, guild `stores.members`, and `current_user`.
+/// Voice rows (`allow_placeholder`) still open with a minimal placeholder `User` so right-clicking a visible
+/// voice participant never silently drops while op 8 fetches their full record.
+fn resolve_context_user(
+    stores: &dc_state::Stores,
+    user: Id,
+    guild: Option<Id>,
+    allow_placeholder: bool,
+) -> Option<dc_state::User> {
+    stores
+        .users
+        .get(&user)
+        .cloned()
+        .or_else(|| {
+            guild
+                .filter(|&g| g != 0)
+                .and_then(|g| stores.members.get(g, user))
+                .map(|member| member.user.clone())
+        })
+        .or_else(|| stores.current_user.clone().filter(|me| me.id == user))
+        .or_else(|| {
+            allow_placeholder.then(|| dc_state::User {
+                id: user,
+                ..Default::default()
+            })
+        })
 }
 
 #[cfg(test)]
@@ -12639,5 +12773,31 @@ mod tests {
             ]
         );
         assert!(link_context_items("").is_empty());
+    }
+
+    #[test]
+    fn resolve_context_user_handles_member_only_and_voice_placeholders() {
+        let mut stores = dc_state::Stores::default();
+        // Member-only user (not yet inserted in `stores.users`): resolves via guild member store.
+        stores.members.apply_member(
+            77,
+            &serde_json::json!({
+                "user": {"id": "9001", "username": "voice_member_only"},
+                "roles": []
+            }),
+            None,
+        );
+        let found = super::resolve_context_user(&stores, 9001, Some(77), false)
+            .expect("member-only user must resolve");
+        assert_eq!(found.username, "voice_member_only");
+        // DM scope (`guild: None` or `Some(0)`) does not falsely match guild 77 without placeholder.
+        assert!(super::resolve_context_user(&stores, 9001, None, false).is_none());
+        assert!(super::resolve_context_user(&stores, 9001, Some(0), false).is_none());
+        // Completely unknown voice participant still resolves when opened from a voice row.
+        assert!(super::resolve_context_user(&stores, 9002, Some(77), false).is_none());
+        let placeholder = super::resolve_context_user(&stores, 9002, Some(77), true)
+            .expect("voice row placeholder must open menu");
+        assert_eq!(placeholder.id, 9002);
+        assert!(placeholder.username.is_empty());
     }
 }

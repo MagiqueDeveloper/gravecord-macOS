@@ -282,8 +282,14 @@ pub const PROTO_PREFS: &[ProtoPref] = &[
     // notify_friends_on_come_online 25, notify_server_members_on_go_live 26.
     // Notifications > "People I know start streaming in small servers" (`GO_LIVE_NOTIFICATIONS` of module 158935)
     // reads `voiceAndVideo.streamNotificationsEnabled` (module 253932 `ec`, on unless set): voice_and_video 5,
-    // stream_notifications_enabled 7. notify_friends_on_go_live (7.2) is not this switch.
+    // stream_notifications_enabled 7. notify_friends_on_go_live (7.2) is Go Live's Advanced > "Notify my friends in the
+    // server" checkbox (module 742527, `stream-option-notify`).
     pref("go_live_notifications", &[5, 7], 1),
+    pref("notify_friends_on_go_live", &[7, 2], 1),
+    // voice_and_video (5): always_preview_video 5 (BoolValue, off unless set), disable_stream_previews 10 (BoolValue,
+    // off unless set; inverted for Voice & Video > "Show Stream Previews").
+    pref("camera_preview_preference", &[5, 5], 1),
+    inverted("streaming_show_stream_previews", &[5, 10], 1),
     pref("friend_online_notifications", &[7, 12], 1),
     pref("friend_anniversary_notifications", &[7, 14], 1),
     pref("profile_updates_notifications", &[7, 16], 1),
@@ -2798,5 +2804,49 @@ mod focus_mode_tests {
             &quiet_settings(true, Some(999)),
             1_000
         ));
+    }
+
+    #[test]
+    fn voice_stream_and_notify_prefs_match_official_fields() {
+        let previews = PROTO_PREFS
+            .iter()
+            .find(|pref| pref.key == "streaming_show_stream_previews")
+            .unwrap();
+        assert_eq!(
+            (previews.path, previews.field, previews.invert),
+            (&[5, 10][..], 1, true)
+        );
+        let (patch, updated) = set_pref(&[], previews, 1);
+        assert_eq!(varint_at(&patch, &[5, 10], 1), Some(1));
+
+        let always_preview = PROTO_PREFS
+            .iter()
+            .find(|pref| pref.key == "camera_preview_preference")
+            .unwrap();
+        assert_eq!(
+            (
+                always_preview.path,
+                always_preview.field,
+                always_preview.invert
+            ),
+            (&[5, 5][..], 1, false)
+        );
+        let (patch2, updated2) = set_pref(&updated, always_preview, 1);
+        assert_eq!(varint_at(&patch2, &[5, 10], 1), Some(1));
+        assert_eq!(varint_at(&patch2, &[5, 5], 1), Some(1));
+
+        let notify = PROTO_PREFS
+            .iter()
+            .find(|pref| pref.key == "notify_friends_on_go_live")
+            .unwrap();
+        assert_eq!(
+            (notify.path, notify.field, notify.invert),
+            (&[7, 2][..], 1, false)
+        );
+        let (patch3, updated3) = set_pref(&updated2, notify, 1);
+        assert_eq!(varint_at(&patch3, &[7, 2], 1), Some(1));
+        assert_eq!(varint_in(&updated3, &[5, 10], 1), Some(1));
+        assert_eq!(varint_in(&updated3, &[5, 5], 1), Some(1));
+        assert_eq!(varint_in(&updated3, &[7, 2], 1), Some(1));
     }
 }

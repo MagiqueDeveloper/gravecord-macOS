@@ -8,7 +8,7 @@
 //! request and forgets it once it is approved and seen (`NK`, module 821124); the moderators' store ignores the
 //! account's own request (`R`). `UserStore` caches the user and the moderator of a request (module 287809 `eL`).
 
-use crate::{Id, Stores, User, id, text};
+use crate::{Id, Stores, id, text};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -214,8 +214,8 @@ impl Stores {
                 }
                 let request = JoinRequest::from_value(&data["request"]);
                 for key in ["user", "actioned_by_user"] {
-                    if let Some(user) = User::from_value(&data["request"][key]) {
-                        self.users.insert(user.id, user);
+                    if data["request"][key].is_object() {
+                        self.merge_user(&data["request"][key]);
                     }
                 }
                 let me = self.current_user.as_ref().map(|user| user.id);
@@ -281,6 +281,7 @@ impl Stores {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::User;
     use serde_json::json;
 
     fn request(id: &str, user: &str, status: &str) -> Value {

@@ -179,7 +179,11 @@ impl Root {
                         .and_then(|m| m.nick.as_deref())
                         .unwrap_or_else(|| user.display_name())
                         .to_owned();
-                    let avatar = self.images.get(&avatar_source(&user).0).cloned();
+                    let (av_key, av_url) = avatar_source(&user);
+                    let avatar = self.images.get(&av_key).cloned();
+                    if avatar.is_none() {
+                        self.want_image(av_key, av_url, cx);
+                    }
                     div()
                         .id(SharedString::from(format!("in-role-member-{ix}")))
                         .px(px(8.))

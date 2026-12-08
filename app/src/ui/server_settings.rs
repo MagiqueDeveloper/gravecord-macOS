@@ -7,6 +7,7 @@
 //! invite card preview. Edits stay local until Save, which sends the whole profile as module 9994 `ow` does in one
 //! `PATCH /guilds/{id}/profile` (module 250527 `_C`).
 
+use super::motion;
 use super::{Root, color, icon, window_controls};
 use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
@@ -16,6 +17,184 @@ use gpui::{
     AnyElement, Context, Entity, FontWeight, IntoElement, SharedString, Subscription, Window,
     deferred, div, img, prelude::*, px,
 };
+use std::cell::RefCell;
+use std::time::{Duration, Instant};
+
+/// Save Changes bar enter/leave spring (`871682`: `Animated.spring` `{tension: 60, friction: 7}`,
+/// entering from `translateY(150%)`, leaving with an anticipation bounce before sliding out).
+const NOTICE_TENSION: f64 = 60.;
+const NOTICE_FRICTION: f64 = 7.;
+const NOTICE_SLIDE_PX: f32 = 84.;
+const NOTICE_ANTICIPATION_MS: f64 = 110.;
+const NOTICE_REDUCED_FADE_MS: f64 = 160.;
+const NOTICE_SHAKE_MS: u64 = 500;
+
+struct NoticeMotion {
+    visible: bool,
+    leaving_since: Option<f64>,
+    spring: motion::RnSpring,
+    message: String,
+    save_label: String,
+    save_hidden: bool,
+    save_disabled: bool,
+}
+
+impl Default for NoticeMotion {
+    fn default() -> Self {
+        Self {
+            visible: false,
+            leaving_since: None,
+            spring: motion::RnSpring::new(NOTICE_TENSION, NOTICE_FRICTION, 0., 0.),
+            message: String::new(),
+            save_label: String::new(),
+            save_hidden: false,
+            save_disabled: false,
+        }
+    }
+}
+
+thread_local! {
+    static NOTICE_MOTION: RefCell<NoticeMotion> = RefCell::new(NoticeMotion::default());
+}
+
+struct NoticePose {
+    message: String,
+    save_label: String,
+    save_hidden: bool,
+    save_disabled: bool,
+    opacity: f32,
+    offset_y: f32,
+    shake_x: f32,
+    shake_y: f32,
+    shaking: bool,
+    interactive: bool,
+}
+
+fn notice_frame(
+    dirty: bool,
+    message: &str,
+    save_label: &str,
+    save_hidden: bool,
+    save_disabled: bool,
+    shake_until: Option<Instant>,
+    shake_count: u8,
+) -> Option<NoticePose> {
+    let now = motion::now();
+    let reduced = motion::reduced();
+    NOTICE_MOTION.with(|cell| {
+        let mut st = cell.borrow_mut();
+        if dirty {
+            st.message.clear();
+            st.message.push_str(message);
+            st.save_label.clear();
+            st.save_label.push_str(save_label);
+            st.save_hidden = save_hidden;
+            st.save_disabled = save_disabled;
+            if !st.visible {
+                if st.leaving_since.is_none() || st.spring.position() <= 0.01 {
+                    st.spring = motion::RnSpring::new(NOTICE_TENSION, NOTICE_FRICTION, 0., now);
+                }
+                st.visible = true;
+                st.leaving_since = None;
+                if reduced {
+                    st.spring = motion::RnSpring::new(NOTICE_TENSION, NOTICE_FRICTION, 1., now);
+                } else {
+                    st.spring.retarget(1., now);
+                }
+            }
+        } else if st.visible {
+            st.visible = false;
+            st.leaving_since = Some(now);
+            if reduced {
+                st.spring = motion::RnSpring::new(NOTICE_TENSION, NOTICE_FRICTION, 0., now);
+            } else {
+                // Phoenix `871682`: brief anticipation bounce upward before sliding out.
+                st.spring.retarget(1.22, now);
+            }
+        }
+
+        if !st.visible && st.leaving_since.is_none() {
+            return None;
+        }
+
+        let (opacity, offset_y) = if reduced {
+            if let Some(since) = st.leaving_since {
+                let t = ((now - since) / NOTICE_REDUCED_FADE_MS).clamp(0., 1.) as f32;
+                if t >= 1. {
+                    st.leaving_since = None;
+                    return None;
+                }
+                motion::keep_animating();
+                (1. - t, 0.)
+            } else {
+                (1., 0.)
+            }
+        } else {
+            if let Some(since) = st.leaving_since
+                && now - since >= NOTICE_ANTICIPATION_MS
+                && st.spring.target() != 0.
+            {
+                st.spring.retarget(0., now);
+            }
+            st.spring.step_to(now);
+            let p = st.spring.position() as f32;
+            let leaving_done = st.leaving_since.is_some_and(|since| {
+                now - since >= NOTICE_ANTICIPATION_MS && st.spring.is_done() && p <= 0.01
+            });
+            if leaving_done {
+                st.leaving_since = None;
+                return None;
+            }
+            if !st.spring.is_done() || st.leaving_since.is_some() {
+                motion::keep_animating();
+            }
+            (p.clamp(0., 1.), (1. - p) * NOTICE_SLIDE_PX)
+        };
+
+        // Phoenix `568602` (`Shakeable`): every-other-frame shake with escalating intensity on repeated attempts.
+        let mut shake_x = 0.0_f32;
+        let mut shake_y = 0.0_f32;
+        let mut shaking = false;
+        if dirty
+            && let Some(until) = shake_until
+            && let Some(rem) = until.checked_duration_since(Instant::now())
+        {
+            shaking = true;
+            motion::keep_animating();
+            if !reduced {
+                let decay = (rem.as_secs_f32() / (NOTICE_SHAKE_MS as f32 / 1000.)).clamp(0., 1.);
+                let amp = (shake_count.clamp(1, 5) as f32 * 2.5) * decay;
+                let step = (now / 32.) as u64;
+                const PATTERN: [(f32, f32); 8] = [
+                    (1.0, -0.4),
+                    (-1.0, 0.5),
+                    (0.85, 0.4),
+                    (-0.9, -0.5),
+                    (0.7, -0.3),
+                    (-0.75, 0.35),
+                    (0.5, 0.25),
+                    (-0.5, -0.25),
+                ];
+                let (px_dir, py_dir) = PATTERN[(step as usize) % PATTERN.len()];
+                shake_x = px_dir * amp;
+                shake_y = py_dir * amp * 0.45;
+            }
+        }
+
+        Some(NoticePose {
+            message: st.message.clone(),
+            save_label: st.save_label.clone(),
+            save_hidden: st.save_hidden,
+            save_disabled: st.save_disabled,
+            opacity,
+            offset_y,
+            shake_x,
+            shake_y,
+            shaking,
+            interactive: dirty,
+        })
+    })
+}
 
 pub(super) const PROFILE_KEY: &str = "guild-profile:";
 /// The save's reply comes back under this key, then is read like a fetch.
@@ -317,6 +496,9 @@ pub(crate) struct ServerSettings {
     pub(super) engagement: super::server_engagement::EngagementState,
     /// The Members page's search and features.
     pub(super) members: Option<super::server_members::MembersState>,
+    /// Unsaved-changes shake state (`568602` / `871682`).
+    pub(super) notice_shake_until: Option<Instant>,
+    pub(super) notice_shake_count: u8,
     _events: Vec<Subscription>,
 }
 
@@ -458,6 +640,29 @@ impl Root {
         true
     }
 
+    /// Visible Server Settings sections for the guild context menu's "Server Settings" submenu (module `871638`).
+    pub(super) fn server_settings_submenu_pages(&self, guild: Id) -> Vec<(Page, &'static str)> {
+        let community = self
+            .stores
+            .guild(guild)
+            .is_some_and(|known| known.features.iter().any(|feature| feature == "COMMUNITY"));
+        let mut out = Vec::new();
+        for (_, items) in SIDEBAR.iter().flatten() {
+            let items: &[(Page, &str)] =
+                if community && matches!(items.first(), Some((Page::Community, _))) {
+                    COMMUNITY_ITEMS
+                } else {
+                    items
+                };
+            for &(target, label) in items {
+                if self.server_settings_item_visible(guild, community, target) {
+                    out.push((target, label));
+                }
+            }
+        }
+        out
+    }
+
     fn server_settings_first_page(&self, guild: Id) -> Option<Page> {
         let community = self
             .stores
@@ -479,6 +684,22 @@ impl Root {
                 .then_some(*target)
             })
         })
+    }
+
+    pub(super) fn shake_server_settings_notice(&mut self, cx: &mut Context<Self>) {
+        if let Some(open) = self.server_settings.as_mut() {
+            let now = Instant::now();
+            let active = open
+                .notice_shake_until
+                .is_some_and(|until| until > now);
+            open.notice_shake_count = if active {
+                open.notice_shake_count.saturating_add(1).min(5)
+            } else {
+                1
+            };
+            open.notice_shake_until = Some(now + Duration::from_millis(NOTICE_SHAKE_MS));
+        }
+        cx.notify();
     }
 
     pub(super) fn server_settings_dirty(&self, cx: &Context<Self>) -> bool {
@@ -551,7 +772,13 @@ impl Root {
                             let text = text.clone();
                             editor.update(cx, |editor, _| editor.set_text(&text));
                         }
-                        EditorEvent::Cancel => this.server_settings = None,
+                        EditorEvent::Cancel => {
+                            if this.server_settings_dirty(cx) {
+                                this.shake_server_settings_notice(cx);
+                            } else {
+                                this.server_settings = None;
+                            }
+                        }
                         EditorEvent::Edited => {}
                     }
                     // Traits stop at 24 characters (`maxLength` on module 989433 `I0`'s field).
@@ -570,6 +797,7 @@ impl Root {
         }
         let (games_query, games_events) = Self::new_games_query(cx);
         events.push(games_events);
+        NOTICE_MOTION.with(|cell| *cell.borrow_mut() = NoticeMotion::default());
         self.server_settings = Some(ServerSettings {
             guild,
             page: initial_page,
@@ -624,6 +852,8 @@ impl Root {
             sticker_error: None,
             engagement: Default::default(),
             members: None,
+            notice_shake_until: None,
+            notice_shake_count: 0,
             _events: events,
         });
         if self.server_settings_page_allowed(guild, Page::Profile) {
@@ -1416,7 +1646,7 @@ impl Root {
                                         .is_some_and(|current| current != target || to_view)
                                         && this.server_settings_dirty(cx)
                                     {
-                                        cx.notify();
+                                        this.shake_server_settings_notice(cx);
                                         return;
                                     }
                                     // `po`: Members leaves settings for the server's own Members view.
@@ -1568,7 +1798,7 @@ impl Root {
             "server-settings-close",
             cx.listener(|this, _, _, cx| {
                 if this.server_settings_dirty(cx) {
-                    cx.notify();
+                    this.shake_server_settings_notice(cx);
                     return;
                 }
                 if this
@@ -1601,15 +1831,69 @@ impl Root {
             .as_ref()
             .and_then(|bar| bar.save)
             .is_some_and(|(_, disabled)| disabled);
-        let notice = dirty.then(|| {
+        let save_hidden = access_bar.as_ref().is_some_and(|bar| bar.save.is_none());
+        let is_saving = page == Page::Roles
+            && open
+                .roles
+                .as_ref()
+                .is_some_and(|roles| roles.saving_pending > 0);
+        let notice_message = self.access_error_text().unwrap_or_else(|| {
+            access_bar.as_ref().map_or_else(
+                || "Careful \u{2014} you have unsaved changes!".to_owned(),
+                |bar| bar.message.clone(),
+            )
+        });
+        let notice_save_label = access_bar.as_ref().and_then(|bar| bar.save).map_or(
+            if page == Page::Onboarding {
+                "Save"
+            } else {
+                "Save Changes"
+            },
+            |(label, _)| label,
+        );
+        let notice = notice_frame(
+            dirty,
+            &notice_message,
+            notice_save_label,
+            save_hidden,
+            save_disabled,
+            open.notice_shake_until,
+            open.notice_shake_count,
+        )
+        .map(|pose| {
+            let save_blocked = pose.save_disabled || is_saving || !pose.interactive;
+            let save_content: AnyElement = if is_saving {
+                motion::keep_animating();
+                let dots = (0..3).map(|idx| {
+                    let (opacity, scale) = motion::typing_dot(idx, true);
+                    let size = 6. * scale;
+                    div()
+                        .size(px(size))
+                        .rounded_full()
+                        .bg(gpui::white())
+                        .opacity(opacity)
+                });
+                div()
+                    .h(px(16.))
+                    .px(px(16.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(4.))
+                    .children(dots)
+                    .into_any_element()
+            } else {
+                pose.save_label.clone().into_any_element()
+            };
             div()
                 .absolute()
-                .left_0()
-                .bottom_0()
+                .left(px(pose.shake_x))
+                .bottom(px(-pose.offset_y - pose.shake_y))
                 .w_full()
                 .max_w(px(740.))
                 .px(px(20.))
                 .pb(px(20.))
+                .opacity(pose.opacity)
                 .child(
                     div()
                         .h(px(54.))
@@ -1617,8 +1901,23 @@ impl Root {
                         .pr(px(10.))
                         .rounded(px(8.))
                         .border_1()
-                        .border_color(color("--border-subtle"))
-                        .bg(color("--background-surface-highest"))
+                        .border_color(if pose.shaking {
+                            color("--status-danger")
+                        } else {
+                            color("--border-subtle")
+                        })
+                        .bg(if pose.shaking {
+                            color("--background-feedback-critical")
+                        } else {
+                            color("--background-surface-highest")
+                        })
+                        .shadow(vec![gpui::BoxShadow {
+                            color: gpui::hsla(0., 0., 0., 0.24),
+                            offset: gpui::point(px(0.), px(2.)),
+                            blur_radius: px(10.),
+                            spread_radius: px(0.),
+                            inset: false,
+                        }])
                         .flex()
                         .items_center()
                         .child(
@@ -1628,27 +1927,39 @@ impl Root {
                                 .line_height(px(20.))
                                 .font_weight(FontWeight(500.))
                                 .text_color(gpui::white())
-                                .child(self.access_error_text().unwrap_or_else(|| {
-                                    access_bar.as_ref().map_or_else(
-                                        || "Careful \u{2014} you have unsaved changes!".to_owned(),
-                                        |bar| bar.message.clone(),
-                                    )
-                                })),
+                                .child(pose.message),
                         )
                         .child(
                             div()
                                 .id("server-settings-reset")
                                 .w(px(60.))
                                 .h(px(32.))
-                                .cursor_pointer()
+                                .rounded(px(8.))
+                                .when(!is_saving && pose.interactive, |this| {
+                                    this.cursor_pointer().hover(|style| {
+                                        style.text_decoration_1()
+                                    })
+                                })
+                                .when(is_saving, |this| this.opacity(0.5))
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .text_size(px(14.))
                                 .font_weight(FontWeight(500.))
-                                .text_color(color("--text-brand"))
+                                .text_color(if pose.shaking {
+                                    gpui::white().into()
+                                } else {
+                                    color("--text-brand")
+                                })
                                 .child("Reset")
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if is_saving || !pose.interactive {
+                                        return;
+                                    }
+                                    if let Some(open) = this.server_settings.as_mut() {
+                                        open.notice_shake_until = None;
+                                        open.notice_shake_count = 0;
+                                    }
                                     match this
                                         .server_settings
                                         .as_ref()
@@ -1685,34 +1996,26 @@ impl Root {
                                 .px(px(11.))
                                 .rounded(px(8.))
                                 .bg(color("--control-connected-background-default"))
-                                .cursor_pointer()
+                                .when(!save_blocked, |this| {
+                                    this.cursor_pointer().hover(|style| {
+                                        style.bg(color("--control-connected-background-hover"))
+                                    })
+                                })
                                 .flex()
                                 .items_center()
                                 .text_size(px(14.))
                                 .font_weight(FontWeight(500.))
                                 .text_color(gpui::white())
-                                .when(
-                                    access_bar.as_ref().is_some_and(|bar| bar.save.is_none()),
-                                    |this| this.hidden(),
-                                )
-                                .when(
-                                    access_bar
-                                        .as_ref()
-                                        .and_then(|bar| bar.save)
-                                        .is_some_and(|(_, disabled)| disabled),
-                                    |this| this.opacity(0.5),
-                                )
-                                .child(access_bar.as_ref().and_then(|bar| bar.save).map_or(
-                                    if page == Page::Onboarding {
-                                        "Save"
-                                    } else {
-                                        "Save Changes"
-                                    },
-                                    |(label, _)| label,
-                                ))
+                                .when(pose.save_hidden, |this| this.hidden())
+                                .when(pose.save_disabled, |this| this.opacity(0.5))
+                                .child(save_content)
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if save_disabled {
+                                    if save_blocked {
                                         return;
+                                    }
+                                    if let Some(open) = this.server_settings.as_mut() {
+                                        open.notice_shake_until = None;
+                                        open.notice_shake_count = 0;
                                     }
                                     match this
                                         .server_settings
@@ -2489,5 +2792,54 @@ mod tests {
         ] {
             assert!(page_allowed_for_perms(permissions::ALL, page));
         }
+    }
+
+    #[test]
+    fn save_notice_springs_in_anticipates_on_leave_and_unmounts() {
+        motion::reset_for_tests();
+        NOTICE_MOTION.with(|cell| *cell.borrow_mut() = NoticeMotion::default());
+
+        motion::freeze(Some(0.));
+        motion::begin_frame(false);
+        assert!(notice_frame(false, "", "", false, false, None, 0).is_none());
+
+        // Enter: starts near 0 opacity and offset below rest.
+        let p0 = notice_frame(true, "Unsaved!", "Save Changes", false, false, None, 0)
+            .expect("notice mounts when dirty");
+        assert!(p0.offset_y > 50.);
+
+        // After ~400ms the spring settles near rest.
+        motion::freeze(Some(400.));
+        motion::begin_frame(false);
+        let p1 = notice_frame(true, "Unsaved!", "Save Changes", false, false, None, 0)
+            .expect("notice stays mounted");
+        assert!(p1.offset_y.abs() < 8.);
+        assert!(p1.opacity > 0.9);
+
+        // Leave: anticipation bounce holds the notice visible past t=0 and nudges slightly upward.
+        motion::freeze(Some(450.));
+        motion::begin_frame(false);
+        let p_leave = notice_frame(false, "", "", false, false, None, 0)
+            .expect("notice stays mounted during leave");
+        assert_eq!(p_leave.message, "Unsaved!");
+        assert!(!p_leave.interactive);
+
+        motion::freeze(Some(530.));
+        motion::begin_frame(false);
+        let p_bounce = notice_frame(false, "", "", false, false, None, 0)
+            .expect("notice visible during anticipation");
+        assert!(p_bounce.offset_y < 0., "expected upward anticipation bounce");
+
+        // After exit spring settles, the notice unmounts cleanly.
+        for step in (600..=2600).step_by(50) {
+            motion::freeze(Some(step as f64));
+            motion::begin_frame(false);
+            if notice_frame(false, "", "", false, false, None, 0).is_none() {
+                motion::freeze(None);
+                return;
+            }
+        }
+        motion::freeze(None);
+        panic!("save notice never finished leaving");
     }
 }

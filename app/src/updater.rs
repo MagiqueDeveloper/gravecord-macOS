@@ -524,8 +524,13 @@ pub fn is_offer(current: &Version, offered: &Version, channel: Channel) -> bool 
 fn build_client(feed: &Url, policy: Policy) -> Result<reqwest::Client> {
     let feed = feed.clone();
     // The plain client (`dc_http::plain`): a browser user agent and nothing of the Discord identity, no referer.
+    // Tune HTTP/2 flow-control windows and pool size for large release downloads over high-RTT / lossy routes.
     dc_http::plain::builder()
         .https_only(!policy.allow_loopback_http)
+        .http2_adaptive_window(true)
+        .http2_initial_stream_window_size(Some(2 * 1024 * 1024))
+        .http2_initial_connection_window_size(Some(4 * 1024 * 1024))
+        .pool_max_idle_per_host(6)
         .redirect(reqwest::redirect::Policy::custom(move |attempt| {
             if attempt.previous().len() >= MAX_REDIRECTS {
                 attempt.error("too many redirects")
@@ -724,6 +729,15 @@ impl From<std::io::Error> for Fetch {
     }
 }
 
+/// Buffered disk write size for setup downloads (reduces raw Windows `WriteFile` syscalls and AV scan stalls).
+const WRITE_BUFFER_BYTES: usize = 512 * 1024;
+/// Parallel HTTP `Range` download tuning: 4 concurrent 2 MiB chunks in a bounded sliding window (<= 8 MiB RAM)
+/// appended linearly to `.exe.part` so interrupted downloads remain cleanly resumable.
+const PARALLEL_STREAMS: usize = 4;
+const PARALLEL_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
+const PARALLEL_MIN_BYTES: u64 = 4 * 1024 * 1024;
+const CHUNK_RETRIES: usize = 3;
+
 async fn fetch_into(
     client: &reqwest::Client,
     manifest: &Manifest,
@@ -738,6 +752,19 @@ async fn fetch_into(
         // A complete partial file: nothing to fetch, the caller verifies it.
         return Ok(());
     }
+    if manifest.size - have >= PARALLEL_MIN_BYTES {
+        return fetch_parallel(client, manifest, part, have, progress).await;
+    }
+    fetch_single(client, manifest, part, have, progress).await
+}
+
+async fn fetch_single(
+    client: &reqwest::Client,
+    manifest: &Manifest,
+    part: &Path,
+    have: u64,
+    progress: &dyn Fn(u64, u64),
+) -> Result<(), Fetch> {
     let mut request = client.get(manifest.url.clone());
     if have > 0 {
         request = request.header(reqwest::header::RANGE, format!("bytes={have}-"));
@@ -770,28 +797,311 @@ async fn fetch_into(
     )))
 }
 
+fn content_range_matches(response: &reqwest::Response, start: u64, end: u64, total: u64) -> bool {
+    response
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value == format!("bytes {start}-{end}/{total}"))
+}
+
+async fn read_range_body(
+    mut response: reqwest::Response,
+    expected_len: usize,
+    total_size: u64,
+    live_bytes: &std::sync::atomic::AtomicU64,
+    progress: &dyn Fn(u64, u64),
+) -> Result<Vec<u8>, anyhow::Error> {
+    let mut buf = Vec::with_capacity(expected_len);
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if buf.len() + chunk.len() > expected_len {
+                    live_bytes.fetch_sub(buf.len() as u64, AtomicOrdering::Relaxed);
+                    anyhow::bail!("range chunk exceeded requested size");
+                }
+                buf.extend_from_slice(&chunk);
+                let done = live_bytes
+                    .fetch_add(chunk.len() as u64, AtomicOrdering::Relaxed)
+                    + chunk.len() as u64;
+                progress(done.min(total_size), total_size);
+            }
+            Ok(None) => break,
+            Err(error) => {
+                live_bytes.fetch_sub(buf.len() as u64, AtomicOrdering::Relaxed);
+                return Err(error.into());
+            }
+        }
+    }
+    if buf.len() != expected_len {
+        live_bytes.fetch_sub(buf.len() as u64, AtomicOrdering::Relaxed);
+        anyhow::bail!(
+            "range chunk truncated: got {} of {expected_len} bytes",
+            buf.len()
+        );
+    }
+    Ok(buf)
+}
+
+struct RangeFetch<'a> {
+    client: &'a reqwest::Client,
+    url: &'a Url,
+    total_size: u64,
+    live_bytes: &'a std::sync::atomic::AtomicU64,
+    progress: &'a dyn Fn(u64, u64),
+}
+
+async fn fetch_range_chunk(
+    ctx: &RangeFetch<'_>,
+    idx: usize,
+    start: u64,
+    end: u64,
+    initial_response: Option<reqwest::Response>,
+) -> Result<(usize, Vec<u8>), Fetch> {
+    let expected_len = (end - start + 1) as usize;
+    let mut initial = initial_response;
+    let mut last_error: Option<anyhow::Error> = None;
+    for attempt in 0..CHUNK_RETRIES {
+        let response = match initial.take() {
+            Some(resp) => resp,
+            None => match ctx
+                .client
+                .get(ctx.url.clone())
+                .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
+                .send()
+                .await
+            {
+                Ok(resp) => resp,
+                Err(error) => {
+                    last_error = Some(error.into());
+                    if attempt + 1 < CHUNK_RETRIES {
+                        tokio::time::sleep(Duration::from_secs(attempt as u64 + 1)).await;
+                    }
+                    continue;
+                }
+            },
+        };
+        let status = response.status();
+        if status != reqwest::StatusCode::PARTIAL_CONTENT {
+            if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+                return Err(Fetch::Restart);
+            }
+            if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                last_error = Some(anyhow::anyhow!("range chunk answered {status}"));
+                if attempt + 1 < CHUNK_RETRIES {
+                    tokio::time::sleep(Duration::from_secs(attempt as u64 + 1)).await;
+                }
+                continue;
+            }
+            return Err(Fetch::Failed(anyhow::anyhow!(
+                "the setup file answered {status}"
+            )));
+        }
+        if !content_range_matches(&response, start, end, ctx.total_size) {
+            return Err(Fetch::Restart);
+        }
+        match read_range_body(
+            response,
+            expected_len,
+            ctx.total_size,
+            ctx.live_bytes,
+            ctx.progress,
+        )
+        .await
+        {
+            Ok(buf) => return Ok((idx, buf)),
+            Err(error) => {
+                last_error = Some(error);
+                if attempt + 1 < CHUNK_RETRIES {
+                    tokio::time::sleep(Duration::from_secs(attempt as u64 + 1)).await;
+                }
+            }
+        }
+    }
+    Err(Fetch::Failed(last_error.unwrap_or_else(|| {
+        anyhow::anyhow!("failed to download setup chunk")
+    })))
+}
+
+async fn fetch_parallel(
+    client: &reqwest::Client,
+    manifest: &Manifest,
+    part: &Path,
+    have: u64,
+    progress: &dyn Fn(u64, u64),
+) -> Result<(), Fetch> {
+    use futures_util::stream::{FuturesUnordered, StreamExt};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::AtomicU64;
+
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    let mut offset = have;
+    while offset < manifest.size {
+        let end = (offset + PARALLEL_CHUNK_BYTES - 1).min(manifest.size - 1);
+        ranges.push((offset, end));
+        offset = end + 1;
+    }
+    let (first_start, first_end) = ranges[0];
+    let first_resp = {
+        let mut resp = None;
+        let mut last_error: Option<anyhow::Error> = None;
+        for attempt in 0..CHUNK_RETRIES {
+            match client
+                .get(manifest.url.clone())
+                .header(
+                    reqwest::header::RANGE,
+                    format!("bytes={first_start}-{first_end}"),
+                )
+                .send()
+                .await
+            {
+                Ok(r)
+                    if r.status().is_server_error()
+                        || r.status() == reqwest::StatusCode::TOO_MANY_REQUESTS =>
+                {
+                    last_error = Some(anyhow::anyhow!("the setup file answered {}", r.status()));
+                    if attempt + 1 < CHUNK_RETRIES {
+                        tokio::time::sleep(Duration::from_secs(attempt as u64 + 1)).await;
+                    }
+                }
+                Ok(r) => {
+                    resp = Some(r);
+                    break;
+                }
+                Err(error) => {
+                    last_error = Some(error.into());
+                    if attempt + 1 < CHUNK_RETRIES {
+                        tokio::time::sleep(Duration::from_secs(attempt as u64 + 1)).await;
+                    }
+                }
+            }
+        }
+        match resp {
+            Some(r) => r,
+            None => {
+                return Err(Fetch::Failed(last_error.unwrap_or_else(|| {
+                    anyhow::anyhow!("could not connect to download the setup file")
+                })));
+            }
+        }
+    };
+    let status = first_resp.status();
+    if status == reqwest::StatusCode::OK {
+        // Server ignored Range: stream the already-open 200 response from byte 0 with zero wasted requests.
+        let file = std::fs::File::create(part)?;
+        return stream(first_resp, file, manifest, 0, part, progress).await;
+    }
+    if status != reqwest::StatusCode::PARTIAL_CONTENT {
+        if have > 0 || status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+            return Err(Fetch::Restart);
+        }
+        return Err(Fetch::Failed(anyhow::anyhow!(
+            "the setup file answered {status}"
+        )));
+    }
+    if !content_range_matches(&first_resp, first_start, first_end, manifest.size) {
+        return Err(Fetch::Restart);
+    }
+
+    let file = if have > 0 {
+        std::fs::OpenOptions::new().append(true).open(part)?
+    } else {
+        std::fs::File::create(part)?
+    };
+    let mut writer = std::io::BufWriter::with_capacity(WRITE_BUFFER_BYTES, file);
+    let live_bytes = AtomicU64::new(have);
+    progress(have, manifest.size);
+    let ctx = RangeFetch {
+        client,
+        url: &manifest.url,
+        total_size: manifest.size,
+        live_bytes: &live_bytes,
+        progress,
+    };
+
+    let total_chunks = ranges.len();
+    let mut in_flight = FuturesUnordered::new();
+    in_flight.push(fetch_range_chunk(
+        &ctx,
+        0,
+        first_start,
+        first_end,
+        Some(first_resp),
+    ));
+    let mut next_spawn = 1usize;
+    while next_spawn < total_chunks && next_spawn < PARALLEL_STREAMS {
+        let (start, end) = ranges[next_spawn];
+        in_flight.push(fetch_range_chunk(&ctx, next_spawn, start, end, None));
+        next_spawn += 1;
+    }
+
+    let mut next_write = 0usize;
+    let mut ready: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
+    while let Some(outcome) = in_flight.next().await {
+        let (idx, buf) = match outcome {
+            Ok(pair) => pair,
+            Err(err) => {
+                // Flush every already-contiguous chunk so the next run resumes cleanly from disk.
+                let _ = writer.flush();
+                return Err(err);
+            }
+        };
+        ready.insert(idx, buf);
+        while let Some(data) = ready.remove(&next_write) {
+            if let Err(error) = writer.write_all(&data) {
+                let _ = writer.flush();
+                return Err(error.into());
+            }
+            next_write += 1;
+        }
+        while next_spawn < total_chunks
+            && next_spawn < next_write + PARALLEL_STREAMS
+            && in_flight.len() < PARALLEL_STREAMS
+        {
+            let (start, end) = ranges[next_spawn];
+            in_flight.push(fetch_range_chunk(&ctx, next_spawn, start, end, None));
+            next_spawn += 1;
+        }
+    }
+    writer.flush()?;
+    progress(manifest.size, manifest.size);
+    Ok(())
+}
+
 async fn stream(
     mut response: reqwest::Response,
-    mut file: std::fs::File,
+    file: std::fs::File,
     manifest: &Manifest,
     mut have: u64,
     part: &Path,
     progress: &dyn Fn(u64, u64),
 ) -> Result<(), Fetch> {
+    let mut writer = std::io::BufWriter::with_capacity(WRITE_BUFFER_BYTES, file);
     progress(have, manifest.size);
-    while let Some(chunk) = response.chunk().await? {
+    loop {
+        let chunk = match response.chunk().await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            Err(error) => {
+                let _ = writer.flush();
+                return Err(error.into());
+            }
+        };
         have += chunk.len() as u64;
         if have > manifest.size {
-            drop(file);
+            drop(writer);
             let _ = std::fs::remove_file(part);
             return Err(Fetch::Failed(anyhow::anyhow!(
                 "the setup file is larger than the feed says"
             )));
         }
-        file.write_all(&chunk)?;
+        if let Err(error) = writer.write_all(&chunk) {
+            let _ = writer.flush();
+            return Err(error.into());
+        }
         progress(have, manifest.size);
     }
-    file.flush()?;
+    writer.flush()?;
     Ok(())
 }
 
@@ -846,20 +1156,32 @@ pub fn apply_with(
 }
 
 #[cfg(windows)]
-fn spawn_detached(path: &Path, args: &[OsString]) -> std::io::Result<()> {
+fn spawn_detached_launch(
+    path: &Path,
+    args: &[OsString],
+    hidden: bool,
+    inactive: bool,
+) -> std::io::Result<()> {
     use std::os::windows::process::CommandExt;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     std::process::Command::new(path)
         .args(args)
+        .env("GRAVECORD_SETUP_SPLASH", if hidden { "0" } else { "1" })
+        .env("GRAVECORD_SETUP_INACTIVE", if inactive { "1" } else { "0" })
         .creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW)
         .spawn()
         .map(drop)
 }
 
 #[cfg(not(windows))]
-fn spawn_detached(path: &Path, args: &[OsString]) -> std::io::Result<()> {
+fn spawn_detached_launch(
+    path: &Path,
+    args: &[OsString],
+    _hidden: bool,
+    _inactive: bool,
+) -> std::io::Result<()> {
     std::process::Command::new(path)
         .args(args)
         .spawn()
@@ -944,6 +1266,82 @@ fn find_app_bundle(root: &Path) -> Option<PathBuf> {
 #[cfg(not(target_os = "macos"))]
 fn apply_macos(_ready: &Ready, _install_app: &Path) -> Result<()> {
     bail!("macOS updates are not supported in this build")
+}
+
+fn spawn_detached(path: &Path, args: &[OsString]) -> std::io::Result<()> {
+    spawn_detached_launch(path, args, false, false)
+}
+
+/// Checks whether `gravecord-setup` is already installing into the current executable's folder.
+/// If so, brings its live progress splash to the foreground and returns `true` so this second launch
+/// does not fight the installer for file locks or get silently closed mid-update.
+pub fn wake_running_setup_for_current_exe() -> bool {
+    if crate::storage::is_capture_run() {
+        return false;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(install_dir) = installed_dir(&exe) else {
+        return false;
+    };
+    wake_running_setup(&install_dir)
+}
+
+#[cfg(windows)]
+pub fn wake_running_setup(install_dir: &Path) -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        EVENT_MODIFY_STATE, OpenEventW, SYNCHRONIZATION_SYNCHRONIZE, SetEvent,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
+    use windows::core::HSTRING;
+
+    let canonical = install_dir
+        .canonicalize()
+        .unwrap_or_else(|_| install_dir.to_path_buf());
+    let (active_name, show_name) = dc_release::setup_event_names(&canonical);
+    let active_h = unsafe {
+        OpenEventW(
+            SYNCHRONIZATION_SYNCHRONIZE,
+            false,
+            &HSTRING::from(active_name.as_str()),
+        )
+    };
+    let Ok(handle) = active_h else {
+        return false;
+    };
+    unsafe {
+        let _ = CloseHandle(handle);
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        if let Ok(show) = OpenEventW(EVENT_MODIFY_STATE, false, &HSTRING::from(show_name.as_str()))
+        {
+            let _ = SetEvent(show);
+            let _ = CloseHandle(show);
+        }
+    }
+    // Re-check briefly in case the installer exited right as we probed; never exit into nothing.
+    std::thread::sleep(Duration::from_millis(120));
+    match unsafe {
+        OpenEventW(
+            SYNCHRONIZATION_SYNCHRONIZE,
+            false,
+            &HSTRING::from(active_name.as_str()),
+        )
+    } {
+        Ok(still) => {
+            unsafe {
+                let _ = CloseHandle(still);
+            }
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(not(windows))]
+pub fn wake_running_setup(_install_dir: &Path) -> bool {
+    false
 }
 
 /// Where updates replace files. On Windows: the install folder holding `install.manifest` beside the exe. On macOS:

@@ -136,14 +136,18 @@ fn transport(error: impl std::fmt::Display) -> Failure {
 }
 
 async fn read_wreq_file(response: wreq::Response, fetch: Fetch) -> Result<File, Failure> {
+    let content_length = response.content_length();
     let content_type = check(
         response.status(),
         response.headers(),
-        response.content_length(),
+        content_length,
         fetch,
     )?;
     let mut stream = std::pin::pin!(response.bytes_stream());
-    let mut bytes = Vec::new();
+    let cap = content_length
+        .map(|len| (len as usize).min(fetch.max_bytes))
+        .unwrap_or(0);
+    let mut bytes = Vec::with_capacity(cap);
     while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
         append(&mut bytes, &chunk.map_err(transport)?, fetch)?;
     }
@@ -212,13 +216,17 @@ pub async fn get(url: &str, fetch: Fetch) -> Result<File, Failure> {
         }
         Http::Plain(client) => {
             let mut response = client.get(&target).send().await.map_err(transport)?;
+            let content_length = response.content_length();
             let content_type = check(
                 response.status(),
                 response.headers(),
-                response.content_length(),
+                content_length,
                 fetch,
             )?;
-            let mut bytes = Vec::new();
+            let cap = content_length
+                .map(|len| (len as usize).min(fetch.max_bytes))
+                .unwrap_or(0);
+            let mut bytes = Vec::with_capacity(cap);
             while let Some(chunk) = response.chunk().await.map_err(transport)? {
                 append(&mut bytes, &chunk, fetch)?;
             }

@@ -5,7 +5,7 @@
 //! and `GUILD_BAN_REMOVE` removes the user, both only while a list of that server is loaded. `UserStore` caches the
 //! banned user whatever the list holds (module 287809 `ed`).
 
-use crate::{Id, Stores, User, id};
+use crate::{Id, Stores, id};
 use serde_json::{Value, json};
 
 /// One row: the ban object REST returns, `{user, reason}`.
@@ -103,14 +103,13 @@ impl Stores {
         if name != "GUILD_BAN_ADD" && name != "GUILD_BAN_REMOVE" {
             return;
         }
-        let Some(user) = User::from_value(&data["user"]) else {
+        let Some(user_id) = id(&data["user"]["id"]) else {
             return;
         };
         let Some(guild) = id(&data["guild_id"]) else {
             return;
         };
-        let user_id = user.id;
-        self.users.insert(user_id, user);
+        self.merge_user(&data["user"]);
         let bans = &mut self.guild_bans;
         if bans.bans.is_none() || bans.guild != Some(guild) {
             return;

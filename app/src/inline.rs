@@ -725,18 +725,54 @@ struct Fragment {
     join_reversed: bool,
 }
 
-/// The motion key of a piece's hover state: its text and where it sits on its line, so it holds across frames
-/// without growing when the list scrolls.
-fn hover_key(piece: &Piece, fragment: &Fragment) -> u64 {
+/// The motion key of a piece's hover state: scoped to its inline target (`Selectable` message key or non-selectable
+/// origin) plus its text and line offset, so distinct rows with the same URL never clear each other's hover.
+fn hover_key(piece: &Piece, fragment: &Fragment, target: PressTarget) -> u64 {
     if let Some(group) = piece.boxed.as_ref().and_then(|style| style.group) {
         return crate::ui::motion::key(&("mention-group", group));
     }
     crate::ui::motion::key(&(
         "mention",
+        target,
         piece.text.as_str(),
         fragment.line,
         f32::from(fragment.x).round() as i32,
     ))
+}
+
+fn fragment_matches_hover(
+    pieces: &[Piece],
+    fragment: &Fragment,
+    over: Option<(usize, usize)>,
+) -> bool {
+    let group = pieces[fragment.piece]
+        .boxed
+        .as_ref()
+        .and_then(|style| style.group);
+    // The piece under the pointer, whichever line of it, or another of its group (an empty piece
+    // shares its start with the next one, so the piece index decides). A link that wraps is one
+    // piece in several fragments, all underlined together (`a:hover` underlines every line box).
+    over.is_some_and(|(_, piece)| {
+        piece == fragment.piece
+            || group.is_some_and(|group| {
+                pieces[piece].boxed.as_ref().and_then(|style| style.group) == Some(group)
+            })
+    })
+}
+
+/// Syncs an inline fragment's hover entry in `motion`, touching active keys so `motion::begin_frame` does not evict
+/// them after two animation frames (e.g. an animated DM nameplate or glowing display name while hovering a link).
+/// Returns `true` when the hover boolean changed.
+fn sync_fragment_hover(key: u64, inside: bool) -> bool {
+    if crate::ui::motion::hovered(key) != inside {
+        crate::ui::motion::set_hover(key, inside);
+        true
+    } else {
+        if inside {
+            crate::ui::motion::touch_hover(key);
+        }
+        false
+    }
 }
 
 #[derive(Default)]
@@ -835,6 +871,7 @@ fn run_for(piece: &Piece, length: usize) -> TextRun {
 fn paint_decorations(
     piece: &Piece,
     fragment: &Fragment,
+    target: PressTarget,
     origin: Point<Pixels>,
     line_height: Pixels,
     window: &mut Window,
@@ -845,7 +882,7 @@ fn paint_decorations(
     let thickness = (piece.size / 10.).floor().max(px(1.));
     let bar = |y: Pixels| Bounds::new(point(origin.x, y), size(fragment.shaped.width, thickness));
     if piece.underline
-        || (piece.hover_underline && crate::ui::motion::hovered(hover_key(piece, fragment)))
+        || (piece.hover_underline && crate::ui::motion::hovered(hover_key(piece, fragment, target)))
     {
         window.paint_quad(fill(bar(top + ascent + px(1.)), piece.color));
     }
@@ -1338,7 +1375,7 @@ struct Selectable {
     highlight: Hsla,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum PressTarget {
     Selectable((u64, u32)),
     Position(i32, i32),
@@ -1578,14 +1615,18 @@ impl Inline {
             let pieces = self.pieces.clone();
             let line_height = self.line_height;
             let hitbox = hitbox.clone();
+            let target = press_target(self.selectable.as_ref(), bounds);
             window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
                 if phase != DispatchPhase::Bubble {
                     return;
                 }
-                let over = hitbox.is_hovered(window).then(|| {
-                    laid.borrow()
-                        .hover_piece_at(event.position - bounds.origin, line_height)
-                });
+                let over = hitbox
+                    .is_hovered(window)
+                    .then(|| {
+                        laid.borrow()
+                            .hover_piece_at(event.position - bounds.origin, line_height)
+                    })
+                    .flatten();
                 let laid = laid.borrow();
                 for fragment in &laid.fragments {
                     if pieces[fragment.piece].hover.is_none()
@@ -1593,23 +1634,9 @@ impl Inline {
                     {
                         continue;
                     }
-                    let key = hover_key(&pieces[fragment.piece], fragment);
-                    let group = pieces[fragment.piece]
-                        .boxed
-                        .as_ref()
-                        .and_then(|style| style.group);
-                    // The piece under the pointer, whichever line of it, or another of its group (an empty piece
-                    // shares its start with the next one, so the piece index decides). A link that wraps is one
-                    // piece in several fragments, all underlined together (`a:hover` underlines every line box).
-                    let inside = over.flatten().is_some_and(|(_, piece)| {
-                        piece == fragment.piece
-                            || group.is_some_and(|group| {
-                                pieces[piece].boxed.as_ref().and_then(|style| style.group)
-                                    == Some(group)
-                            })
-                    });
-                    if crate::ui::motion::hovered(key) != inside {
-                        crate::ui::motion::set_hover(key, inside);
+                    let key = hover_key(&pieces[fragment.piece], fragment, target);
+                    let inside = fragment_matches_hover(&pieces, fragment, over);
+                    if sync_fragment_hover(key, inside) {
                         window.refresh();
                     }
                 }
@@ -1989,7 +2016,29 @@ impl Element for Inline {
             }
         }
         self.paint_selection(bounds, window);
+        let target = press_target(self.selectable.as_ref(), bounds);
         let laid = self.laid.borrow();
+        if self
+            .pieces
+            .iter()
+            .any(|piece| piece.hover.is_some() || piece.hover_underline)
+        {
+            let over = hitbox
+                .as_ref()
+                .filter(|hitbox| hitbox.is_hovered(window))
+                .and_then(|_| {
+                    laid.hover_piece_at(window.mouse_position() - bounds.origin, self.line_height)
+                });
+            for fragment in &laid.fragments {
+                let piece = &self.pieces[fragment.piece];
+                if piece.hover.is_none() && !piece.hover_underline {
+                    continue;
+                }
+                let key = hover_key(piece, fragment, target);
+                let inside = fragment_matches_hover(&self.pieces, fragment, over);
+                sync_fragment_hover(key, inside);
+            }
+        }
         // Plain text of different sizes shares a baseline, set by the line's largest text, as inline boxes do.
         let mut main: Vec<(Pixels, Pixels, Pixels)> = Vec::new();
         for fragment in &laid.fragments {
@@ -2029,7 +2078,7 @@ impl Element for Inline {
                     // The box goes under its icon: `.interactive:hover` paints an opaque `--brand-500`.
                     let (background, text) = match piece.hover {
                         Some((hover_background, hover_text)) => {
-                            let key = hover_key(piece, fragment);
+                            let key = hover_key(piece, fragment, target);
                             let target = crate::ui::motion::hovered(key);
                             let ease =
                                 crate::ui::motion::css(50., crate::ui::motion::Ease::EaseOut);
@@ -2166,7 +2215,7 @@ impl Element for Inline {
             let shaped = if let Some(colors) = &piece.gradient {
                 // The gradient slides while the pointer is on the mention (`gradientUsernameAnimation`).
                 let sliding = piece.hover.is_some()
-                    && crate::ui::motion::hovered(hover_key(piece, fragment))
+                    && crate::ui::motion::hovered(hover_key(piece, fragment, target))
                     && !crate::ui::motion::reduced();
                 if sliding && (window.is_window_active() || cfg!(feature = "capture")) {
                     window.request_animation_frame();
@@ -2219,7 +2268,7 @@ impl Element for Inline {
                 window,
                 cx,
             );
-            paint_decorations(piece, fragment, text_origin, text_height, window);
+            paint_decorations(piece, fragment, target, text_origin, text_height, window);
         }
     }
 }
@@ -3394,5 +3443,64 @@ mod tests {
                 offset: "pin two".len(),
             })
         );
+    }
+
+    #[test]
+    fn sync_fragment_hover_survives_animation_frames_and_clears_when_left() {
+        use super::{PressTarget, sync_fragment_hover};
+
+        crate::ui::motion::reset_for_tests();
+        crate::ui::motion::freeze(Some(0.));
+        let k = crate::ui::motion::key(&("inline-hover-test", PressTarget::Position(52, 88)));
+        crate::ui::motion::begin_frame(false);
+        assert!(sync_fragment_hover(k, true));
+        assert!(crate::ui::motion::hovered(k));
+
+        // Animated rows (e.g. a DM nameplate under a MessagePeek link) advance `motion::begin_frame`
+        // without moving the mouse; re-syncing during paint keeps the hover active past 2 frames.
+        for _ in 0..8 {
+            crate::ui::motion::begin_frame(false);
+            assert!(!sync_fragment_hover(k, true));
+            assert!(crate::ui::motion::hovered(k));
+        }
+
+        // Moving off the fragment clears it immediately.
+        assert!(sync_fragment_hover(k, false));
+        assert!(!crate::ui::motion::hovered(k));
+    }
+
+    #[test]
+    fn distinct_targets_do_not_collide_for_identical_inline_links() {
+        use super::{Fragment, Piece, PressTarget, hover_key};
+        use gpui::{Hsla, ShapedLine};
+
+        let piece = Piece {
+            text: "https://github.com/LoreanXavier/gravecord/releases/tag/nightly".to_owned(),
+            color: Hsla::black(),
+            size: px(12.),
+            font: gpui::font("gg sans"),
+            underline: false,
+            hover_underline: true,
+            strike: false,
+            boxed: None,
+            hover: None,
+            highlight: None,
+            image: None,
+            gradient: None,
+            wiggle: None,
+        };
+        let fragment = Fragment {
+            shaped: ShapedLine::default(),
+            x: px(28.),
+            width: px(120.),
+            text_offset: px(0.),
+            line: 0,
+            piece: 1,
+            start: 5,
+            join_reversed: false,
+        };
+        let row_a = hover_key(&piece, &fragment, PressTarget::Position(52, 88));
+        let row_b = hover_key(&piece, &fragment, PressTarget::Position(52, 132));
+        assert_ne!(row_a, row_b);
     }
 }

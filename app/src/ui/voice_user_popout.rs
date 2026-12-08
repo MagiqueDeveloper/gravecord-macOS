@@ -3,9 +3,9 @@
 //! (`J_(50)` of 588224) the popout opens 17px to the right of the row, unless the row is the account on another
 //! client or the row's profile popout is open; it closes 175ms after the pointer has left the row and the popout.
 //!
-//! The header identifies the hovered member. The voice duration experiment adds the connection timer.
-//! Each activity or stream card beneath it belongs to that member. Styles come from module 8936 and the
-//! popover in module 489387.
+//! With no stream, embedded Activity, presence activity, or Ask-to-Stream card (and without
+//! `2026-04_voice_user_duration` enabled with a connection timestamp), nothing opens (`772800`: `if (!$) return null`).
+//! Styles come from module 8936 (stylesheet 847810) and the popover in module 489387.
 
 use super::live_activity::{asset_url, millis, party_text};
 use super::member_avatars::HIDDEN_STATUS;
@@ -140,6 +140,11 @@ pub(super) struct VoiceUserTarget {
     pub user: Id,
 }
 
+/// Whether the voice user hover popout should open (module 772800 `if (!$) return null`).
+fn should_show_voice_user_popout(has_cards: bool, duration: bool, has_connected_at: bool) -> bool {
+    has_cards || (duration && has_connected_at)
+}
+
 /// Whether a press on a voice user row is the double click that watches: the second press of a pair (a browser's
 /// `dblclick` has `detail` 2), on a streaming row (`isStreaming`), and `eS` bails out unless the stream can be watched.
 fn double_click_watches(click_count: usize, streaming: bool, can_watch: bool) -> bool {
@@ -199,15 +204,32 @@ impl Root {
             .profile
             .as_ref()
             .is_some_and(|open| open.user == target.user);
-        if other_client || profile_open {
+        if self.context.open.is_some()
+            || self.voice_drag.active.is_some()
+            || other_client
+            || profile_open
+        {
             return;
         }
+        // Subscribe to this guild member's presence (op 37 `VoiceUserActivities`, module 772800) so large-guild
+        // voice users load their active games/Spotify while hovered without polling idle lists.
+        let desired_sub =
+            (target.guild != 0 && me != Some(target.user)).then_some((target.guild, target.user));
+        self.sync_voice_hover_subscription(desired_sub);
         // The cards' applications (`useApplication` of 685399 and 729829) are asked for as the popout opens.
-        let apps: Vec<String> = self
+        let mut apps: Vec<String> = self
             .voice_embedded_apps(target.channel, target.user, false)
             .into_iter()
             .map(|app| app.application)
             .collect();
+        for activity in self.voice_activities_of(target.user, target.guild) {
+            if streamable_game(activity)
+                && let Some(app_id) = activity["application_id"].as_str()
+                && !apps.iter().any(|existing| existing == app_id)
+            {
+                apps.push(app_id.to_owned());
+            }
+        }
         for app in apps {
             self.request_voice_application(&app);
         }
@@ -479,15 +501,31 @@ impl Root {
         if game_card && let Some(game) = request.clone() {
             cards.push(self.ask_to_stream_button(&known_channel, user, game, true, cx));
         }
+        let any = !cards.is_empty();
+        let has_connected_at = duration
+            && self
+                .stores
+                .voice_members(guild, channel)
+                .iter()
+                .find(|state| state.user_id == user)
+                .and_then(|state| state.connected_at)
+                .is_some();
+        if !should_show_voice_user_popout(any, duration, has_connected_at) {
+            return None;
+        }
         // `scroller_utcclU` (inside `experimentContainer_utcclU`) or `container_utcclU`: the cards 12px apart, each
         // after the first under a 1px rule with 12px above it.
+        let header_layout = duration || game_card;
+        let rule = if header_layout {
+            "--border-subtle"
+        } else {
+            "--border-muted"
+        };
         let list = |cards: Vec<AnyElement>| {
             cards.into_iter().enumerate().map(move |(index, card)| {
                 div()
                     .when(index > 0, |this| {
-                        this.border_t_1()
-                            .border_color(color("--border-subtle"))
-                            .pt(px(12.))
+                        this.border_t_1().border_color(color(rule)).pt(px(12.))
                     })
                     .child(card)
                     .into_any_element()
@@ -511,8 +549,19 @@ impl Root {
                 .flex()
                 .flex_col()
         };
+        if !header_layout {
+            // `container_utcclU`: 280px, 16px inside, directly rendering stream/activity cards with no empty header.
+            return Some(
+                popover()
+                    .parity("voice-user-popout")
+                    .w(px(280.))
+                    .p(px(16.))
+                    .gap(px(12.))
+                    .children(list(cards))
+                    .into_any_element(),
+            );
+        }
         let header = self.voice_user_header(guild, channel, user, duration, cx);
-        let any = !cards.is_empty();
         if header.is_none() && !any {
             return None;
         }
@@ -694,7 +743,8 @@ impl Root {
                     .filter(|state| state.channel_id == stream.channel)
                     .count() as u64
             });
-        let channel_full = !in_call && channel.user_limit > 0 && in_channel_count >= channel.user_limit;
+        let channel_full =
+            !in_call && channel.user_limit > 0 && in_channel_count >= channel.user_limit;
         let nsfw_blocked = channel.nsfw && !self.stores.account.nsfw_allowed;
         let has_perm = self.my_permission(stream.guild, Some(channel), permissions::CONNECT);
         let can_watch = has_perm && !channel_full && !nsfw_blocked;
@@ -756,7 +806,13 @@ impl Root {
     }
 
     /// `eS` of module 340851: select the stream's channel (joining it, unless the stream is one's own) and watch.
-    pub(super) fn voice_watch_stream(&mut self, guild: Id, channel: Id, owner: Id, cx: &mut Context<Self>) {
+    pub(super) fn voice_watch_stream(
+        &mut self,
+        guild: Id,
+        channel: Id,
+        owner: Id,
+        cx: &mut Context<Self>,
+    ) {
         self.voice_hover_dismiss(cx);
         let me = self.stores.current_user.as_ref().map(|me| me.id);
         if me == Some(owner) {
@@ -820,7 +876,9 @@ impl Root {
                 });
         let multi_btn = multi_stream.then(|| {
             let btn = div()
-                .id(SharedString::from(format!("voice-user-watch-multi-{owner}")))
+                .id(SharedString::from(format!(
+                    "voice-user-watch-multi-{owner}"
+                )))
                 .flex_none()
                 .size(px(32.))
                 .rounded(px(8.))
@@ -1307,9 +1365,17 @@ impl Root {
             .get(guild, user)
             .and_then(|member| member.nick.clone())
             .unwrap_or_else(|| known.display_name().to_owned());
-        let status = match self.stores.status(user) {
-            "offline" | "invisible" => HIDDEN_STATUS,
-            status => status,
+        let is_streaming_activity = self
+            .voice_activities_of(user, guild)
+            .iter()
+            .any(|activity| activity["type"].as_u64() == Some(1));
+        let status = if is_streaming_activity {
+            "streaming"
+        } else {
+            match self.stores.status(user) {
+                "offline" | "invisible" => HIDDEN_STATUS,
+                status => status,
+            }
         };
         let connected = self
             .stores
@@ -1361,8 +1427,21 @@ impl Root {
 
 #[cfg(test)]
 mod tests {
-    use super::{double_click_watches, listed_activities, streamable_game, voice_activity_shown};
+    use super::{
+        double_click_watches, listed_activities, should_show_voice_user_popout, streamable_game,
+        voice_activity_shown,
+    };
     use serde_json::json;
+
+    #[test]
+    fn idle_voice_user_never_opens_empty_popout() {
+        assert!(!should_show_voice_user_popout(false, false, false));
+        assert!(!should_show_voice_user_popout(false, false, true));
+        assert!(!should_show_voice_user_popout(false, true, false));
+        assert!(should_show_voice_user_popout(false, true, true));
+        assert!(should_show_voice_user_popout(true, false, false));
+        assert!(should_show_voice_user_popout(true, true, false));
+    }
 
     #[test]
     fn only_the_second_press_on_a_watchable_stream_watches() {

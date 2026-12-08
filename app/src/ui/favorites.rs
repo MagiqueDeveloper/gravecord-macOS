@@ -1855,7 +1855,8 @@ impl Root {
         let recipient = self.stores.dm_recipient(dm)?.clone();
         let id = dm.id;
         let selected = self.channel == Some(id);
-        let hovered = self.hovered_dm == Some(id);
+        let hovered =
+            self.hovered_dm == Some(id) || self.hover_popout.shown_for_dm_user(recipient.id);
         let muted = self.is_blocked(recipient.id)
             || self.stores.is_ignored(recipient.id)
             || self

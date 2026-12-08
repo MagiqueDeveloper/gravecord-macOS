@@ -193,7 +193,11 @@ impl Root {
                                     format!("dm-welcome-{}", user.id),
                                     name.clone(),
                                     self.name_styles(&user, None).as_ref(),
-                                    if self.hovered_welcome {
+                                    if self.hovered_welcome
+                                        || super::plugin_hooks::always_animate(
+                                            super::plugin_hooks::AnimatePart::ChatAndMemberGradients,
+                                        )
+                                    {
                                         super::name_styles::Display::Animated
                                     } else {
                                         super::name_styles::Display::Static

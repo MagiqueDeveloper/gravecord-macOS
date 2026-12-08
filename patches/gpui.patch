@@ -1,5 +1,5 @@
 diff --git a/crates/gpui/src/app.rs b/crates/gpui/src/app.rs
-index 75da2eb..c6982d9 100644
+index 75da2eb..55813d2 100644
 --- a/crates/gpui/src/app.rs
 +++ b/crates/gpui/src/app.rs
 @@ -983,6 +983,8 @@ pub struct App {
@@ -149,7 +149,7 @@ index 75da2eb..c6982d9 100644
          self.platform.open_with_system(path)
      }
  
-@@ -3126,12 +3191,31 @@ impl App {
+@@ -3126,12 +3191,50 @@ impl App {
          self.loading_assets.remove(&asset_id);
      }
  
@@ -165,6 +165,25 @@ index 75da2eb..c6982d9 100644
 +            .get(&asset_id)
 +            .and_then(|entry| entry.downcast_ref::<CachedLoad<A::Output>>())
 +            .is_some_and(|entry| entry.replace_loaded(output))
++    }
++
++    /// Removes a finished asset from GPUI's cache when `pred` matches its loaded result.
++    pub(crate) fn remove_loaded_asset_if<A: Asset>(
++        &mut self,
++        source: &A::Source,
++        pred: impl FnOnce(&A::Output) -> bool,
++    ) -> bool {
++        let asset_id = (TypeId::of::<A>(), hash(source));
++        let remove = self
++            .loading_assets
++            .get(&asset_id)
++            .and_then(|entry| entry.downcast_ref::<CachedLoad<A::Output>>())
++            .and_then(|entry| entry.get())
++            .is_some_and(|output| pred(&output));
++        if remove {
++            self.loading_assets.remove(&asset_id);
++        }
++        remove
 +    }
 +
 +    /// Whether an asset entry exists in GPUI's cache (loading or loaded), without fetching it.
@@ -183,7 +202,7 @@ index 75da2eb..c6982d9 100644
      }
  
      /// Starts loading an uncached asset and returns its result once available.
-@@ -3210,6 +3294,18 @@ impl App {
+@@ -3210,6 +3313,18 @@ impl App {
          self.platform.can_select_mixed_files_and_dirs()
      }
  
@@ -202,7 +221,7 @@ index 75da2eb..c6982d9 100644
      /// Removes an image from the sprite atlas on all windows.
      ///
      /// If the current window is being updated, it will be removed from `App.windows`, you can use `current_window` to specify the current window.
-@@ -3888,3 +3984,50 @@ mod test {
+@@ -3888,3 +4003,50 @@ mod test {
          MissingGlyph::new(grapheme.into(), FallbackFontClass::Proportional)
      }
  }
@@ -908,7 +927,7 @@ index 12f3f08..90e35f9 100644
      SwitchAnchor,
  }
 diff --git a/crates/gpui/src/elements/div.rs b/crates/gpui/src/elements/div.rs
-index 9b34aa2..03e071e 100644
+index 9b34aa2..f7d28a0 100644
 --- a/crates/gpui/src/elements/div.rs
 +++ b/crates/gpui/src/elements/div.rs
 @@ -89,6 +89,54 @@ impl<T: 'static> DragMoveEvent<T> {
@@ -1078,8 +1097,123 @@ index 9b34aa2..03e071e 100644
  
                  ((), element_state)
              },
+@@ -2908,26 +3024,53 @@ impl Interactivity {
+             || cx.active_drag.is_some() && !self.drag_over_styles.is_empty()
+         {
+             let hitbox = hitbox.clone();
++            let has_hover_style = self.hover_style.is_some();
+             let hover_state = self.hover_style.as_ref().and_then(|_| {
+                 element_state
+                     .as_ref()
+                     .and_then(|state| state.hover_state.as_ref())
+                     .cloned()
+             });
++            let painted_hovered = hitbox.is_hovered(window);
++            if let Some(hover_state) = &hover_state {
++                hover_state.borrow_mut().element = painted_hovered;
++            }
+             let current_view = window.current_view();
+ 
+-            window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+-                let hovered = hitbox.is_hovered(window);
+-                let was_hovered = hover_state
+-                    .as_ref()
+-                    .is_some_and(|state| state.borrow().element);
+-                if phase == DispatchPhase::Capture && hovered != was_hovered {
+-                    if let Some(hover_state) = &hover_state {
+-                        hover_state.borrow_mut().element = hovered;
+-                        cx.notify(current_view);
++            window.on_mouse_event({
++                let hitbox = hitbox.clone();
++                let hover_state = hover_state.clone();
++                move |_: &MouseMoveEvent, phase, window, cx| {
++                    let hovered = hitbox.is_hovered(window);
++                    let was_hovered = hover_state
++                        .as_ref()
++                        .map_or(painted_hovered, |state| state.borrow().element);
++                    if phase == DispatchPhase::Capture && hovered != was_hovered {
++                        if let Some(hover_state) = &hover_state {
++                            hover_state.borrow_mut().element = hovered;
++                            cx.notify(current_view);
++                        } else if has_hover_style {
++                            cx.notify(current_view);
++                        }
+                     }
+                 }
+             });
++
++            if hover_state.is_some() || (has_hover_style && painted_hovered) {
++                window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
++                    if phase == DispatchPhase::Capture {
++                        let was_hovered = hover_state
++                            .as_ref()
++                            .map_or(painted_hovered, |state| state.borrow().element);
++                        if was_hovered {
++                            if let Some(hover_state) = &hover_state {
++                                hover_state.borrow_mut().element = false;
++                            }
++                            cx.notify(current_view);
++                        }
++                    }
++                });
++            }
+         }
+ 
+         if let Some(group_hover) = self.group_hover_style.as_ref() {
+@@ -2936,20 +3079,43 @@ impl Interactivity {
+                     .as_ref()
+                     .and_then(|element| element.hover_state.as_ref())
+                     .cloned();
++                let painted_group_hovered = group_hitbox_id.is_hovered(window);
++                if let Some(hover_state) = &hover_state {
++                    hover_state.borrow_mut().group = painted_group_hovered;
++                }
+                 let current_view = window.current_view();
+ 
+-                window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+-                    let group_hovered = group_hitbox_id.is_hovered(window);
+-                    let was_group_hovered = hover_state
+-                        .as_ref()
+-                        .is_some_and(|state| state.borrow().group);
+-                    if phase == DispatchPhase::Capture && group_hovered != was_group_hovered {
+-                        if let Some(hover_state) = &hover_state {
+-                            hover_state.borrow_mut().group = group_hovered;
++                window.on_mouse_event({
++                    let hover_state = hover_state.clone();
++                    move |_: &MouseMoveEvent, phase, window, cx| {
++                        let group_hovered = group_hitbox_id.is_hovered(window);
++                        let was_group_hovered = hover_state
++                            .as_ref()
++                            .map_or(painted_group_hovered, |state| state.borrow().group);
++                        if phase == DispatchPhase::Capture && group_hovered != was_group_hovered {
++                            if let Some(hover_state) = &hover_state {
++                                hover_state.borrow_mut().group = group_hovered;
++                            }
+                             cx.notify(current_view);
+                         }
+                     }
+                 });
++
++                if hover_state.is_some() || painted_group_hovered {
++                    window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
++                        if phase == DispatchPhase::Capture {
++                            let was_group_hovered = hover_state
++                                .as_ref()
++                                .map_or(painted_group_hovered, |state| state.borrow().group);
++                            if was_group_hovered {
++                                if let Some(hover_state) = &hover_state {
++                                    hover_state.borrow_mut().group = false;
++                                }
++                                cx.notify(current_view);
++                            }
++                        }
++                    });
++                }
+             }
+         }
+ 
 diff --git a/crates/gpui/src/elements/img.rs b/crates/gpui/src/elements/img.rs
-index a9878f4..70397e3 100644
+index a9878f4..8614830 100644
 --- a/crates/gpui/src/elements/img.rs
 +++ b/crates/gpui/src/elements/img.rs
 @@ -13,6 +13,7 @@ use image::{ImageError, ImageFormat};
@@ -1090,7 +1224,7 @@ index a9878f4..70397e3 100644
      io::{self},
      ops::{Deref, DerefMut},
      path::{Path, PathBuf},
-@@ -20,10 +21,148 @@ use std::{
+@@ -20,10 +21,174 @@ use std::{
      sync::Arc,
      time::Duration,
  };
@@ -1206,6 +1340,32 @@ index a9878f4..70397e3 100644
 +    }
 +}
 +
++/// Removes any cached decode error for `image` (both full and scaled decode entries) while
++/// preserving any valid `Ok(RenderImage)` already held in the asset cache.
++pub fn clear_failed_image_asset(image: &Arc<Image>, cx: &mut App) -> bool {
++    let mut cleared =
++        cx.remove_loaded_asset_if::<AssetLogger<ImageDecoder>>(image, Result::is_err);
++    let specs = SCALED_DECODES.with(|map| {
++        map.borrow()
++            .get(&image.id)
++            .cloned()
++            .unwrap_or_default()
++    });
++    for (max_side, cover) in specs {
++        if cx.remove_loaded_asset_if::<AssetLogger<ScaledImageDecoder>>(
++            &ScaledImage {
++                image: image.clone(),
++                max_side,
++                cover,
++            },
++            Result::is_err,
++        ) {
++            cleared = true;
++        }
++    }
++    cleared
++}
++
 +/// Vertical margin outside `window.content_mask().bounds` within which deferred `Img` elements
 +/// begin decoding asynchronously so scrolling reveals them without flashing.
 +const OFF_SCREEN_PREFETCH_MARGIN: Pixels = px(200.);
@@ -1239,7 +1399,7 @@ index a9878f4..70397e3 100644
  /// The delay before showing the loading state.
  pub const LOADING_DELAY: Duration = Duration::from_millis(200);
  
-@@ -125,6 +264,7 @@ where
+@@ -125,6 +290,7 @@ where
  pub struct ImageStyle {
      grayscale: bool,
      object_fit: ObjectFit,
@@ -1247,7 +1407,7 @@ index a9878f4..70397e3 100644
      loading: Option<Box<dyn Fn() -> AnyElement>>,
      fallback: Option<Box<dyn Fn() -> AnyElement>>,
  }
-@@ -134,6 +274,7 @@ impl Default for ImageStyle {
+@@ -134,6 +300,7 @@ impl Default for ImageStyle {
          Self {
              grayscale: false,
              object_fit: ObjectFit::Contain,
@@ -1255,7 +1415,7 @@ index a9878f4..70397e3 100644
              loading: None,
              fallback: None,
          }
-@@ -157,6 +298,13 @@ pub trait StyledImage: Sized {
+@@ -157,6 +324,13 @@ pub trait StyledImage: Sized {
          self
      }
  
@@ -1269,7 +1429,7 @@ index a9878f4..70397e3 100644
      /// Set a fallback function that will be invoked to render an error view should
      /// the image fail to load.
      fn with_fallback(mut self, fallback: impl Fn() -> AnyElement + 'static) -> Self {
-@@ -229,6 +377,12 @@ impl Img {
+@@ -229,6 +403,12 @@ impl Img {
              ..self
          }
      }
@@ -1282,7 +1442,7 @@ index a9878f4..70397e3 100644
  }
  
  impl Deref for Stateful<Img> {
-@@ -256,6 +410,7 @@ struct ImgState {
+@@ -256,6 +436,7 @@ struct ImgState {
  pub struct ImgLayoutState {
      frame_index: usize,
      replacement: Option<AnyElement>,
@@ -1290,7 +1450,7 @@ index a9878f4..70397e3 100644
  }
  
  impl Element for Img {
-@@ -280,6 +435,7 @@ impl Element for Img {
+@@ -280,6 +461,7 @@ impl Element for Img {
          let mut layout_state = ImgLayoutState {
              frame_index: 0,
              replacement: None,
@@ -1298,7 +1458,7 @@ index a9878f4..70397e3 100644
          };
  
          window.with_optional_element_state(global_id, |state, window| {
-@@ -292,6 +448,7 @@ impl Element for Img {
+@@ -292,6 +474,7 @@ impl Element for Img {
              });
  
              let mut frame_index = state.as_ref().map(|state| state.frame_index).unwrap_or(0);
@@ -1306,7 +1466,7 @@ index a9878f4..70397e3 100644
  
              let layout_id = self.interactivity.request_layout(
                  global_id,
-@@ -300,14 +457,25 @@ impl Element for Img {
+@@ -300,14 +483,25 @@ impl Element for Img {
                  cx,
                  |mut style, window, cx| {
                      let mut replacement_id = None;
@@ -1339,7 +1499,7 @@ index a9878f4..70397e3 100644
                          Some(Ok(data)) => {
                              let frame_count = data.frame_count();
                              let max_frame_index = frame_count.saturating_sub(1);
-@@ -393,6 +561,7 @@ impl Element for Img {
+@@ -393,6 +587,7 @@ impl Element for Img {
                                  state.started_loading = None;
                              }
                          }
@@ -1347,7 +1507,7 @@ index a9878f4..70397e3 100644
                          None => {
                              if let Some(state) = &mut state {
                                  if let Some((started_loading, _)) = state.started_loading {
-@@ -465,6 +634,8 @@ impl Element for Img {
+@@ -465,6 +660,8 @@ impl Element for Img {
          cx: &mut App,
      ) {
          let source = self.source.clone();
@@ -1356,7 +1516,7 @@ index a9878f4..70397e3 100644
          self.interactivity.paint(
              global_id,
              inspector_id,
-@@ -473,16 +644,31 @@ impl Element for Img {
+@@ -473,16 +670,31 @@ impl Element for Img {
              window,
              cx,
              |style, window, cx| {
@@ -1395,7 +1555,7 @@ index a9878f4..70397e3 100644
                      let new_bounds = self
                          .style
                          .object_fit
-@@ -498,8 +684,37 @@ impl Element for Img {
+@@ -498,8 +710,37 @@ impl Element for Img {
                              self.style.grayscale,
                          )
                          .log_err();
@@ -1435,15 +1595,67 @@ index a9878f4..70397e3 100644
                  }
              },
          )
-@@ -529,11 +744,39 @@ impl IntoElement for Img {
+@@ -529,11 +770,91 @@ impl IntoElement for Img {
  impl StatefulInteractiveElement for Img {}
  
  impl ImageSource {
++    fn cached_render_image_for_id(
++        data: &Arc<Image>,
++        max_decode: Option<(u32, bool)>,
++        window: &mut Window,
++        cx: &mut App,
++    ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
++        if let Some((max_side, cover)) = max_decode {
++            let scaled = ScaledImage {
++                image: data.clone(),
++                max_side,
++                cover,
++            };
++            if cx.is_asset_present::<AssetLogger<ScaledImageDecoder>>(&scaled)
++                && let Some(Ok(render)) =
++                    window.get_asset::<AssetLogger<ScaledImageDecoder>>(&scaled, cx)
++            {
++                return Some(Ok(render));
++            }
++        }
++        if cx.is_asset_present::<AssetLogger<ImageDecoder>>(data)
++            && let Some(Ok(render)) = window.get_asset::<AssetLogger<ImageDecoder>>(data, cx)
++        {
++            return Some(Ok(render));
++        }
++        let specs = SCALED_DECODES.with(|map| {
++            map.borrow()
++                .get(&data.id)
++                .cloned()
++                .unwrap_or_default()
++        });
++        for (max_side, cover) in specs {
++            if max_decode == Some((max_side, cover)) {
++                continue;
++            }
++            let scaled = ScaledImage {
++                image: data.clone(),
++                max_side,
++                cover,
++            };
++            if cx.is_asset_present::<AssetLogger<ScaledImageDecoder>>(&scaled)
++                && let Some(Ok(render)) =
++                    window.get_asset::<AssetLogger<ScaledImageDecoder>>(&scaled, cx)
++            {
++                return Some(Ok(render));
++            }
++        }
++        None
++    }
++
 +    fn is_present(&self, max_decode: Option<(u32, bool)>, cx: &App) -> bool {
 +        match self {
 +            ImageSource::Resource(resource) => cx.is_asset_present::<ImgResourceLoader>(resource),
 +            ImageSource::Custom(_) | ImageSource::Render(_) => true,
 +            ImageSource::Image(data) => {
++                if data.bytes().is_empty() {
++                    return true;
++                }
 +                if let Some((max_side, cover)) = max_decode {
 +                    cx.is_asset_present::<AssetLogger<ScaledImageDecoder>>(&ScaledImage {
 +                        image: data.clone(),
@@ -1475,12 +1687,19 @@ index a9878f4..70397e3 100644
      ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
          match self {
              ImageSource::Resource(resource) => {
-@@ -545,7 +788,21 @@ impl ImageSource {
+@@ -545,7 +866,28 @@ impl ImageSource {
              }
              ImageSource::Custom(loading_fn) => loading_fn(window, cx),
              ImageSource::Render(data) => Some(Ok(data.to_owned())),
 -            ImageSource::Image(data) => window.use_asset::<AssetLogger<ImageDecoder>>(data, cx),
 +            ImageSource::Image(data) => {
++                // A thinned image has had its encoded bytes dropped while an atlas tile stays
++                // alive. Never spawn a decode on empty bytes (which would permanently cache an
++                // error under this image id); instead reuse any already-decoded RenderImage (full
++                // or scaled) for the same id as a stand-in until full bytes are refetched.
++                if data.bytes().is_empty() {
++                    return Self::cached_render_image_for_id(data, max_decode, window, cx);
++                }
 +                if let Some((max_side, cover)) = max_decode {
 +                    note_scaled_decode(data.id, (max_side, cover));
 +                    window.use_asset::<AssetLogger<ScaledImageDecoder>>(
@@ -1498,7 +1717,7 @@ index a9878f4..70397e3 100644
          }
      }
  
-@@ -576,7 +833,19 @@ impl ImageSource {
+@@ -576,7 +918,19 @@ impl ImageSource {
                  cx.remove_asset::<ImgResourceLoader>(resource);
              }
              ImageSource::Custom(_) | ImageSource::Render(_) => {}
@@ -1519,7 +1738,7 @@ index a9878f4..70397e3 100644
          }
      }
  
-@@ -587,7 +856,58 @@ impl ImageSource {
+@@ -587,7 +941,58 @@ impl ImageSource {
          match self {
              ImageSource::Resource(resource) => cx.has_asset::<ImgResourceLoader>(resource),
              ImageSource::Custom(_) | ImageSource::Render(_) => false,
@@ -1579,7 +1798,7 @@ index a9878f4..70397e3 100644
          }
      }
  }
-@@ -738,7 +1058,6 @@ mod tests {
+@@ -738,7 +1143,6 @@ mod tests {
      use super::*;
      use crate::{ParentElement as _, TestAppContext, canvas, div, point, px, size};
      use image::{Frame, ImageBuffer, Rgba};
@@ -1587,7 +1806,7 @@ index a9878f4..70397e3 100644
  
      const TEST_IMG_ID: &str = "test-img";
  
-@@ -915,4 +1234,115 @@ mod tests {
+@@ -915,4 +1319,178 @@ mod tests {
                  .into_any_element()
          });
      }
@@ -1701,6 +1920,69 @@ index a9878f4..70397e3 100644
 +            untouched.size(0),
 +            size(crate::DevicePixels(64), crate::DevicePixels(32))
 +        );
++    }
++
++    #[gpui::test]
++    fn thinned_empty_image_reuses_scaled_cache_without_poisoning_full_decoder(
++        cx: &mut TestAppContext,
++    ) {
++        struct ImgView {
++            image: Arc<Image>,
++            max_side: Option<u32>,
++        }
++        impl crate::Render for ImgView {
++            fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
++                let mut el = img(self.image.clone()).w(px(120.)).h(px(60.));
++                if let Some(max_side) = self.max_side {
++                    el = el.max_decode_side(max_side);
++                }
++                el
++            }
++        }
++
++        use crate::AppContext as _;
++        let full = encoded_png(120, 60, 77);
++        let thin = Arc::new(Image {
++            format: full.format,
++            bytes: Vec::new(),
++            id: full.id,
++        });
++        let scaled_view = cx.new(|_| ImgView {
++            image: full.clone(),
++            max_side: Some(64),
++        });
++        let thin_view = cx.new(|_| ImgView {
++            image: thin.clone(),
++            max_side: None,
++        });
++        let window = cx.add_empty_window();
++
++        // First decode via ScaledImageDecoder (chat thumbnail path: `max_decode_side`).
++        window.draw(point(px(0.), px(0.)), size(px(200.), px(200.)), |_, _| {
++            scaled_view.clone().into_any_element()
++        });
++        window.run_until_parked();
++
++        // Drawing the thinned empty-byte copy without max_decode (lightbox fallback path)
++        // must reuse the cached scaled RenderImage and must NOT insert a failed ImageDecoder entry.
++        window.draw(point(px(0.), px(0.)), size(px(200.), px(200.)), |_, _| {
++            thin_view.clone().into_any_element()
++        });
++        window.run_until_parked();
++        window.read(|cx| {
++            assert!(
++                !cx.is_asset_present::<AssetLogger<ImageDecoder>>(&full),
++                "thinned empty-byte image must never poison ImageDecoder with a cached error"
++            );
++            assert!(
++                cx.is_asset_present::<AssetLogger<ScaledImageDecoder>>(&ScaledImage {
++                    image: full.clone(),
++                    max_side: 64,
++                    cover: false,
++                }),
++                "scaled decoded asset must remain cached for thinned stand-in reuse"
++            );
++        });
 +    }
  }
 diff --git a/crates/gpui/src/elements/list.rs b/crates/gpui/src/elements/list.rs
@@ -4329,7 +4611,7 @@ index 3741851..0f6d669 100644
                      },
                  )
 diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
-index 4e2e1a7..825e52a 100644
+index 4e2e1a7..089e1c2 100644
 --- a/crates/gpui/src/window.rs
 +++ b/crates/gpui/src/window.rs
 @@ -8,8 +8,8 @@ use crate::subscription::SingleSubscriberSet;
@@ -6119,7 +6401,17 @@ index 4e2e1a7..825e52a 100644
          #[cfg(feature = "profiler")]
          self.window_profiler.begin_input(event.kind_name());
          let update_count_before = self.invalidator.update_count();
-@@ -6918,6 +8075,13 @@ impl Window {
+@@ -5874,6 +7031,9 @@ impl Window {
+         self.last_input_modality = match &event {
+             PlatformInput::KeyDown(_) => InputModality::Keyboard,
+             PlatformInput::MouseMove(_) | PlatformInput::MouseDown(_) => InputModality::Mouse,
++            PlatformInput::Scroll(scroll) if scroll.source != crate::ScrollSource::Touch => {
++                InputModality::Mouse
++            }
+             PlatformInput::Touch(_) => InputModality::Touch,
+             _ => self.last_input_modality,
+         };
+@@ -6918,6 +8078,13 @@ impl Window {
          self.platform_window.activate();
      }
  
@@ -6133,7 +6425,7 @@ index 4e2e1a7..825e52a 100644
      /// Requests that the operating system draw attention to this window.
      pub fn request_attention(&self) {
          self.platform_window.request_attention();
-@@ -6925,14 +8089,31 @@ impl Window {
+@@ -6925,14 +8092,31 @@ impl Window {
  
      /// Minimize the current window at the platform level.
      pub fn minimize_window(&self) {
@@ -6165,7 +6457,7 @@ index 4e2e1a7..825e52a 100644
      /// Toggle simple (borderless) fullscreen, where the window covers the entire
      /// screen including the menu bar and, on notched displays, the area around the
      /// notch. Unlike [`Window::toggle_fullscreen`], this does not move the window
-@@ -7157,6 +8338,21 @@ impl Window {
+@@ -7157,6 +8341,21 @@ impl Window {
          }
      }
  
@@ -6187,7 +6479,7 @@ index 4e2e1a7..825e52a 100644
      /// Register a callback that can interrupt the closing of the current window based the returned boolean.
      /// If the callback returns false, the window won't be closed.
      pub fn on_window_should_close(
-@@ -8163,6 +9359,37 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
+@@ -8163,6 +9362,37 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
      }
  }
  
@@ -6225,7 +6517,7 @@ index 4e2e1a7..825e52a 100644
  #[cfg(test)]
  mod tests {
      use std::{
-@@ -8184,6 +9411,20 @@ mod tests {
+@@ -8184,6 +9414,20 @@ mod tests {
          size,
      };
  
@@ -6246,7 +6538,7 @@ index 4e2e1a7..825e52a 100644
      #[gpui::test]
      async fn test_focus_handle_release(cx: &mut TestAppContext) {
          let (handle, survivor) = cx.update(|cx| (cx.focus_handle(), cx.focus_handle()));
-@@ -10517,6 +11758,69 @@ mod tests {
+@@ -10517,6 +11761,69 @@ mod tests {
      }
  }
  
@@ -6316,7 +6608,7 @@ index 4e2e1a7..825e52a 100644
  #[cfg(all(test, any(feature = "inspector", debug_assertions)))]
  mod inspector_tests {
      use super::*;
-@@ -10677,4 +11981,121 @@ mod inspector_tests {
+@@ -10677,4 +11984,121 @@ mod inspector_tests {
          })
          .expect("closed inspector has no bookkeeping and no style overrides");
      }
@@ -8652,7 +8944,7 @@ index 8e65e6e..aa6c6ae 100644
  pub(crate) struct DirectXDevices {
      pub(crate) adapter: IDXGIAdapter1,
 diff --git a/crates/gpui_windows/src/directx_renderer.rs b/crates/gpui_windows/src/directx_renderer.rs
-index 4cce3e0..8889fde 100644
+index 4cce3e0..b8b90cd 100644
 --- a/crates/gpui_windows/src/directx_renderer.rs
 +++ b/crates/gpui_windows/src/directx_renderer.rs
 @@ -1,4 +1,5 @@
@@ -9251,7 +9543,7 @@ index 4cce3e0..8889fde 100644
                      scene.quads.len(),
                      scene.underlines.len(),
                      scene.monochrome_sprites.len(),
-@@ -490,6 +889,9 @@ impl DirectXRenderer {
+@@ -490,31 +889,66 @@ impl DirectXRenderer {
          }
          self.width = width;
          self.height = height;
@@ -9259,9 +9551,78 @@ index 4cce3e0..8889fde 100644
 +            return Ok(());
 +        }
  
-         // Clear the render target before resizing
+-        // Clear the render target before resizing
++        // Clear all bound pipeline state and drop intermediate textures before resizing so
++        // DirectComposition/D3D11 deferred destruction cannot keep internal references to
++        // swap-chain buffer 0 alive (which causes `ResizeBuffers` to fail with
++        // `DXGI_ERROR_INVALID_CALL` during fullscreen video transitions and triggers a
++        // multi-second device-lost recovery cascade).
          let devices = self.devices.as_ref().context("devices missing")?;
-@@ -596,6 +998,224 @@ impl DirectXRenderer {
+         unsafe { devices.device_context.OMSetRenderTargets(None, None) };
+         let resources = self.resources.as_mut().context("resources missing")?;
+         resources.render_target.take();
+         resources.render_target_view.take();
++        resources.path_intermediate = None;
++        resources.path_intermediate_msaa = None;
++        resources.blur = None;
++        unsafe {
++            devices.device_context.ClearState();
++            devices.device_context.Flush();
++        }
+ 
+         // Resizing the swap chain requires a call to the underlying DXGI adapter, which can return the device removed error.
+         // The app might have moved to a monitor that's attached to a different graphics device.
+         // When a graphics device is removed or reset, the desktop resolution often changes, resulting in a window size change.
+         // But here we just return the error, because we are handling device lost scenarios elsewhere.
+-        unsafe {
+-            resources
+-                .swap_chain
+-                .ResizeBuffers(
+-                    BUFFER_COUNT as u32,
+-                    width,
+-                    height,
+-                    RENDER_TARGET_FORMAT,
+-                    DXGI_SWAP_CHAIN_FLAG(0),
+-                )
+-                .context("Failed to resize swap chain")?;
++        let resize_res = unsafe {
++            resources.swap_chain.ResizeBuffers(
++                BUFFER_COUNT as u32,
++                width,
++                height,
++                RENDER_TARGET_FORMAT,
++                DXGI_SWAP_CHAIN_FLAG(0),
++            )
++        };
++        if let Err(first_err) = resize_res {
++            let device_ok = unsafe { devices.device.GetDeviceRemovedReason().is_ok() };
++            if device_ok {
++                unsafe {
++                    devices.device_context.ClearState();
++                    devices.device_context.Flush();
++                }
++                unsafe {
++                    resources
++                        .swap_chain
++                        .ResizeBuffers(
++                            BUFFER_COUNT as u32,
++                            width,
++                            height,
++                            RENDER_TARGET_FORMAT,
++                            DXGI_SWAP_CHAIN_FLAG(0),
++                        )
++                        .context("Failed to resize swap chain")?;
++                }
++            } else {
++                return Err(first_err).context("Failed to resize swap chain");
++            }
+         }
+ 
++        set_rasterizer_state(&devices.device, &devices.device_context)?;
+         resources.recreate_resources(devices, width, height)?;
+ 
+         unsafe {
+@@ -596,6 +1030,224 @@ impl DirectXRenderer {
          )
      }
  
@@ -9486,7 +9847,7 @@ index 4cce3e0..8889fde 100644
      fn draw_quads(&mut self, start: usize, len: usize) -> Result<()> {
          if len == 0 {
              return Ok(());
-@@ -618,18 +1238,26 @@ impl DirectXRenderer {
+@@ -618,18 +1270,26 @@ impl DirectXRenderer {
          }
  
          let devices = self.devices.as_ref().context("devices missing")?;
@@ -9522,7 +9883,7 @@ index 4cce3e0..8889fde 100644
          }
  
          // Collect all vertices and sprites for a single draw call
-@@ -660,9 +1288,9 @@ impl DirectXRenderer {
+@@ -660,9 +1320,9 @@ impl DirectXRenderer {
          // Resolve MSAA to non-MSAA intermediate texture
          unsafe {
              devices.device_context.ResolveSubresource(
@@ -9534,7 +9895,7 @@ index 4cce3e0..8889fde 100644
                  0,
                  RENDER_TARGET_FORMAT,
              );
-@@ -704,6 +1332,10 @@ impl DirectXRenderer {
+@@ -704,6 +1364,10 @@ impl DirectXRenderer {
  
          let devices = self.devices.as_ref().context("devices missing")?;
          let resources = self.resources.as_ref().context("resources missing")?;
@@ -9545,7 +9906,7 @@ index 4cce3e0..8889fde 100644
          self.pipelines.path_sprite_pipeline.update_buffer(
              &devices.device,
              &devices.device_context,
-@@ -713,7 +1345,7 @@ impl DirectXRenderer {
+@@ -713,7 +1377,7 @@ impl DirectXRenderer {
          // Draw the sprites with the path texture
          self.pipelines.path_sprite_pipeline.draw_with_texture(
              &devices.device_context,
@@ -9554,7 +9915,7 @@ index 4cce3e0..8889fde 100644
              slice::from_ref(&self.globals.sampler),
              sprites.len() as u32,
          )
-@@ -813,13 +1445,453 @@ impl DirectXRenderer {
+@@ -813,13 +1477,453 @@ impl DirectXRenderer {
          )
      }
  
@@ -10008,7 +10369,7 @@ index 4cce3e0..8889fde 100644
      pub(crate) fn gpu_specs(&self) -> Result<GpuSpecs> {
          let devices = self.devices.as_ref().context("devices missing")?;
          let desc = unsafe { devices.adapter.GetDesc1() }?;
-@@ -857,8 +1929,14 @@ impl DirectXRenderer {
+@@ -857,8 +1961,14 @@ impl DirectXRenderer {
              let render_params: IDWriteRenderingParams1 =
                  factory.CreateRenderingParams().unwrap().cast().unwrap();
              FontInfo {
@@ -10025,7 +10386,7 @@ index 4cce3e0..8889fde 100644
                  subpixel_enhanced_contrast: render_params.GetEnhancedContrast(),
                  is_bgr: render_params.GetPixelGeometry() == DWRITE_PIXEL_GEOMETRY_BGR,
              }
-@@ -866,7 +1944,10 @@ impl DirectXRenderer {
+@@ -866,7 +1976,10 @@ impl DirectXRenderer {
      }
  
      pub(crate) fn mark_drawable(&mut self) {
@@ -10037,7 +10398,7 @@ index 4cce3e0..8889fde 100644
      }
  }
  
-@@ -889,29 +1970,53 @@ impl DirectXResources {
+@@ -889,29 +2002,53 @@ impl DirectXResources {
              )?
          };
  
@@ -10104,7 +10465,7 @@ index 4cce3e0..8889fde 100644
      #[inline]
      fn recreate_resources(
          &mut self,
-@@ -919,21 +2024,13 @@ impl DirectXResources {
+@@ -919,21 +2056,13 @@ impl DirectXResources {
          width: u32,
          height: u32,
      ) -> Result<()> {
@@ -10131,7 +10492,7 @@ index 4cce3e0..8889fde 100644
          self.viewport = viewport;
          Ok(())
      }
-@@ -948,6 +2045,13 @@ impl DirectXRenderPipelines {
+@@ -948,6 +2077,13 @@ impl DirectXRenderPipelines {
              4,
              create_blend_state(device)?,
          )?;
@@ -10145,7 +10506,7 @@ index 4cce3e0..8889fde 100644
          let quad_pipeline = PipelineState::new(
              device,
              "quad_pipeline",
-@@ -998,8 +2102,18 @@ impl DirectXRenderPipelines {
+@@ -998,8 +2134,18 @@ impl DirectXRenderPipelines {
              create_blend_state(device)?,
          )?;
  
@@ -10164,7 +10525,7 @@ index 4cce3e0..8889fde 100644
              quad_pipeline,
              path_rasterization_pipeline,
              path_sprite_pipeline,
-@@ -1032,6 +2146,14 @@ impl DirectComposition {
+@@ -1032,6 +2178,14 @@ impl DirectComposition {
          }
          Ok(())
      }
@@ -10179,7 +10540,7 @@ index 4cce3e0..8889fde 100644
  }
  
  impl DirectXGlobalElements {
-@@ -1057,10 +2179,29 @@ impl DirectXGlobalElements {
+@@ -1057,10 +2211,29 @@ impl DirectXGlobalElements {
              output
          };
  
@@ -10209,7 +10570,7 @@ index 4cce3e0..8889fde 100644
          })
      }
  }
-@@ -1281,6 +2422,23 @@ struct PathSprite {
+@@ -1281,6 +2454,23 @@ struct PathSprite {
      bounds: Bounds<ScaledPixels>,
  }
  
@@ -10233,7 +10594,7 @@ index 4cce3e0..8889fde 100644
  impl Drop for DirectXRenderer {
      fn drop(&mut self) {
          #[cfg(debug_assertions)]
-@@ -1359,20 +2517,12 @@ fn create_resources(
+@@ -1359,20 +2549,12 @@ fn create_resources(
      width: u32,
      height: u32,
  ) -> Result<(
@@ -10254,7 +10615,7 @@ index 4cce3e0..8889fde 100644
      let viewport = D3D11_VIEWPORT {
          TopLeftX: 0.0,
          TopLeftY: 0.0,
-@@ -1381,15 +2531,7 @@ fn create_resources(
+@@ -1381,15 +2563,7 @@ fn create_resources(
          MinDepth: 0.0,
          MaxDepth: 1.0,
      };
@@ -10271,7 +10632,7 @@ index 4cce3e0..8889fde 100644
  }
  
  #[inline]
-@@ -1403,6 +2545,16 @@ fn create_render_target_and_its_view(
+@@ -1403,6 +2577,16 @@ fn create_render_target_and_its_view(
      Ok((render_target, render_target_view))
  }
  
@@ -10288,7 +10649,7 @@ index 4cce3e0..8889fde 100644
  #[inline]
  fn create_path_intermediate_texture(
      device: &ID3D11Device,
-@@ -1436,6 +2588,20 @@ fn create_path_intermediate_texture(
+@@ -1436,6 +2620,20 @@ fn create_path_intermediate_texture(
      Ok((texture, Some(shader_resource_view.unwrap())))
  }
  
@@ -10309,7 +10670,7 @@ index 4cce3e0..8889fde 100644
  #[inline]
  fn create_path_intermediate_msaa_texture_and_view(
      device: &ID3D11Device,
-@@ -1490,6 +2656,18 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
+@@ -1490,6 +2688,18 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
      Ok(())
  }
  
@@ -10328,7 +10689,7 @@ index 4cce3e0..8889fde 100644
  // https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ns-d3d11-d3d11_blend_desc
  #[inline]
  fn create_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
-@@ -1692,7 +2870,7 @@ fn report_live_objects(device: &ID3D11Device) -> Result<()> {
+@@ -1692,7 +2902,7 @@ fn report_live_objects(device: &ID3D11Device) -> Result<()> {
      Ok(())
  }
  
@@ -10337,7 +10698,7 @@ index 4cce3e0..8889fde 100644
  
  pub(crate) mod shader_resources {
      use anyhow::Result;
-@@ -1710,12 +2888,14 @@ pub(crate) mod shader_resources {
+@@ -1710,12 +2920,14 @@ pub(crate) mod shader_resources {
      pub(crate) enum ShaderModule {
          Quad,
          Shadow,
@@ -10352,7 +10713,7 @@ index 4cce3e0..8889fde 100644
      }
  
      #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-@@ -1765,6 +2945,10 @@ pub(crate) mod shader_resources {
+@@ -1765,6 +2977,10 @@ pub(crate) mod shader_resources {
                      ShaderTarget::Vertex => SHADOW_VERTEX_BYTES,
                      ShaderTarget::Fragment => SHADOW_FRAGMENT_BYTES,
                  },
@@ -10363,7 +10724,7 @@ index 4cce3e0..8889fde 100644
                  ShaderModule::Underline => match target {
                      ShaderTarget::Vertex => UNDERLINE_VERTEX_BYTES,
                      ShaderTarget::Fragment => UNDERLINE_FRAGMENT_BYTES,
-@@ -1789,6 +2973,10 @@ pub(crate) mod shader_resources {
+@@ -1789,6 +3005,10 @@ pub(crate) mod shader_resources {
                      ShaderTarget::Vertex => POLYCHROME_SPRITE_VERTEX_BYTES,
                      ShaderTarget::Fragment => POLYCHROME_SPRITE_FRAGMENT_BYTES,
                  },
@@ -10374,7 +10735,7 @@ index 4cce3e0..8889fde 100644
              };
              Self { inner: bytes }
          }
-@@ -1863,12 +3051,14 @@ pub(crate) mod shader_resources {
+@@ -1863,12 +3083,14 @@ pub(crate) mod shader_resources {
              match self {
                  ShaderModule::Quad => "quad",
                  ShaderModule::Shadow => "shadow",
@@ -10389,7 +10750,7 @@ index 4cce3e0..8889fde 100644
              }
          }
      }
-@@ -2056,3 +3246,295 @@ mod dxgi {
+@@ -2056,3 +3278,295 @@ mod dxgi {
          ))
      }
  }
@@ -11679,7 +12040,7 @@ index 0000000..9f5b447
 +    }
 +}
 diff --git a/crates/gpui_windows/src/platform.rs b/crates/gpui_windows/src/platform.rs
-index 4cf4b6b..b7e9638 100644
+index 4cf4b6b..4e74532 100644
 --- a/crates/gpui_windows/src/platform.rs
 +++ b/crates/gpui_windows/src/platform.rs
 @@ -28,7 +28,9 @@ use windows::{
@@ -12128,17 +12489,22 @@ index 4cf4b6b..b7e9638 100644
  fn check_device_lost(device: &ID3D11Device) -> bool {
      let device_state = unsafe { device.GetDeviceRemovedReason() };
      match device_state {
-@@ -1784,15 +2049,20 @@ fn handle_gpu_device_lost(
+@@ -1784,22 +2049,31 @@ fn handle_gpu_device_lost(
          );
      }
  
 +    let mut windows_failed = 0;
      if let Some(all_windows) = all_windows.upgrade() {
-         for window in all_windows.read().iter() {
+-        for window in all_windows.read().iter() {
 -            unsafe {
++        // Snapshot HWNDs and release the `RwLock` read guard BEFORE synchronous `SendMessageW`
++        // so the UI thread cannot ABBA-deadlock trying to acquire `all_windows.write()`.
++        let hwnds: Vec<HWND> = all_windows.read().iter().map(|w| w.as_raw()).collect();
++        for hwnd in &hwnds {
 +            let result = unsafe {
                  SendMessageW(
-                     window.as_raw(),
+-                    window.as_raw(),
++                    *hwnd,
                      WM_GPUI_GPU_DEVICE_LOST,
                      Some(WPARAM(validation_number)),
                      Some(lparam),
@@ -12151,7 +12517,17 @@ index 4cf4b6b..b7e9638 100644
              }
          }
          std::thread::sleep(std::time::Duration::from_millis(200));
-@@ -1807,6 +2077,10 @@ fn handle_gpu_device_lost(
+-        for window in all_windows.read().iter() {
++        let hwnds: Vec<HWND> = all_windows.read().iter().map(|w| w.as_raw()).collect();
++        for hwnd in &hwnds {
+             unsafe {
+                 SendMessageW(
+-                    window.as_raw(),
++                    *hwnd,
+                     WM_GPUI_FORCE_UPDATE_WINDOW,
+                     Some(WPARAM(validation_number)),
+                     None,
+@@ -1807,6 +2081,10 @@ fn handle_gpu_device_lost(
              }
          }
      }
@@ -12162,7 +12538,7 @@ index 4cf4b6b..b7e9638 100644
      Ok(())
  }
  
-@@ -1921,6 +2195,17 @@ mod tests {
+@@ -1921,6 +2199,17 @@ mod tests {
  
      use crate::{read_from_clipboard, write_to_clipboard};
      use gpui::ClipboardItem;
@@ -13186,7 +13562,7 @@ index 5121c41..8eb2964 100644
      }
  }
 diff --git a/crates/gpui_windows/src/window.rs b/crates/gpui_windows/src/window.rs
-index 5d8415a..d243895 100644
+index 5d8415a..43e192f 100644
 --- a/crates/gpui_windows/src/window.rs
 +++ b/crates/gpui_windows/src/window.rs
 @@ -55,6 +55,8 @@ pub struct WindowsWindowState {
@@ -13288,7 +13664,39 @@ index 5d8415a..d243895 100644
      pub(crate) fn is_maximized(&self) -> bool {
          !self.is_fullscreen() && unsafe { IsZoomed(self.hwnd) }.as_bool()
      }
-@@ -974,6 +1038,20 @@ impl PlatformWindow for WindowsWindow {
+@@ -337,7 +401,8 @@ impl WindowsWindowInner {
+                                 | WS_SYSMENU
+                                 | WS_MAXIMIZEBOX
+                                 | WS_MINIMIZEBOX
+-                                | WS_CAPTION);
++                                | WS_CAPTION
++                                | WS_MAXIMIZE);
+                         let physical_bounds = this.state.display.get().physical_bounds();
+                         StyleAndBounds {
+                             style,
+@@ -946,6 +1011,21 @@ impl PlatformWindow for WindowsWindow {
+         unsafe { ShowWindowAsync(self.0.hwnd, SW_MINIMIZE).ok().log_err() };
+     }
+ 
++    fn start_window_move(&self) {
++        if !self.0.is_movable {
++            return;
++        }
++        unsafe {
++            let _ = ReleaseCapture();
++            let _ = PostMessageW(
++                Some(self.0.hwnd),
++                WM_NCLBUTTONDOWN,
++                WPARAM(HTCAPTION as usize),
++                LPARAM(0),
++            );
++        }
++    }
++
+     fn zoom(&self) {
+         unsafe {
+             if IsWindowVisible(self.0.hwnd).as_bool() {
+@@ -974,6 +1054,20 @@ impl PlatformWindow for WindowsWindow {
          self.state.callbacks.request_frame.set(Some(callback));
      }
  
@@ -13309,7 +13717,7 @@ index 5d8415a..d243895 100644
      fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {
          self.state.callbacks.input.set(Some(callback));
      }
-@@ -1036,13 +1114,57 @@ impl PlatformWindow for WindowsWindow {
+@@ -1036,13 +1130,57 @@ impl PlatformWindow for WindowsWindow {
      }
  
      fn draw(&self, scene: &Scene) {

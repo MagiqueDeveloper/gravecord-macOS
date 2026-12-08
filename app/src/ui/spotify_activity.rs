@@ -14,7 +14,7 @@ use dc_state::{
     spotify::{DriftAction, PARTY_PREFIX, Resource, SyncIssue, SyncPhase, SyncStep},
 };
 use gpui::{
-    AnyElement, Context, FontWeight, IntoElement, SharedString, div, img, prelude::*, px, rgba, svg,
+    AnyElement, Context, FontWeight, IntoElement, SharedString, div, img, prelude::*, px, svg,
 };
 use serde_json::{Value, json};
 use std::{
@@ -25,8 +25,11 @@ use std::{
 pub(super) const ICON_KEY: &str = "text:spotify-user-play-icon";
 const METADATA_KEY: &str = "spotify-activity-metadata:";
 const SYNC_METADATA_KEY: &str = "spotify-sync-metadata:";
-const DEVICE_POLL_INTERVAL: Duration = Duration::from_millis(1500);
-const DEVICE_POLL_MAX_ATTEMPTS: usize = 18;
+const DEVICE_POLL_INTERVAL: Duration = Duration::from_millis(750);
+const DEVICE_POLL_MAX_ATTEMPTS: usize = 36;
+/// Support article opened by the host's "What is this?" (`U7N2Hs`) icon in Phoenix (`596339.js` `pX`).
+const SPOTIFY_CONNECTION_HELP_URL: &str =
+    "https://support.discord.com/hc/articles/360000167212-Discord-Spotify-Connection";
 
 #[derive(Default)]
 pub(super) struct Actions {
@@ -68,6 +71,7 @@ struct Pending {
     track_before: Option<String>,
     waiting_auth: bool,
     waiting_devices: Option<HashSet<String>>,
+    launched_protocol: bool,
     waiting_metadata: bool,
     resolved_metadata: Option<Value>,
     loading: bool,
@@ -799,6 +803,7 @@ impl Root {
                 track_before: self.stores.spotify.current_track_id().map(str::to_owned),
                 waiting_auth: !controls.has_account,
                 waiting_devices: None,
+                launched_protocol: false,
                 waiting_metadata: false,
                 resolved_metadata: None,
                 loading: true,
@@ -831,6 +836,11 @@ impl Root {
         launch_protocol: bool,
         cx: &mut Context<Self>,
     ) {
+        let already_launched = self
+            .spotify_actions
+            .pending
+            .get(&request)
+            .is_some_and(|pending| pending.launched_protocol);
         let computers: Vec<(String, String)> = self
             .stores
             .spotify
@@ -845,7 +855,10 @@ impl Root {
             .into_iter()
             .map(|(account, device)| (account.to_owned(), device.id.clone()))
             .collect();
-        if self.detect.spotify_running
+        // If Spotify Desktop already has a playable Computer device registered (even while idle/paused
+        // or when game detection is off), activate it immediately without requiring manual playback.
+        // If a previously tried device turned out stale (`already_launched`), skip straight to launching `spotify:`.
+        if !already_launched
             && let Some((account, device)) = computers.first()
         {
             self.stores.spotify.dispatch(
@@ -857,12 +870,19 @@ impl Root {
             return;
         }
         if let Some(pending) = self.spotify_actions.pending.get_mut(&request) {
+            // Track non-computer devices that existed before launching `spotify:`, so when Spotify
+            // Desktop boots and registers its Computer device we pick it immediately (even if it
+            // reuses its hardware device id).
             pending.waiting_devices = Some(
                 unrestricted
                     .into_iter()
+                    .filter(|(_, id)| !computers.iter().any(|(_, cid)| cid == id))
                     .map(|(_, device)| device)
                     .collect(),
             );
+            if launch_protocol {
+                pending.launched_protocol = true;
+            }
         }
         if launch_protocol {
             if crate::storage::is_capture_run() {
@@ -870,6 +890,9 @@ impl Root {
             } else {
                 cx.open_url("spotify:");
             }
+        }
+        for account in self.stores.spotify.connected_account_ids() {
+            self.spotify_perform(0, Operation::RefreshDevices(account));
         }
         self.start_spotify_device_poll(cx);
     }
@@ -1215,6 +1238,24 @@ impl Root {
             .spotify_actions
             .initial_sync_generations
             .remove(&request);
+        // If an optimistic play/sync hit `404 NoActiveDevice` (e.g. stale Computer device after Spotify closed)
+        // and the `spotify:` protocol is registered, auto-launch Spotify Desktop and wait for its device.
+        if matches!(reply, Reply::Failed(FailureReason::NoActiveDevice))
+            && self.stores.spotify.protocol_registered()
+            && self
+                .spotify_actions
+                .pending
+                .get(&request)
+                .is_some_and(|pending| !pending.launched_protocol)
+        {
+            self.rollback_initial_sync(initial_gen, cx);
+            if let Some(pending) = self.spotify_actions.pending.get_mut(&request) {
+                pending.launched_protocol = true;
+            }
+            self.spotify_wait_or_activate_device(request, true, cx);
+            cx.notify();
+            return;
+        }
         match resolve_reply_outcome(reply, initial_gen) {
             ReplyOutcome::BeginSync => self.spotify_begin_sync(request, cx),
             ReplyOutcome::OpenPremium { rollback } => {
@@ -1289,14 +1330,38 @@ impl Root {
         }
     }
 
-    fn party_avatar_stack(&self, members: &[Id]) -> AnyElement {
-        let shown: Vec<Id> = members.iter().copied().take(3).collect();
-        let extra = members.len().saturating_sub(shown.len());
+    /// Native Phoenix `PartyAvatars` (`636585.js` + `621531.js` `_1n_2Do` + `970111.js` `avatar_Zar2Rk`):
+    /// 20×20 circular overlapped avatars (host first, then friends) with Host/Listener tooltips, click-to-profile,
+    /// right-click user context menu, and `+N` overflow pill (`moreUsers_1n_2Do`).
+    fn party_avatar_stack(
+        &self,
+        members: &[Id],
+        host_id: Option<Id>,
+        max_slots: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut ordered: Vec<Id> = members.to_vec();
+        ordered.sort_by_key(|&uid| {
+            let is_host = host_id == Some(uid);
+            let is_friend = self.stores.relationships.get(&uid) == Some(&1);
+            (!is_host, !is_friend)
+        });
+        let take_count = if ordered.len() == max_slots {
+            ordered.len()
+        } else {
+            max_slots.saturating_sub(1)
+        };
+        let shown: Vec<Id> = ordered.iter().copied().take(take_count).collect();
+        let extra = ordered.len().saturating_sub(shown.len()).min(99);
         let last = shown.len().saturating_sub(1);
+
         div()
-            .flex_none()
+            .flex_1()
+            .min_w(px(0.))
+            .ml(px(8.))
             .flex()
             .items_center()
+            .justify_end()
             .children(shown.into_iter().enumerate().map(|(index, uid)| {
                 let user = self
                     .stores
@@ -1313,144 +1378,138 @@ impl Root {
                     .and_then(|u| u.display_name().chars().next())
                     .map(|c| c.to_ascii_uppercase().to_string())
                     .unwrap_or_else(|| "?".to_owned());
-                div()
-                    .size(px(16.))
+                let role_tip = if host_id == Some(uid) {
+                    dc_intl::t("N9bqD+")
+                } else {
+                    dc_intl::t("Z2Y4c9")
+                };
+                let avatar = div()
+                    .id(SharedString::from(format!("listen-along-avatar-{uid}")))
+                    .size(px(20.))
+                    .flex_none()
                     .rounded_full()
-                    .border_1()
+                    .border_2()
                     .border_color(color("--background-base-low"))
                     .bg(color("--background-mod-strong"))
                     .overflow_hidden()
+                    .cursor_pointer()
                     .flex()
                     .items_center()
                     .justify_center()
                     .when(index != last || extra > 0, |d| d.mr(px(-4.)))
                     .map(|d| match picture {
-                        Some(pic) => d.child(img(pic).size(px(16.)).rounded_full()),
+                        Some(pic) => d.child(img(pic).size(px(20.)).rounded_full()),
                         None => d.child(
                             div()
-                                .text_size(px(9.))
+                                .text_size(px(10.))
                                 .font_weight(FontWeight(700.))
                                 .text_color(color("--text-strong"))
                                 .child(initial),
                         ),
                     })
+                    .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                        let pos = event.position();
+                        let bounds = gpui::Bounds::new(pos, gpui::size(px(20.), px(20.)));
+                        this.open_profile(uid, bounds, false, cx);
+                        cx.stop_propagation();
+                    }))
+                    .on_mouse_up(
+                        gpui::MouseButton::Right,
+                        cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
+                            this.open_context_menu(
+                                super::context_menu::Target::User {
+                                    user: uid,
+                                    guild: None,
+                                },
+                                event.position,
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }),
+                    );
+                self.with_tip(
+                    format!("listen-along-avatar-tip-{uid}"),
+                    tooltip::Tip::text(role_tip, tooltip::Side::Top),
+                    avatar,
+                    cx,
+                )
             }))
             .when(extra > 0, |row| {
-                row.child(
-                    div()
-                        .h(px(16.))
-                        .px(px(4.))
-                        .rounded_full()
-                        .border_1()
-                        .border_color(color("--background-base-low"))
-                        .bg(color("--background-mod-strong"))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(9.))
-                        .font_weight(FontWeight(700.))
-                        .text_color(color("--text-muted"))
-                        .child(format!("+{extra}")),
-                )
+                let pill = div()
+                    .id("listen-along-more-users")
+                    .h(px(20.))
+                    .pl(px(6.))
+                    .pr(px(8.))
+                    .rounded(px(10.))
+                    .bg(color("--background-mod-strong"))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.))
+                    .line_height(px(20.))
+                    .font_weight(FontWeight(700.))
+                    .text_color(color("--text-subtle"))
+                    .child(format!("+{extra}"));
+                row.child(self.with_tip(
+                    "listen-along-more-tip",
+                    tooltip::Tip::text(dc_intl::t("Zf4NPe"), tooltip::Side::Top),
+                    pill,
+                    cx,
+                ))
             })
             .into_any_element()
     }
 
-    /// Compact Listen Along status bar mounted above the account panel in `user_panel`.
+    /// Native Discord Phoenix Listen Along panel (`596339.js` `pX`/`pQ`/`pZ`, `970111.js` `listeningAlong_Zar2Rk`,
+    /// `158821.js` `title_1hp6hz`, `98950.js` `subtext_yc3axZ`, `484555.js` `button_Y-8oZW`), mounted above
+    /// the voice/account panels inside `.panels_pog62O`.
     /// Visible while listening along to a host, or while hosting an active listening party with `> 1` member.
     pub(super) fn spotify_listen_along_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let me = self.stores.current_user.as_ref().map(|me| me.id);
-        let spotify_green = rgba(0x1db954ff);
-        let spotify_tint = rgba(0x1db95414);
+
+        // Native 32×32 `.button_Y-8oZW` panel icon button (matching Mute / Deafen / Settings below it).
+        let panel_btn = |id: &'static str, glyph: &'static str| {
+            div()
+                .id(id)
+                .size(px(32.))
+                .flex_none()
+                .rounded(px(8.))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(color("--control-secondary-background-hover")))
+                .child(icon(glyph, 20., "--icon-subtle"))
+        };
 
         if let Some(sync) = self.stores.spotify.syncing_with() {
-            let host_name = self
-                .stores
-                .users
-                .get(&sync.user_id)
-                .map(|u| u.display_name().to_owned())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| sync.user_id.to_string());
-            let party_members = self.stores.presence.party_members(&sync.party_id);
-            let (badge_text, badge_tone) = format_drift_badge(&sync.phase, sync.last_drift_ms);
-            let is_drifted = matches!(sync.phase, SyncPhase::Drifted { .. });
-            let (badge_bg, badge_fg) = match badge_tone {
-                BadgeTone::Positive => (rgba(0x1db95424), spotify_green),
-                BadgeTone::Warning => (rgba(0xf0b23228), rgba(0xf0b232ff)),
-                BadgeTone::Neutral => (color("--background-mod-subtle"), color("--text-muted")),
-            };
-            let track_line = if !sync.track_name.is_empty() && !sync.artist_text.is_empty() {
-                format!("{} · {}", sync.track_name, sync.artist_text)
-            } else if !sync.track_name.is_empty() {
-                sync.track_name.clone()
-            } else if let Some(track) = self
-                .stores
-                .spotify
-                .player()
-                .map(|p| &p.track)
-                .or_else(|| self.stores.spotify.snapshot().and_then(|s| s.track.as_ref()))
+            let mut party_members = self.stores.presence.party_members(&sync.party_id);
+            if !party_members.contains(&sync.user_id) {
+                party_members.insert(0, sync.user_id);
+            }
+            if let Some(my_id) = me
+                && !party_members.contains(&my_id)
             {
-                let artists = track
-                    .artists
-                    .iter()
-                    .map(|(_, n)| n.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                if artists.is_empty() {
-                    track.name.clone()
-                } else {
-                    format!("{} · {artists}", track.name)
+                party_members.push(my_id);
+            }
+
+            let is_drifted = matches!(sync.phase, SyncPhase::Drifted { .. });
+            let (subtext, subtext_warn) = match &sync.phase {
+                SyncPhase::Synced => (dc_intl::t("0ZHLIi").to_owned(), false),
+                SyncPhase::Drifted { .. } => {
+                    let (label, _) = format_drift_badge(&sync.phase, sync.last_drift_ms);
+                    (label, true)
                 }
-            } else {
-                "Spotify".to_owned()
+                _ => {
+                    let (label, tone) = format_drift_badge(&sync.phase, sync.last_drift_ms);
+                    (label, tone == BadgeTone::Warning)
+                }
             };
 
-            let picker_open = self.spotify_actions.device_picker_open;
-            let icon_btn = |id: &'static str, glyph: &'static str, highlight: bool| {
-                div()
-                    .id(id)
-                    .size(px(22.))
-                    .rounded(px(4.))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(highlight, |d| d.bg(rgba(0x1db9542c)))
-                    .hover(|s| s.bg(color("--background-mod-normal")))
-                    .child(icon(glyph, 13., "--interactive-text-default"))
-            };
-
-            let resync_btn = self.with_tip(
-                "listen-along-resync-tip",
-                tooltip::Tip::text("Re-sync playback", tooltip::Side::Top),
-                icon_btn("listen-along-resync", "overlay_refresh", is_drifted).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.resync_listen_along(cx);
-                    }),
-                ),
-                cx,
-            );
-            let device_btn = self.with_tip(
-                "listen-along-device-tip",
-                tooltip::Tip::text("Switch Spotify device", tooltip::Side::Top),
-                icon_btn("listen-along-device", "golive_tab_devices", picker_open).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.spotify_actions.device_picker_open =
-                            !this.spotify_actions.device_picker_open;
-                        if this.spotify_actions.device_picker_open {
-                            for account in this.stores.spotify.connected_account_ids() {
-                                this.spotify_perform(0, Operation::RefreshDevices(account));
-                            }
-                        }
-                        cx.notify();
-                    }),
-                ),
-                cx,
-            );
             let stop_btn = self.with_tip(
                 "listen-along-stop-tip",
-                tooltip::Tip::text("Stop Listening Along", tooltip::Side::Top),
-                icon_btn("listen-along-stop", "close", false).on_click(cx.listener(
+                tooltip::Tip::text(dc_intl::t("LeZSpz"), tooltip::Side::Top),
+                panel_btn("listen-along-stop", "close").on_click(cx.listener(
                     |this, _, _, cx| {
                         this.stop_listen_along(cx);
                     },
@@ -1458,24 +1517,7 @@ impl Root {
                 cx,
             );
 
-            let badge = div()
-                .id("listen-along-phase-badge")
-                .flex_none()
-                .px(px(5.))
-                .py(px(1.))
-                .rounded_full()
-                .bg(badge_bg)
-                .text_size(px(10.))
-                .line_height(px(13.))
-                .font_weight(FontWeight(600.))
-                .text_color(badge_fg)
-                .when(is_drifted, |d| {
-                    d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
-                        this.resync_listen_along(cx);
-                    }))
-                })
-                .child(badge_text);
-
+            let picker_open = self.spotify_actions.device_picker_open;
             let device_picker = picker_open.then(|| {
                 let devices: Vec<(String, String, String, String, bool)> = self
                     .stores
@@ -1502,19 +1544,19 @@ impl Root {
                     })
                     .collect();
                 let mut list = div()
-                    .mt(px(4.))
-                    .pt(px(4.))
+                    .mt(px(6.))
+                    .pt(px(6.))
                     .border_t_1()
-                    .border_color(color("--background-mod-subtle"))
+                    .border_color(color("--border-subtle"))
                     .flex()
                     .flex_col()
                     .gap(px(2.));
                 if devices.is_empty() {
                     list = list.child(
                         div()
-                            .px(px(4.))
-                            .py(px(3.))
-                            .text_size(px(11.))
+                            .px(px(6.))
+                            .py(px(4.))
+                            .text_size(px(12.))
                             .text_color(color("--text-muted"))
                             .child("No available Spotify devices"),
                     );
@@ -1529,7 +1571,7 @@ impl Root {
                                 .py(px(4.))
                                 .rounded(px(4.))
                                 .cursor_pointer()
-                                .when(is_active, |d| d.bg(rgba(0x1db9541f)))
+                                .when(is_active, |d| d.bg(color("--background-mod-subtle")))
                                 .hover(|s| s.bg(color("--background-mod-normal")))
                                 .flex()
                                 .items_center()
@@ -1548,7 +1590,7 @@ impl Root {
                                                 .size(px(6.))
                                                 .rounded_full()
                                                 .bg(if is_active {
-                                                    spotify_green
+                                                    color("--status-positive")
                                                 } else {
                                                     color("--background-mod-strong")
                                                 }),
@@ -1556,11 +1598,11 @@ impl Root {
                                         .child(
                                             div()
                                                 .truncate()
-                                                .text_size(px(11.))
+                                                .text_size(px(12.))
                                                 .font_weight(FontWeight(if is_active {
                                                     600.
                                                 } else {
-                                                    400.
+                                                    500.
                                                 }))
                                                 .text_color(if is_active {
                                                     color("--text-strong")
@@ -1574,7 +1616,7 @@ impl Root {
                                     row.child(
                                         div()
                                             .flex_none()
-                                            .text_size(px(10.))
+                                            .text_size(px(11.))
                                             .text_color(color("--text-muted"))
                                             .child(kind),
                                     )
@@ -1605,167 +1647,149 @@ impl Root {
             return Some(
                 div()
                     .id("spotify-listen-along-bar")
-                    .bg(spotify_tint)
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(8.))
+                    .bg(color("--background-base-low"))
                     .border_b_1()
-                    .border_color(color("--background-mod-subtle"))
+                    .border_color(color("--border-subtle"))
                     .flex()
-                    .items_stretch()
-                    .child(div().flex_none().w(px(2.)).bg(spotify_green))
+                    .flex_col()
+                    .on_mouse_up(
+                        gpui::MouseButton::Right,
+                        cx.listener(|this, _, _, cx| {
+                            this.spotify_actions.device_picker_open =
+                                !this.spotify_actions.device_picker_open;
+                            if this.spotify_actions.device_picker_open {
+                                for account in this.stores.spotify.connected_account_ids() {
+                                    this.spotify_perform(0, Operation::RefreshDevices(account));
+                                }
+                            }
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    )
                     .child(
                         div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .px(px(9.))
-                            .py(px(7.))
+                            .w_full()
                             .flex()
-                            .flex_col()
-                            .gap(px(3.))
+                            .items_center()
                             .child(
                                 div()
+                                    .min_w(px(0.))
                                     .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(6.))
+                                    .flex_col()
                                     .child(
                                         div()
-                                            .flex_1()
-                                            .min_w(px(0.))
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(5.))
-                                            .child(
-                                                svg()
-                                                    .path("icons/active_now_spotify.svg")
-                                                    .flex_none()
-                                                    .size(px(13.))
-                                                    .text_color(spotify_green),
-                                            )
-                                            .child(
-                                                div()
-                                                    .truncate()
-                                                    .text_size(px(11.))
-                                                    .line_height(px(14.))
-                                                    .font_weight(FontWeight(700.))
-                                                    .text_color(spotify_green)
-                                                    .child(format!("Listening Along · {host_name}")),
-                                            ),
-                                    )
-                                    .when(party_members.len() > 1, |row| {
-                                        row.child(self.party_avatar_stack(&party_members))
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(6.))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.))
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(2.))
-                                            .child(
-                                                div()
-                                                    .truncate()
-                                                    .text_size(px(11.))
-                                                    .line_height(px(14.))
-                                                    .font_weight(FontWeight(500.))
-                                                    .text_color(color("--text-strong"))
-                                                    .child(track_line),
-                                            )
-                                            .child(div().flex().items_center().child(badge)),
+                                            .truncate()
+                                            .text_size(px(14.))
+                                            .line_height(px(18.))
+                                            .font_weight(FontWeight(500.))
+                                            .text_color(color("--text-strong"))
+                                            .child(dc_intl::t("RZufbH")),
                                     )
                                     .child(
                                         div()
-                                            .flex_none()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(2.))
-                                            .child(resync_btn)
-                                            .child(device_btn)
-                                            .child(stop_btn),
+                                            .id("listen-along-subtext")
+                                            .truncate()
+                                            .text_size(px(12.))
+                                            .line_height(px(14.))
+                                            .font_weight(FontWeight(500.))
+                                            .text_color(if subtext_warn {
+                                                color("--text-feedback-warning")
+                                            } else {
+                                                color("--text-subtle")
+                                            })
+                                            .when(is_drifted, |d| {
+                                                d.cursor_pointer().on_click(cx.listener(
+                                                    |this, _, _, cx| {
+                                                        this.resync_listen_along(cx);
+                                                    },
+                                                ))
+                                            })
+                                            .child(subtext),
                                     ),
                             )
-                            .children(device_picker),
+                            .child(self.party_avatar_stack(
+                                &party_members,
+                                Some(sync.user_id),
+                                4,
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .ml(px(4.))
+                                    .flex()
+                                    .items_center()
+                                    .child(stop_btn),
+                            ),
                     )
+                    .children(device_picker)
                     .into_any_element(),
             );
         }
 
-        // Hosting mode: show when our own Spotify playback party has > 1 member.
+        // Hosting mode (`isHost()` in `596339.js` `pX`): visible when our own Spotify listening party has > 1 member.
         let me = me?;
-        let player = self.stores.spotify.player()?;
+        let _player = self.stores.spotify.player()?;
         let own_party = format!("{PARTY_PREFIX}{me}");
         let party_members = self.stores.presence.party_members(&own_party);
         if party_members.len() <= 1 {
             return None;
         }
-        let listeners = party_members.len().saturating_sub(1);
-        let artists = player
-            .track
-            .artists
-            .iter()
-            .map(|(_, n)| n.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let track_line = if artists.is_empty() {
-            player.track.name.clone()
-        } else {
-            format!("{} · {artists}", player.track.name)
-        };
+        let title = dc_intl::format("6UJ7mh", &[("count", (party_members.len() as i64).into())]);
+        let help_btn = self.with_tip(
+            "listen-along-help-tip",
+            tooltip::Tip::text(dc_intl::t("U7N2Hs"), tooltip::Side::Top),
+            panel_btn("listen-along-help", "circle_info").on_click(cx.listener(|_, _, _, cx| {
+                cx.open_url(SPOTIFY_CONNECTION_HELP_URL);
+            })),
+            cx,
+        );
         Some(
             div()
                 .id("spotify-hosting-bar")
-                .px(px(10.))
-                .py(px(7.))
-                .bg(spotify_tint)
+                .w_full()
+                .px(px(8.))
+                .py(px(8.))
+                .bg(color("--background-base-low"))
                 .border_b_1()
-                .border_color(color("--background-mod-subtle"))
+                .border_color(color("--border-subtle"))
                 .flex()
-                .flex_col()
-                .gap(px(2.))
+                .items_center()
                 .child(
                     div()
+                        .min_w(px(0.))
                         .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.))
+                        .flex_col()
                         .child(
                             div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .flex()
-                                .items_center()
-                                .gap(px(5.))
-                                .child(
-                                    svg()
-                                        .path("icons/active_now_spotify.svg")
-                                        .flex_none()
-                                        .size(px(13.))
-                                        .text_color(spotify_green),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(11.))
-                                        .line_height(px(14.))
-                                        .font_weight(FontWeight(700.))
-                                        .text_color(spotify_green)
-                                        .child(format!("{listeners} Listening Along")),
-                                ),
+                                .truncate()
+                                .text_size(px(14.))
+                                .line_height(px(18.))
+                                .font_weight(FontWeight(500.))
+                                .text_color(color("--text-strong"))
+                                .child(title),
                         )
-                        .child(self.party_avatar_stack(&party_members)),
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(12.))
+                                .line_height(px(14.))
+                                .font_weight(FontWeight(500.))
+                                .text_color(color("--text-subtle"))
+                                .child(dc_intl::t("0ZHLIi")),
+                        ),
                 )
+                .child(self.party_avatar_stack(&party_members, Some(me), 5, cx))
                 .child(
                     div()
-                        .truncate()
-                        .text_size(px(11.))
-                        .line_height(px(14.))
-                        .text_color(color("--text-default"))
-                        .child(track_line),
+                        .flex_none()
+                        .ml(px(4.))
+                        .flex()
+                        .items_center()
+                        .child(help_btn),
                 )
                 .into_any_element(),
         )

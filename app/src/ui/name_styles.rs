@@ -185,8 +185,10 @@ fn kerning_of(data: &[u8]) -> kerning::Kerning {
 enum FontState {
     Loading,
     Ready(Arc<Loaded>),
-    Failed,
+    Failed(Instant),
 }
+
+const FONT_RETRY_AFTER: Duration = Duration::from_secs(15);
 
 fn fonts() -> &'static Mutex<HashMap<NameFont, FontState>> {
     static FONTS: OnceLock<Mutex<HashMap<NameFont, FontState>>> = OnceLock::new();
@@ -324,8 +326,10 @@ fn request_font(font: NameFont, cx: &mut App) {
         let Ok(mut known) = fonts().lock() else {
             return;
         };
-        if known.contains_key(&font) {
-            return;
+        match known.get(&font) {
+            Some(FontState::Loading | FontState::Ready(_)) => return,
+            Some(FontState::Failed(at)) if at.elapsed() < FONT_RETRY_AFTER => return,
+            _ => {}
         }
         known.insert(font, FontState::Loading);
     }
@@ -349,7 +353,7 @@ fn request_font(font: NameFont, cx: &mut App) {
         cx.update(|cx| {
             let state = fetched
                 .and_then(|(path, bytes)| register(&face, path, bytes, cx))
-                .map_or(FontState::Failed, FontState::Ready);
+                .map_or_else(|| FontState::Failed(Instant::now()), FontState::Ready);
             if let Ok(mut known) = fonts().lock() {
                 known.insert(font, state);
             }
@@ -402,8 +406,8 @@ fn default_hash(weight: f32) -> (&'static str, u16) {
     }
 }
 
-fn default_faces() -> &'static Mutex<HashMap<u16, Option<Arc<Loaded>>>> {
-    static FACES: OnceLock<Mutex<HashMap<u16, Option<Arc<Loaded>>>>> = OnceLock::new();
+fn default_faces() -> &'static Mutex<HashMap<u16, FontState>> {
+    static FACES: OnceLock<Mutex<HashMap<u16, FontState>>> = OnceLock::new();
     FACES.get_or_init(Mutex::default)
 }
 
@@ -412,10 +416,13 @@ fn default_face(weight: FontWeight, cx: &mut App) -> Option<Arc<Loaded>> {
     let (hash, weight) = default_hash(weight.0);
     {
         let mut known = default_faces().lock().ok()?;
-        if let Some(state) = known.get(&weight) {
-            return state.clone();
+        match known.get(&weight) {
+            Some(FontState::Ready(loaded)) => return Some(loaded.clone()),
+            Some(FontState::Loading) => return None,
+            Some(FontState::Failed(at)) if at.elapsed() < FONT_RETRY_AFTER => return None,
+            _ => {}
         }
-        known.insert(weight, None);
+        known.insert(weight, FontState::Loading);
     }
     let slot: Arc<Mutex<Option<Option<FetchedFont>>>> = Arc::default();
     let worker = slot.clone();
@@ -435,21 +442,22 @@ fn default_face(weight: FontWeight, cx: &mut App) -> Option<Arc<Loaded>> {
             }
         };
         cx.update(|cx| {
-            if let (Some((path, bytes)), Ok(mut known)) = (fetched, default_faces().lock()) {
-                known.insert(
-                    weight,
-                    Some(Arc::new(Loaded::from_bytes(
-                        "gg sans".into(),
-                        FontFace {
-                            family: "gg sans",
-                            weight,
-                            letter_spacing_em: 0.,
-                            hash,
-                        },
-                        path,
-                        bytes,
-                    ))),
-                );
+            let state = match fetched {
+                Some((path, bytes)) => FontState::Ready(Arc::new(Loaded::from_bytes(
+                    "gg sans".into(),
+                    FontFace {
+                        family: "gg sans",
+                        weight,
+                        letter_spacing_em: 0.,
+                        hash,
+                    },
+                    path,
+                    bytes,
+                ))),
+                None => FontState::Failed(Instant::now()),
+            };
+            if let Ok(mut known) = default_faces().lock() {
+                known.insert(weight, state);
             }
             cx.refresh_windows();
         });
@@ -836,7 +844,13 @@ fn image(
         let mut spec = spec.clone();
         let face = Arc::clone(face);
         let task = cx.background_executor().spawn(async move {
-            let Some(font_bytes) = face.load_bytes() else {
+            let font_bytes = face.load_bytes().or_else(|| {
+                (!crate::inert::on())
+                    .then(|| fetch(face.face.hash))
+                    .flatten()
+                    .map(|(_, bytes)| Arc::new(bytes))
+            });
+            let Some(font_bytes) = font_bytes else {
                 return Vec::new();
             };
             spec.font = font_bytes;
@@ -1013,9 +1027,7 @@ fn should_animate_window(
         window_visible,
         shown == Shown::Animated && always_animate,
     );
-    matches!(shown, Shown::Animated | Shown::AnimatedOnce)
-        && effect_animates
-        && (active || frozen)
+    matches!(shown, Shown::Animated | Shown::AnimatedOnce) && effect_animates && (active || frozen)
 }
 
 impl IntoElement for NameText {
@@ -1457,8 +1469,24 @@ impl super::Root {
         let member = guild
             .and_then(|guild| self.stores.members.get(guild, user.id))
             .and_then(|member| member.display_name_styles.as_ref());
-        dc_state::display_name_styles::effective(member, user.display_name_styles.as_deref())
-            .cloned()
+        if let Some(found) =
+            dc_state::display_name_styles::effective(member, user.display_name_styles.as_deref())
+        {
+            return Some(found.clone());
+        }
+        let body = self.fetched.get(&format!("profile:{}", user.id))?;
+        let fetched_member = guild.and_then(|guild| {
+            let matches = body["guild_member_profile"]["guild_id"].as_str()
+                == Some(guild.to_string().as_str())
+                || body["guild_member"]["guild_id"].as_str() == Some(guild.to_string().as_str());
+            matches
+                .then(|| {
+                    DisplayNameStyles::from_value(&body["guild_member"]["display_name_styles"])
+                })
+                .flatten()
+        });
+        fetched_member
+            .or_else(|| DisplayNameStyles::from_value(&body["user"]["display_name_styles"]))
     }
 }
 

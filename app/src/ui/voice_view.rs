@@ -35,6 +35,168 @@ const CONNECT: u64 = 1 << 20;
 /// `USE_EMBEDDED_ACTIVITIES`: permission bit 39 (module 804980).
 const USE_EMBEDDED_ACTIVITIES: u64 = 1 << 39;
 
+fn format_bitrate_bps(bps: u32) -> String {
+    if bps >= 1_000_000 {
+        format!("{:.1} Mbps", f64::from(bps) / 1_000_000.0)
+    } else if bps >= 1_000 {
+        format!("{} kbps", bps / 1_000)
+    } else {
+        format!("{bps} bps")
+    }
+}
+
+fn format_resolution_fps(width: u32, height: u32, fps: u32) -> Option<String> {
+    match (width > 0 && height > 0, fps > 0) {
+        (true, true) => Some(format!("{width}x{height} @ {fps} fps")),
+        (true, false) => Some(format!("{width}x{height}")),
+        (false, true) => Some(format!("{fps} fps")),
+        (false, false) => None,
+    }
+}
+
+fn format_codec_backend(codec: &str, implementation: Option<&str>) -> Option<String> {
+    let codec = codec.trim();
+    let impl_name = implementation
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    match (!codec.is_empty(), impl_name) {
+        (true, Some(name)) => Some(format!("{codec} ({name})")),
+        (true, None) => Some(codec.to_owned()),
+        (false, Some(name)) => Some(name.to_owned()),
+        (false, None) => None,
+    }
+}
+
+fn format_packet_loss_pct(transferred: u64, lost: u64) -> Option<String> {
+    let total = transferred.saturating_add(lost);
+    (total > 0).then(|| format!("Loss: {:.1}%", (lost as f64) * 100.0 / (total as f64)))
+}
+
+/// Real live telemetry lines for `voice_and_video_stream_info_overlay` (module 158935 `rg`).
+/// Unavailable or zero counters are omitted rather than fabricated.
+fn stream_info_overlay_lines(
+    stats: &dc_voice::rtc_stats::RtcStatsSnapshot,
+    user_id: Id,
+    is_me: bool,
+    stream_tile: bool,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    if stream_tile {
+        let Some(stream) = stats.streams.iter().find(|s| s.owner_id == user_id) else {
+            return lines;
+        };
+        if stream.sending {
+            if let Some(video) = stream.outbound.video.as_ref() {
+                if let Some(line) =
+                    format_resolution_fps(video.width, video.height, video.fps_encoded)
+                {
+                    lines.push(line);
+                }
+                if let Some(line) =
+                    format_codec_backend(video.codec, video.encoder_implementation_name.as_deref())
+                {
+                    lines.push(line);
+                }
+                let bps = if video.bitrate_actual > 0 {
+                    video.bitrate_actual
+                } else {
+                    video.bitrate_target
+                };
+                if bps > 0 {
+                    lines.push(format_bitrate_bps(bps));
+                }
+                if let Some(rate) = stream.outbound_loss_rate {
+                    lines.push(format!("Loss: {rate:.1}%"));
+                } else if let Some(line) =
+                    format_packet_loss_pct(video.packets_sent, video.packets_lost)
+                {
+                    lines.push(line);
+                }
+            }
+        } else if let Some(video) = stream.inbound.get(&user_id).and_then(|u| u.video.as_ref()) {
+            if let Some(line) = format_resolution_fps(video.width, video.height, video.fps_decoded)
+            {
+                lines.push(line);
+            }
+            if let Some(line) =
+                format_codec_backend(video.codec, video.decoder_implementation_name.as_deref())
+            {
+                lines.push(line);
+            }
+            if stream.transport.inbound_bitrate_estimate > 0 {
+                lines.push(format_bitrate_bps(
+                    stream.transport.inbound_bitrate_estimate,
+                ));
+            }
+            if let Some(line) = format_packet_loss_pct(video.packets_received, video.packets_lost) {
+                lines.push(line);
+            }
+        }
+        let rtt = stream.transport.ping_ms.or_else(|| {
+            stream
+                .transport
+                .receiver_reports
+                .iter()
+                .find_map(|rr| rr.rtt_ms)
+        });
+        if let Some(ms) = rtt {
+            lines.push(format!("RTT: {ms} ms"));
+        }
+    } else if is_me {
+        if let Some(video) = stats.outbound.video.as_ref() {
+            let (width, height, fps) = if video.width > 0 && video.height > 0 {
+                (video.width, video.height, video.fps_encoded)
+            } else if let Some(cam) = stats.camera.as_ref() {
+                (cam.width, cam.height, cam.fps)
+            } else {
+                (0, 0, video.fps_encoded)
+            };
+            if let Some(line) = format_resolution_fps(width, height, fps) {
+                lines.push(line);
+            }
+            if let Some(line) =
+                format_codec_backend(video.codec, video.encoder_implementation_name.as_deref())
+            {
+                lines.push(line);
+            }
+            let bps = if video.bitrate_actual > 0 {
+                video.bitrate_actual
+            } else {
+                video.bitrate_target
+            };
+            if bps > 0 {
+                lines.push(format_bitrate_bps(bps));
+            }
+            if let Some(line) = format_packet_loss_pct(video.packets_sent, video.packets_lost) {
+                lines.push(line);
+            }
+        } else if let Some(cam) = stats.camera.as_ref()
+            && let Some(line) = format_resolution_fps(cam.width, cam.height, cam.fps)
+        {
+            lines.push(line);
+        }
+        if let Some(ms) = stats.transport.ping_ms {
+            lines.push(format!("RTT: {ms} ms"));
+        }
+    } else if let Some(video) = stats.inbound.get(&user_id).and_then(|u| u.video.as_ref()) {
+        if let Some(line) = format_resolution_fps(video.width, video.height, video.fps_decoded) {
+            lines.push(line);
+        }
+        if let Some(line) =
+            format_codec_backend(video.codec, video.decoder_implementation_name.as_deref())
+        {
+            lines.push(line);
+        }
+        if let Some(line) = format_packet_loss_pct(video.packets_received, video.packets_lost) {
+            lines.push(line);
+        }
+        if let Some(ms) = stats.transport.ping_ms {
+            lines.push(format!("RTT: {ms} ms"));
+        }
+    }
+    lines
+}
+
 /// Module 804980 (`Ay`): responsive size bucket for an embedded activity tile in the voice call grid
 /// (`>400` -> 2 large, `301..=400` -> 1 medium, `<=300` -> 0 small).
 pub(super) fn activity_tile_breakpoint(tile_width: f32) -> u8 {
@@ -873,8 +1035,7 @@ impl Root {
 
     pub(super) fn voice_view_open(&self) -> bool {
         self.current_channel().is_some_and(|channel| {
-            channel.kind == dc_state::ChannelKind::Voice
-                && !self.vv.full_chat.contains(&channel.id)
+            channel.kind == dc_state::ChannelKind::Voice && !self.vv.full_chat.contains(&channel.id)
         })
     }
 
@@ -1158,6 +1319,7 @@ impl Root {
             self.stream_zoom.box_hover || self.stream_zoom.held(),
             now,
         );
+        idle.hold("call-volume", self.call_volume.holds_idle(), now);
         idle.hold(
             "focus",
             self.search.as_ref().is_some_and(|search| search.focused)
@@ -2022,6 +2184,9 @@ impl Root {
         if members_toggle.is_none() && self.vv.hovered_controls.remove("call-members-toggle") {
             self.vv.idle.allow("call-members-toggle", Instant::now());
         }
+        if self.call_volume_target().is_none() {
+            self.call_volume.clear_hover();
+        }
         let grid = if activity_stage {
             // Module 12830 (`VoiceChannelAppSurface`): 16:9 embedded app stage over `--black`.
             self.render_voice_channel_app_surface(
@@ -2391,9 +2556,7 @@ impl Root {
                     // `eb` of module 175203 (`titleIcon_7NOr2f`, size "xs" 16px, `currentColor`), user tiles only, drawn
                     // while idle too.
                     .children(mark.map(|mark| icon(mark, 16., "--white")))
-                    .when(!idle, |this| {
-                        this.child(person.tile.name.clone())
-                    }),
+                    .when(!idle, |this| this.child(person.tile.name.clone())),
             );
         let options = div()
             .id(SharedString::from(format!("{tag}-options-{user_id}")))
@@ -2536,10 +2699,10 @@ impl Root {
             };
             let quality = stream.label.clone();
             let live = pill(
-        dc_intl::t("dI3q4h").to_uppercase(),
-        "--badge-critical-background",
-    )
-    .rounded_r(px(16.));
+                dc_intl::t("dI3q4h").to_uppercase(),
+                "--badge-critical-background",
+            )
+            .rounded_r(px(16.));
             div()
                 .absolute()
                 .top(px(8.))
@@ -2560,6 +2723,41 @@ impl Root {
             let (guild, channel) = self.vv.shown_call;
             self.stage_moderator_tile_badge(guild, channel, user_id, stream_tile, cx)
         };
+        let is_me = self.stores.current_user.as_ref().map(|me| me.id) == Some(user_id);
+        let stream_info_overlay = (self.stream_info_overlay_enabled()
+            && !waiting
+            && !person.hidden
+            && !person.ended
+            && (stream_tile || video_tiles::shows_video(&person.tile)))
+        .then(|| {
+            let stats = self.call.as_ref()?.controls.rtc_stats();
+            let lines = stream_info_overlay_lines(&stats, user_id, is_me, stream_tile);
+            (!lines.is_empty()).then(|| {
+                let top = if stage_mod_badge.is_some() { 38. } else { 8. };
+                div()
+                    .absolute()
+                    .top(px(top))
+                    .left(px(8.))
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(rgba(0xffffff1f))
+                    .bg(rgba(0x000000b8))
+                    .font_family(super::MONO)
+                    .text_size(px(11.))
+                    .line_height(px(15.))
+                    .text_color(rgba(0xffffffff))
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .opacity(0.)
+                    .group_hover(group.clone(), |style| style.opacity(1.))
+                    .children(lines.into_iter().map(|line| div().child(line)))
+                    .into_any_element()
+            })
+        })
+        .flatten();
         div()
             .id(SharedString::from(format!("{tag}-{user_id}")))
             .group(group)
@@ -2739,6 +2937,7 @@ impl Root {
             .children(indicators)
             .children(camera_warning)
             .children(stage_mod_badge)
+            .children(stream_info_overlay)
             .child(
                 div()
                     .absolute()
@@ -3407,9 +3606,11 @@ impl Root {
                                     "voice_view_activity",
                                     dc_intl::tr("Choose Activity"),
                                 )
-                                    .on_click(cx.listener(|this, _, window, cx| {
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
                                         this.voice_activity_clicked(window, cx);
-                                    })),
+                                    },
+                                )),
                             ),
                     ),
             )
@@ -4244,15 +4445,13 @@ impl Root {
                             ))
                             .into_any_element()
                     }),
-                    Some(
-                        self.bar_tip(
-                            "call-more-tip",
-                            Tip::text(dc_intl::tr("More Options"), Side::Top),
-                            more,
-                            more_open,
-                            cx,
-                        ),
-                    ),
+                    Some(self.bar_tip(
+                        "call-more-tip",
+                        Tip::text(dc_intl::tr("More Options"), Side::Top),
+                        more,
+                        more_open,
+                        cx,
+                    )),
                 ]
                 .into_iter()
                 .flatten()
@@ -4850,7 +5049,10 @@ impl Root {
                                 )
                         })
                     });
-                let focused_stream = matches!(self.vv.focus.tile, Some((_, TileKind::Stream)));
+                let focused_stream_owner = match self.vv.focus.tile {
+                    Some((owner, TileKind::Stream)) => Some(owner),
+                    _ => None,
+                };
                 let mut rows = Vec::new();
                 let mut rows_height = 16.;
                 if can_invite {
@@ -4943,25 +5145,22 @@ impl Root {
                     },
                 ));
                 rows_height += 17. + 36.;
-                if focused_stream {
-                    // The report form of module 74329 has no counterpart here: the row is shown disabled.
+                if let Some(owner) = focused_stream_owner {
                     rows.push(Self::menu_separator(true));
-                    rows.push(
-                        div()
-                            .opacity(0.5)
-                            .child(self.vmenu_row_ex(
-                                "vmenu-report-stream",
-                                Some("shop_circle_error"),
-                                dc_intl::tr("Report Problem"),
-                                None,
-                                true,
-                                true,
-                                false,
-                                cx,
-                                |_, _, _| {},
-                            ))
-                            .into_any_element(),
-                    );
+                    rows.push(self.vmenu_row_ex(
+                        "vmenu-report-stream",
+                        Some("shop_circle_error"),
+                        dc_intl::tr("Report Problem"),
+                        None,
+                        true,
+                        true,
+                        false,
+                        cx,
+                        move |this, _, cx| {
+                            this.vv.menu = None;
+                            this.open_stream_report(owner, cx);
+                        },
+                    ));
                     rows_height += 17. + 36.;
                 }
                 // Right edges meet, 16px above the button.
@@ -5658,7 +5857,12 @@ impl Root {
 
     /// The channel's own messages and composer, docked over the call's right edge (module 518530): 450px with a
     /// pixel of border, a 49px header with the chat icon, the name and a close button.
-    pub(super) fn voice_chat_panel(&self, _guild: Id, channel: Id, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn voice_chat_panel(
+        &self,
+        _guild: Id,
+        channel: Id,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let name = self
             .current_channel()
             .map(|channel| channel.name.clone())
@@ -5748,10 +5952,7 @@ impl Root {
         }
         let in_voice = self.voice_view_open()
             && self.channel.is_some_and(|ch| {
-                let popped_here = self
-                    .call
-                    .as_ref()
-                    .is_some_and(|call| call.channel == ch)
+                let popped_here = self.call.as_ref().is_some_and(|call| call.channel == ch)
                     && self.call_popped_out();
                 !popped_here && self.vv.chat_open.contains(&ch)
             });
@@ -6416,7 +6617,10 @@ mod tests {
         let mut img = image::RgbaImage::new(128, 128);
         img.put_pixel(0, 0, image::Rgba([10, 20, 30, 255]));
         let rendered = Root::to_bgra_render_image(img);
-        assert_eq!(rendered.size(0), gpui::size(gpui::DevicePixels(128), gpui::DevicePixels(128)));
+        assert_eq!(
+            rendered.size(0),
+            gpui::size(gpui::DevicePixels(128), gpui::DevicePixels(128))
+        );
         let raw = rendered.as_bytes(0).expect("bgra bytes present");
         assert_eq!(&raw[0..4], &[30, 20, 10, 255]);
     }
@@ -6468,13 +6672,23 @@ mod tests {
         assert_eq!(json["forum_post_full_view"], serde_json::json!(true));
 
         let restored = PersistedFullView::from_value(&json);
-        assert_eq!(restored.voice_full_chat.len(), MAX_PERSISTED_FULL_VIEW_CHANNELS);
-        assert_eq!(restored.app_full_chat.len(), MAX_PERSISTED_FULL_VIEW_CHANNELS);
+        assert_eq!(
+            restored.voice_full_chat.len(),
+            MAX_PERSISTED_FULL_VIEW_CHANNELS
+        );
+        assert_eq!(
+            restored.app_full_chat.len(),
+            MAX_PERSISTED_FULL_VIEW_CHANNELS
+        );
         // Keeps the newest (highest) 256 snowflake IDs and drops the oldest 44.
         assert!(!restored.voice_full_chat.contains(&(1_000_000_000_000 + 1)));
         assert!(!restored.voice_full_chat.contains(&(1_000_000_000_000 + 44)));
         assert!(restored.voice_full_chat.contains(&(1_000_000_000_000 + 45)));
-        assert!(restored.voice_full_chat.contains(&(1_000_000_000_000 + 300)));
+        assert!(
+            restored
+                .voice_full_chat
+                .contains(&(1_000_000_000_000 + 300))
+        );
         assert!(restored.app_full_chat.contains(&(2_000_000_000_000 + 300)));
         assert_eq!(restored.forum_post_full_view, Some(true));
 
@@ -6489,7 +6703,10 @@ mod tests {
             "app_full_chat": ["9849201", "invalid"],
             "forum_post_full_view": false,
         }));
-        assert_eq!(parsed.voice_full_chat.len(), MAX_PERSISTED_FULL_VIEW_CHANNELS);
+        assert_eq!(
+            parsed.voice_full_chat.len(),
+            MAX_PERSISTED_FULL_VIEW_CHANNELS
+        );
         assert!(parsed.voice_full_chat.contains(&280));
         assert!(!parsed.voice_full_chat.contains(&24));
         assert_eq!(parsed.app_full_chat, HashSet::from([9849201]));
@@ -6519,5 +6736,124 @@ mod tests {
         assert!(!voice_state.full_chat.contains(&101));
         assert!(voice_state.chat_open.contains(&101));
         assert!(!app_state.full_chat_channels.contains(&202));
+    }
+
+    #[test]
+    fn stream_info_overlay_reports_only_available_live_telemetry() {
+        use dc_voice::rtc_stats::{
+            InboundUserStats, InboundVideoStats, OutboundStats, OutboundVideoStats,
+            RtcStatsSnapshot, StreamStats, TransportStats,
+        };
+
+        let empty = RtcStatsSnapshot::default();
+        assert!(stream_info_overlay_lines(&empty, 42, false, true).is_empty());
+        assert!(stream_info_overlay_lines(&empty, 42, true, false).is_empty());
+        assert!(stream_info_overlay_lines(&empty, 42, false, false).is_empty());
+
+        let mut inbound = HashMap::new();
+        inbound.insert(
+            7,
+            InboundUserStats {
+                audio: None,
+                video: Some(InboundVideoStats {
+                    codec: "H264",
+                    width: 1280,
+                    height: 720,
+                    fps_decoded: 30,
+                    packets_received: 99,
+                    packets_lost: 1,
+                    decoder_implementation_name: Some("MF H.264/D3D11".into()),
+                    ..InboundVideoStats::default()
+                }),
+            },
+        );
+        let snap = RtcStatsSnapshot {
+            connected: true,
+            transport: TransportStats {
+                ping_ms: Some(18),
+                ..TransportStats::default()
+            },
+            outbound: OutboundStats {
+                audio: None,
+                video: Some(OutboundVideoStats {
+                    codec: "H264",
+                    width: 640,
+                    height: 480,
+                    fps_encoded: 0,
+                    bitrate_actual: 600_000,
+                    encoder_implementation_name: Some("OpenH264".into()),
+                    ..OutboundVideoStats::default()
+                }),
+            },
+            camera: None,
+            inbound: inbound.clone(),
+            streams: vec![
+                StreamStats {
+                    owner_id: 1,
+                    sending: true,
+                    outbound_loss_rate: Some(0.5),
+                    transport: TransportStats {
+                        ping_ms: Some(24),
+                        ..TransportStats::default()
+                    },
+                    outbound: OutboundStats {
+                        audio: None,
+                        video: Some(OutboundVideoStats {
+                            codec: "H264",
+                            width: 1920,
+                            height: 1080,
+                            fps_encoded: 60,
+                            bitrate_actual: 4_500_000,
+                            encoder_implementation_name: Some("MediaFoundation".into()),
+                            ..OutboundVideoStats::default()
+                        }),
+                    },
+                    ..StreamStats::default()
+                },
+                StreamStats {
+                    owner_id: 7,
+                    sending: false,
+                    transport: TransportStats {
+                        ping_ms: Some(31),
+                        ..TransportStats::default()
+                    },
+                    inbound,
+                    ..StreamStats::default()
+                },
+            ],
+        };
+        assert_eq!(
+            stream_info_overlay_lines(&snap, 1, true, true),
+            vec![
+                "1920x1080 @ 60 fps",
+                "H264 (MediaFoundation)",
+                "4.5 Mbps",
+                "Loss: 0.5%",
+                "RTT: 24 ms",
+            ]
+        );
+        assert_eq!(
+            stream_info_overlay_lines(&snap, 7, false, true),
+            vec![
+                "1280x720 @ 30 fps",
+                "H264 (MF H.264/D3D11)",
+                "Loss: 1.0%",
+                "RTT: 31 ms",
+            ]
+        );
+        // Zero fps and zero packets omit those unavailable fields cleanly.
+        assert_eq!(
+            stream_info_overlay_lines(&snap, 1, true, false),
+            vec!["640x480", "H264 (OpenH264)", "600 kbps", "RTT: 18 ms"]
+        );
+        assert_eq!(
+            stream_info_overlay_lines(&snap, 7, false, false),
+            vec![
+                "1280x720 @ 30 fps",
+                "H264 (MF H.264/D3D11)",
+                "Loss: 1.0%",
+                "RTT: 18 ms",
+            ]
+        );
     }
 }

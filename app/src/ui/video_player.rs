@@ -370,7 +370,13 @@ impl VideoHub {
     ) -> &mut Entry {
         self.sync_stored_volume();
         let epoch = self.epoch;
-        let preloaded = self.preloaded.get(src).cloned();
+        let canonical_src = super::shop::art_cache::canonical_url(src);
+        let preloaded = self.preloaded.get(src).cloned().or_else(|| {
+            self.entries
+                .values()
+                .find(|entry| super::shop::art_cache::canonical_url(&entry.src) == canonical_src)
+                .and_then(|entry| entry.player.live_bytes())
+        });
         let (volume, muted, gpu_adapter_luid) = (self.volume, self.muted, self.gpu_adapter_luid);
         if !self.entries.contains_key(key) {
             if auto_play {
@@ -390,7 +396,6 @@ impl VideoHub {
             );
             self.entries.insert(key.to_owned(), entry);
         }
-        let canonical_src = super::shop::art_cache::canonical_url(src);
         let need_swap = self
             .entries
             .get(key)
@@ -595,7 +600,9 @@ impl VideoHub {
 
     /// The VOLUME bar's press: the volume follows the pointer from there.
     fn start_volume_drag(&mut self, key: &str, y: Pixels) {
-        if let Some(bounds) = self.entries.get(key).map(|entry| entry.volume_track_bounds) {
+        if let Some(bounds) = self.entries.get(key).map(|entry| entry.volume_track_bounds)
+            && f32::from(bounds.size.height) > 0.0
+        {
             self.set_slider_volume(position_of(y, bounds) * 100.0);
             self.volume_drag = Some(key.to_owned());
         }
@@ -612,6 +619,7 @@ impl VideoHub {
             .entries
             .get(&key)
             .map(|entry| entry.volume_track_bounds)
+            .filter(|bounds| f32::from(bounds.size.height) > 0.0)
         else {
             return false;
         };
@@ -1263,40 +1271,42 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut hub = self.video_hub.borrow_mut();
-        hub.gpu_adapter_luid = window.gpu_adapter_luid();
-        hub.window_handle = Some(window.window_handle());
-        let same = hub
-            .fullscreen
-            .as_ref()
-            .is_some_and(|open| open.key == spec.key);
-        if same {
-            hub.fullscreen = None;
-            if let Some(entry) = hub.entries.get_mut(&spec.key) {
+        let want_toggle_os_fullscreen = {
+            let mut hub = self.video_hub.borrow_mut();
+            hub.gpu_adapter_luid = window.gpu_adapter_luid();
+            hub.window_handle = Some(window.window_handle());
+            let same = hub
+                .fullscreen
+                .as_ref()
+                .is_some_and(|open| open.key == spec.key);
+            if same {
+                hub.fullscreen = None;
+                if let Some(entry) = hub.entries.get_mut(&spec.key) {
+                    entry.last_interaction = Instant::now();
+                }
+                !crate::storage::is_capture_run() && window.is_fullscreen()
+            } else {
+                hub.sync_stored_volume();
+                hub.fullscreen = Some(spec.clone());
+                let (vol, muted) = (hub.volume, hub.muted);
+                let entry = hub.ensure_entry(&spec.key, &spec.src, spec.aspect_size, false);
                 entry.last_interaction = Instant::now();
+                if !entry.has_clicked_play {
+                    entry.has_clicked_play = true;
+                    entry.player.play(vol, muted);
+                    let tick = entry.player.tick();
+                    let retired = tick.retired.clone();
+                    let retired_surfaces = tick.retired_surfaces.clone();
+                    entry.tick = tick;
+                    hub.pending_retired.extend(retired);
+                    hub.pending_retired_surfaces.extend(retired_surfaces);
+                }
+                !crate::storage::is_capture_run() && !window.is_fullscreen()
             }
-            if !crate::storage::is_capture_run() && window.is_fullscreen() {
-                window.toggle_fullscreen();
-            }
-        } else {
-            hub.sync_stored_volume();
-            hub.fullscreen = Some(spec.clone());
-            let (vol, muted) = (hub.volume, hub.muted);
-            let entry = hub.ensure_entry(&spec.key, &spec.src, spec.aspect_size, false);
-            entry.last_interaction = Instant::now();
-            if !entry.has_clicked_play {
-                entry.has_clicked_play = true;
-                entry.player.play(vol, muted);
-                let tick = entry.player.tick();
-                let retired = tick.retired.clone();
-                let retired_surfaces = tick.retired_surfaces.clone();
-                entry.tick = tick;
-                hub.pending_retired.extend(retired);
-                hub.pending_retired_surfaces.extend(retired_surfaces);
-            }
-            if !crate::storage::is_capture_run() && !window.is_fullscreen() {
-                window.toggle_fullscreen();
-            }
+        };
+        // Release `video_hub` RefCell borrow before OS fullscreen transition dispatches resize/paint.
+        if want_toggle_os_fullscreen {
+            window.toggle_fullscreen();
         }
         cx.notify();
     }
@@ -3669,6 +3679,9 @@ mod tests {
         assert!((volume_to_slider(hub.volume * 100.0) - 100.0).abs() < 1e-3);
         hub.toggle_mute();
         assert!(hub.muted);
+        // Restore unmuted default so sibling in-process tests start clean.
+        hub.toggle_mute();
+        assert!(!hub.muted);
     }
 
     #[test]

@@ -43,7 +43,19 @@ pub(in crate::ui) const RESET: &str = "voice_and_video_reset_all_settings";
 pub(in crate::ui) const STREAM_ATTEN: &str = "streaming_stream_attenuation";
 pub(in crate::ui) const STREAM_ATTEN_STRENGTH: &str = "streaming_stream_attenuation_strength";
 pub(in crate::ui) const VIDEO_HOOK: &str = "streaming_advanced_screenshare";
-/// "Always preview video": the camera button opens the preview modal first.
+/// "Show Stream Previews": synced to `voice_and_video.disable_stream_previews` (5.10, inverted).
+pub(in crate::ui) const STREAM_PREVIEWS: &str = "streaming_show_stream_previews";
+const STREAM_PREVIEWS_STORED: &str = "audio.stream_previews";
+/// "Bypass System Audio Input Processing": `MediaEngineStore.bypassSystemInputProcessing` (default true).
+pub(in crate::ui) const BYPASS_INPUT: &str = "voice_bypass_system_input_processing_setting";
+const BYPASS_INPUT_STORED: &str = "audio.bypass_system_input_processing";
+/// "OpenH264 Video Codec": controls software OpenH264 H.264 encode/decode fallback in `dc-media`.
+pub(in crate::ui) const OPENH264: &str = "voice_and_video_openh264";
+const OPENH264_STORED: &str = "audio.openh264";
+/// "Stream Info Overlay" (Developer Mode only): hover telemetry overlay on call video/stream tiles.
+pub(in crate::ui) const STREAM_INFO_OVERLAY: &str = "voice_and_video_stream_info_overlay";
+const STREAM_INFO_OVERLAY_STORED: &str = "audio.stream_info_overlay";
+/// "Always preview video": the camera button opens the preview modal first (`voice_and_video.always_preview_video`, 5.5).
 pub(in crate::ui) const PREVIEW_PREFERENCE: &str = "camera_preview_preference";
 const ALWAYS_PREVIEW: &str = "audio.always_preview_video";
 /// The preview modal's body scrolls past this height so the dialog stays inside a 720px window (the official modal
@@ -90,7 +102,8 @@ const RESET_KEYS: &[&str] = &[
     STREAM_ATTEN_STORED,
     STREAM_ATTEN_STRENGTH_STORED,
     VIDEO_HOOK_STORED,
-    ALWAYS_PREVIEW,
+    BYPASS_INPUT_STORED,
+    OPENH264_STORED,
 ];
 const UNSYNCED_STORE: &str = "UnsyncedUserSettingsStore";
 const DEVICE_STORE: &str = "ConnectedDeviceStore";
@@ -154,6 +167,10 @@ pub(super) struct Extra {
     pub stream_attenuation: bool,
     pub stream_attenuation_strength: u8,
     pub video_hook: bool,
+    pub stream_previews: bool,
+    pub bypass_input: bool,
+    pub openh264: bool,
+    pub stream_info_overlay: bool,
     pub always_preview: bool,
     /// `aecDumpEnabled`.
     pub recording: bool,
@@ -217,6 +234,16 @@ impl Extra {
                 .and_then(|value| value.as_u64())
                 .map_or(50, |strength| strength.clamp(1, 100) as u8),
             video_hook: flag(VIDEO_HOOK_STORED, true),
+            stream_previews: flag(STREAM_PREVIEWS_STORED, true),
+            bypass_input: storage::get(BYPASS_INPUT_STORED)
+                .and_then(|value| value.as_bool())
+                .or_else(|| {
+                    storage::get("settings.generic")
+                        .and_then(|generic| generic.get(BYPASS_INPUT)?.as_bool())
+                })
+                .unwrap_or(true),
+            openh264: flag(OPENH264_STORED, true),
+            stream_info_overlay: flag(STREAM_INFO_OVERLAY_STORED, false),
             always_preview: flag(ALWAYS_PREVIEW, false),
             recording: flag(RECORDING_STORED, false),
             // The captured account has it on: the official client logs by default.
@@ -251,6 +278,7 @@ impl Extra {
         prefs.set_qos(self.qos);
         prefs.set_attenuation(self.attenuation, self.attenuate_self, self.attenuate_others);
         prefs.set_recording(self.recording.then(voice_folder).flatten());
+        dc_media::set_openh264_enabled(self.openh264);
         self.apply_debug_logging();
     }
 
@@ -285,6 +313,10 @@ impl Extra {
             (QOS, Choice::On(self.qos)),
             (STREAM_ATTEN, Choice::On(self.stream_attenuation)),
             (VIDEO_HOOK, Choice::On(self.video_hook)),
+            (STREAM_PREVIEWS, Choice::On(self.stream_previews)),
+            (BYPASS_INPUT, Choice::On(self.bypass_input)),
+            (OPENH264, Choice::On(self.openh264)),
+            (STREAM_INFO_OVERLAY, Choice::On(self.stream_info_overlay)),
             (PREVIEW_PREFERENCE, Choice::On(self.always_preview)),
             (RECORDING, Choice::On(self.recording)),
             (DEBUG_LOGGING, Choice::On(self.debug_logging)),
@@ -342,7 +374,7 @@ fn silence_notice_decision(inputs: &SilenceInputs) -> bool {
 }
 
 /// The setting keys this module owns and shows as switches or the slider.
-pub(super) fn owns(key: &str) -> bool {
+pub(in crate::ui::settings) fn owns(key: &str) -> bool {
     matches!(
         key,
         SILENCE
@@ -353,6 +385,9 @@ pub(super) fn owns(key: &str) -> bool {
             | QOS
             | STREAM_ATTEN
             | VIDEO_HOOK
+            | BYPASS_INPUT
+            | OPENH264
+            | STREAM_INFO_OVERLAY
             | PREVIEW_PREFERENCE
             | RECORDING
             | DEBUG_LOGGING
@@ -402,6 +437,10 @@ impl Root {
         if !owns(key) {
             return false;
         }
+        if key == PREVIEW_PREFERENCE {
+            self.set_always_preview_video(on);
+            return true;
+        }
         let extra = &mut self.voice.extra;
         match key {
             SILENCE => {
@@ -437,9 +476,18 @@ impl Root {
                 extra.stream_attenuation = on;
                 storage::set(STREAM_ATTEN_STORED, json!(on));
             }
-            PREVIEW_PREFERENCE => {
-                extra.always_preview = on;
-                storage::set(ALWAYS_PREVIEW, json!(on));
+            BYPASS_INPUT => {
+                extra.bypass_input = on;
+                storage::set(BYPASS_INPUT_STORED, json!(on));
+            }
+            OPENH264 => {
+                extra.openh264 = on;
+                storage::set(OPENH264_STORED, json!(on));
+                dc_media::set_openh264_enabled(on);
+            }
+            STREAM_INFO_OVERLAY => {
+                extra.stream_info_overlay = on;
+                storage::set(STREAM_INFO_OVERLAY_STORED, json!(on));
             }
             VIDEO_HOOK => {
                 extra.video_hook = on;
@@ -534,7 +582,8 @@ impl Root {
         extra.stream_attenuation = true;
         extra.stream_attenuation_strength = 50;
         extra.video_hook = true;
-        extra.always_preview = false;
+        extra.bypass_input = true;
+        extra.openh264 = true;
         extra.recording = false;
         extra.dismissed = None;
         extra.dialog = None;
@@ -1009,6 +1058,63 @@ impl Root {
         self.voice.extra.always_preview
     }
 
+    /// Updates "Always preview video", persisting locally and syncing `voice_and_video.always_preview_video` (5.5).
+    pub(in crate::ui) fn set_always_preview_video(&mut self, on: bool) {
+        self.voice.extra.always_preview = on;
+        if !storage::settings_writes_blocked() {
+            storage::set(ALWAYS_PREVIEW, json!(on));
+        }
+        self.setting_choices
+            .insert(PREVIEW_PREFERENCE, Choice::On(on));
+        let _ = self.pref_changed(PREVIEW_PREFERENCE, on, 0);
+        // Keep `setting_choices` aligned before READY too (`set_pref` is a no-op until `settings_loaded`).
+        self.setting_choices
+            .insert(PREVIEW_PREFERENCE, Choice::On(on));
+    }
+
+    /// Updates "Show Stream Previews", persisting locally, updating any live outgoing stream, and syncing
+    /// `voice_and_video.disable_stream_previews` (5.10, inverted).
+    pub(in crate::ui) fn set_stream_previews(&mut self, on: bool) {
+        self.voice.extra.stream_previews = on;
+        if !storage::settings_writes_blocked() {
+            storage::set(STREAM_PREVIEWS_STORED, json!(on));
+        }
+        self.setting_choices.insert(STREAM_PREVIEWS, Choice::On(on));
+        let _ = self.pref_changed(STREAM_PREVIEWS, on, 0);
+        self.setting_choices.insert(STREAM_PREVIEWS, Choice::On(on));
+        self.stream_apply_previews(on);
+    }
+
+    /// Pulls synced voice & video proto booleans (`5.5` and `5.10`) from `Stores::prefs` on READY and remote updates.
+    pub(in crate::ui) fn sync_account_voice_proto_prefs(&mut self) {
+        if let Some(&raw) = self.stores.prefs.get(STREAM_PREVIEWS) {
+            let on = raw == 0;
+            self.voice.extra.stream_previews = on;
+            if !storage::settings_writes_blocked() {
+                storage::set(STREAM_PREVIEWS_STORED, json!(on));
+            }
+            self.setting_choices.insert(STREAM_PREVIEWS, Choice::On(on));
+            self.stream_apply_previews(on);
+        }
+        if let Some(&raw) = self.stores.prefs.get(PREVIEW_PREFERENCE) {
+            let on = raw != 0;
+            self.voice.extra.always_preview = on;
+            if !storage::settings_writes_blocked() {
+                storage::set(ALWAYS_PREVIEW, json!(on));
+            }
+            self.setting_choices
+                .insert(PREVIEW_PREFERENCE, Choice::On(on));
+        }
+        if self.stores.prefs.contains_key("notify_friends_on_go_live") {
+            self.setting_choices.remove("notify_friends_on_go_live");
+        }
+    }
+
+    /// Whether the Developer-Mode-gated hover telemetry overlay on call video/stream tiles is active.
+    pub(in crate::ui) fn stream_info_overlay_enabled(&self) -> bool {
+        self.developer_mode() && self.voice.extra.stream_info_overlay
+    }
+
     /// The preview modal (module 308229): "Ready to video chat?" with the picture, the camera select and the Video
     /// Background grid (module 745317), "Turn On Camera" and the "Always preview video" checkbox; while the camera is
     /// on it is "Change Video Background" without the select, and its button "Change Background" applies the choice.
@@ -1021,11 +1127,8 @@ impl Root {
             checked,
             cx,
             |this| {
-                let now = !this.voice.extra.always_preview;
-                this.voice.extra.always_preview = now;
-                storage::set(ALWAYS_PREVIEW, json!(now));
-                this.setting_choices
-                    .insert(PREVIEW_PREFERENCE, Choice::On(now));
+                let now = !this.always_preview_video();
+                this.set_always_preview_video(now);
             },
         );
         // The dialog is 480 wide with 24px on each side.
@@ -1569,9 +1672,17 @@ mod tests {
         assert!(RESET_KEYS.contains(&ATTENUATION_STORED));
         assert!(RESET_KEYS.contains(&QOS_STORED));
         assert!(RESET_KEYS.contains(&RECORDING_STORED));
-        // Not part of `MediaEngineStore`: the debug log switch and the two other stores stay.
+        assert!(RESET_KEYS.contains(&BYPASS_INPUT_STORED));
+        assert!(RESET_KEYS.contains(&OPENH264_STORED));
+        // Not part of `MediaEngineStore`: synced proto prefs, developer flags, debug logging, and other stores stay.
+        assert!(!RESET_KEYS.contains(&ALWAYS_PREVIEW));
+        assert!(!RESET_KEYS.contains(&STREAM_PREVIEWS_STORED));
+        assert!(!RESET_KEYS.contains(&STREAM_INFO_OVERLAY_STORED));
         assert!(!RESET_KEYS.contains(&DEBUG_STORED));
         assert!(!RESET_KEYS.contains(&UNSYNCED_STORE));
         assert!(!RESET_KEYS.contains(&DEVICE_STORE));
+        assert!(owns(BYPASS_INPUT));
+        assert!(owns(OPENH264));
+        assert!(owns(STREAM_INFO_OVERLAY));
     }
 }

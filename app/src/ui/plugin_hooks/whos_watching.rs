@@ -75,18 +75,23 @@ impl Root {
             .enumerate()
             .filter_map(|(ix, &uid)| {
                 let user = self.stores.users.get(&uid)?;
-                let image = self.images.get(&avatar_source(user).0).cloned()?;
+                let (key, url) = avatar_source(user);
+                let image = self.images.get(&key).cloned();
+                if image.is_none() {
+                    self.want_image(key, url, cx);
+                }
                 Some(
                     div()
                         .id(SharedString::from(format!("whos-watching-avatar-{ix}")))
                         .size(px(20.))
                         .rounded_full()
                         .overflow_hidden()
+                        .bg(color("--background-mod-normal"))
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.open_full_profile(uid, window, cx);
                         }))
-                        .child(img(image).size(px(20.)).rounded_full())
+                        .children(image.map(|image| img(image).size(px(20.)).rounded_full()))
                         .into_any_element(),
                 )
             })

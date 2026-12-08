@@ -143,9 +143,54 @@ pub fn append(body: &[u8], manifest: &[u8], signature: &[u8; SIGNATURE_LEN]) -> 
     Ok(out)
 }
 
+/// Deterministic Windows named kernel event names shared by the installer (`dc-setup`) and the app (`gravecord`)
+/// for `install_dir`: `(active, show)`. Holding `active` marks an update in progress (the OS releases it automatically
+/// if the installer terminates via End Task); signalling `show` brings the live updater window to the foreground.
+pub fn setup_event_names(install_dir: &std::path::Path) -> (String, String) {
+    use sha2::{Digest as _, Sha256};
+    let text = install_dir.to_string_lossy().replace('/', "\\");
+    let stripped = text
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .unwrap_or_else(|| text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned());
+    let trimmed = stripped.trim_end_matches('\\');
+    let normalized = if trimmed.ends_with(':') {
+        format!("{}\\", trimmed.to_lowercase())
+    } else {
+        trimmed.to_lowercase()
+    };
+    let digest = Sha256::digest(normalized.as_bytes());
+    let mut hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    (
+        format!("Local\\gravecord.setup.{hex}.active"),
+        format!("Local\\gravecord.setup.{hex}.show"),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_event_names_normalize_windows_paths_and_separate_dirs() {
+        let a = setup_event_names(std::path::Path::new(
+            r"\\?\C:\Users\Test\AppData\Local\Programs\gravecord\",
+        ));
+        let b = setup_event_names(std::path::Path::new(
+            "c:/users/test/appdata/local/programs/gravecord",
+        ));
+        let c = setup_event_names(std::path::Path::new(r"C:\Users\Other\gravecord"));
+        assert_eq!(a, b);
+        assert_ne!(a.0, a.1);
+        assert_ne!(a.0, c.0);
+        assert!(a.0.starts_with("Local\\gravecord.setup."));
+        assert!(a.0.ends_with(".active"));
+        assert!(a.1.ends_with(".show"));
+    }
 
     #[test]
     fn a_trailer_is_found_before_an_authenticode_table_with_or_without_padding() {

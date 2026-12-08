@@ -691,13 +691,20 @@ impl Root {
             )
         } else if let Some(dm) = private {
             let picture = if dm.kind == 3 {
-                let (key, _) = super::super::unread_dms::group_icon(dm);
-                self.images.get(&key).cloned()
+                let (key, url) = super::super::unread_dms::group_icon(dm);
+                let cached = self.images.get(&key).cloned();
+                if cached.is_none() {
+                    self.want_image(key, url, cx);
+                }
+                cached
             } else {
                 self.stores.dm_recipient(dm).and_then(|user| {
-                    self.images
-                        .get(&super::super::avatar_source(user).0)
-                        .cloned()
+                    let (key, url) = super::super::avatar_source(user);
+                    let cached = self.images.get(&key).cloned();
+                    if cached.is_none() {
+                        self.want_image(key, url, cx);
+                    }
+                    cached
                 })
             };
             (

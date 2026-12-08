@@ -9,10 +9,13 @@ use super::voice_user_popout::VoiceUserTarget;
 use super::voice_view::lottie_hover;
 use super::{Root, color};
 use crate::net::Request;
+use crate::parity::Parity;
 use dc_state::Id;
 use gpui::{AnyElement, Context, FontWeight, IntoElement, div, img, prelude::*, px};
 use tracing::info;
 
+/// `CLIPS_ENABLED`: the Clips setting "Enable Clipping" (advertised in op 4 voice flags).
+const CLIPS_ENABLED: u64 = 1;
 /// `ALLOW_VOICE_RECORDING`: the Data & Privacy switch "Allow my voice to be recorded in Clips".
 const ALLOW_VOICE_RECORDING: u64 = 2;
 
@@ -211,8 +214,14 @@ static VOICE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 
 impl Root {
     fn voice_flags(&self) -> u64 {
-        let allowed = self.pref_on("clips_allow_voice_recording_setting", true);
-        if allowed { ALLOW_VOICE_RECORDING } else { 0 }
+        let mut flags = 0;
+        if self.clips_enabled() {
+            flags |= CLIPS_ENABLED;
+        }
+        if self.pref_on("clips_allow_voice_recording_setting", true) {
+            flags |= ALLOW_VOICE_RECORDING;
+        }
+        flags
     }
 
     pub(super) fn send_voice_state(&self, guild: Id, channel: Option<Id>) {
@@ -1906,7 +1915,7 @@ impl Root {
         channel: Id,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        self.voice_members_in(guild, channel, false, cx)
+        self.voice_members_filtered(guild, channel, false, false, cx)
     }
 
     /// The voice user list of module 588224, under the sidebar row or (`popout`) in the call header's Participants
@@ -1918,31 +1927,275 @@ impl Root {
         popout: bool,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let prefix = if popout {
-            "voice-popout-member"
+        self.voice_members_filtered(guild, channel, popout, false, cx)
+    }
+
+    /// Stage channel sidebar rows (module 588224): un-suppressed speakers plus the `"N listening"` audience row
+    /// (`audienceContainer_xIeVT2`). Returns `(rows, total_height_px)`.
+    pub(super) fn stage_members_and_audience(
+        &self,
+        guild: Id,
+        channel: Id,
+        collapsed: bool,
+        cx: &mut Context<Self>,
+    ) -> (Vec<AnyElement>, f32) {
+        let mut out = Vec::new();
+        let mut height = 0.;
+        if collapsed {
+            if let Some((strip, strip_h)) = self.voice_members_collapsed(guild, channel, true, cx) {
+                out.push(strip);
+                height += strip_h;
+            }
         } else {
-            "voice-member"
-        };
-        let mut members = self.stores.voice_members(guild, channel);
-        // By the name each row shows, as the official list orders them; streaming does not move anyone.
+            let speakers = self.voice_members_filtered(guild, channel, false, true, cx);
+            height += 32. * (speakers.len() as f32);
+            out.extend(speakers);
+        }
+        let audience = self
+            .stores
+            .voice_members(guild, channel)
+            .iter()
+            .filter(|state| state.suppress || state.request_to_speak_timestamp.is_some())
+            .count();
+        if audience > 0 {
+            let label = stage_listening_label(audience);
+            out.push(
+                div()
+                    .id(gpui::SharedString::from(format!(
+                        "stage-audience-{channel}"
+                    )))
+                    .flex_none()
+                    .ml(px(36.))
+                    .mr(px(9.))
+                    .pl(px(8.))
+                    .pr(px(8.))
+                    .mt(px(4.))
+                    .h(px(24.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(24.))
+                            .rounded_full()
+                            .bg(color("--background-base-lowest"))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(super::icon("headphones", 16., "--channels-default")),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .font_weight(FontWeight(500.))
+                            .text_color(color("--text-muted"))
+                            .child(label),
+                    )
+                    .into_any_element(),
+            );
+            height += 28.;
+        }
+        (out, height)
+    }
+
+    /// Compact overlapping avatar strip shown when `Hide Names` is enabled (`CollapsedVoiceChannelStore`,
+    /// module 588224 `collapsed: true`, `collapsedMax: 6`, Phoenix `vu-collapsed`).
+    pub(super) fn voice_members_collapsed(
+        &self,
+        guild: Id,
+        channel: Id,
+        stage_speakers_only: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<(AnyElement, f32)> {
+        let members = self.sorted_voice_members(guild, channel, stage_speakers_only);
+        if members.is_empty() {
+            return None;
+        }
+        const COLLAPSED_MAX: usize = 6;
         let scope = (guild != 0).then_some(guild);
+        let (shown, overflow) = super::voice_badge::stack_counts_for(members.len(), COLLAPSED_MAX);
+        let mut stack = div()
+            .id(gpui::SharedString::from(format!("vu-collapsed-{channel}")))
+            .parity("vu-collapsed")
+            .flex_none()
+            .h(px(28.))
+            .pl(px(44.))
+            .pr(px(17.))
+            .py(px(2.))
+            .flex()
+            .items_center();
+        for (index, state) in members.into_iter().take(shown).enumerate() {
+            let member = state.user_id;
+            let user = self.voice_user_identity(scope, member);
+            let display_name = scope
+                .and_then(|id| self.stores.members.get(id, member))
+                .and_then(|m| m.nick.clone())
+                .unwrap_or_else(|| user.display_name().to_owned());
+            let (key, url) = self.guild_avatar_source_in(&user, scope);
+            let avatar = self.images.get(&key).cloned();
+            if avatar.is_none() {
+                self.want_image(key, url, cx);
+            }
+            let speaking = self.speaking.contains(&member) || self.soundboard.user_playing(member);
+            let anchor_key = gpui::SharedString::from(format!("vu-collapsed-{channel}-{member}"));
+            let ring_color = if speaking {
+                "--status-speaking"
+            } else {
+                "--background-base-lowest"
+            };
+            let chip = div()
+                .id(anchor_key.clone())
+                .cursor_pointer()
+                .size(px(24.))
+                .rounded_full()
+                .overflow_hidden()
+                .border_2()
+                .border_color(color(ring_color))
+                .bg(color("--background-mod-subtle"))
+                .children(avatar.map(|picture| img(picture).size_full().rounded_full()))
+                .on_mouse_up(
+                    gpui::MouseButton::Right,
+                    cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
+                        this.voice_hover_dismiss(cx);
+                        if stage_speakers_only {
+                            this.context_stage_tile();
+                        } else {
+                            this.context_voice_row();
+                        }
+                        this.open_context_menu(
+                            super::context_menu::Target::User {
+                                user: member,
+                                guild: scope,
+                            },
+                            event.position,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_click(cx.listener({
+                    let anchor_key = anchor_key.clone();
+                    move |this, _, _, cx| {
+                        this.voice_hover_dismiss(cx);
+                        let anchor = this.tip_anchors.borrow().get(&anchor_key).copied();
+                        if let Some(anchor) = anchor {
+                            this.open_profile(member, anchor, false, cx);
+                        }
+                    }
+                }));
+            let wrapped = if display_name.is_empty() {
+                div()
+                    .when(index > 0, |d| d.ml(px(-8.)))
+                    .child(chip.relative().child(self.anchor_probe(anchor_key)))
+            } else {
+                div().when(index > 0, |d| d.ml(px(-8.))).child(
+                    self.with_tip(
+                        anchor_key,
+                        super::tooltip::Tip::body(
+                            super::tooltip::Body::Text(gpui::SharedString::from(display_name)),
+                            super::tooltip::Side::Top,
+                        )
+                        .after(150),
+                        chip,
+                        cx,
+                    ),
+                )
+            };
+            stack = stack.child(wrapped);
+        }
+        if let Some(extra) = overflow {
+            stack = stack.child(
+                div()
+                    .flex_none()
+                    .ml(px(-6.))
+                    .h(px(24.))
+                    .min_w(px(24.))
+                    .px(px(6.))
+                    .rounded_full()
+                    .bg(color("--background-mod-subtle"))
+                    .border_2()
+                    .border_color(color("--background-base-lowest"))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.))
+                    .line_height(px(14.))
+                    .font_weight(FontWeight(600.))
+                    .text_color(color("--text-muted"))
+                    .child(super::voice_badge::avatar_stack_overflow_text(extra)),
+            );
+        }
+        Some((stack.into_any_element(), 28.))
+    }
+
+    fn sorted_voice_members(
+        &self,
+        guild: Id,
+        channel: Id,
+        stage_speakers_only: bool,
+    ) -> Vec<&dc_state::VoiceState> {
+        let scope = (guild != 0).then_some(guild);
+        let mut members: Vec<&dc_state::VoiceState> = self
+            .stores
+            .voice_members(guild, channel)
+            .into_iter()
+            .filter(|state| !self.client_side_block_hides_voice_member(state.user_id, guild))
+            .filter(|state| {
+                !stage_speakers_only
+                    || (!state.suppress && state.request_to_speak_timestamp.is_none())
+            })
+            .collect();
+        // Module 607567 `R(e, t)`: LIVE broadcasters first (`!self_stream`), then case-insensitive display name,
+        // then user id string.
         members.sort_by_cached_key(|state| {
             let name = scope
                 .and_then(|id| self.stores.members.get(id, state.user_id))
                 .and_then(|member| member.nick.clone())
                 .unwrap_or_else(|| {
-                    self.voice_user_identity(scope, state.user_id)
+                    let display = self
+                        .voice_user_identity(scope, state.user_id)
                         .display_name()
-                        .to_owned()
+                        .to_owned();
+                    if display.is_empty() {
+                        "...".to_owned()
+                    } else {
+                        display
+                    }
                 });
-            (name.to_lowercase(), state.user_id)
+            super::voice_invite::order_key(state.self_stream, &name, state.user_id)
         });
-        members.into_iter()
-            .filter(|state| !self.client_side_block_hides_voice_member(state.user_id, guild))
+        members
+    }
+
+    fn voice_members_filtered(
+        &self,
+        guild: Id,
+        channel: Id,
+        popout: bool,
+        is_stage: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        const MEMBER_FLAG_IS_GUEST: u64 = 1 << 4;
+        const ACTIVITY_FLAG_EMBEDDED: u64 = 1 << 8;
+        let prefix = if popout {
+            "voice-popout-member"
+        } else {
+            "voice-member"
+        };
+        let scope = (guild != 0).then_some(guild);
+        let me = self.stores.current_user.as_ref().map(|u| u.id);
+        let channel_activities = self.activities.in_channel(channel);
+        let members = self.sorted_voice_members(guild, channel, is_stage);
+        members
+            .into_iter()
             .map(|state| {
-                let scope = (guild != 0).then_some(guild);
-                let member_info = scope.and_then(|id| self.stores.members.get(id, state.user_id));
-                let user = self.voice_user_identity(scope, state.user_id);
+                let member = state.user_id;
+                let member_info = scope.and_then(|id| self.stores.members.get(id, member));
+                let user = self.voice_user_identity(scope, member);
                 let (key, url) = self.guild_avatar_source_in(&user, scope);
                 let avatar = self.images.get(&key).cloned();
                 if avatar.is_none() {
@@ -1950,15 +2203,24 @@ impl Root {
                 }
                 // Module 588224: `mute: isVoiceMuted() || isLocalMute`, `localMute`, `serverMute: mute`,
                 // `deaf: isVoiceDeafened()`, `serverDeaf: deaf`.
-                let local_mute = self
-                    .context
-                    .mix
-                    .get(&state.user_id)
-                    .is_some_and(|mix| mix.1);
-                let marks = super::voice_marks::Marks::of(state, local_mute).voice_user();
-                let speaking = self.speaking.contains(&state.user_id)
-                    || self.soundboard.user_playing(state.user_id);
-                let member = state.user_id;
+                let local_mute = self.context.mix.get(&member).is_some_and(|mix| mix.1);
+                let raw_marks = super::voice_marks::Marks::of(state, local_mute);
+                let speaking =
+                    self.speaking.contains(&member) || self.soundboard.user_playing(member);
+                let self_other_client = me == Some(member)
+                    && !state.session_id.is_empty()
+                    && self
+                        .stores
+                        .session_id
+                        .as_deref()
+                        .is_some_and(|sid| sid != state.session_id);
+                let self_connecting = me == Some(member)
+                    && !self_other_client
+                    && self
+                        .call
+                        .as_ref()
+                        .is_some_and(|c| c.guild == guild && c.channel == channel && !c.connected);
+                let is_guest = member_info.is_some_and(|m| (m.flags & MEMBER_FLAG_IS_GUEST) != 0);
                 // Not in the pinned client: CallTimer's time by the row (`plugin_hooks/call_timer.rs`).
                 let (timer_under, timer_icon) = match self.call_timer_row(member, cx) {
                     Some((true, text)) => (Some(text), None),
@@ -1985,22 +2247,233 @@ impl Root {
                     super::plugin_hooks::voice_buttons::ButtonPosition::Right,
                     cx,
                 );
+                let voice_name = self
+                    .smyn_first_name(
+                        &user,
+                        scope,
+                        super::plugin_hooks::show_me_your_name::Place::VoiceChannels,
+                    )
+                    .or_else(|| member_info.and_then(|member| member.nick.clone()))
+                    .unwrap_or_else(|| user.display_name().to_owned());
+                let voice_name = if voice_name.is_empty() {
+                    "...".to_owned()
+                } else {
+                    voice_name
+                };
                 let row_selected = self.profile.as_ref().is_some_and(|p| p.user == member);
                 let row_group = gpui::SharedString::from(format!("{prefix}-grp-{member}"));
+                let can_drag =
+                    !popout && guild != 0 && self.can_drag_voice_member(guild, channel, member);
+                let drag_payload = can_drag.then(|| super::voice_drag::VoiceUserDrag {
+                    guild,
+                    user: member,
+                    from_channel: channel,
+                    label: gpui::SharedString::from(voice_name.clone()),
+                    avatar: avatar.clone(),
+                });
+                let embedded_app_name = {
+                    let uid = member.to_string();
+                    channel_activities.iter().find_map(|instance| {
+                        instance
+                            .participants
+                            .iter()
+                            .any(|p| p.user_id == uid)
+                            .then(|| {
+                                self.activities
+                                    .names
+                                    .get(&instance.application_id)
+                                    .cloned()
+                                    .unwrap_or_else(|| dc_intl::tr("Activity").to_owned())
+                            })
+                    })
+                };
+                let watching_stream = self
+                    .video_stream_of(member)
+                    .is_some_and(|info| info.role == dc_voice::streams::Role::Watch);
+                let game_icon = self
+                    .stores
+                    .presence
+                    .get(member, scope)
+                    .and_then(|presence| {
+                        let act = presence.activities.iter().find(|a| {
+                            a["type"].as_u64() == Some(0)
+                                && (a["flags"].as_u64().unwrap_or(0) & ACTIVITY_FLAG_EMBEDDED) == 0
+                        })?;
+                        let game_name = act["name"].as_str().unwrap_or_default().to_owned();
+                        let app_img = act["application_id"]
+                            .as_str()
+                            .and_then(|id| self.images.get(&format!("app-icon:{id}")).cloned());
+                        let picture = app_img.or_else(|| {
+                            let url = super::live_activity::asset_url(act, "small_image")
+                                .or_else(|| super::live_activity::asset_url(act, "large_image"))?;
+                            let found = self.images.get(&url).cloned();
+                            if found.is_none() {
+                                self.want_image(url.clone(), url, cx);
+                            }
+                            found
+                        })?;
+                        Some((picture, game_name))
+                    });
+                let mut right_icons: Vec<AnyElement> = Vec::new();
+                let icon_with_tip = |kind: &str,
+                                     label: gpui::SharedString,
+                                     el: AnyElement,
+                                     cx: &mut Context<Self>|
+                 -> AnyElement {
+                    self.with_tip(
+                        format!("{prefix}-{kind}-{channel}-{member}"),
+                        super::tooltip::Tip::body(
+                            super::tooltip::Body::Text(label),
+                            super::tooltip::Side::Top,
+                        )
+                        .after(200),
+                        el,
+                        cx,
+                    )
+                    .into_any_element()
+                };
+                if self.context.soundboard_muted.contains(&member) {
+                    right_icons.push(icon_with_tip(
+                        "sb-mute",
+                        dc_intl::t("9bJYWN").into(),
+                        super::icon("voice_soundboard_off", 16., "--channels-default")
+                            .into_any_element(),
+                        cx,
+                    ));
+                }
+                for (glyph, server) in raw_marks.voice_user() {
+                    let (kind, tip) = match glyph {
+                        super::voice_marks::MIC_DENY | super::voice_marks::MIC_SLASH => {
+                            let label = if raw_marks.server_mute {
+                                dc_intl::t("uLddbQ")
+                            } else if raw_marks.local_mute {
+                                dc_intl::t("Q8Uzof")
+                            } else {
+                                dc_intl::t("tjtv3P")
+                            };
+                            ("mic", label)
+                        }
+                        _ => {
+                            let label = if raw_marks.server_deaf {
+                                dc_intl::t("btxSdB")
+                            } else {
+                                dc_intl::t("NjmiOL")
+                            };
+                            ("deaf", label)
+                        }
+                    };
+                    let tone = if server {
+                        "--icon-feedback-critical"
+                    } else {
+                        "--channels-default"
+                    };
+                    right_icons.push(icon_with_tip(
+                        kind,
+                        tip.into(),
+                        super::icon(glyph, 16., tone).into_any_element(),
+                        cx,
+                    ));
+                }
+                if state.self_video {
+                    let disabled = super::call_menus::video_disabled(member);
+                    let (glyph, tip) = if disabled {
+                        ("overlay_video_slash", dc_intl::t("PXMZ/+"))
+                    } else {
+                        ("voice_member_camera", dc_intl::t("FlNoSV"))
+                    };
+                    right_icons.push(icon_with_tip(
+                        "video",
+                        tip.into(),
+                        super::icon(glyph, 16., "--channels-default").into_any_element(),
+                        cx,
+                    ));
+                }
+                if let Some(app_name) = embedded_app_name {
+                    right_icons.push(icon_with_tip(
+                        "activity",
+                        app_name.into(),
+                        super::icon("voice_activity", 16., "--channels-default").into_any_element(),
+                        cx,
+                    ));
+                }
+                if watching_stream {
+                    right_icons.push(icon_with_tip(
+                        "watching",
+                        dc_intl::t("JH1SJ+").into(),
+                        super::icon("clips_eye", 16., "--channels-default").into_any_element(),
+                        cx,
+                    ));
+                }
+                if let Some((picture, game_name)) = game_icon {
+                    let game_el = img(picture)
+                        .flex_none()
+                        .size(px(16.))
+                        .rounded(px(4.))
+                        .object_fit(gpui::ObjectFit::Cover)
+                        .into_any_element();
+                    if game_name.is_empty() {
+                        right_icons.push(game_el);
+                    } else {
+                        right_icons.push(icon_with_tip(
+                            "game",
+                            format!("Playing {game_name}").into(),
+                            game_el,
+                            cx,
+                        ));
+                    }
+                }
+                if state.self_stream {
+                    // `.liveIcon_YUoOxm`: 16px red notification pill, 6px horizontal padding, 11px bold uppercase LIVE.
+                    right_icons.push(
+                        div()
+                            .flex_none()
+                            .h(px(16.))
+                            .px(px(6.))
+                            .rounded_full()
+                            .bg(color("--background-feedback-notification"))
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.))
+                            .line_height(px(16.))
+                            .font_weight(FontWeight(700.))
+                            .text_color(gpui::rgba(0xffffffff))
+                            .child(dc_intl::t("dI3q4h").to_uppercase())
+                            .into_any_element(),
+                    );
+                }
+                if let Some(timer) = timer_icon {
+                    right_icons.push(timer);
+                }
+                right_icons.extend(buttons_right);
+                let brightens_on_hover = role_look.is_none() && !speaking && !row_selected;
                 div()
                     .id(gpui::SharedString::from(format!("{prefix}-{member}")))
                     .group(row_group.clone())
-                    .ml(px(if popout { 0. } else { 32. }))
+                    .when_some(drag_payload, |row, drag| {
+                        row.on_drag(drag, |drag, _, _, cx| Root::voice_drag_ghost(drag, cx))
+                    })
+                    // Official `.list_6Du7S1` (`padding-inline-start: 36px`) + `.content_YUoOxm` (`padding: 4px 8px`,
+                    // `border-radius: var(--radius-sm)` = 8px): avatar starts at 44px directly under channel name,
+                    // hover pill starts at 36px cleanly after the 20px speaker icon.
+                    .ml(px(if popout { 0. } else { 36. }))
                     .mr(px(if popout { 0. } else { 9. }))
+                    .when(self_other_client, |row| row.opacity(0.5))
+                    .when(self_connecting, |row| row.opacity(0.6))
                     .on_mouse_up(
                         gpui::MouseButton::Right,
                         cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
-                            // The voice list's user menu carries the media items (module 340851).
-                            this.context_voice_row();
+                            // Dismiss hover popout before opening menu; pass `scope` (`None` for DM calls) and
+                            // enable Stage items when opened from a Stage channel.
+                            this.voice_hover_dismiss(cx);
+                            if is_stage {
+                                this.context_stage_tile();
+                            } else {
+                                this.context_voice_row();
+                            }
                             this.open_context_menu(
                                 super::context_menu::Target::User {
                                     user: member,
-                                    guild: Some(guild),
+                                    guild: scope,
                                 },
                                 event.position,
                                 cx,
@@ -2009,6 +2482,7 @@ impl Root {
                         }),
                     )
                     .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                        this.voice_hover_dismiss(cx);
                         // Module 340851 `onDoubleClick`: the second press on a streaming row watches its stream.
                         if event.click_count() >= 2
                             && this.voice_row_double_click(
@@ -2045,11 +2519,19 @@ impl Root {
                         }))
                     })
                     .cursor_pointer()
-                    .rounded(px(6.))
+                    .rounded(px(8.))
                     .when(row_selected, |style| {
                         style.bg(color("--interactive-background-selected"))
                     })
-                    .hover(|style| style.bg(color("--interactive-background-hover")))
+                    .hover(move |style| {
+                        let style = style.bg(color("--interactive-background-hover"));
+                        if self_other_client {
+                            style.opacity(1.)
+                        } else {
+                            style
+                        }
+                    })
+                    .active(|style| style.bg(color("--interactive-background-active")))
                     .relative()
                     .child({
                         let anchors = self.tip_anchors.clone();
@@ -2065,15 +2547,17 @@ impl Root {
                     })
                     .flex_none()
                     .h(px(32.))
-                    .pl(px(if popout { 0. } else { 12. }))
+                    .pl(px(if popout { 0. } else { 8. }))
                     .pr(px(if popout { 0. } else { 8. }))
                     .flex()
                     .items_center()
                     .gap(px(8.))
                     .child(
                         div()
+                            .flex_none()
                             .size(px(24.))
                             .rounded_full()
+                            .when(avatar.is_none(), |d| d.bg(color("--background-mod-subtle")))
                             .relative()
                             .children(
                                 avatar.map(|picture| img(picture).size(px(24.)).rounded_full()),
@@ -2104,96 +2588,143 @@ impl Root {
                                     )
                             }),
                     )
-                    // `username_YUoOxm`: `flex: 1 1 auto`, one line cut with an ellipsis.
-                    .child(
+                    // `username_YUoOxm`: `flex: 1 1 auto`, one line cut with an ellipsis, optional `(Guest)` suffix,
+                    // followed by the user's non-interactive primary-guild clan tag chiplet (`clanTag_YUoOxm`).
+                    .child({
+                        let tag_chip = (!super::plugin_hooks::declutter::hides_clan_tag())
+                            .then_some(user.tag.as_ref())
+                            .flatten()
+                            .map(|tag| {
+                                let badge = tag.badge_url().and_then(|url| {
+                                    let found = self.images.get(&url).cloned();
+                                    if found.is_none() {
+                                        self.want_image(url.clone(), url, cx);
+                                    }
+                                    found
+                                });
+                                div()
+                                    .id(gpui::SharedString::from(format!(
+                                        "{prefix}-tag-{channel}-{member}"
+                                    )))
+                                    .flex_none()
+                                    .ml(px(4.))
+                                    .h(px(18.))
+                                    .px(px(4.))
+                                    .gap(px(3.))
+                                    .rounded(px(4.))
+                                    .bg(color("--background-mod-subtle"))
+                                    .group_hover(row_group.clone(), |style| {
+                                        style.bg(color("--background-mod-normal"))
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .children(badge.map(|image| {
+                                        img(image)
+                                            .flex_none()
+                                            .size(px(16.))
+                                            .object_fit(gpui::ObjectFit::Contain)
+                                    }))
+                                    .child(
+                                        div()
+                                            .max_w(px(56.))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_size(px(11.))
+                                            .line_height(px(14.))
+                                            .font_weight(FontWeight(600.))
+                                            .text_color(color("--text-default"))
+                                            .child(gpui::SharedString::from(tag.tag.clone())),
+                                    )
+                            });
+                        let name_el = match role_look.and_then(|look| look.gradient) {
+                            Some(colors) => {
+                                super::role_gradient::name(voice_name, colors).into_any_element()
+                            }
+                            None => super::name_styles::name(
+                                format!("voice-member-name-{}", user.id),
+                                voice_name,
+                                self.name_styles(&user, scope).as_ref(),
+                                super::name_styles::Display::Font,
+                            )
+                            .into_any_element(),
+                        };
+                        // Stateful `.id(...)` keeps GPUI's `hover_state.group` cached during `request_layout` so
+                        // `text_color` actually transitions to `--interactive-text-hover` when hovered.
+                        let name_line = div()
+                            .min_w(px(0.))
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .id(gpui::SharedString::from(format!(
+                                        "{prefix}-name-{channel}-{member}"
+                                    )))
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_size(px(14.))
+                                    .line_height(px(18.))
+                                    .font_weight(FontWeight(500.))
+                                    .text_color(match role_look {
+                                        Some(look) => gpui::rgb(look.color),
+                                        None => color(if speaking || row_selected {
+                                            "--interactive-text-active"
+                                        } else {
+                                            "--channels-default"
+                                        }),
+                                    })
+                                    .when(brightens_on_hover, |this| {
+                                        this.group_hover(row_group, |style| {
+                                            style.text_color(color("--interactive-text-hover"))
+                                        })
+                                    })
+                                    .child(name_el),
+                            )
+                            .when(is_guest, |line| {
+                                line.child(
+                                    div()
+                                        .flex_none()
+                                        .ml(px(4.))
+                                        .text_size(px(14.))
+                                        .line_height(px(18.))
+                                        .font_weight(FontWeight(500.))
+                                        .text_color(color("--text-feedback-positive"))
+                                        .child(dc_intl::t("pFO/Ph")),
+                                )
+                            })
+                            .children(tag_chip);
                         div()
                             .flex_1()
                             .min_w(px(0.))
-                            .truncate()
-                            .text_size(px(14.))
-                            .line_height(px(18.))
-                            .font_weight(FontWeight(500.))
-                            .text_color(match role_look {
-                                Some(look) => gpui::rgb(look.color),
-                                None => color(if speaking || row_selected {
-                                    "--interactive-text-active"
-                                } else {
-                                    "--channels-default"
-                                }),
-                            })
-                            .when(role_look.is_none() && !speaking && !row_selected, |this| {
-                                this.group_hover(row_group, |style| {
-                                    style.text_color(color("--interactive-text-hover"))
-                                })
-                            })
-                            .child({
-                                let voice_name = self
-                                    .smyn_first_name(
-                                        &user,
-                                        scope,
-                                        super::plugin_hooks::show_me_your_name::Place::VoiceChannels,
-                                    )
-                                    .or_else(|| member_info.and_then(|member| member.nick.clone()))
-                                    .unwrap_or_else(|| user.display_name().to_owned());
-                                match role_look.and_then(|look| look.gradient) {
-                                    Some(colors) => {
-                                        super::role_gradient::name(voice_name, colors)
-                                            .into_any_element()
-                                    }
-                                    None => super::name_styles::name(
-                                        format!("voice-member-name-{}", user.id),
-                                        voice_name,
-                                        self.name_styles(&user, scope).as_ref(),
-                                        super::name_styles::Display::Font,
-                                    )
-                                    .into_any_element(),
-                                }
-                            })
-                            .children(timer_under),
-                    )
-                    .children(buttons_left)
-                    // `icons_YUoOxm` (`Kc`, module 293277): the microphone mark, then the headphones mark, 16px in
-                    // `--channels-default`, a server's in `--icon-feedback-critical` (`iconServer_YUoOxm`).
-                    .children(marks.iter().map(|&(mark, server)| {
-                        super::icon(
-                            mark,
-                            16.,
-                            if server {
-                                "--icon-feedback-critical"
-                            } else {
-                                "--channels-default"
-                            },
-                        )
-                    }))
-                    // `icons_YUoOxm`: the camera, then the red LIVE badge of someone who goes live.
-                    .when(state.self_video, |this| {
-                        this.child(super::icon(
-                            "voice_member_camera",
-                            16.,
-                            "--channels-default",
-                        ))
+                            .flex()
+                            .flex_col()
+                            .justify_center()
+                            .child(name_line)
+                            .children(timer_under)
                     })
-                    .when(state.self_stream, |this| {
-                        this.child(
+                    .children(buttons_left)
+                    // `.icons_YUoOxm`: grouped right-side indicators with tight 4px gap.
+                    .when(!right_icons.is_empty(), |row| {
+                        row.child(
                             div()
-                                .h(px(16.))
-                                .px(px(8.))
-                                .rounded_full()
-                                .bg(color("--badge-critical-background"))
+                                .flex_none()
                                 .flex()
                                 .items_center()
-                                .text_size(px(12.))
-                                .line_height(px(16.))
-                                .font_weight(FontWeight(600.))
-                                .text_color(gpui::rgba(0xffffffff))
-                                .child(dc_intl::t("dI3q4h").to_uppercase()),
+                                .gap(px(4.))
+                                .children(right_icons),
                         )
                     })
-                    .children(timer_icon)
-                    .children(buttons_right)
                     .into_any_element()
             })
             .collect()
+    }
+}
+
+fn stage_listening_label(audience: usize) -> String {
+    let raw = dc_intl::format("+v2pN2", &[("count", dc_intl::Arg::Num(audience as f64))]);
+    if raw == "+v2pN2" {
+        format!("{audience} listening")
+    } else {
+        raw
     }
 }
 
@@ -2322,5 +2853,24 @@ mod stream_row_tests {
         assert!(stream_quality_line(Resolution::P720, 60).is_some());
         let source = stream_quality_line(Resolution::Source, 30).expect("source 30");
         assert!(source.starts_with(dc_intl::t("XjXqzh")), "{source}");
+    }
+
+    #[test]
+    fn voice_list_orders_live_streamers_before_alphabetical_members() {
+        let mut rows = [
+            (false, "Merlin", 1u64),
+            (true, "YourBFF", 2u64),
+            (true, "urdead", 3u64),
+            (false, "ajar632", 4u64),
+        ];
+        rows.sort_by_key(|&(live, name, id)| crate::ui::voice_invite::order_key(live, name, id));
+        let names: Vec<&str> = rows.iter().map(|r| r.1).collect();
+        assert_eq!(names, ["urdead", "YourBFF", "ajar632", "Merlin"]);
+    }
+
+    #[test]
+    fn stage_listening_label_formats_count() {
+        let label = super::stage_listening_label(12);
+        assert!(label.contains("12") && label != "+v2pN2", "{label}");
     }
 }

@@ -60,6 +60,8 @@ pub fn builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .user_agent(user_agent())
         .referer(false)
+        .tcp_nodelay(true)
+        .http2_adaptive_window(true)
         .connect_timeout(Duration::from_secs(10))
 }
 

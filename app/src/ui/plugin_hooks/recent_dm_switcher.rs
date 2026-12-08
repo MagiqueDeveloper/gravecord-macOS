@@ -246,7 +246,7 @@ impl Root {
     /// Alt+Tab-style centered DM switcher overlay shown while cycling with `visualStyle = overlay`.
     pub(in crate::ui) fn recent_dm_switcher_layer(
         &self,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let settings = current()?;
         if settings.visual_style != VisualStyle::Overlay {
@@ -281,7 +281,14 @@ impl Root {
                         .iter()
                         .find(|ch| ch.id == cid && ch.kind == 1)
                         .and_then(|ch| self.stores.dm_recipient(ch))
-                        .and_then(|u| self.images.get(&avatar_source(u).0).cloned())
+                        .and_then(|u| {
+                            let (key, url) = avatar_source(u);
+                            let cached = self.images.get(&key).cloned();
+                            if cached.is_none() {
+                                self.want_image(key, url, cx);
+                            }
+                            cached
+                        })
                 } else {
                     None
                 };

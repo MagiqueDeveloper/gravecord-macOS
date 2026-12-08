@@ -781,6 +781,8 @@ impl Root {
                     base,
                     cx,
                 )
+            } else if has_activity {
+                Peek::Keep
             } else if let Some(icons) = activity_icons {
                 Peek::Line(icons)
             } else {
@@ -788,7 +790,11 @@ impl Root {
             };
         };
         let Some(content) = content_of(message.as_ref()) else {
-            return if let Some(icons) = activity_icons {
+            return if has_activity {
+                // Keep the full activity line (e.g. `The Outlast Trials` + icon) instead of dropping
+                // the game name when the latest message is a non-previewable system/call message.
+                Peek::Keep
+            } else if let Some(icons) = activity_icons {
                 Peek::Line(icons)
             } else {
                 Peek::Empty

@@ -502,6 +502,11 @@ impl Encoder {
                     self.applied_target = self.target;
                     return Ok(false);
                 }
+                tracing::debug!(
+                    bitrate,
+                    target = self.target,
+                    "hardware H.264 encoder refused live bitrate change; reopening at target"
+                );
                 self.live_refused = true;
             }
             // Reopen a native encoder that refuses a live change, at the caller's target (a paced rate it refused may
@@ -598,9 +603,9 @@ impl Encoder {
                         self.reopened_at.map(|at| now.saturating_duration_since(at)),
                     ) {
                         None => {
-                            if force_keyframe {
-                                self.oversized_keyframe = true;
-                            }
+                            // `mf::Encoder::prepare_input` already persisted `force_next_keyframe` if
+                            // `ProcessInput` did not accept the frame, or submitted `ForceKeyFrame=1`
+                            // into the async GPU pipeline; do not re-force a second back-to-back IDR.
                             return Ok(None);
                         }
                         Some(StallStep::Reopen) => {
@@ -692,9 +697,8 @@ impl Encoder {
                     self.reopened_at.map(|at| now.saturating_duration_since(at)),
                 ) {
                     None => {
-                        if force_keyframe {
-                            self.oversized_keyframe = true;
-                        }
+                        // `mf::Encoder::prepare_input` already tracks whether `ProcessInput` accepted
+                        // the forced keyframe; do not re-force a duplicate IDR while it is in flight.
                         Ok(None)
                     }
                     Some(StallStep::Reopen) => {
@@ -1027,13 +1031,24 @@ fn next_retry(interval: std::time::Duration) -> std::time::Duration {
     interval.saturating_mul(2).min(HARDWARE_RETRY_MAX)
 }
 
+/// Maximum scale factor [`paced_rate`] applies when `input_fps` falls below `configured`. Uncapped `60 / 5 = 12x`
+/// scaling hands hardware encoders 100+ Mb/s on a still 2 fps screen share, inflating requested keyframes into huge
+/// bursts that trip delay-based congestion control and risk H.264 level/bitrate refusal.
+const MAX_PACED_RATE_FACTOR: f64 = 3.0;
+/// Ceiling for paced bitrate inflation unless the caller's own `target` already exceeds it (e.g. custom high-bitrate
+/// overrides).
+const MAX_PACED_BITRATE: u32 = 25_000_000;
+
 /// The rate to give an encoder that spends `rate / configured` per picture so that pictures arriving at `input_fps`
-/// still add up to `target` a second, as libwebrtc does by handing the encoder the measured frame rate.
+/// still receive generous per-picture budget without inflating still-screen keyframes into excessive bursts.
 fn paced_rate(target: u32, configured: u32, input_fps: f64) -> u32 {
     let configured = f64::from(configured.max(1));
     let input = input_fps.clamp(SLOWEST_INPUT_FPS.min(configured), configured);
-    (f64::from(target) * configured / input)
+    let factor = (configured / input).min(MAX_PACED_RATE_FACTOR);
+    let ceiling = f64::from(target.max(MAX_PACED_BITRATE));
+    (f64::from(target) * factor)
         .round()
+        .min(ceiling)
         .min(f64::from(u32::MAX)) as u32
 }
 
@@ -1052,6 +1067,9 @@ fn software_encoder(
     bitrate: u32,
     gop_override: Option<u32>,
 ) -> Result<SoftwareEncoder> {
+    if !crate::openh264_enabled() {
+        return Err(Error::unavailable("openh264 encoder is disabled"));
+    }
     // The colour of the pictures (`convert.rs`), written into the SPS as the hardware encoder writes it: BT.601 limited
     // range, BT.709 (sRGB) primaries and transfer, so a viewer that reads the VUI converts back with the same matrix.
     let colour = VuiConfig::new()
@@ -1298,11 +1316,14 @@ pub(crate) mod tests {
     fn the_input_rate_paces_the_hardware_budget() {
         use std::time::Duration;
         let ms = Duration::from_millis;
-        // At the configured rate nothing changes; a quarter of it gets four times the per-picture budget.
+        // At the configured rate nothing changes; slower input scales up to 3x (and at most 25 Mb/s unless target is
+        // higher) so still-screen keyframes stay crisp without inflating to 100+ Mb/s bursts.
         assert_eq!(paced_rate(4_000_000, 60, 60.), 4_000_000);
-        assert_eq!(paced_rate(4_000_000, 60, 15.), 16_000_000);
-        // Never below a 5 fps share, never under the target for a faster input.
-        assert_eq!(paced_rate(4_000_000, 60, 0.5), 48_000_000);
+        assert_eq!(paced_rate(4_000_000, 60, 30.), 8_000_000);
+        assert_eq!(paced_rate(4_000_000, 60, 15.), 12_000_000);
+        assert_eq!(paced_rate(4_000_000, 60, 0.5), 12_000_000);
+        assert_eq!(paced_rate(9_000_000, 60, 2.), 25_000_000);
+        assert_eq!(paced_rate(40_000_000, 60, 2.), 40_000_000);
         assert_eq!(paced_rate(4_000_000, 60, 144.), 4_000_000);
         assert_eq!(paced_rate(4_000_000, 5, 1.), 4_000_000);
 
@@ -1473,5 +1494,20 @@ pub(crate) mod tests {
         );
         assert_eq!(next_retry(s(10)), s(20));
         assert_eq!(next_retry(s(200)), HARDWARE_RETRY_MAX);
+    }
+
+    #[test]
+    fn software_encoder_refuses_to_open_when_openh264_is_disabled() {
+        let config = Config {
+            width: 64,
+            height: 64,
+            fps: 30,
+            bitrate: 200_000,
+            max_bytes: 65_536,
+            profile: Profile::Baseline,
+            content: Content::Screen,
+        };
+        let err = crate::with_openh264_override(false, || Encoder::software(config).err());
+        assert!(matches!(err, Some(Error::Unavailable(_))), "{err:?}");
     }
 }

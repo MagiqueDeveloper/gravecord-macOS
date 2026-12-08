@@ -104,6 +104,9 @@ fn path() -> Option<PathBuf> {
 fn cell() -> &'static Mutex<Map<String, Value>> {
     static CELL: OnceLock<Mutex<Map<String, Value>>> = OnceLock::new();
     CELL.get_or_init(|| {
+        if cfg!(test) {
+            return Mutex::new(Map::new());
+        }
         let loaded = path()
             .and_then(|path| std::fs::read(path).ok())
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
@@ -234,6 +237,9 @@ fn writes_through(capture: bool, asked: bool) -> bool {
 }
 
 fn schedule_write() {
+    if cfg!(test) {
+        return;
+    }
     let asked = std::env::var("GRAVECORD_STORAGE_WRITE").as_deref() == Ok("1");
     if !writes_through(is_capture_run(), asked) {
         return;
@@ -248,6 +254,9 @@ fn schedule_write() {
 
 /// Flushes any pending debounced `storage.json` write synchronously before exit.
 pub fn flush() {
+    if cfg!(test) {
+        return;
+    }
     let asked = std::env::var("GRAVECORD_STORAGE_WRITE").as_deref() == Ok("1");
     if !writes_through(is_capture_run(), asked) {
         return;

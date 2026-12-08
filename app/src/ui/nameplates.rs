@@ -22,10 +22,11 @@ use std::{
 pub(super) const ANIMATION_PREFIX: &str = "nameplate-animation:";
 
 /// The decoded clips kept at once. Past this the plates that would play next keep their still picture
-/// until one leaves the screen.
-const CLIP_BUDGET: usize = 6 * 1024 * 1024;
+/// until one leaves the screen. Sized so HiDPI and multi-plate `AlwaysAnimate` views stay resident instead of
+/// self-evicting into `over_budget`.
+const CLIP_BUDGET: usize = 24 * 1024 * 1024;
 /// Maximum total bytes of composed animated `RenderImage` frames kept resident across playing plates.
-const COMPOSED_BUDGET: usize = 2 * 1024 * 1024;
+const COMPOSED_BUDGET: usize = 8 * 1024 * 1024;
 
 /// The user slot ID reserved for the bottom-left account panel nameplate so its animation and
 /// composed frame cache never collide with member-list rows for the same user.
@@ -220,12 +221,13 @@ impl Cache {
                 self.over_budget.remove(sku);
             }
         }
-        // In sku order, so the budget's choice holds from frame to frame.
+        // In sku order, so the budget's choice holds from frame to frame. Always allow at least one active clip
+        // (`used > 0`) so a single high-DPI nameplate can never evict itself into `over_budget`.
         let mut used = 0;
         for sku in &active_skus {
             if let Some(Some(clip)) = self.animations.get(sku) {
                 let bytes = clip_bytes(clip);
-                if used + bytes > CLIP_BUDGET {
+                if used > 0 && used + bytes > CLIP_BUDGET {
                     self.animations.remove(sku);
                     self.over_budget.insert(*sku);
                 } else {
@@ -742,9 +744,10 @@ impl Root {
     }
 
     pub(super) fn align_nameplate_deadline(&mut self, deadline: Instant, cx: &mut Context<Self>) {
+        let now = Instant::now();
         let scheduled = {
             let mut cache = self.nameplates.borrow_mut();
-            if cache.deadline.is_some_and(|old| deadline > old) {
+            if cache.deadline.is_some_and(|old| old > now && deadline > old) {
                 cache.generation += 1;
                 cache.deadline = Some(deadline);
                 Some((cache.generation, deadline))
@@ -906,15 +909,22 @@ impl Root {
             })
             .detach();
         }
+        let now = Instant::now();
         let coalesced_deadline = super::gif_tiles::coalesce_deadline(
             preparation.deadline,
             self.gif_tiles.borrow().next_deadline(),
-            Instant::now(),
+            now,
         );
         let scheduled = {
             let mut cache = self.nameplates.borrow_mut();
             match coalesced_deadline {
-                Some(deadline) if cache.deadline.is_none_or(|old| deadline < old) => {
+                Some(deadline)
+                    if super::gif_tiles::should_reschedule_deadline(
+                        cache.deadline,
+                        deadline,
+                        now,
+                    ) =>
+                {
                     cache.generation += 1;
                     cache.deadline = Some(deadline);
                     Some((cache.generation, deadline))
@@ -1465,8 +1475,9 @@ mod tests {
 
     #[test]
     fn clips_past_the_budget_stay_still_until_the_playing_set_changes() {
-        // 6 frames of 512 x 512: 6 MiB, the whole budget, for each clip.
-        let big = clip(6, 512);
+        // Fill the full clip budget with one clip so the second active clip overflows into `over_budget`.
+        let frames_for_budget = CLIP_BUDGET / (512 * 512 * 4);
+        let big = clip(frames_for_budget, 512);
         assert_eq!(clip_bytes(&big), CLIP_BUDGET);
         let mut cache = Cache::default();
         cache.animations.insert(10, Some(big.clone()));
@@ -1487,6 +1498,15 @@ mod tests {
         let work = cache.prepare(&active, &members, &HashSet::new());
         assert_eq!(work.decode.len(), 1);
         assert_eq!(work.decode[0].0, 20);
+        // Even a single clip larger than `CLIP_BUDGET` stays playing instead of self-evicting.
+        let oversized = clip(frames_for_budget + 1, 512);
+        assert!(clip_bytes(&oversized) > CLIP_BUDGET);
+        let mut solo = Cache::default();
+        solo.animations.insert(30, Some(oversized));
+        solo.seen.insert(3);
+        let _ = solo.prepare(&[(3, 30, true)], &[(3, 30)], &HashSet::new());
+        assert!(solo.animations.contains_key(&30));
+        assert!(!solo.over_budget.contains(&30));
     }
 
     #[test]

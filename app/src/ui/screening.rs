@@ -140,82 +140,103 @@ pub(super) fn screening_modal_size(viewport: (f32, f32)) -> (f32, f32) {
     (modal_w, max_modal_h)
 }
 
-fn scroll_fader(root: &Root, distance: gpui::Pixels, top: bool) -> Option<gpui::Div> {
-    if distance <= px(0.) {
+/// Module 93895's 13-stop scroll-fader mask curve (`K`): `(position, content_alpha)`.
+const FADER_CURVE: [(f32, f32); 13] = [
+    (0., 0.),
+    (0.19, 0.262),
+    (0.34, 0.459),
+    (0.47, 0.618),
+    (0.57, 0.722),
+    (0.65, 0.806),
+    (0.73, 0.874),
+    (0.8, 0.925),
+    (0.86, 0.958),
+    (0.91, 0.979),
+    (0.95, 0.992),
+    (0.98, 0.998),
+    (1., 1.),
+];
+
+const FADER_SIZE_PX: f32 = 180.;
+const FADER_EDGE_THRESHOLD_PX: f32 = 48.;
+
+/// Computes contiguous `(y0_frac, y1_frac, top_overlay_alpha, bottom_overlay_alpha)` bands matching module 93895's
+/// `maskImage` fade curve for a scroll edge `distance` pixels from its limit.
+fn fader_bands(distance_px: f32, top: bool) -> Option<[(f32, f32, f32, f32); 12]> {
+    if distance_px <= 0.5 {
         return None;
     }
-    // Module 93895's mask stops. Cache a continuous image because GPUI gradients have only two stops.
-    let curve: [(f32, f32); 13] = [
-        (0., 0.),
-        (0.19, 0.262),
-        (0.34, 0.459),
-        (0.47, 0.618),
-        (0.57, 0.722),
-        (0.65, 0.806),
-        (0.73, 0.874),
-        (0.8, 0.925),
-        (0.86, 0.958),
-        (0.91, 0.979),
-        (0.95, 0.992),
-        (0.98, 0.998),
-        (1., 1.),
-    ];
-    let strength = (f32::from(distance) / 48.).min(1.);
-    let stops: Vec<_> = if top {
-        curve.to_vec()
+    let strength = (distance_px / FADER_EDGE_THRESHOLD_PX).clamp(0., 1.);
+    let stops: [(f32, f32); 13] = if top {
+        FADER_CURVE
     } else {
-        curve
-            .into_iter()
-            .rev()
-            .map(|(position, alpha)| (1. - position, alpha))
-            .collect()
+        std::array::from_fn(|i| {
+            let (pos, mask) = FADER_CURVE[12 - i];
+            (1. - pos, mask)
+        })
     };
-    let token = super::theme().color("--background-surface-high");
-    let key = format!("screening-fade:{top}:{token}");
-    let cached = root.generated_images.borrow().get(&key).cloned();
-    let picture = if let Some(picture) = cached {
-        picture
-    } else {
-        let [red, green, blue, _] = token.to_be_bytes();
-        let mut pixels = image::RgbaImage::new(4, 180);
-        for y in 0..180 {
-            let at = (y as f32 + 0.5) / 180.;
-            let pair = stops.windows(2).find(|pair| at <= pair[1].0)?;
-            let fraction = (at - pair[0].0) / (pair[1].0 - pair[0].0);
-            let mask = pair[0].1 + fraction * (pair[1].1 - pair[0].1);
-            let alpha = ((1. - mask) * 255.).round() as u8;
-            for x in 0..4 {
-                pixels.put_pixel(x, y, image::Rgba([red, green, blue, alpha]));
-            }
-        }
-        let mut bytes = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgba8(pixels)
-            .write_to(&mut bytes, image::ImageFormat::Png)
-            .ok()?;
-        let picture = std::sync::Arc::new(gpui::Image::from_bytes(
-            gpui::ImageFormat::Png,
-            bytes.into_inner(),
-        ));
-        root.generated_images
-            .borrow_mut()
-            .insert(key, picture.clone());
-        picture
-    };
-    Some(
-        div()
-            .absolute()
-            .left_0()
-            .right_0()
-            .when(top, |d| d.top_0())
-            .when(!top, |d| d.bottom_0())
-            .h(px(180.))
-            .opacity(strength)
-            .child(
-                gpui::img(picture)
-                    .size_full()
-                    .object_fit(gpui::ObjectFit::Fill),
-            ),
-    )
+    Some(std::array::from_fn(|i| {
+        let (p0, m0) = stops[i];
+        let (p1, m1) = stops[i + 1];
+        (p0, p1, (1. - m0) * strength, (1. - m1) * strength)
+    }))
+}
+
+fn scroll_fader(scroll: ScrollHandle, top: bool) -> gpui::Div {
+    let base = color("--background-surface-high");
+    div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .when(top, |d| d.top_0())
+        .when(!top, |d| d.bottom_0())
+        .h(px(FADER_SIZE_PX))
+        .overflow_hidden()
+        .child(
+            gpui::canvas(
+                |_, _, _| {},
+                move |bounds, (), window, _| {
+                    let offset_y = f32::from(scroll.offset().y);
+                    let max_y = f32::from(scroll.max_offset().y).max(0.);
+                    let distance = if top { -offset_y } else { max_y + offset_y };
+                    let Some(bands) = fader_bands(distance, top) else {
+                        return;
+                    };
+                    let total_h = f32::from(bounds.size.height);
+                    if total_h <= 0. || f32::from(bounds.size.width) <= 0. {
+                        return;
+                    }
+                    let origin_x = bounds.origin.x;
+                    let origin_y = f32::from(bounds.origin.y);
+                    let width = bounds.size.width;
+                    for (p0, p1, a0, a1) in bands {
+                        let y0 = origin_y + total_h * p0;
+                        let y1 = origin_y + total_h * p1;
+                        let h = y1 - y0;
+                        if h <= 0. {
+                            continue;
+                        }
+                        let mut c0 = base;
+                        c0.a *= a0;
+                        let mut c1 = base;
+                        c1.a *= a1;
+                        let bg = gpui::linear_gradient(
+                            180.,
+                            gpui::linear_color_stop(c0, 0.),
+                            gpui::linear_color_stop(c1, 1.),
+                        );
+                        window.paint_quad(gpui::fill(
+                            gpui::Bounds::new(
+                                gpui::point(origin_x, px(y0)),
+                                gpui::size(width, px(h)),
+                            ),
+                            bg,
+                        ));
+                    }
+                },
+            )
+            .size_full(),
+        )
 }
 
 impl Root {
@@ -578,9 +599,8 @@ impl Root {
             .and_then(|body| body["brand_color_primary"].as_str())
             .and_then(super::discover::profile::parse_hex);
         let sidebar_gradient = if let Some(rgb) = brand_rgb {
-            let brand = gpui::rgb(
-                (u32::from(rgb[0]) << 16) | (u32::from(rgb[1]) << 8) | u32::from(rgb[2]),
-            );
+            let brand =
+                gpui::rgb((u32::from(rgb[0]) << 16) | (u32::from(rgb[1]) << 8) | u32::from(rgb[2]));
             gpui::linear_gradient(
                 -45.,
                 gpui::linear_color_stop(color("--border-subtle"), 0.),
@@ -660,40 +680,41 @@ impl Root {
                     .filter_map(Value::as_str)
                     .collect();
                 let row_count = values.len();
-                let rows = values.into_iter().enumerate().map(|(at, text)| {
-                    div()
-                        .flex()
-                        .pt(px(if at == 0 { 8. } else { 16. }))
-                        .pb(px(if at + 1 == row_count { 8. } else { 16. }))
-                        .px(px(4.))
-                        .when(at > 0, |row| {
-                            row.border_t_1().border_color(color("--border-subtle"))
-                        })
-                        .child(
-                            div()
-                                .text_color(color("--text-muted"))
-                                .child(format!("{}.", at + 1)),
-                        )
-                        .child(
-                            div().pl(px(12.)).flex_1().min_w(px(0.)).child(
-                                crate::inline::inline(
-                                    super::first_spans(text)
-                                        .iter()
-                                        .map(|span| {
-                                            self.piece(
-                                                span,
-                                                super::hsla("--text-default"),
-                                                16.,
-                                                400.,
-                                                16.,
-                                            )
-                                        })
-                                        .collect(),
-                                    px(20.),
+                let rows =
+                    values.into_iter().enumerate().map(|(at, text)| {
+                        div()
+                            .flex()
+                            .pt(px(if at == 0 { 8. } else { 16. }))
+                            .pb(px(if at + 1 == row_count { 8. } else { 16. }))
+                            .px(px(4.))
+                            .when(at > 0, |row| {
+                                row.border_t_1().border_color(color("--border-subtle"))
+                            })
+                            .child(
+                                div()
+                                    .text_color(color("--text-muted"))
+                                    .child(format!("{}.", at + 1)),
+                            )
+                            .child(
+                                div().pl(px(12.)).flex_1().min_w(px(0.)).child(
+                                    crate::inline::inline(
+                                        super::first_spans(text)
+                                            .iter()
+                                            .map(|span| {
+                                                self.piece(
+                                                    span,
+                                                    super::hsla("--text-default"),
+                                                    16.,
+                                                    400.,
+                                                    16.,
+                                                )
+                                            })
+                                            .collect(),
+                                        px(20.),
+                                    ),
                                 ),
-                            ),
-                        )
-                });
+                            )
+                    });
                 div()
                     .mt(px(40.))
                     .p(px(1.))
@@ -787,6 +808,7 @@ impl Root {
             .min_h(px(0.))
             .w_full()
             .relative()
+            .overflow_hidden()
             .child(
                 div()
                     .id("screening-form-scroll")
@@ -800,11 +822,11 @@ impl Root {
                             .flex()
                             .flex_col()
                             .items_center()
-                            .justify_center()
                             .child(
                                 div()
                                     .max_w(px(640.))
                                     .w_full()
+                                    .my_auto()
                                     .pt(px(8.))
                                     .pb(px(20.))
                                     .child(
@@ -827,12 +849,8 @@ impl Root {
                             ),
                     ),
             )
-            .children(scroll_fader(self, -open.scroll.offset().y, true))
-            .children(scroll_fader(
-                self,
-                open.scroll.max_offset().y + open.scroll.offset().y,
-                false,
-            ));
+            .child(scroll_fader(open.scroll.clone(), true))
+            .child(scroll_fader(open.scroll.clone(), false));
         let submit = div()
             .id("screening-submit")
             .parity("screening-submit")
@@ -903,7 +921,9 @@ impl Root {
         let right_column = div()
             .flex_1()
             .min_w(px(0.))
+            .min_h(px(0.))
             .h_full()
+            .overflow_hidden()
             .flex()
             .items_center()
             .justify_center()
@@ -912,6 +932,7 @@ impl Root {
                     .max_w(px(720.))
                     .w_full()
                     .h_full()
+                    .min_h(px(0.))
                     .pt(px(60.))
                     .px(px(24.))
                     .pb(px(36.))
@@ -944,6 +965,7 @@ impl Root {
                             .relative()
                             .w(px(modal_w))
                             .h(px(max_modal_h))
+                            .overflow_hidden()
                             .rounded(px(12.))
                             .border_1()
                             .border_color(color("--border-subtle"))
@@ -967,7 +989,11 @@ impl Root {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(icon("screening_close", 20., "--interactive-text-default"))
+                                    .child(icon(
+                                        "screening_close",
+                                        20.,
+                                        "--interactive-text-default",
+                                    ))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.screening = None;
                                         cx.notify();
@@ -1071,6 +1097,34 @@ mod tests {
             "DrEEC8", "7D3C5p", "cgX47Z", "3smSPP", "Q8OFN+", "2EXfGJ", "geKm7t",
         ] {
             assert!(dc_intl::has_key(k), "missing screening intl key {k}");
+        }
+    }
+
+    #[test]
+    fn scroll_fader_bands_stay_bounded_and_monotonic() {
+        assert!(fader_bands(0., true).is_none());
+        assert!(fader_bands(0.4, false).is_none());
+        assert!(fader_bands(-10., true).is_none());
+
+        let top_half = fader_bands(24., true).unwrap();
+        assert_eq!(top_half.len(), 12);
+        assert!((top_half[0].0 - 0.).abs() < 1e-6);
+        assert!((top_half[11].1 - 1.).abs() < 1e-6);
+        assert!((top_half[0].2 - 0.5).abs() < 1e-6);
+        assert!((top_half[11].3 - 0.).abs() < 1e-6);
+        for band in top_half {
+            assert!(band.1 > band.0);
+            assert!(band.2 >= band.3);
+        }
+
+        let bottom_full = fader_bands(200., false).unwrap();
+        assert!((bottom_full[0].0 - 0.).abs() < 1e-6);
+        assert!((bottom_full[11].1 - 1.).abs() < 1e-6);
+        assert!((bottom_full[0].2 - 0.).abs() < 1e-6);
+        assert!((bottom_full[11].3 - 1.).abs() < 1e-6);
+        for band in bottom_full {
+            assert!(band.1 > band.0);
+            assert!(band.2 <= band.3);
         }
     }
 }

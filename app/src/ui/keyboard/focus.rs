@@ -29,11 +29,13 @@ pub(super) fn starts_typing(keystroke: &Keystroke) -> bool {
         // Tab from nowhere focuses the composer without typing anything.
         "tab" => !held.shift && !held.alt,
         key if key.chars().count() == 1 => !held.alt || altgr || keystroke.key_char.is_some(),
-        _ => (!held.alt || altgr)
-            && keystroke
-                .key_char
-                .as_deref()
-                .is_some_and(|s| !s.is_empty() && s.chars().any(|c| !c.is_control())),
+        _ => {
+            (!held.alt || altgr)
+                && keystroke
+                    .key_char
+                    .as_deref()
+                    .is_some_and(|s| !s.is_empty() && s.chars().any(|c| !c.is_control()))
+        }
     }
 }
 
@@ -608,9 +610,8 @@ impl Root {
             || self.library_active()
             || member_view_active
             || self.onboarding_flow_active();
-        let onboarding_blocked = !self.guild_guide_open
-            && !self.channel_browser_open
-            && self.onboarding_blocked();
+        let onboarding_blocked =
+            !self.guild_guide_open && !self.channel_browser_open && self.onboarding_blocked();
         side_composer_drawn(
             occluded,
             self.guild,
@@ -658,8 +659,10 @@ impl Root {
         if self.profile_menu.is_some() && !self.profile_menu_can_render() {
             self.profile_menu = None;
         }
+        self.sync_distributor_menu_to_hover_popout();
         if self.distributor_menu.is_some() && !self.distributor_menu_can_render() {
             self.distributor_menu = None;
+            self.distributor_menu_hover_owner = None;
         }
         if let Some(state) = self.guild_space_nux
             && self.guild.is_some()
@@ -667,9 +670,12 @@ impl Root {
         {
             self.guild_space_nux = None;
         }
-        if self.library.launch_menu.as_ref().is_some_and(|menu| {
-            !super::super::library::has_multiple_launch_options(&menu.options)
-        }) {
+        if self
+            .library
+            .launch_menu
+            .as_ref()
+            .is_some_and(|menu| !super::super::library::has_multiple_launch_options(&menu.options))
+        {
             self.library.launch_menu = None;
         }
         let has_quest = |id: &str| self.quests.store.quests.iter().any(|quest| quest.id == id);
@@ -810,11 +816,7 @@ impl Root {
             // search field is gone and the layer count did not change, so nothing gave focus back. A focus handle that is
             // not drawn receives no keys, so Escape would never reach the new layer; the window's own handle takes them.
             window.focus(&self.focus, cx);
-        } else if blurs_composer(
-            &self.anchor_now(window, cx),
-            now.modals > 0,
-            composer_drawn,
-        ) {
+        } else if blurs_composer(&self.anchor_now(window, cx), now.modals > 0, composer_drawn) {
             // The text area is blurred while a dialog, menu or settings layer is open (699344 `componentDidUpdate`
             // `hasModalOpen`); otherwise it would keep its caret and take what is typed under the layer. A text area
             // that is not drawn (a channel where the user cannot talk, a page without a chat) must not keep focus
@@ -1018,8 +1020,9 @@ impl Root {
             self.mark_current_read(cx);
         }
         if effects.jump_to_present {
-            // `jumpToPresent(channelId, 30)`, module 92960.
-            self.jump_to_present_with(30);
+            // `jumpToPresent(channelId, 30)` in module 92960 under-fills tall viewports;
+            // use `INITIAL_PAGE` so returning to the bottom leaves no leading skeleton gap.
+            self.jump_to_present_with(dc_state::message_window::INITIAL_PAGE);
         }
         if effects.scroll_to_present {
             self.list.scroll_to_end();
@@ -1741,7 +1744,12 @@ mod tests {
         assert!(pending_composer_takes_focus(true, 0, false, preview_drawn));
         assert!(!pending_composer_takes_focus(true, 1, false, preview_drawn));
         assert!(!pending_composer_takes_focus(true, 0, true, preview_drawn));
-        assert!(!pending_composer_takes_focus(false, 0, false, preview_drawn));
+        assert!(!pending_composer_takes_focus(
+            false,
+            0,
+            false,
+            preview_drawn
+        ));
 
         // No preview channel selected, screening pending, guild guide on top, or occluded -> not drawn.
         assert!(!side_composer_drawn(

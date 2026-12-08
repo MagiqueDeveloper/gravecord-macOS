@@ -14,8 +14,8 @@ use crate::net::Request;
 use crate::ui::settings::client_theme::solid;
 use dc_state::Id;
 use gpui::{
-    AnyElement, Context, Entity, FontWeight, IntoElement, SharedString, Subscription, div,
-    prelude::*, px,
+    AnyElement, Context, Entity, FontWeight, IntoElement, MouseButton, Pixels, Point, SharedString,
+    Subscription, div, prelude::*, px,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -408,19 +408,143 @@ impl Draft {
     }
 }
 
+/// Drag payload for role reordering in both the Roles overview table (`roleRow_YEKbw3`) and
+/// the Edit Role sidebar (`sidebar_7NrAL2`, module `989433` `x7 = "DRAGGABLE_ROLE"`).
+#[derive(Clone)]
+struct RoleDrag {
+    guild: Id,
+    role: Id,
+    index: usize,
+    name: String,
+    color: u32,
+}
+
+struct RoleDragGhost {
+    name: String,
+    color: u32,
+}
+
+impl gpui::Render for RoleDragGhost {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .h(px(34.))
+            .px(px(12.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(color("--border-subtle"))
+            .bg(solid("--background-surface-highest"))
+            .shadow(vec![gpui::BoxShadow {
+                color: gpui::hsla(0., 0., 0., 0.35),
+                offset: gpui::point(px(0.), px(4.)),
+                blur_radius: px(12.),
+                spread_radius: px(0.),
+                inset: false,
+            }])
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(Root::role_dot(self.color, 12.))
+            .child(
+                div()
+                    .max_w(px(180.))
+                    .truncate()
+                    .text_size(px(14.))
+                    .line_height(px(18.))
+                    .font_weight(FontWeight(500.))
+                    .text_color(color("--text-strong"))
+                    .child(self.name.clone()),
+            )
+    }
+}
+
+/// Module `396704`: managed roles cannot be duplicated or deleted unless they are linked-connection
+/// roles (`tags.guild_connections === null`).
+pub(super) fn role_is_managed_locked(role: &Value) -> bool {
+    if role["managed"] != true {
+        return false;
+    }
+    let is_linked = role["tags"]
+        .as_object()
+        .is_some_and(|tags| tags.get("guild_connections").is_some_and(Value::is_null));
+    !is_linked
+}
+
+/// Moves `from_role` to `to_role`'s slot in `current`, keeping `@everyone` pinned at the bottom.
+pub(super) fn reorder_role_ids(
+    current: &[Id],
+    from_role: Id,
+    to_role: Id,
+    everyone: Id,
+) -> Option<Vec<Id>> {
+    if from_role == to_role || from_role == everyone || to_role == everyone {
+        return None;
+    }
+    let from_idx = current.iter().position(|&id| id == from_role)?;
+    let to_idx = current.iter().position(|&id| id == to_role)?;
+    if from_idx == to_idx {
+        return None;
+    }
+    let mut next = current.to_vec();
+    let moved = next.remove(from_idx);
+    next.insert(to_idx, moved);
+    // Keep @everyone pinned last.
+    if let Some(ev_idx) = next.iter().position(|&id| id == everyone)
+        && ev_idx + 1 != next.len()
+    {
+        next.remove(ev_idx);
+        next.push(everyone);
+    }
+    Some(next)
+}
+
+/// Computes the `PATCH /guilds/{guild}/roles` position payload (`[{"id", "position"}]`) when
+/// `new_order` (highest role first, `@everyone` last) differs from `saved_order`.
+pub(super) fn role_position_updates(
+    saved_order: &[Id],
+    new_order: &[Id],
+    everyone: Id,
+) -> Vec<Value> {
+    if saved_order == new_order {
+        return Vec::new();
+    }
+    let non_everyone: Vec<Id> = new_order
+        .iter()
+        .copied()
+        .filter(|&id| id != everyone)
+        .collect();
+    let count = non_everyone.len();
+    non_everyone
+        .into_iter()
+        .enumerate()
+        .map(|(idx, id)| {
+            let position = count.saturating_sub(idx);
+            serde_json::json!({
+                "id": id.to_string(),
+                "position": position,
+            })
+        })
+        .collect()
+}
+
 /// The Roles pages' fields and drafts.
 pub(crate) struct RolesState {
     pub(super) tab: RoleTab,
     pub(super) drafts: HashMap<Id, Draft>,
+    /// Pending dragged role order (highest first, `@everyone` last); `None` when matching server order.
+    pub(super) reordered: Option<Vec<Id>>,
+    /// Number of in-flight `PATCH` save requests for roles (keeps the Save bar showing its spinner).
+    pub(super) saving_pending: usize,
     /// The Role name field, for the role it was made for.
     name: Option<(Id, Entity<Editor>, Subscription)>,
     pub(super) list_search: Entity<Editor>,
     pub(super) perm_search: Entity<Editor>,
     pub(super) member_search: Entity<Editor>,
-    /// The "..." menu is open, for this role (module 396704).
+    /// The "..." / right-click context menu is open, for this role (module 396704).
     pub(super) menu: Option<Id>,
-    /// Which button the menu hangs off: the editor's, or a row's of the Roles list.
+    /// Which button the menu hangs off when opened by left-clicking `...`.
     pub(super) menu_anchor: gpui::SharedString,
+    /// Pointer position when opened by right-clicking a role row (`None` = anchor to `menu_anchor`).
+    pub(super) menu_pos: Option<Point<Pixels>>,
     /// "Delete Role" is asking about this role.
     pub(super) confirm_delete: Option<Id>,
     /// The role being duplicated, waiting for its copy to be created.
@@ -433,6 +557,8 @@ pub(crate) struct RolesState {
     styles: HashMap<Id, StyleColors>,
     /// The colour popout of the Custom Color button or a gradient stop (module 48736 `k`, 508274 `VN`).
     pub(super) picking: Option<super::profile_editor::colour::State>,
+    pub(super) sidebar_scroll: gpui::ScrollHandle,
+    pub(super) content_scroll: gpui::ScrollHandle,
     _events: Vec<Subscription>,
 }
 
@@ -468,7 +594,13 @@ impl Root {
         state.confirm_delete.take().is_some()
             || state.adding.take().is_some()
             || state.picking.take().is_some()
-            || state.menu.take().is_some()
+            || {
+                let had = state.menu.take().is_some();
+                if had {
+                    state.menu_pos = None;
+                }
+                had
+            }
     }
 
     /// The server has Enhanced Role Styles (module 676608 `jV`).
@@ -644,7 +776,11 @@ impl Root {
         for editor in [&list_search, &perm_search, &member_search] {
             events.push(cx.subscribe(editor, |this, _, event: &EditorEvent, cx| {
                 if matches!(event, EditorEvent::Cancel) {
-                    this.server_settings = None;
+                    if this.server_settings_dirty(cx) {
+                        this.shake_server_settings_notice(cx);
+                    } else {
+                        this.server_settings = None;
+                    }
                 }
                 cx.notify();
             }));
@@ -653,18 +789,23 @@ impl Root {
             open.roles = Some(RolesState {
                 tab: RoleTab::Display,
                 drafts: HashMap::new(),
+                reordered: None,
+                saving_pending: 0,
                 name: None,
                 list_search,
                 perm_search,
                 member_search,
                 menu: None,
                 menu_anchor: "server-role-menu".into(),
+                menu_pos: None,
                 confirm_delete: None,
                 duplicating: None,
                 listed: std::cell::Cell::new(false),
                 adding: None,
                 styles: HashMap::new(),
                 picking: None,
+                sidebar_scroll: gpui::ScrollHandle::new(),
+                content_scroll: gpui::ScrollHandle::new(),
                 _events: events,
             });
         }
@@ -693,20 +834,37 @@ impl Root {
             return;
         }
         if let Some(guild) = key.strip_prefix(SAVED_PREFIX) {
-            if let Ok(guild) = guild.parse::<Id>() {
+            let finished = if let Some(state) = self
+                .server_settings
+                .as_mut()
+                .and_then(|open| open.roles.as_mut())
+            {
+                state.saving_pending = state.saving_pending.saturating_sub(1);
+                if state.saving_pending == 0 {
+                    state.drafts.clear();
+                    state.reordered = None;
+                    state.styles.clear();
+                    state.picking = None;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
+            };
+            if finished && let Ok(guild) = guild.parse::<Id>() {
                 self.request_roles(guild, cx);
                 if let Some(role) = self.server_settings.as_ref().and_then(|open| open.role) {
                     self.request_role_members(guild, role);
                 }
             }
+            cx.notify();
             return;
         }
         cx.notify();
     }
 
-    /// The server's roles, highest first. Store 396816 lists `getSortedRoles` of the role store (module 317525),
-    /// which READY and the role events fill; the fetched list, when there is one, carries the edits saved since.
-    pub(super) fn roles_of(&self, guild: Id) -> Vec<Value> {
+    fn saved_roles_of(&self, guild: Id) -> Vec<Value> {
         let fetched = self
             .fetched
             .get(&format!("{ROLES_PREFIX}{guild}"))
@@ -719,6 +877,41 @@ impl Root {
         });
         sort_roles(&mut roles);
         roles
+    }
+
+    /// The server's roles, highest first. Store 396816 lists `getSortedRoles` of the role store (module 317525),
+    /// which READY and the role events fill; the fetched list, when there is one, carries the edits saved since,
+    /// and any unsaved drag-reorder overlays on top until Save or Reset.
+    pub(super) fn roles_of(&self, guild: Id) -> Vec<Value> {
+        let mut roles = self.saved_roles_of(guild);
+        let Some(order) = self
+            .server_settings
+            .as_ref()
+            .filter(|open| open.guild == guild)
+            .and_then(|open| open.roles.as_ref())
+            .and_then(|state| state.reordered.as_ref())
+        else {
+            return roles;
+        };
+        let mut by_id: HashMap<Id, Value> = roles
+            .drain(..)
+            .filter_map(|role| {
+                let id = role["id"].as_str()?.parse::<Id>().ok()?;
+                Some((id, role))
+            })
+            .collect();
+        let mut ordered = Vec::with_capacity(by_id.len());
+        for &id in order {
+            if let Some(role) = by_id.remove(&id) {
+                ordered.push(role);
+            }
+        }
+        if !by_id.is_empty() {
+            let mut rest: Vec<Value> = by_id.into_values().collect();
+            sort_roles(&mut rest);
+            ordered.extend(rest);
+        }
+        ordered
     }
 
     fn role_value(&self, guild: Id, role: Id) -> Option<Value> {
@@ -766,7 +959,7 @@ impl Root {
         cx.notify();
     }
 
-    /// Drafts that differ from the saved roles.
+    /// Drafts or pending drag-reorder positions that differ from the saved roles (or while saving is in flight).
     pub(super) fn roles_dirty(&self) -> bool {
         let Some(open) = self.server_settings.as_ref() else {
             return false;
@@ -774,10 +967,43 @@ impl Root {
         let Some(state) = open.roles.as_ref() else {
             return false;
         };
-        state.drafts.iter().any(|(role, draft)| {
-            self.role_value(open.guild, *role)
-                .is_none_or(|saved| Draft::from_role(&saved) != *draft)
-        })
+        state.saving_pending > 0
+            || state.reordered.is_some()
+            || state.drafts.iter().any(|(role, draft)| {
+                self.role_value(open.guild, *role)
+                    .is_none_or(|saved| Draft::from_role(&saved) != *draft)
+            })
+    }
+
+    /// Reorders `from_role` onto `to_role`'s slot (module `989433` `x8`/`x4`), resetting dirty state if
+    /// the resulting order matches the saved server order.
+    fn reorder_role(&mut self, guild: Id, from_role: Id, to_role: Id, cx: &mut Context<Self>) {
+        if self.role_locked(guild, from_role).is_some()
+            || self.role_locked(guild, to_role).is_some()
+        {
+            return;
+        }
+        let current_ids: Vec<Id> = self
+            .roles_of(guild)
+            .iter()
+            .filter_map(|r| r["id"].as_str()?.parse::<Id>().ok())
+            .collect();
+        let saved_ids: Vec<Id> = self
+            .saved_roles_of(guild)
+            .iter()
+            .filter_map(|r| r["id"].as_str()?.parse::<Id>().ok())
+            .collect();
+        let Some(next) = reorder_role_ids(&current_ids, from_role, to_role, guild) else {
+            return;
+        };
+        if let Some(state) = self
+            .server_settings
+            .as_mut()
+            .and_then(|open| open.roles.as_mut())
+        {
+            state.reordered = (next != saved_ids).then_some(next);
+        }
+        cx.notify();
     }
 
     pub(super) fn save_roles(&mut self, cx: &mut Context<Self>) {
@@ -785,11 +1011,60 @@ impl Root {
             return;
         };
         let guild = open.guild;
+        if open
+            .roles
+            .as_ref()
+            .is_some_and(|state| state.saving_pending > 0)
+        {
+            return;
+        }
         let drafts: Vec<(Id, Draft)> = open
             .roles
             .as_ref()
             .map(|state| state.drafts.clone().into_iter().collect())
             .unwrap_or_default();
+        let reordered = open
+            .roles
+            .as_ref()
+            .and_then(|state| state.reordered.clone());
+        let mut dispatched = 0usize;
+
+        if let Some(new_order) = reordered {
+            let saved_ids: Vec<Id> = self
+                .saved_roles_of(guild)
+                .iter()
+                .filter_map(|r| r["id"].as_str()?.parse::<Id>().ok())
+                .collect();
+            let updates = role_position_updates(&saved_ids, &new_order, guild);
+            if !updates.is_empty() {
+                dispatched += 1;
+                let _ = self.requests.send(Request::Rest {
+                    key: Some(format!("{SAVED_PREFIX}{guild}")),
+                    method: reqwest::Method::PATCH,
+                    route: format!("/guilds/{guild}/roles"),
+                    body: Some(Value::Array(updates.clone())),
+                });
+                // Apply optimistic positions to the cached fetched role list so UI stays rock-solid.
+                if let Some(list) = self
+                    .fetched
+                    .get_mut(&format!("{ROLES_PREFIX}{guild}"))
+                    .and_then(|body| body.as_array_mut())
+                {
+                    let pos_map: HashMap<&str, i64> = updates
+                        .iter()
+                        .filter_map(|u| Some((u["id"].as_str()?, u["position"].as_i64()?)))
+                        .collect();
+                    for known in list.iter_mut() {
+                        if let Some(id_str) = known["id"].as_str()
+                            && let Some(&pos) = pos_map.get(id_str)
+                        {
+                            known["position"] = Value::from(pos);
+                        }
+                    }
+                }
+            }
+        }
+
         for (role, draft) in drafts {
             let Some(saved) = self.role_value(guild, role) else {
                 continue;
@@ -797,6 +1072,7 @@ impl Root {
             if Draft::from_role(&saved) == draft {
                 continue;
             }
+            dispatched += 1;
             let _ = self.requests.send(Request::Rest {
                 key: Some(format!("{SAVED_PREFIX}{guild}")),
                 method: reqwest::Method::PATCH,
@@ -825,9 +1101,16 @@ impl Root {
             .as_mut()
             .and_then(|open| open.roles.as_mut())
         {
-            state.drafts.clear();
-            state.styles.clear();
-            state.picking = None;
+            if dispatched > 0 {
+                // Keep the Save Changes bar mounted with its loading spinner until PATCH replies arrive.
+                state.saving_pending = dispatched;
+                state.picking = None;
+            } else {
+                state.drafts.clear();
+                state.reordered = None;
+                state.styles.clear();
+                state.picking = None;
+            }
         }
         cx.notify();
     }
@@ -840,6 +1123,8 @@ impl Root {
         let role = open.role;
         if let Some(state) = open.roles.as_mut() {
             state.drafts.clear();
+            state.reordered = None;
+            state.saving_pending = 0;
             state.styles.clear();
             state.picking = None;
         }
@@ -860,12 +1145,26 @@ impl Root {
         cx.notify();
     }
 
+    /// Opens the Phoenix `396704` role context menu at a right-click pointer position.
+    fn open_role_context_menu(&mut self, role: Id, at: Point<Pixels>, cx: &mut Context<Self>) {
+        if let Some(state) = self
+            .server_settings
+            .as_mut()
+            .and_then(|open| open.roles.as_mut())
+        {
+            state.menu = Some(role);
+            state.menu_pos = Some(at);
+        }
+        cx.notify();
+    }
+
     /// Opens a role in the editor, with a name field for it.
     pub(super) fn select_role(&mut self, role: Id, cx: &mut Context<Self>) {
         let Some(open) = self.server_settings.as_ref() else {
             return;
         };
         let guild = open.guild;
+        let prev_role = open.role;
         let name = self
             .draft(guild, role)
             .map(|draft| draft.name)
@@ -885,7 +1184,13 @@ impl Root {
                     let text = text.clone();
                     editor.update(cx, |editor, _| editor.set_text(&text));
                 }
-                EditorEvent::Cancel => this.server_settings = None,
+                EditorEvent::Cancel => {
+                    if this.server_settings_dirty(cx) {
+                        this.shake_server_settings_notice(cx);
+                    } else {
+                        this.server_settings = None;
+                    }
+                }
             }
             cx.notify();
         });
@@ -894,11 +1199,16 @@ impl Root {
             if let Some(state) = open.roles.as_mut() {
                 state.name = Some((role, field, events));
                 state.picking = None;
-                // @everyone opens on its permissions, as in the capture.
+                state.menu = None;
+                state.menu_pos = None;
+                // @everyone forces Permissions; switching between non-@everyone roles keeps the active tab
+                // (unless opening the editor fresh from the overview list, which opens on Display).
                 state.tab = if role == guild {
                     RoleTab::Permissions
-                } else {
+                } else if prev_role.is_none() || prev_role == Some(guild) {
                     RoleTab::Display
+                } else {
+                    state.tab
                 };
             }
         }
@@ -922,6 +1232,7 @@ impl Root {
             .border_1()
             .border_color(color("--control-secondary-border-default"))
             .bg(color("--control-secondary-background-default"))
+            .hover(|style| style.bg(color("--control-secondary-background-hover")))
             .cursor_pointer()
             .flex()
             .items_center()
@@ -996,10 +1307,14 @@ impl Root {
             .enumerate()
             .map(|(index, role)| {
                 let id: Id = row_ids[index];
-                let draft = Draft::from_role(role);
+                let draft = self
+                    .draft(guild, id)
+                    .unwrap_or_else(|| Draft::from_role(role));
                 let locked = self.role_locked(guild, id);
                 let count = counts[id.to_string()].as_u64().unwrap_or(0);
                 let group = SharedString::from(format!("server-role-row-{id}"));
+                let drag_name = draft.name.clone();
+                let drag_color = draft.color;
                 // `roleRow_YEKbw3:before` / `:last-child:after`: a 1px line 32px and 8px in, at the row's top (and
                 // under the last row), gone while this row or the one above it is hovered.
                 let line = |top: bool| {
@@ -1039,6 +1354,49 @@ impl Root {
                     .cursor_pointer()
                     .flex()
                     .items_center()
+                    .when(locked.is_none(), |row| {
+                        row.on_drag(
+                            RoleDrag {
+                                guild,
+                                role: id,
+                                index,
+                                name: drag_name,
+                                color: drag_color,
+                            },
+                            |drag, _, _, cx| {
+                                cx.new(|_| RoleDragGhost {
+                                    name: drag.name.clone(),
+                                    color: drag.color,
+                                })
+                            },
+                        )
+                        .drag_over::<RoleDrag>(move |style, dragged, _, _| {
+                            if dragged.guild != guild || dragged.role == id {
+                                return style;
+                            }
+                            if index < dragged.index {
+                                style
+                                    .border_t_2()
+                                    .border_color(color("--text-brand"))
+                            } else {
+                                style
+                                    .border_b_2()
+                                    .border_color(color("--text-brand"))
+                            }
+                        })
+                        .on_drop(cx.listener(move |this, dragged: &RoleDrag, _, cx| {
+                            if dragged.guild == guild && dragged.role != id {
+                                this.reorder_role(guild, dragged.role, id, cx);
+                            }
+                        }))
+                    })
+                    .on_mouse_up(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
+                            this.open_role_context_menu(id, event.position, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
                     .child(
                         div()
                             .w(px(32.))
@@ -1148,6 +1506,7 @@ impl Root {
                                                 {
                                                     state.menu_anchor =
                                                         format!("server-role-more-{id}").into();
+                                                    state.menu_pos = None;
                                                     state.menu = Some(id);
                                                 }
                                                 cx.notify();
@@ -1263,9 +1622,12 @@ impl Root {
         });
         let everyone = role == guild;
         let roles = self.roles_of(guild);
+        let sidebar_scrolled = state.sidebar_scroll.offset().y < px(-1.);
+        let content_scrolled = state.content_scroll.offset().y < px(-1.);
         let column_rows: Vec<AnyElement> = roles
             .iter()
-            .map(|value| {
+            .enumerate()
+            .map(|(index, value)| {
                 let id: Id = value["id"]
                     .as_str()
                     .and_then(|id| id.parse().ok())
@@ -1274,6 +1636,10 @@ impl Root {
                     .draft(guild, id)
                     .unwrap_or_else(|| Draft::from_role(value));
                 let selected = id == role;
+                let locked = self.role_locked(guild, id);
+                let draggable = id != guild && locked.is_none();
+                let drag_name = shown.name.clone();
+                let drag_color = shown.color;
                 div()
                     .id(SharedString::from(format!("server-role-column-{id}")))
                     .flex_none()
@@ -1290,9 +1656,52 @@ impl Root {
                     .flex()
                     .items_center()
                     .gap(px(8.))
+                    .when(draggable, |row| {
+                        row.on_drag(
+                            RoleDrag {
+                                guild,
+                                role: id,
+                                index,
+                                name: drag_name,
+                                color: drag_color,
+                            },
+                            |drag, _, _, cx| {
+                                cx.new(|_| RoleDragGhost {
+                                    name: drag.name.clone(),
+                                    color: drag.color,
+                                })
+                            },
+                        )
+                        .drag_over::<RoleDrag>(move |style, dragged, _, _| {
+                            if dragged.guild != guild || dragged.role == id {
+                                return style;
+                            }
+                            if index < dragged.index {
+                                style
+                                    .border_t_2()
+                                    .border_color(color("--text-brand"))
+                            } else {
+                                style
+                                    .border_b_2()
+                                    .border_color(color("--text-brand"))
+                            }
+                        })
+                        .on_drop(cx.listener(move |this, dragged: &RoleDrag, _, cx| {
+                            if dragged.guild == guild && dragged.role != id {
+                                this.reorder_role(guild, dragged.role, id, cx);
+                            }
+                        }))
+                    })
+                    .on_mouse_up(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
+                            this.open_role_context_menu(id, event.position, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
                     .child(Self::role_dot(shown.color, 12.))
                     // `x8`: the lock (`lock_7NrAL2`) between the dot and the name, why in its tooltip.
-                    .children(self.role_locked(guild, id).map(|reason| {
+                    .children(locked.map(|reason| {
                         self.with_tip(
                             SharedString::from(format!("server-role-column-lock-{id}")),
                             super::tooltip::Tip::text(reason, super::tooltip::Side::Top),
@@ -1303,6 +1712,9 @@ impl Root {
                     }))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
                             .text_size(px(14.))
                             .line_height(px(18.))
                             .font_weight(FontWeight(500.))
@@ -1323,10 +1735,13 @@ impl Root {
             .flex_col()
             .child(
                 div()
+                    .flex_none()
                     .pt(px(60.))
                     .pb(px(16.))
                     .px(px(24.))
-                    .mb(px(8.))
+                    .when(sidebar_scrolled, |this| {
+                        this.border_b_1().border_color(color("--border-subtle"))
+                    })
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1338,6 +1753,7 @@ impl Root {
                             .items_center()
                             .gap(px(8.))
                             .text_color(color("--text-default"))
+                            .hover(|style| style.text_color(color("--interactive-text-hover")))
                             .child(icon("role_back", 24., "--text-default"))
                             .child(
                                 div()
@@ -1347,6 +1763,10 @@ impl Root {
                                     .child("Back"),
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
+                                if this.roles_dirty() {
+                                    this.shake_server_settings_notice(cx);
+                                    return;
+                                }
                                 if let Some(open) = this.server_settings.as_mut() {
                                     open.role = None;
                                 }
@@ -1357,6 +1777,9 @@ impl Root {
                         div()
                             .id("server-role-add")
                             .cursor_pointer()
+                            .rounded(px(4.))
+                            .p(px(2.))
+                            .hover(|style| style.bg(color("--background-mod-subtle")))
                             .child(icon("role_add", 20., "--text-strong"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.create_role(guild);
@@ -1366,6 +1789,13 @@ impl Root {
             )
             .child(
                 div()
+                    .id("server-role-sidebar-list")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .track_scroll(&state.sidebar_scroll)
+                    .pt(px(8.))
+                    .pb(px(60.))
                     .pl(px(40.))
                     .pr(px(24.))
                     .flex()
@@ -1374,10 +1804,10 @@ impl Root {
             );
         let tab_item = |label: String, which: RoleTab, cx: &mut Context<Self>| {
             let selected = tab == which;
+            let disabled = everyone && which != RoleTab::Permissions;
             div()
                 .id(SharedString::from(format!("server-role-tab-{which:?}")))
                 .h(px(31.))
-                .cursor_pointer()
                 .border_b_2()
                 .border_color(if selected {
                     color("--text-brand")
@@ -1392,20 +1822,28 @@ impl Root {
                 } else {
                     color("--interactive-text-default")
                 })
-                .when(!selected, |this| {
-                    this.hover(|style| style.text_color(color("--interactive-text-hover")))
+                .when(disabled, |this| this.opacity(0.45).cursor_not_allowed())
+                .when(!disabled, |this| {
+                    this.cursor_pointer()
+                        .when(!selected, |this| {
+                            this.hover(|style| {
+                                style
+                                    .text_color(color("--interactive-text-hover"))
+                                    .border_color(color("--border-strong"))
+                            })
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(state) = this
+                                .server_settings
+                                .as_mut()
+                                .and_then(|open| open.roles.as_mut())
+                            {
+                                state.tab = which;
+                            }
+                            cx.notify();
+                        }))
                 })
                 .child(label)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(state) = this
-                        .server_settings
-                        .as_mut()
-                        .and_then(|open| open.roles.as_mut())
-                    {
-                        state.tab = which;
-                    }
-                    cx.notify();
-                }))
         };
         let members = self.role_members(guild, role);
         let tabs = div()
@@ -1437,6 +1875,13 @@ impl Root {
                 RoleTab::Members,
                 cx,
             ));
+        let can_mutate_role = !everyone
+            && self.role_locked(guild, role).is_none()
+            && !self
+                .role_value(guild, role)
+                .is_some_and(|v| role_is_managed_locked(&v));
+        let show_role_menu =
+            can_mutate_role || self.can_view_as_role(guild, role) || self.developer_mode();
         let body = match tab {
             RoleTab::Display => self.role_display(guild, role, &draft, everyone, cx),
             RoleTab::Permissions => self.role_permissions(guild, role, &draft, cx),
@@ -1449,18 +1894,25 @@ impl Root {
             .child(column)
             .child(
                 div()
-                    .id("server-role-content")
                     .w(px(508.))
                     .h_full()
-                    .pl(px(24.))
-                    .pr(px(42.))
-                    .pb(px(60.))
-                    .overflow_y_scroll()
                     .flex()
                     .flex_col()
                     .child(
                         div()
+                            .flex_none()
                             .pt(px(60.))
+                            .pl(px(24.))
+                            .pr(px(42.))
+                            .when(content_scrolled, |this| {
+                                this.shadow(vec![gpui::BoxShadow {
+                                    color: gpui::hsla(0., 0., 0., 0.18),
+                                    offset: gpui::point(px(0.), px(4.)),
+                                    blur_radius: px(8.),
+                                    spread_radius: px(-4.),
+                                    inset: false,
+                                }])
+                            })
                             .child(
                                 div()
                                     .h(px(25.))
@@ -1469,52 +1921,67 @@ impl Root {
                                     .justify_between()
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .truncate()
                                             .text_size(px(16.))
                                             .line_height(px(20.))
                                             .font_weight(FontWeight(600.))
                                             .text_color(color("--text-strong"))
                                             .child(format!("Edit Role \u{2014} {}", draft.name)),
                                     )
-                                    .when(
-                                        !everyone || self.can_view_as_role(guild, role),
-                                        |this| {
-                                            this.child(
-                                                div()
-                                                    .id("server-role-menu")
-                                                    .relative()
-                                                    .child(self.anchor_probe("server-role-menu"))
-                                                    .cursor_pointer()
-                                                    .child(icon("role_menu", 24., "--text-strong"))
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            if let Some(state) = this
-                                                                .server_settings
-                                                                .as_mut()
-                                                                .and_then(|open| {
-                                                                    open.roles.as_mut()
-                                                                })
-                                                            {
-                                                                state.menu_anchor =
-                                                                    "server-role-menu".into();
-                                                                state.menu = if state.menu.is_some()
-                                                                {
-                                                                    None
-                                                                } else {
-                                                                    Some(role)
-                                                                };
-                                                            }
-                                                            cx.notify();
-                                                        },
-                                                    )),
-                                            )
-                                        },
-                                    ),
+                                    .when(show_role_menu, |this| {
+                                        this.child(
+                                            div()
+                                                .id("server-role-menu")
+                                                .relative()
+                                                .flex_none()
+                                                .child(self.anchor_probe("server-role-menu"))
+                                                .cursor_pointer()
+                                                .rounded(px(4.))
+                                                .hover(|style| {
+                                                    style.bg(color("--background-mod-subtle"))
+                                                })
+                                                .child(icon("role_menu", 24., "--text-strong"))
+                                                .on_click(cx.listener(
+                                                    move |this, _, _, cx| {
+                                                        if let Some(state) = this
+                                                            .server_settings
+                                                            .as_mut()
+                                                            .and_then(|open| open.roles.as_mut())
+                                                        {
+                                                            state.menu_anchor =
+                                                                "server-role-menu".into();
+                                                            state.menu_pos = None;
+                                                            state.menu = if state.menu.is_some() {
+                                                                None
+                                                            } else {
+                                                                Some(role)
+                                                            };
+                                                        }
+                                                        cx.notify();
+                                                    },
+                                                )),
+                                        )
+                                    }),
                             )
                             .children(self.managed_role_notice(guild, role, cx))
                             .child(div().h(px(22.)))
                             .child(tabs),
                     )
-                    .child(div().pt(px(15.)).child(body)),
+                    .child(
+                        div()
+                            .id("server-role-content")
+                            .flex_1()
+                            .min_h(px(0.))
+                            .pl(px(24.))
+                            .pr(px(42.))
+                            .pt(px(15.))
+                            .pb(px(90.))
+                            .overflow_y_scroll()
+                            .track_scroll(&state.content_scroll)
+                            .child(body),
+                    ),
             )
             .into_any_element()
     }
@@ -1673,15 +2140,42 @@ impl Root {
         true
     }
 
-    /// The editor's "..." (module 396704): Duplicate Role, then Delete under a separator.
+    /// The editor's "..." and right-click context menu (module 396704 `guild-settings-role-context`):
+    /// Duplicate Role, View Server as Role, Copy Role ID (developer mode), and Delete under a separator.
     pub(super) fn role_menu_layer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let open = self.server_settings.as_ref()?;
         let state = open.roles.as_ref()?;
         let role = state.menu?;
         let guild = open.guild;
-        let anchor = self.tip_anchors.borrow().get(&state.menu_anchor).copied()?;
         let everyone = role == guild;
+        let locked = self.role_locked(guild, role).is_some();
+        let managed_locked = self
+            .role_value(guild, role)
+            .is_some_and(|v| role_is_managed_locked(&v));
+        let can_mutate = !everyone && !locked && !managed_locked;
         let can_view = self.can_view_as_role(guild, role);
+        let dev = self.developer_mode();
+        if !can_mutate && !can_view && !dev {
+            return None;
+        }
+        let (mut left, mut top) = if let Some(pos) = state.menu_pos {
+            (f32::from(pos.x), f32::from(pos.y))
+        } else {
+            let anchor = self.tip_anchors.borrow().get(&state.menu_anchor).copied()?;
+            (f32::from(anchor.left()) + 12., f32::from(anchor.top()) + 11.)
+        };
+        let approx_w = 224.;
+        let approx_h = 16.
+            + if can_mutate { 88. } else { 0. }
+            + if can_view { 44. } else { 0. }
+            + if dev { 44. } else { 0. };
+        let (vw, vh) = self.viewport;
+        if vw > 0. {
+            left = left.min((vw - approx_w - 8.).max(8.)).max(8.);
+        }
+        if vh > 0. {
+            top = top.min((vh - approx_h - 8.).max(8.)).max(8.);
+        }
         let item =
             |id: &'static str, label: &'static str, icon_name: &'static str, tint: &'static str| {
                 div()
@@ -1709,20 +2203,28 @@ impl Root {
                             .child(label),
                     )
             };
+        let mut has_above_delete = false;
         Some(
             gpui::deferred(
                 div()
                     .id("server-role-menu-layer")
                     .occlude()
                     .absolute()
-                    .left(anchor.left() + px(12.))
-                    .top(anchor.top() + px(11.))
+                    .left(px(left))
+                    .top(px(top))
                     .min_w(px(210.))
                     .p(px(8.))
                     .rounded(px(8.))
                     .border_1()
                     .border_color(color("--border-subtle"))
                     .bg(solid("--background-surface-high"))
+                    .shadow(vec![gpui::BoxShadow {
+                        color: gpui::hsla(0., 0., 0., 0.35),
+                        offset: gpui::point(px(0.), px(8.)),
+                        blur_radius: px(16.),
+                        spread_radius: px(0.),
+                        inset: false,
+                    }])
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                         if let Some(state) = this
                             .server_settings
@@ -1730,10 +2232,12 @@ impl Root {
                             .and_then(|open| open.roles.as_mut())
                         {
                             state.menu = None;
+                            state.menu_pos = None;
                         }
                         cx.notify();
                     }))
-                    .when(!everyone, |this| {
+                    .when(can_mutate, |this| {
+                        has_above_delete = true;
                         this.child(
                             item(
                                 "server-role-duplicate",
@@ -1749,6 +2253,7 @@ impl Root {
                                         .and_then(|open| open.roles.as_mut())
                                     {
                                         state.menu = None;
+                                        state.menu_pos = None;
                                     }
                                     this.duplicate_role(guild, role);
                                     cx.notify();
@@ -1758,7 +2263,9 @@ impl Root {
                     })
                     // Module 292024, behind `canImpersonateRole` (`ui/view_as_role.rs`).
                     .when(can_view, |this| {
-                        this.when(!everyone, |this| {
+                        let sep = has_above_delete;
+                        has_above_delete = true;
+                        this.when(sep, |this| {
                             this.child(div().my(px(8.)).h(px(1.)).bg(color("--border-subtle")))
                         })
                         .child(
@@ -1776,35 +2283,71 @@ impl Root {
                                         .and_then(|open| open.roles.as_mut())
                                     {
                                         state.menu = None;
+                                        state.menu_pos = None;
                                     }
                                     this.start_view_as_role(guild, role, cx);
                                 },
                             )),
                         )
                     })
-                    .when(!everyone, |this| {
-                        this.child(div().my(px(8.)).h(px(1.)).bg(color("--border-subtle")))
-                            .child(
-                                item(
-                                    "server-role-delete",
-                                    "Delete",
-                                    "role_delete",
-                                    "--text-feedback-critical",
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        if let Some(state) = this
-                                            .server_settings
-                                            .as_mut()
-                                            .and_then(|open| open.roles.as_mut())
-                                        {
-                                            state.menu = None;
-                                            state.confirm_delete = Some(role);
-                                        }
-                                        cx.notify();
-                                    },
-                                )),
+                    // Module 396704 developer mode item (`sMsaLg`: "Copy Role ID").
+                    .when(dev, |this| {
+                        let sep = has_above_delete;
+                        has_above_delete = true;
+                        this.when(sep, |this| {
+                            this.child(div().my(px(8.)).h(px(1.)).bg(color("--border-subtle")))
+                        })
+                        .child(
+                            item(
+                                "server-role-copy-id",
+                                dc_intl::t("sMsaLg"),
+                                "menu_id",
+                                "--interactive-text-default",
                             )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                        role.to_string(),
+                                    ));
+                                    if let Some(state) = this
+                                        .server_settings
+                                        .as_mut()
+                                        .and_then(|open| open.roles.as_mut())
+                                    {
+                                        state.menu = None;
+                                        state.menu_pos = None;
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                    })
+                    .when(can_mutate, |this| {
+                        this.when(has_above_delete, |this| {
+                            this.child(div().my(px(8.)).h(px(1.)).bg(color("--border-subtle")))
+                        })
+                        .child(
+                            item(
+                                "server-role-delete",
+                                "Delete",
+                                "role_delete",
+                                "--text-feedback-critical",
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    if let Some(state) = this
+                                        .server_settings
+                                        .as_mut()
+                                        .and_then(|open| open.roles.as_mut())
+                                    {
+                                        state.menu = None;
+                                        state.menu_pos = None;
+                                        state.confirm_delete = Some(role);
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                        )
                     }),
             )
             .with_priority(2)
@@ -1914,7 +2457,7 @@ impl Root {
     }
 
     fn toggle_row(
-        id: &'static str,
+        id: SharedString,
         title: &'static str,
         note: Option<&'static str>,
         on: bool,
@@ -1951,24 +2494,13 @@ impl Root {
                             .child(note)
                     })),
             )
-            .child(
-                div()
-                    .id(id)
-                    .when(disabled, |this| {
-                        this.child(super::create_channel::switch_dimmed(
-                            on,
-                            "--background-base-lower",
-                        ))
-                    })
-                    .when(!disabled, |this| {
-                        this.cursor_pointer()
-                            .child(super::create_channel::switch(on))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                run(this, cx);
-                                cx.notify();
-                            }))
-                    }),
-            )
+            .child(super::settings::plain_switch_with(
+                id,
+                on,
+                disabled,
+                move |this, _, cx| run(this, cx),
+                cx,
+            ))
             .into_any_element()
     }
 
@@ -2613,11 +3145,11 @@ impl Root {
                     })
                     .children(holographic_note)
                     .child(div().mt(px(24.)).h(px(1.)).bg(color("--border-subtle")))
-                    .child(Self::toggle_row("server-role-hoist", "Display role members separately from online members", None, hoist, locked, cx, move |this, cx| {
+                    .child(Self::toggle_row(SharedString::from(format!("server-role-{role}-hoist")), "Display role members separately from online members", None, hoist, locked, cx, move |this, cx| {
                         this.edit_draft(guild, role, |draft| draft.hoist = !draft.hoist, cx)
                     }))
                     .child(Self::toggle_row(
-                        "server-role-mentionable",
+                        SharedString::from(format!("server-role-{role}-mentionable")),
                         "Allow anyone to @mention this role",
                         Some("Note: Members with the \"Mention @everyone, @here, and All Roles\" permission will always be able to ping this role."),
                         mentionable,
@@ -2738,28 +3270,20 @@ impl Root {
                                         .child(permission.description),
                                 ),
                         )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("server-role-permission-{flag}")))
-                                .when(locked, |this| {
-                                    this.child(super::create_channel::switch_dimmed(
-                                        on,
-                                        "--background-base-lower",
-                                    ))
-                                })
-                                .when(!locked, |this| {
-                                    this.cursor_pointer()
-                                        .child(super::create_channel::switch(on))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.edit_draft(
-                                                guild,
-                                                role,
-                                                |draft| draft.permissions ^= flag,
-                                                cx,
-                                            );
-                                        }))
-                                }),
-                        ),
+                        .child(super::settings::plain_switch_with(
+                            SharedString::from(format!("server-role-{role}-permission-{flag}")),
+                            on,
+                            locked,
+                            move |this, _, cx| {
+                                this.edit_draft(
+                                    guild,
+                                    role,
+                                    |draft| draft.permissions ^= flag,
+                                    cx,
+                                );
+                            },
+                            cx,
+                        )),
                 );
             }
         }
@@ -3664,5 +4188,47 @@ mod tests {
             vec![2]
         );
         assert!(Root::filter_role_members(&members, nick_of, "nobody").is_empty());
+    }
+
+    #[test]
+    fn reorder_role_ids_moves_roles_and_keeps_everyone_pinned_last() {
+        let everyone = 100;
+        let current = vec![10, 20, 30, everyone];
+        assert_eq!(
+            reorder_role_ids(&current, 30, 10, everyone),
+            Some(vec![30, 10, 20, everyone])
+        );
+        assert_eq!(
+            reorder_role_ids(&current, 10, 30, everyone),
+            Some(vec![20, 30, 10, everyone])
+        );
+        assert_eq!(reorder_role_ids(&current, everyone, 10, everyone), None);
+        assert_eq!(reorder_role_ids(&current, 10, everyone, everyone), None);
+        assert_eq!(reorder_role_ids(&current, 10, 10, everyone), None);
+    }
+
+    #[test]
+    fn role_position_updates_emits_descending_positions_and_skips_unchanged() {
+        let everyone = 100;
+        let saved = vec![10, 20, 30, everyone];
+        assert!(role_position_updates(&saved, &saved, everyone).is_empty());
+        let moved = vec![30, 10, 20, everyone];
+        let payload = role_position_updates(&saved, &moved, everyone);
+        assert_eq!(payload.len(), 3);
+        assert_eq!(payload[0], serde_json::json!({"id": "30", "position": 3}));
+        assert_eq!(payload[1], serde_json::json!({"id": "10", "position": 2}));
+        assert_eq!(payload[2], serde_json::json!({"id": "20", "position": 1}));
+    }
+
+    #[test]
+    fn role_is_managed_locked_allows_linked_connection_roles_but_locks_bot_and_booster_roles() {
+        let normal = serde_json::json!({"id": "1", "managed": false});
+        let bot = serde_json::json!({"id": "2", "managed": true, "tags": {"bot_id": "99"}});
+        let booster = serde_json::json!({"id": "3", "managed": true, "tags": {"premium_subscriber": null}});
+        let linked = serde_json::json!({"id": "4", "managed": true, "tags": {"guild_connections": null}});
+        assert!(!role_is_managed_locked(&normal));
+        assert!(role_is_managed_locked(&bot));
+        assert!(role_is_managed_locked(&booster));
+        assert!(!role_is_managed_locked(&linked));
     }
 }

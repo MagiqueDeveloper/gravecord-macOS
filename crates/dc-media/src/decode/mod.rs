@@ -390,7 +390,11 @@ impl Decoder {
     ) -> Result<Self> {
         if !prefer_d3d11 {
             let decoder = mf::Decoder::new_vod_with_options(false, false, None)?;
-            return Ok(Self::with(Inner::Hardware(decoder), Backend::Hardware, true));
+            return Ok(Self::with(
+                Inner::Hardware(decoder),
+                Backend::Hardware,
+                true,
+            ));
         }
         let resolved_luid = d3d11::resolve_adapter_luid(adapter_luid);
         let mut slot = table.register(resolved_luid, initial_pixels);
@@ -495,8 +499,7 @@ impl Decoder {
         }
         #[cfg(windows)]
         if keyframe {
-            if let Some(sps) =
-                h264::nals(access_unit).find(|nal| nal[0] & 31 == h264::NAL_SPS)
+            if let Some(sps) = h264::nals(access_unit).find(|nal| nal[0] & 31 == h264::NAL_SPS)
                 && let Some((w, h)) = h264::sps_dimensions(sps)
                 && let Some(slot) = self.hw_slot.as_mut()
             {
@@ -607,10 +610,7 @@ impl Decoder {
                 tracing::debug!("H.264 decode failed: {error}");
                 #[cfg(windows)]
                 if self.live_prefer_d3d11 {
-                    let holds_hw = self
-                        .hw_slot
-                        .as_ref()
-                        .is_none_or(slots::SlotGuard::holds_hw);
+                    let holds_hw = self.hw_slot.as_ref().is_none_or(slots::SlotGuard::holds_hw);
                     if holds_hw && !self.uses_d3d11() {
                         if let Some(slot) = self.hw_slot.as_mut() {
                             slot.disable_hw();
@@ -657,8 +657,7 @@ impl Decoder {
         }
         #[cfg(windows)]
         if keyframe {
-            if let Some(sps) =
-                h264::nals(access_unit).find(|nal| nal[0] & 31 == h264::NAL_SPS)
+            if let Some(sps) = h264::nals(access_unit).find(|nal| nal[0] & 31 == h264::NAL_SPS)
                 && let Some((w, h)) = h264::sps_dimensions(sps)
                 && let Some(slot) = self.hw_slot.as_mut()
             {
@@ -981,12 +980,18 @@ impl Decoder {
 
 impl Inner {
     fn software() -> Result<Self> {
+        if !crate::openh264_enabled() {
+            return Err(Error::unavailable("openh264 decoder is disabled"));
+        }
         openh264::decoder::Decoder::new()
             .map(Self::Software)
             .map_err(|e| Error::unavailable(format!("openh264 decoder could not start: {e}")))
     }
 
     fn software_vod() -> Result<Self> {
+        if !crate::openh264_enabled() {
+            return Err(Error::unavailable("openh264 VOD decoder is disabled"));
+        }
         let config = DecoderConfig::new().flush_after_decode(Flush::NoFlush);
         openh264::decoder::Decoder::with_api_config(OpenH264API::from_source(), config)
             .map(Self::Software)
@@ -1220,13 +1225,8 @@ impl VodDecoder {
                             if let Ok(dec) = CodecDecoder::open_cpu_only(&config) {
                                 let backend = dec.backend();
                                 let name = dec.backend_name();
-                                let mut wrapped = Self::wrap(
-                                    VodInner::MfCodec(dec),
-                                    config,
-                                    backend,
-                                    name,
-                                    true,
-                                );
+                                let mut wrapped =
+                                    Self::wrap(VodInner::MfCodec(dec), config, backend, name, true);
                                 wrapped.gpu_output = gpu_output;
                                 wrapped.adapter_luid = adapter_luid;
                                 wrapped.hw_slot = Some(slot);
@@ -2335,8 +2335,14 @@ mod tests {
         if small_live.uses_d3d11() {
             let _ = small_live.decode(&small_gop[0]).unwrap();
             let mut big_live = Decoder::new_live_gpu_in(None, &live_table).unwrap();
-            assert!(!big_live.uses_d3d11(), "strict cap=1 keeps 2nd decoder on CPU");
-            assert!(big_live.live_prefer_d3d11, "slot denial must keep live_prefer_d3d11");
+            assert!(
+                !big_live.uses_d3d11(),
+                "strict cap=1 keeps 2nd decoder on CPU"
+            );
+            assert!(
+                big_live.live_prefer_d3d11,
+                "slot denial must keep live_prefer_d3d11"
+            );
             // Feeding 128x96 keyframe updates `big_live`'s pixels from SPS -> `small_live` pending eviction.
             let _ = big_live.decode(&big_gop[0]).unwrap();
             assert!(small_live.eviction_pending());
@@ -2388,5 +2394,13 @@ mod tests {
             let _ = small_vod.decode_vod(&small_gop[0], 2_000_000).unwrap();
             assert!(small_vod.uses_d3d11());
         }
+    }
+
+    #[test]
+    fn software_decoders_refuse_to_open_when_openh264_is_disabled() {
+        let live = crate::with_openh264_override(false, || Decoder::software().err());
+        assert!(matches!(live, Some(Error::Unavailable(_))), "{live:?}");
+        let vod = crate::with_openh264_override(false, || Decoder::software_vod().err());
+        assert!(matches!(vod, Some(Error::Unavailable(_))), "{vod:?}");
     }
 }

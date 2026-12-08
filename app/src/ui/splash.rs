@@ -606,6 +606,11 @@ impl Root {
         !self.splash.done && self.splash.loaded_at.is_none()
     }
 
+    /// Whether the connecting screen is still mounted (either opaque or fading out).
+    pub(super) fn splash_active(&self) -> bool {
+        !self.splash.done
+    }
+
     /// A start with nothing kept from the last run: the screen shows from the first frame until the first content is
     /// in. A start from the start cache draws the cached screen instead (it starts done).
     pub(crate) fn show_connecting_screen(&mut self) {
@@ -709,7 +714,15 @@ impl Root {
                 }
                 format!("splash tip {}", self.splash.tip)
             }
-            _ => "usage: splash hold | release | tip <n>".to_owned(),
+            ["offline", secs] => {
+                if let Ok(secs) = secs.parse::<u64>() {
+                    self.vv.notices.reconnect_at = (secs > 0)
+                        .then(|| Instant::now() + Duration::from_secs(secs));
+                    self.vv.notices.retrying_now = false;
+                }
+                format!("splash offline {secs}")
+            }
+            _ => "usage: splash hold | release | tip <n> | offline <secs>".to_owned(),
         }
     }
 
@@ -728,6 +741,11 @@ impl Root {
             #[cfg(feature = "capture")]
             crate::perf::mark(&crate::perf::SPLASH_DONE_MS);
             self.splash.done = true;
+            if self.tutorial_tips.should_show_any() {
+                cx.defer(|cx| {
+                    let _ = super::regions::wake_kinds(cx, &[super::regions::Kind::Sidebar]);
+                });
+            }
             if !keeps_frames_after_done() {
                 // Dropping the picture leaves it in the GPU atlas for the session: release it there.
                 self.splash.clip = None;
@@ -763,12 +781,43 @@ impl Root {
         let space = *self.splash.space.get_or_insert_with(|| space_width(window));
         let frame = self.splash_frame(elapsed, window, cx);
         let tip = TIPS[self.splash.tip];
+        let offline_label = self.vv.notices.reconnect_at.map(|at| {
+            super::notice_bar::offline_status_text(
+                at,
+                Instant::now(),
+                self.vv.notices.retrying_now,
+            )
+        });
+        let problems_slide = if offline_label.is_some() {
+            0.
+        } else {
+            look.problems
+        };
+        let spinner_visual: AnyElement = match frame {
+            Some(frame) => img(frame)
+                .size(px(200. * look.spinner_scale))
+                .into_any_element(),
+            None => div()
+                .size(px(96. * look.spinner_scale))
+                .rounded_full()
+                .bg(color("--background-mod-subtle"))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    svg()
+                        .path("icons/sb_discord.svg")
+                        .size(px(52. * look.spinner_scale))
+                        .text_color(color("--text-default")),
+                )
+                .into_any_element(),
+        };
         // The content is 292px tall, centred in the window less the 22px the official bar keeps. The tip block rides
         // 20px up (`top: -20px`) from where the inline video's line box leaves it, 3px below the spinner.
         let content = div()
             .parity("loading-content")
             .w(px(300.))
-            .h(px(292.328))
+            .min_h(px(292.328))
             .flex_none()
             .flex()
             .flex_col()
@@ -782,11 +831,7 @@ impl Root {
                     .items_center()
                     .justify_center()
                     .opacity(look.spinner_opacity)
-                    .children(frame.map(|frame| {
-                        img(frame)
-                            .size(px(200. * look.spinner_scale))
-                            .into_any_element()
-                    })),
+                    .child(spinner_visual),
             )
             .child(
                 div()
@@ -823,14 +868,65 @@ impl Root {
                                     .into_any_element(),
                                 None => tip_body(tip, space),
                             }),
-                    ),
+                    )
+                    .children(offline_label.map(|text| {
+                        div()
+                            .id("loading-offline-status")
+                            .mt(px(18.))
+                            .px(px(14.))
+                            .py(px(10.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(color("--border-subtle"))
+                            .bg(color("--background-surface-high"))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .text_size(px(13.))
+                                    .line_height(px(18.))
+                                    .font_weight(FontWeight(500.))
+                                    .text_color(color("--text-feedback-warning"))
+                                    .child(super::icon(
+                                        "warning_triangle",
+                                        14.,
+                                        "--text-feedback-warning",
+                                    ))
+                                    .child(text),
+                            )
+                            .child(
+                                div()
+                                    .id("loading-offline-retry")
+                                    .h(px(28.))
+                                    .px(px(14.))
+                                    .rounded(px(6.))
+                                    .bg(color("--control-secondary-background-default"))
+                                    .hover(|s| s.bg(color("--control-secondary-background-hover")))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight(500.))
+                                    .text_color(color("--text-strong"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.retry_gateway_reconnect(cx);
+                                    }))
+                                    .child("Retry now"),
+                            )
+                    })),
             );
         // `problems_oDjP9R`: 71.23px tall (39.23 of content, 32 below), pushed below the window until it slides in.
         let problems = div()
             .absolute()
             .left(px(0.))
             .right(px(0.))
-            .bottom(px(-71.23 * look.problems))
+            .bottom(px(-71.23 * problems_slide))
             .pb(px(32.))
             .flex()
             .flex_col()

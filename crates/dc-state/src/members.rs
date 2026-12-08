@@ -131,6 +131,41 @@ impl GuildMembers {
                     .get(guild, member.user.id)
                     .and_then(|known| known.premium_since.clone());
             }
+            if value.get("nick").is_none() {
+                member.nick = self
+                    .get(guild, member.user.id)
+                    .and_then(|known| known.nick.clone());
+            }
+            if value.get("display_name_styles").is_none() {
+                member.display_name_styles = self
+                    .get(guild, member.user.id)
+                    .and_then(|known| known.display_name_styles.clone());
+            }
+            if value.get("flags").is_none()
+                && let Some(known) = self.get(guild, member.user.id)
+            {
+                member.flags = known.flags;
+            }
+            if value.get("communication_disabled_until").is_none() {
+                member.timeout_until = self
+                    .get(guild, member.user.id)
+                    .and_then(|known| known.timeout_until.clone());
+            }
+            let user_value = user.unwrap_or(&value["user"]);
+            if let Some(known) = self.get(guild, member.user.id) {
+                if user_value.get("display_name_styles").is_none() {
+                    member.user.display_name_styles = known.user.display_name_styles.clone();
+                }
+                if user_value.get("collectibles").is_none() {
+                    member.user.nameplate = known.user.nameplate.clone();
+                }
+                if user_value.get("avatar_decoration_data").is_none() {
+                    member.user.avatar_decoration = known.user.avatar_decoration.clone();
+                }
+                if user_value.get("primary_guild").is_none() && user_value.get("clan").is_none() {
+                    member.user.tag = known.user.tag.clone();
+                }
+            }
             self.upsert(guild, member);
         }
     }
@@ -256,20 +291,49 @@ impl GuildMembers {
         }
     }
 
+    fn apply_voice_state_member(&mut self, guild: Id, state: &Value) {
+        let member = &state["member"];
+        // A full embedded member is available before a profile lookup or member-list update.
+        // Some events carry only the account. Leave those to the usual member lookup.
+        if member["roles"].is_array() && id(&member["user"]["id"]) == id(&state["user_id"]) {
+            self.apply_member(guild, member, None);
+        }
+    }
+
     pub fn dispatch(&mut self, name: &str, data: &Value) {
+        if name == "READY_SUPPLEMENTAL" {
+            for guild in data["guilds"].as_array().into_iter().flatten() {
+                if let (Some(guild_id), Some(states)) =
+                    (id(&guild["id"]), guild["voice_states"].as_array())
+                {
+                    for state in states {
+                        self.apply_voice_state_member(guild_id, state);
+                    }
+                }
+            }
+            return;
+        }
         let Some(guild) = id(&data["guild_id"]).or_else(|| id(&data["id"])) else {
             return;
         };
         match name {
-            "GUILD_CREATE" => self.apply_list(guild, &data["members"]),
-            "VOICE_STATE_UPDATE" => {
-                let member = &data["member"];
-                // A full embedded member is available before a profile lookup or member-list update.
-                // Some events carry only the account. Leave those to the usual member lookup.
-                if member["roles"].is_array() && id(&member["user"]["id"]) == id(&data["user_id"]) {
-                    self.apply_member(guild, member, None);
+            "GUILD_CREATE" => {
+                self.apply_list(guild, &data["members"]);
+                for state in data["voice_states"].as_array().into_iter().flatten() {
+                    self.apply_voice_state_member(guild, state);
                 }
             }
+            "PASSIVE_UPDATE_V1" | "PASSIVE_UPDATE_V2" => {
+                self.apply_list(guild, &data["updated_members"]);
+                for state in data["updated_voice_states"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                {
+                    self.apply_voice_state_member(guild, state);
+                }
+            }
+            "VOICE_STATE_UPDATE" => self.apply_voice_state_member(guild, data),
             "GUILD_MEMBERS_CHUNK" => {
                 self.apply_list(guild, &data["members"]);
                 // Asked for by id and not a member (any more): what was known of them is gone.
@@ -290,6 +354,12 @@ impl GuildMembers {
             "GUILD_DELETE" => self.drop_guild(guild),
             "MESSAGE_CREATE" if data["member"].is_object() => {
                 self.apply_member(guild, &data["member"], Some(&data["author"]));
+            }
+            "TYPING_START" if data["member"].is_object() => {
+                let member = &data["member"];
+                if member["user"].is_object() {
+                    self.apply_member(guild, member, None);
+                }
             }
             _ => {}
         }
@@ -318,6 +388,29 @@ mod tests {
             &json!({"guild_id": "9", "user": {"id": "1", "username": "ann"}, "roles": []}),
         );
         assert!(store.of(9)[0].roles.is_empty());
+    }
+
+    #[test]
+    fn typing_start_ingests_embedded_member_in_large_guilds() {
+        let mut store = GuildMembers::default();
+        store.dispatch(
+            "TYPING_START",
+            &json!({
+                "guild_id": "42",
+                "channel_id": "99",
+                "user_id": "7",
+                "member": {
+                    "user": {"id": "7", "username": "bob", "avatar": "avhash"},
+                    "nick": "Bobby",
+                    "avatar": "gavhash",
+                    "roles": ["11"]
+                }
+            }),
+        );
+        let m = store.get(42, 7).expect("embedded typing member stored");
+        assert_eq!(m.nick.as_deref(), Some("Bobby"));
+        assert_eq!(m.avatar.as_deref(), Some("gavhash"));
+        assert_eq!(m.roles, vec![11]);
     }
 
     #[test]

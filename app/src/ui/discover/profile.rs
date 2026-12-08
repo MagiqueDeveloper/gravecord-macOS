@@ -617,7 +617,7 @@ impl Root {
                             .size(px(64.))
                             .rounded(px(19.))
                             .overflow_hidden()
-                            .bg(color("--background-mod-subtle"))
+                            .bg(color("--background-base-lowest"))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -627,7 +627,7 @@ impl Root {
                                     .rounded(px(19.))
                                     .object_fit(ObjectFit::Cover)
                                     .into_any_element(),
-                                None => text(18., 22., 500., "--text-default")
+                                None => text(16., 20., 600., "--text-strong")
                                     .child(initials)
                                     .into_any_element(),
                             }),

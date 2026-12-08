@@ -16,6 +16,8 @@ pub mod payload;
 #[cfg(windows)]
 mod ui;
 #[cfg(windows)]
+mod update_ui;
+#[cfg(windows)]
 mod winsys;
 pub mod wording;
 
@@ -72,16 +74,44 @@ pub fn run() -> i32 {
 }
 
 #[cfg(windows)]
-fn log_failure(message: &str) {
+pub(crate) fn log_failure(message: &str) {
     let path = std::env::temp_dir().join("gravecord-setup.log");
     let _ = std::fs::write(path, message);
 }
 
 #[cfg(windows)]
 fn setup(options: Options, exe: &Path) -> anyhow::Result<i32> {
+    let default_dir = paths::default_install_dir(&winsys::local_app_data()?);
+
+    // Preview shots of the lightweight updater splash do not need a payload attached.
+    if let (Some(path), Some(page)) = (&options.screenshot, options.screenshot_page)
+        && matches!(
+            page,
+            paths::ShotPage::UpdateSplash | paths::ShotPage::UpdateSplashError
+        )
+    {
+        let err = (page == paths::ShotPage::UpdateSplashError).then(|| {
+            "Could not replace gravecord.exe: Access is denied. Close gravecord and retry."
+                .to_owned()
+        });
+        let ok = update_ui::screenshot(
+            path,
+            options.screenshot_dpi,
+            options.screenshot_progress,
+            options.screenshot_version.clone(),
+            err,
+        );
+        return Ok(if ok { 0 } else { 1 });
+    }
+
+    // In-place app updates (`--silent --launch`) open the lightweight 300x350 splash immediately,
+    // before hashing/decompressing the payload, so users never stare at an invisible install gap.
+    if options.silent && options.launch {
+        return update_ui::run_update(options, exe, default_dir);
+    }
+
     // Verified before anything else: a damaged setup refuses here, in the window and in silent mode alike.
     let payload::Loaded { archive, stub } = payload::load(exe)?;
-    let default_dir = paths::default_install_dir(&winsys::local_app_data()?);
 
     if options.silent {
         let archive = archive.ok_or_else(|| anyhow::anyhow!("this setup has no payload"))?;
@@ -91,6 +121,9 @@ fn setup(options: Options, exe: &Path) -> anyhow::Result<i32> {
             Some(chosen) => paths::resolve_from_disk(chosen).map_err(anyhow::Error::msg)?,
             None => default_dir,
         };
+        let Some(_lock) = winsys::SetupLock::try_claim(&dir, || {}) else {
+            return Ok(0);
+        };
         // An update over an install keeps its key, shortcut names and desktop shortcut: the app's updater names
         // only the folder.
         let old = install::read_manifest(&dir);
@@ -98,9 +131,6 @@ fn setup(options: Options, exe: &Path) -> anyhow::Result<i32> {
         let plan = install::Plan::silent(dir, old.as_ref(), desktop.as_deref(), &options);
         close_running(&plan.dir.join("gravecord.exe"), true)?;
         install::install(&archive, &stub, &plan, &mut |_, _| {})?;
-        if options.launch {
-            winsys::launch(&plan.dir.join("gravecord.exe"), &plan.dir);
-        }
         return Ok(0);
     }
 

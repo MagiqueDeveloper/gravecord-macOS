@@ -4,7 +4,7 @@
 //! typing..."; `amITyping` keeps you in the list. Blocked and ignored people are left out. Not part of the pinned
 //! client.
 
-use super::super::{Root, avatar_source, color};
+use super::super::{Root, color};
 use crate::plugins::State;
 use dc_state::Id;
 use gpui::prelude::FluentBuilder as _;
@@ -136,7 +136,14 @@ impl Root {
             .unwrap_or_else(|| color("--text-default"));
         let picture = settings
             .avatars
-            .then(|| self.images.get(&avatar_source(user).0).cloned())
+            .then(|| {
+                let (key, url) = self.guild_avatar_source(user);
+                let cached = self.images.get(&key).cloned();
+                if cached.is_none() {
+                    self.want_image(key, url, cx);
+                }
+                cached
+            })
             .flatten();
         div()
             .id(SharedString::from(format!("typing-user-{id}")))

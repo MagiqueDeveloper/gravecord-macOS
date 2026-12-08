@@ -10,13 +10,18 @@
 use super::audio_menu::{slider_to_volume, volume_to_slider};
 use super::video_tiles::TileKind;
 use super::voice_message::position_of;
-use super::{Root, color, icon, motion};
+use super::{Root, color, icon};
 use gpui::{
     AnyElement, Bounds, Context, DispatchPhase, IntoElement, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, canvas, div, fill, point, prelude::*, px, size,
 };
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::Duration;
+
+/// Delay before the volume slider closes after the pointer leaves both the speaker button and slider popout
+/// (`_hoverTimeout`, module 20504).
+const HIDE_DELAY: Duration = Duration::from_millis(150);
 
 /// `maxValue` on the desktop client (200), or more with the VolumeBooster plugin (`plugin_hooks.rs`).
 fn max() -> f32 {
@@ -25,15 +30,79 @@ fn max() -> f32 {
 
 #[derive(Default)]
 pub(super) struct State {
-    /// The pointer is over the button or the bar.
-    over: bool,
-    /// When the bar hides after the pointer left (`_hoverTimeout`, 150 ms).
-    hide_at: Option<f64>,
+    /// The pointer is over the speaker button.
+    over_btn: bool,
+    /// The pointer is over the zero-gap hover bridge or vertical slider popout above the button.
+    over_pop: bool,
+    /// Whether the vertical slider popout is currently shown (stays true across the 150 ms leave grace).
+    volume_open: bool,
+    /// Generation counter for pending hide timers so re-entering cancels older timers cleanly.
+    hide_gen: u64,
     dragging: bool,
     /// A stream's level while its bar is dragged (the owner, the percent, muted): stored once, when the drag ends.
     live: Option<(u64, f32, bool)>,
     /// Where the rail was painted.
     track: Rc<Cell<Bounds<Pixels>>>,
+}
+
+impl State {
+    pub(super) fn over(&self) -> bool {
+        self.over_btn || self.over_pop
+    }
+
+    pub(super) fn holds_idle(&self) -> bool {
+        self.over() || self.dragging
+    }
+
+    fn set_btn_hover(&mut self, inside: bool) -> Option<u64> {
+        self.over_btn = inside;
+        self.update_hover()
+    }
+
+    fn set_pop_hover(&mut self, inside: bool) -> Option<u64> {
+        self.over_pop = inside;
+        self.update_hover()
+    }
+
+    fn update_hover(&mut self) -> Option<u64> {
+        self.hide_gen = self.hide_gen.wrapping_add(1);
+        if self.over() {
+            self.volume_open = true;
+            None
+        } else if self.volume_open && !self.dragging {
+            Some(self.hide_gen)
+        } else {
+            None
+        }
+    }
+
+    fn request_hide_after_drag(&mut self) -> Option<u64> {
+        if self.over() || !self.volume_open {
+            None
+        } else {
+            self.hide_gen = self.hide_gen.wrapping_add(1);
+            Some(self.hide_gen)
+        }
+    }
+
+    fn finish_hide_if_idle(&mut self, epoch: u64) -> bool {
+        if self.hide_gen == epoch && !self.over() && !self.dragging && self.volume_open {
+            self.volume_open = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Clears hover/open state when the volume button unmounts so call idle cannot stay held forever.
+    pub(super) fn clear_hover(&mut self) {
+        if self.over_btn || self.over_pop || self.volume_open {
+            self.over_btn = false;
+            self.over_pop = false;
+            self.volume_open = false;
+            self.hide_gen = self.hide_gen.wrapping_add(1);
+        }
+    }
 }
 
 /// The glyph of module 20504: `VoiceX` at the minimum or muted, `VoiceLow` under half, `VoiceNormal` above.
@@ -69,11 +138,24 @@ fn resolve_target(
 
 impl Root {
     /// The focused tile of someone else: the user and whether the tile is their stream.
-    fn call_volume_target(&self) -> Option<(u64, bool)> {
+    pub(super) fn call_volume_target(&self) -> Option<(u64, bool)> {
         let (guild, _) = self.vv.shown_call;
         let ended_owner = self.video.ended_focus.map(|ended| ended.owner());
         let me = self.stores.current_user.as_ref().map(|me| me.id);
         resolve_target(guild, self.dmc.video, self.vv.focus.tile, ended_owner, me)
+    }
+
+    fn schedule_call_volume_hide(&self, epoch: u64, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(HIDE_DELAY).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.call_volume.finish_hide_if_idle(epoch) {
+                    this.watch_call_idle(cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// The level in percent (100 is unity) and whether the target is muted here.
@@ -154,21 +236,20 @@ impl Root {
             (volume_to_slider(percent) / max()).clamp(0., 1.)
         };
         let state = &self.call_volume;
-        let open =
-            state.over || state.dragging || state.hide_at.is_some_and(|at| motion::now() < at);
-        if open && !state.over && !state.dragging {
-            // Keeps frames coming until the bar's time is up.
-            cx.notify();
-        }
-        let hover = cx.listener(|this, inside: &bool, _, cx| {
-            this.call_volume.over = *inside;
-            this.call_volume.hide_at = (!*inside).then(|| motion::now() + 150.);
-            cx.notify();
-        });
+        let open = state.volume_open || state.over() || state.dragging;
         let button = div()
             .id("call-volume")
             .size(px(24.))
             .cursor_pointer()
+            .on_hover(cx.listener(|this, inside: &bool, _, cx| {
+                if let Some(epoch) = this.call_volume.set_btn_hover(*inside) {
+                    this.schedule_call_volume_hide(epoch, cx);
+                }
+                if !this.call_volume.holds_idle() {
+                    this.watch_call_idle(cx);
+                }
+                cx.notify();
+            }))
             .on_click(cx.listener(move |this, _, _, cx| {
                 let (percent, muted) = this.call_volume_level(user, stream);
                 this.call_volume_set(user, stream, percent, !muted);
@@ -182,25 +263,26 @@ impl Root {
         let weak = cx.entity().downgrade();
         let track = state.track.clone();
         let dragging = state.dragging;
+        // `volumeButtonSlider_QlL4f-` sits 16px above the button and `volumeSlider_hbKzX7` lifts it 16px more (32px gap).
+        // In GPUI `on_hover` tracks each element's own layout bounds (not overflowing absolute children), so wrap the
+        // 14x88 pill in a zero-gap, occluding 36px-wide bridge anchored right at the top of the 24x24 speaker button.
         let bar = div()
             .id("call-volume-bar")
-            .occlude()
-            .absolute()
-            // 16px above the 24px button, and the 16px of `volumeSlider_hbKzX7`.
-            .bottom(px(24. + 16. + 16.))
-            .left(px(5.))
             .w(px(14.))
             .h(px(88.))
             .rounded(px(8.))
             .bg(color("--opacity-black-68"))
+            .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, _, cx| {
                     this.call_volume.dragging = true;
+                    this.call_volume.volume_open = true;
                     this.call_volume_drag_to(event.position.y, cx);
                     cx.stop_propagation();
                 }),
             )
+            .on_click(|_, _, cx| cx.stop_propagation())
             .child(
                 canvas(
                     |_, _, _| {},
@@ -227,8 +309,12 @@ impl Root {
                                 }
                                 let _ = released.update(cx, |this, cx| {
                                     this.call_volume_drag_end();
-                                    if !this.call_volume.over {
-                                        this.call_volume.hide_at = Some(motion::now() + 150.);
+                                    if let Some(epoch) = this.call_volume.request_hide_after_drag()
+                                    {
+                                        this.schedule_call_volume_hide(epoch, cx);
+                                    }
+                                    if !this.call_volume.holds_idle() {
+                                        this.watch_call_idle(cx);
                                     }
                                     cx.notify();
                                 });
@@ -271,19 +357,32 @@ impl Root {
                 .id("call-volume-holder")
                 .relative()
                 .flex_none()
-                .on_hover(hover)
                 .child(button)
                 .when(open, |this| {
-                    // The gap between the button and the bar keeps the pointer inside the holder.
                     this.child(
                         div()
+                            .id("call-volume-pop")
                             .absolute()
                             .bottom(px(24.))
-                            .left_0()
-                            .w(px(24.))
-                            .h(px(32.)),
+                            .left(px(-6.))
+                            .w(px(36.))
+                            .pb(px(32.))
+                            .occlude()
+                            .flex()
+                            .justify_center()
+                            .on_hover(cx.listener(|this, inside: &bool, _, cx| {
+                                if let Some(epoch) = this.call_volume.set_pop_hover(*inside) {
+                                    this.schedule_call_volume_hide(epoch, cx);
+                                }
+                                if !this.call_volume.holds_idle() {
+                                    this.watch_call_idle(cx);
+                                }
+                                cx.notify();
+                            }))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .child(bar),
                     )
-                    .child(bar)
                 })
                 .into_any_element(),
         )
@@ -337,5 +436,38 @@ mod tests {
             resolve_target(99, false, Some((42, TileKind::User)), None, Some(1)),
             Some((42, false))
         );
+    }
+
+    #[test]
+    fn hover_bridge_keeps_call_volume_open_between_button_and_slider() {
+        let mut state = State::default();
+        assert!(!state.volume_open && !state.over() && !state.holds_idle());
+
+        // Hover speaker button: opens popout and holds call controls idle off.
+        assert_eq!(state.set_btn_hover(true), None);
+        assert!(state.volume_open && state.over_btn && state.holds_idle());
+
+        // Move off button briefly before entering the bridge/slider popout: schedules a hide timer, stays open.
+        let epoch_gap = state.set_btn_hover(false).expect("schedules grace hide");
+        assert!(state.volume_open && !state.over());
+
+        // Enter the bridge/slider popout within 150 ms: cancels the pending hide epoch.
+        assert_eq!(state.set_pop_hover(true), None);
+        assert!(!state.finish_hide_if_idle(epoch_gap));
+        assert!(state.volume_open && state.over_pop && state.holds_idle());
+
+        // Dragging outside both hitboxes keeps popout open until release.
+        state.dragging = true;
+        assert_eq!(state.set_pop_hover(false), None);
+        assert!(state.volume_open && state.holds_idle());
+        state.dragging = false;
+        let epoch_done = state.request_hide_after_drag().expect("schedules hide");
+        assert!(state.finish_hide_if_idle(epoch_done));
+        assert!(!state.volume_open && !state.holds_idle());
+
+        // Unmounting the button clears stuck hover state immediately.
+        state.set_pop_hover(true);
+        state.clear_hover();
+        assert!(!state.volume_open && !state.over() && !state.holds_idle());
     }
 }

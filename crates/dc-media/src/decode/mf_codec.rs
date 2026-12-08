@@ -36,6 +36,20 @@ enum PixelKind {
     I420,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HdrTransfer {
+    Pq,
+    Hlg,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HdrSpec {
+    transfer: HdrTransfer,
+    bt2020_matrix: bool,
+    bt2020_primaries: bool,
+    full_range: bool,
+}
+
 #[derive(Clone, Copy)]
 struct OutputFormat {
     width: u32,
@@ -43,6 +57,40 @@ struct OutputFormat {
     stride: u32,
     crop: (u32, u32, u32, u32),
     kind: PixelKind,
+    hdr: Option<HdrSpec>,
+}
+
+fn read_hdr_spec(media_type: &IMFMediaType) -> Option<HdrSpec> {
+    // SAFETY: `media_type` is a valid initialized `IMFMediaType` COM object on this MF thread.
+    unsafe {
+        let tf = media_type.GetUINT32(&MF_MT_TRANSFER_FUNCTION).ok()?;
+        let transfer = if tf == MFVideoTransFunc_2084.0 as u32 {
+            HdrTransfer::Pq
+        } else if tf == MFVideoTransFunc_HLG.0 as u32 {
+            HdrTransfer::Hlg
+        } else {
+            return None;
+        };
+        let primaries = media_type.GetUINT32(&MF_MT_VIDEO_PRIMARIES).ok();
+        let matrix = media_type.GetUINT32(&MF_MT_YUV_MATRIX).ok();
+        let range = media_type.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).ok();
+        // Default PQ/HLG streams without explicit matrix/primaries tags to ITU-R BT.2020 per BT.2100.
+        let bt2020_primaries = primaries.is_none_or(|p| {
+            p == MFVideoPrimaries_Unknown.0 as u32 || p == MFVideoPrimaries_BT2020.0 as u32
+        });
+        let bt2020_matrix = matrix.is_none_or(|m| {
+            m == MFVideoTransferMatrix_Unknown.0 as u32
+                || m == MFVideoTransferMatrix_BT2020_10.0 as u32
+                || m == MFVideoTransferMatrix_BT2020_12.0 as u32
+        });
+        let full_range = range == Some(MFNominalRange_0_255.0 as u32);
+        Some(HdrSpec {
+            transfer,
+            bt2020_matrix,
+            bt2020_primaries,
+            full_range,
+        })
+    }
 }
 
 struct Activated(IMFActivate);
@@ -428,25 +476,34 @@ impl MfCodecDecoder {
     fn negotiate_output(&mut self) -> Result<()> {
         // SAFETY: enumerating output media types on a live transform.
         unsafe {
-            let mut chosen: Option<(IMFMediaType, PixelKind)> = None;
+            let mut nv12: Option<IMFMediaType> = None;
+            let mut p010: Option<(IMFMediaType, bool)> = None;
+            let mut i420: Option<IMFMediaType> = None;
             let mut index = 0u32;
             while let Ok(candidate) = self.transform.GetOutputAvailableType(0, index) {
                 index += 1;
                 let Ok(sub) = candidate.GetGUID(&MF_MT_SUBTYPE) else {
                     continue;
                 };
-                if sub == MFVideoFormat_NV12 {
-                    chosen = Some((candidate, PixelKind::Nv12));
-                    break;
-                }
-                if sub == MFVideoFormat_P010 && chosen.is_none() {
-                    chosen = Some((candidate, PixelKind::P010));
-                } else if (sub == MFVideoFormat_I420 || sub == MFVideoFormat_IYUV)
-                    && chosen.is_none()
+                if sub == MFVideoFormat_NV12 && nv12.is_none() {
+                    nv12 = Some(candidate);
+                } else if sub == MFVideoFormat_P010 && p010.is_none() {
+                    let is_hdr = read_hdr_spec(&candidate).is_some();
+                    p010 = Some((candidate, is_hdr));
+                } else if (sub == MFVideoFormat_I420 || sub == MFVideoFormat_IYUV) && i420.is_none()
                 {
-                    chosen = Some((candidate, PixelKind::I420));
+                    i420 = Some(candidate);
                 }
             }
+            // Prefer 10-bit P010 when Media Foundation advertises PQ/HLG HDR transfer so we preserve full shadow
+            // precision for BT.2100 -> BT.709 tone-mapping; keep zero-copy NV12 first for all SDR video.
+            let chosen = match (p010, nv12, i420) {
+                (Some((cand, true)), _, _) => Some((cand, PixelKind::P010)),
+                (_, Some(cand), _) => Some((cand, PixelKind::Nv12)),
+                (Some((cand, false)), None, _) => Some((cand, PixelKind::P010)),
+                (None, None, Some(cand)) => Some((cand, PixelKind::I420)),
+                (None, None, None) => None,
+            };
             let (selected, kind) = chosen.ok_or_else(|| {
                 Error::unavailable(format!(
                     "MF {} decoder has no NV12/P010/I420 output",
@@ -510,12 +567,23 @@ impl MfCodecDecoder {
             if crop.2 as usize * crop.3 as usize > MAX_PICTURE_PIXELS {
                 return Err(Error::failed("MF output picture exceeds pixel limit"));
             }
+            let hdr = read_hdr_spec(&current);
+            if let Some(spec) = hdr {
+                tracing::debug!(
+                    codec = self.codec.label(),
+                    ?spec,
+                    width = crop.2,
+                    height = crop.3,
+                    "MF HDR video output detected; tone-mapping P010 to BT.709 NV12"
+                );
+            }
             self.output = Some(OutputFormat {
                 width,
                 height,
                 stride,
                 crop,
                 kind,
+                hdr,
             });
             Ok(())
         }
@@ -604,6 +672,7 @@ impl MfCodecDecoder {
                         format.crop.3.min(tex_height.saturating_sub(format.crop.1)),
                     ),
                     kind: format.kind,
+                    hdr: format.hdr,
                 };
                 decode_surface(bytes, surface_fmt)
             };
@@ -814,6 +883,8 @@ fn crop_nv12(bytes: &[u8], format: OutputFormat) -> Result<Picture> {
 }
 
 /// Converts a 10-bit `P010` surface (little-endian `u16` samples left-aligned in the top 10 bits) into 8-bit `NV12`.
+/// When `format.hdr` indicates PQ (HDR10 / ST 2084) or HLG (BT.2100), applies EOTF, BT.2020 -> BT.709 gamut
+/// conversion, and soft highlight roll-off (matching `screen::capture::HdrTonemapper`) so HDR videos do not wash out.
 fn crop_p010_to_nv12(bytes: &[u8], format: OutputFormat) -> Result<Picture> {
     let invalid = || Error::failed("MF P010 output does not match its format");
     let (stride, height) = (format.stride as usize, format.height as usize);
@@ -837,11 +908,15 @@ fn crop_p010_to_nv12(bytes: &[u8], format: OutputFormat) -> Result<Picture> {
     let len = Layout::Nv12
         .len(format.crop.2, format.crop.3)
         .ok_or_else(invalid)?;
+    if let Some(hdr) = format.hdr {
+        let data = tonemap_p010_to_nv12(luma, chroma, stride, x0, y0, width, out_height, len, hdr);
+        return Picture::nv12(format.crop.2, format.crop.3, data).ok_or_else(invalid);
+    }
     let mut data = Vec::with_capacity(len);
     for row in 0..out_height {
         let line = &luma[(y0 + row) * stride + x0 * 2..][..width * 2];
-        for pair in line.chunks_exact(2) {
-            let v = u16::from_le_bytes([pair[0], pair[1]]);
+        for pair in line.as_chunks::<2>().0 {
+            let v = u16::from_le_bytes(*pair);
             data.push(((v.saturating_add(128)) >> 8).min(255) as u8);
         }
     }
@@ -849,12 +924,232 @@ fn crop_p010_to_nv12(bytes: &[u8], format: OutputFormat) -> Result<Picture> {
     let chroma_rows = out_height.div_ceil(2);
     for row in 0..chroma_rows {
         let line = &chroma[(y0 / 2 + row) * stride + x0 * 2..][..chroma_row_bytes];
-        for pair in line.chunks_exact(2) {
-            let v = u16::from_le_bytes([pair[0], pair[1]]);
+        for pair in line.as_chunks::<2>().0 {
+            let v = u16::from_le_bytes(*pair);
             data.push(((v.saturating_add(128)) >> 8).min(255) as u8);
         }
     }
     Picture::nv12(format.crop.2, format.crop.3, data).ok_or_else(invalid)
+}
+
+const LUT_SIZE: usize = 4096;
+/// ITU-R BT.2408 diffuse SDR white reference in nits.
+const SDR_WHITE_NITS: f32 = 203.0;
+
+fn pq_eotf_lut() -> &'static [f32; LUT_SIZE] {
+    static LUT: std::sync::OnceLock<Box<[f32; LUT_SIZE]>> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        const M1: f64 = 2610.0 / 16384.0;
+        const M2: f64 = 2523.0 / 32.0;
+        const C1: f64 = 3424.0 / 4096.0;
+        const C2: f64 = 2413.0 / 128.0;
+        const C3: f64 = 2392.0 / 128.0;
+        let scale = 10_000.0 / f64::from(SDR_WHITE_NITS);
+        let mut table = Box::new([0.0f32; LUT_SIZE]);
+        for (i, slot) in table.iter_mut().enumerate() {
+            let e = i as f64 / (LUT_SIZE - 1) as f64;
+            let ep = e.powf(1.0 / M2);
+            let num = (ep - C1).max(0.0);
+            let den = (C2 - C3 * ep).max(1e-12);
+            *slot = ((num / den).powf(1.0 / M1) * scale) as f32;
+        }
+        table
+    })
+}
+
+fn hlg_inv_oetf_lut() -> &'static [f32; LUT_SIZE] {
+    static LUT: std::sync::OnceLock<Box<[f32; LUT_SIZE]>> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        const A: f64 = 0.17883277;
+        const B: f64 = 0.28466892;
+        const C: f64 = 0.55991073;
+        let mut table = Box::new([0.0f32; LUT_SIZE]);
+        for (i, slot) in table.iter_mut().enumerate() {
+            let e = i as f64 / (LUT_SIZE - 1) as f64;
+            let s = if e <= 0.5 {
+                (e * e) / 3.0
+            } else {
+                (((e - C) / A).exp() + B) / 12.0
+            };
+            *slot = s as f32;
+        }
+        table
+    })
+}
+
+fn bt709_oetf_lut() -> &'static [f32; LUT_SIZE] {
+    static LUT: std::sync::OnceLock<Box<[f32; LUT_SIZE]>> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = Box::new([0.0f32; LUT_SIZE]);
+        for (i, slot) in table.iter_mut().enumerate() {
+            let v = i as f64 / (LUT_SIZE - 1) as f64;
+            let g = if v <= 0.018053968510807 {
+                v * 4.5
+            } else {
+                1.09929682680944 * v.powf(0.45) - 0.09929682680944
+            };
+            *slot = g.clamp(0.0, 1.0) as f32;
+        }
+        table
+    })
+}
+
+#[inline]
+fn lookup(lut: &[f32; LUT_SIZE], x: f32) -> f32 {
+    let idx = (x.clamp(0.0, 1.0) * (LUT_SIZE - 1) as f32 + 0.5) as usize;
+    lut[idx.min(LUT_SIZE - 1)]
+}
+
+#[inline]
+fn tonemap_hdr_pixel(
+    y10: u16,
+    cb: f32,
+    cr: f32,
+    hdr: HdrSpec,
+    eotf: &[f32; LUT_SIZE],
+    oetf: &[f32; LUT_SIZE],
+) -> (f32, f32, f32) {
+    let y = if hdr.full_range {
+        f32::from(y10) / 1023.0
+    } else {
+        ((f32::from(y10) - 64.0) / 876.0).clamp(0.0, 1.0)
+    };
+    let (rp, gp, bp) = if hdr.bt2020_matrix {
+        (
+            y + 1.4746 * cr,
+            y - 0.164_553_13 * cb - 0.571_353_13 * cr,
+            y + 1.8814 * cb,
+        )
+    } else {
+        (
+            y + 1.5748 * cr,
+            y - 0.187_324_27 * cb - 0.468_124_27 * cr,
+            y + 1.8556 * cb,
+        )
+    };
+    let (mut r, mut g, mut b) = (lookup(eotf, rp), lookup(eotf, gp), lookup(eotf, bp));
+    if hdr.transfer == HdrTransfer::Hlg {
+        // Nominal 1000-nit BT.2100 HLG OOTF (gamma = 1.2) scaled to 203-nit BT.2408 diffuse white.
+        let ys = (0.2627 * r + 0.6780 * g + 0.0593 * b).max(0.0);
+        let gain = if ys > 0.0 {
+            ys.powf(0.2) * (1000.0 / SDR_WHITE_NITS)
+        } else {
+            0.0
+        };
+        r *= gain;
+        g *= gain;
+        b *= gain;
+    }
+    if hdr.bt2020_primaries {
+        // ITU-R BT.2087 D65 linear BT.2020 -> BT.709 matrix.
+        let r709 = (1.660_491 * r - 0.587_641_1 * g - 0.072_849_9 * b).max(0.0);
+        let g709 = (-0.124_550_5 * r + 1.132_899_9 * g - 0.008_349_4 * b).max(0.0);
+        let b709 = (-0.018_150_8 * r - 0.100_578_9 * g + 1.118_729_7 * b).max(0.0);
+        r = r709;
+        g = g709;
+        b = b709;
+    }
+    // Soft highlight roll-off matching `screen::capture::HdrTonemapper` (`KNEE = 0.85`).
+    const KNEE: f32 = 0.85;
+    let peak = r.max(g).max(b);
+    if peak > KNEE {
+        let excess = peak - KNEE;
+        let head = 1.0 - KNEE;
+        let scale = (KNEE + head * (excess / (head + excess))) / peak;
+        r *= scale;
+        g *= scale;
+        b *= scale;
+    }
+    (lookup(oetf, r), lookup(oetf, g), lookup(oetf, b))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Internal P010 plane slice geometry stays explicit without a single-use wrapper"
+)]
+fn tonemap_p010_to_nv12(
+    luma: &[u8],
+    chroma: &[u8],
+    stride: usize,
+    x0: usize,
+    y0: usize,
+    width: usize,
+    out_height: usize,
+    out_len: usize,
+    hdr: HdrSpec,
+) -> Vec<u8> {
+    let eotf = match hdr.transfer {
+        HdrTransfer::Pq => pq_eotf_lut(),
+        HdrTransfer::Hlg => hlg_inv_oetf_lut(),
+    };
+    let oetf = bt709_oetf_lut();
+    let y_plane_len = width * out_height;
+    let uv_stride = width.div_ceil(2) * 2;
+    let mut data = vec![0u8; out_len];
+    let (y_out, uv_out) = data.split_at_mut(y_plane_len);
+    let chroma_rows = out_height.div_ceil(2);
+    let chroma_cols = width.div_ceil(2);
+    for cr_row in 0..chroma_rows {
+        let src_y0 = y0 + cr_row * 2;
+        let src_y1 = src_y0 + 1;
+        let has_second_row = cr_row * 2 + 1 < out_height;
+        let uv_src = &chroma[(y0 / 2 + cr_row) * stride + x0 * 2..];
+        let y_src0 = &luma[src_y0 * stride + x0 * 2..];
+        let y_src1 = if has_second_row {
+            &luma[src_y1 * stride + x0 * 2..]
+        } else {
+            y_src0
+        };
+        let dst_y_row0 = cr_row * 2 * width;
+        let dst_y_row1 = dst_y_row0 + width;
+        let dst_uv_row = cr_row * uv_stride;
+        for cr_col in 0..chroma_cols {
+            let u10 = u16::from_le_bytes([uv_src[cr_col * 4], uv_src[cr_col * 4 + 1]]) >> 6;
+            let v10 = u16::from_le_bytes([uv_src[cr_col * 4 + 2], uv_src[cr_col * 4 + 3]]) >> 6;
+            let (cb, cr) = if hdr.full_range {
+                (
+                    (f32::from(u10) - 512.0) / 1023.0,
+                    (f32::from(v10) - 512.0) / 1023.0,
+                )
+            } else {
+                (
+                    ((f32::from(u10) - 512.0) / 896.0).clamp(-0.5, 0.5),
+                    ((f32::from(v10) - 512.0) / 896.0).clamp(-0.5, 0.5),
+                )
+            };
+            let px0 = cr_col * 2;
+            let has_second_col = px0 + 1 < width;
+            let mut sum_u = 0.0f32;
+            let mut sum_v = 0.0f32;
+            let mut count = 0.0f32;
+            let mut eval = |src: &[u8], col: usize, dst_idx: usize| {
+                let y10 = u16::from_le_bytes([src[col * 2], src[col * 2 + 1]]) >> 6;
+                let (r, g, b) = tonemap_hdr_pixel(y10, cb, cr, hdr, eotf, oetf);
+                // Pack using BT.601 limited-range coefficients to match `dc_media::Colour::default()`
+                // (used by `Picture::to_rgba` and non-H.264 VOD NV12 rendering).
+                let l = 16.0 + 219.0 * (0.299 * r + 0.587 * g + 0.114 * b);
+                y_out[dst_idx] = l.round().clamp(16.0, 235.0) as u8;
+                sum_u += -0.168_735_9 * r - 0.331_264_1 * g + 0.5 * b;
+                sum_v += 0.5 * r - 0.418_687_6 * g - 0.081_312_4 * b;
+                count += 1.0;
+            };
+            eval(y_src0, px0, dst_y_row0 + px0);
+            if has_second_col {
+                eval(y_src0, px0 + 1, dst_y_row0 + px0 + 1);
+            }
+            if has_second_row {
+                eval(y_src1, px0, dst_y_row1 + px0);
+                if has_second_col {
+                    eval(y_src1, px0 + 1, dst_y_row1 + px0 + 1);
+                }
+            }
+            let u8_val = (128.0 + 224.0 * (sum_u / count)).round().clamp(16.0, 240.0) as u8;
+            let v8_val = (128.0 + 224.0 * (sum_v / count)).round().clamp(16.0, 240.0) as u8;
+            uv_out[dst_uv_row + cr_col * 2] = u8_val;
+            uv_out[dst_uv_row + cr_col * 2 + 1] = v8_val;
+        }
+    }
+    data
 }
 
 fn crop_i420(bytes: &[u8], format: OutputFormat) -> Result<Picture> {
@@ -913,4 +1208,100 @@ fn crop_i420(bytes: &[u8], format: OutputFormat) -> Result<Picture> {
     })
     .ok_or_else(invalid)?;
     Picture::i420(format.crop.2, format.crop.3, data).ok_or_else(invalid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p010_solid(width: u32, height: u32, y10: u16, u10: u16, v10: u16) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let y_le = (y10 << 6).to_le_bytes();
+        let u_le = (u10 << 6).to_le_bytes();
+        let v_le = (v10 << 6).to_le_bytes();
+        for _ in 0..(width * height) {
+            buf.extend_from_slice(&y_le);
+        }
+        for _ in 0..(width.div_ceil(2) * height.div_ceil(2)) {
+            buf.extend_from_slice(&u_le);
+            buf.extend_from_slice(&v_le);
+        }
+        buf
+    }
+
+    #[test]
+    fn pq_p010_tonemaps_diffuse_white_and_compresses_highlights_monotonically() {
+        let hdr = HdrSpec {
+            transfer: HdrTransfer::Pq,
+            bt2020_matrix: true,
+            bt2020_primaries: true,
+            full_range: false,
+        };
+        let eval_y = |y10: u16| -> u8 {
+            let buf = p010_solid(2, 2, y10, 512, 512);
+            let fmt = OutputFormat {
+                width: 2,
+                height: 2,
+                stride: 4,
+                crop: (0, 0, 2, 2),
+                kind: PixelKind::P010,
+                hdr: Some(hdr),
+            };
+            crop_p010_to_nv12(&buf, fmt)
+                .unwrap()
+                .cpu_bytes()
+                .unwrap()[0]
+        };
+        // PQ 203 nits (SDR diffuse white) is E' ~= 0.5807 -> 10-bit studio Y ~= 573.
+        // Naive truncation produced murky grey (~143); tone-mapping maps it bright near white.
+        let black = eval_y(64);
+        let mid = eval_y(445); // ~50 nits
+        let white_203 = eval_y(573); // ~203 nits
+        let peak_1000 = eval_y(722); // ~1000 nits
+        let peak_4000 = eval_y(855); // ~4000 nits
+        assert_eq!(black, 16);
+        assert!(mid > 100 && mid < white_203, "mid={mid} white={white_203}");
+        assert!(white_203 >= 215, "203-nit white washed out: {white_203}");
+        assert!(
+            peak_1000 >= white_203 && peak_4000 >= peak_1000 && peak_4000 <= 235,
+            "non-monotonic highlights: {white_203} -> {peak_1000} -> {peak_4000}"
+        );
+    }
+
+    #[test]
+    fn hlg_p010_tonemaps_75_percent_reference_white_and_keeps_sdr_shift_unchanged() {
+        // HLG 75% signal: 64 + 0.75 * 876 = 721.
+        let buf = p010_solid(2, 2, 721, 512, 512);
+        let hlg_fmt = OutputFormat {
+            width: 2,
+            height: 2,
+            stride: 4,
+            crop: (0, 0, 2, 2),
+            kind: PixelKind::P010,
+            hdr: Some(HdrSpec {
+                transfer: HdrTransfer::Hlg,
+                bt2020_matrix: true,
+                bt2020_primaries: true,
+                full_range: false,
+            }),
+        };
+        let y_hlg = crop_p010_to_nv12(&buf, hlg_fmt)
+            .unwrap()
+            .cpu_bytes()
+            .unwrap()[0];
+        assert!(
+            (210..=235).contains(&y_hlg),
+            "HLG reference white y={y_hlg}"
+        );
+
+        let sdr_fmt = OutputFormat {
+            hdr: None,
+            ..hlg_fmt
+        };
+        let y_sdr = crop_p010_to_nv12(&buf, sdr_fmt)
+            .unwrap()
+            .cpu_bytes()
+            .unwrap()[0];
+        assert_eq!(y_sdr, 180);
+    }
 }

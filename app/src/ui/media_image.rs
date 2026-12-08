@@ -386,15 +386,29 @@ pub(super) fn pixel_ratio() -> f32 {
     f32::from_bits(PIXEL_RATIO.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+/// Whether `url` is served by Discord's media proxy (`media.discordapp.net`, `images-ext-*.discordapp.net`),
+/// the only hosts that accept `width`/`height`/`format`/`quality`/`animated` resize query parameters.
+fn is_media_proxy_host(url: &reqwest::Url) -> bool {
+    url.host_str().is_some_and(|host| {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        host == "media.discordapp.net"
+            || host.ends_with(".media.discordapp.net")
+            || (host.starts_with("images-ext-") && host.ends_with(".discordapp.net"))
+    })
+}
+
 /// `AE` of module 776231: a picture drawn at `width` by `height` points is asked for at that size times the device
-/// pixel ratio, fitted inside 4096 by 4096; a `cdn.discordapp.com` address is used as it is.
+/// pixel ratio, fitted inside 4096 by 4096; direct CDN and external hosts are used as they are.
 pub(super) fn scaled_image_url(base: &str, animated: bool, width: u32, height: u32) -> String {
     scaled_image_url_at(base, animated, width, height, pixel_ratio())
 }
 
 fn scaled_image_url_at(base: &str, animated: bool, width: u32, height: u32, ratio: f32) -> String {
-    if reqwest::Url::parse(base).is_ok_and(|url| url.host_str() == Some("cdn.discordapp.com")) {
+    let Ok(url) = reqwest::Url::parse(base) else {
         return base.to_owned();
+    };
+    if !is_media_proxy_host(&url) {
+        return base.trim_end_matches(['?', '&']).to_owned();
     }
     let (mut target_w, mut target_h) = (
         f64::from(width) * f64::from(ratio),
@@ -439,20 +453,17 @@ pub(super) fn image_url(base: &str, animated: bool, width: u32, height: u32) -> 
     let Ok(mut url) = reqwest::Url::parse(base) else {
         return base.to_owned();
     };
-    let avif = cfg!(target_os = "macos") && is_avif_path(url.path());
-    if avif
-        && url.host_str().is_none_or(|host| {
-            host == "cdn.discordapp.com" || !dc_http::plain::is_discord_host(host)
-        })
-    {
-        // Third-party converters and signed file URLs own their query parameters.
-        return base.to_owned();
-    }
-    // Direct CDN assets use `?size=N` (486020 / ViewIcons) rather than media proxy `width=`/`height=` params;
-    // rewriting `?size=` to `width=`/`height=` causes the CDN to ignore sizing and return 128px.
-    if url.host_str() == Some("cdn.discordapp.com") {
+    // Only Discord's media proxy (`media.discordapp.net`, `images-ext-*.discordapp.net`) supports
+    // `width`/`height`/`format`/`quality`/`animated` query rewriting. Direct CDN assets (`cdn.discordapp.com`,
+    // which use `?size=N`) and external hosts (e.g. `gif.fxtwitter.com`, which rejects added query strings)
+    // must be fetched verbatim.
+    if !is_media_proxy_host(&url) {
         return base.trim_end_matches(['?', '&']).to_owned();
     }
+    let path = url.path().to_ascii_lowercase();
+    let is_webp = path.ends_with(".webp");
+    let is_avif = path.ends_with(".avif");
+    let avif = cfg!(target_os = "macos") && is_avif;
     let lossless = !animated && wants_lossless_webp(&url);
     // A proxy URL may already describe a thumbnail. Replace its sizing parameters instead of sending two
     // widths (the proxy can keep the first), while retaining the attachment's signed query.
@@ -461,8 +472,8 @@ pub(super) fn image_url(base: &str, animated: bool, width: u32, height: u32) -> 
         .filter(|(key, _)| {
             !matches!(
                 key.as_ref(),
-                "width" | "height" | "size" | "quality" | "format"
-            ) && (!avif || key != "animated")
+                "width" | "height" | "size" | "quality" | "format" | "animated"
+            )
         })
         .map(|(key, value)| (key.into_owned(), value.into_owned()))
         .collect();
@@ -476,6 +487,15 @@ pub(super) fn image_url(base: &str, animated: bool, width: u32, height: u32) -> 
             query.append_pair("format", "webp");
             if lossless {
                 query.append_pair("quality", "lossless");
+            }
+        } else {
+            // Module 776231 `AE`: animated WebP/AVIF on the media proxy need `animated=true`
+            // (otherwise the proxy returns a static single-frame WebP), and AVIF converts to WebP.
+            if is_webp || is_avif {
+                query.append_pair("animated", "true");
+            }
+            if is_avif {
+                query.append_pair("format", "webp");
             }
         }
         query
@@ -1795,7 +1815,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn avif_requests_keep_external_urls_and_preserve_proxy_animation() {
-        let direct = "https://converter.example/convert.avif?url=https://video.example/clip.mp4&width=original&signature=ab%2F%2B&";
+        let direct = "https://converter.example/convert.avif?url=https://video.example/clip.mp4&width=original&signature=ab%2F%2B";
         assert_eq!(scaled_image_url_at(direct, false, 400, 300, 2.0), direct);
         assert_eq!(image_url(direct, false, 800, 600), direct);
 
@@ -1813,6 +1833,42 @@ mod tests {
         attachment.content_type = Some("image/avif".to_owned());
         attachment.url = direct.to_owned();
         assert_eq!(attachment_url(&attachment, 400, 300), direct);
+    }
+
+    #[test]
+    fn external_urls_are_not_rewritten_and_animated_proxy_webp_sets_animated_true() {
+        let external = "https://gif.fxtwitter.com/tweet_video/HVwdgUnXQAA-ACH.webp";
+        assert_eq!(image_url(external, false, 400, 342), external);
+        assert_eq!(image_url(external, true, 400, 342), external);
+        assert_eq!(scaled_image_url_at(external, false, 400, 342, 2.0), external);
+
+        let external_with_query = "https://example.com/pic.webp?token=123";
+        assert_eq!(
+            image_url(external_with_query, false, 300, 200),
+            external_with_query
+        );
+
+        let ext_proxy_webp = "https://images-ext-1.discordapp.net/external/sig/https/gif.fxtwitter.com/tweet_video/HVwdgUnXQAA-ACH.webp";
+        assert_eq!(
+            image_url(ext_proxy_webp, true, 400, 342),
+            format!("{ext_proxy_webp}?animated=true&width=400&height=342")
+        );
+        assert_eq!(
+            image_url(ext_proxy_webp, false, 400, 342),
+            format!("{ext_proxy_webp}?format=webp&width=400&height=342")
+        );
+
+        let ext_proxy_avif = "https://images-ext-2.discordapp.net/external/sig/https/example.com/clip.avif?animated=false";
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            image_url(ext_proxy_avif, true, 400, 300),
+            "https://images-ext-2.discordapp.net/external/sig/https/example.com/clip.avif?animated=true&width=400&height=300"
+        );
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(
+            image_url(ext_proxy_avif, true, 400, 300),
+            "https://images-ext-2.discordapp.net/external/sig/https/example.com/clip.avif?animated=true&format=webp&width=400&height=300"
+        );
     }
 
     fn sample_attachment(filename: &str, flags: u64, proxy_url: &str) -> Attachment {
@@ -1858,7 +1914,7 @@ mod tests {
         let mut attachment = sample_attachment(
             "motion.GIF",
             32,
-            "https://example.com/motion.gif?signature=preserve&",
+            "https://media.discordapp.net/attachments/1/2/motion.gif?signature=preserve&",
         );
         let url = reqwest::Url::parse(&attachment_url(&attachment, 160, 96)).unwrap();
         let pairs: std::collections::HashMap<_, _> = url.query_pairs().collect();
@@ -1869,14 +1925,14 @@ mod tests {
         assert!(attachment.is_animated());
         attachment.flags = 0;
         assert!(!attachment.is_animated());
-        attachment.proxy_url = "https://example.com/static.webp".into();
+        attachment.proxy_url = "https://media.discordapp.net/attachments/1/2/static.webp".into();
         let url = attachment_url(&attachment, 160, 96);
         assert!(url.contains("?format=webp&width=160&height=96"));
         assert!(!url.contains("quality=lossless"));
 
         for photo in [
-            "https://example.com/photo.jpg",
-            "https://example.com/photo.JPEG",
+            "https://media.discordapp.net/attachments/1/2/photo.jpg",
+            "https://media.discordapp.net/attachments/1/2/photo.JPEG",
         ] {
             attachment.proxy_url = photo.into();
             let u = attachment_url(&attachment, 320, 240);
@@ -1884,14 +1940,13 @@ mod tests {
             assert!(!u.contains("quality=lossless"));
         }
 
-        attachment.proxy_url = "https://example.com/shot.png".into();
+        attachment.proxy_url = "https://media.discordapp.net/attachments/1/2/shot.png".into();
         let u = attachment_url(&attachment, 320, 240);
         assert!(u.contains("?format=webp&quality=lossless&width=320&height=240"));
-        // An AVIF on another host is asked for as it is: its query is the converter's own.
-        attachment.proxy_url = "https://example.com/shot.AVIF".into();
+        attachment.proxy_url = "https://media.discordapp.net/attachments/1/2/shot.AVIF".into();
         let u = attachment_url(&attachment, 320, 240);
         #[cfg(target_os = "macos")]
-        assert_eq!(u, "https://example.com/shot.AVIF");
+        assert!(u.contains("?animated=true&width=320&height=240"));
         #[cfg(not(target_os = "macos"))]
         assert!(u.contains("?format=webp&quality=lossless&width=320&height=240"));
     }

@@ -185,13 +185,16 @@ fn schedule_tick(shared: Shared, window: &Window) {
             }
             step
         };
-        if let Some((position, delta, modifiers)) = step {
+        if let Some((_origin_pos, delta, modifiers)) = step {
+            // Use the live pointer position rather than the stale wheel-start coordinate so moving
+            // the cursor mid-glide never overwrites `window.mouse_position()` and freezes hover.
+            let live_pos = window.mouse_position();
             // `Window::dispatch_event` divides `position` by `ui_zoom` (but leaves `delta` in CSS pixels).
             let zoom = window.ui_zoom();
             let dispatch_pos = if (zoom - 1.0).abs() < f32::EPSILON {
-                position
+                live_pos
             } else {
-                point(position.x * zoom, position.y * zoom)
+                point(live_pos.x * zoom, live_pos.y * zoom)
             };
             window.dispatch_event(
                 PlatformInput::Scroll(ScrollEvent {

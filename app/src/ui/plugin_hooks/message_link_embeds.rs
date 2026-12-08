@@ -205,8 +205,11 @@ impl Root {
             ) {
                 continue;
             }
-            let (av_key, _) = avatar_source(&target.author);
+            let (av_key, av_url) = avatar_source(&target.author);
             let avatar = self.images.get(&av_key).cloned();
+            if avatar.is_none() {
+                self.want_image(av_key, av_url, cx);
+            }
             let snippet = preview_snippet(
                 &target.content,
                 target.attachments.len(),

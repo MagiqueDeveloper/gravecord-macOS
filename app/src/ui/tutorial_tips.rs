@@ -18,13 +18,15 @@ use super::{Root, color, icon, modal, motion};
 use crate::net::Request;
 use dc_state::{Channel, ChannelKind, Id};
 use gpui::{
-    Anchor, AnyElement, Context, FontWeight, IntoElement, Radians, SharedString, Transformation,
-    anchored, deferred, div, img, point, prelude::*, px, relative, svg,
+    Anchor, AnyElement, App, Bounds, ContentMask, Context, Element, ElementId, FontWeight,
+    GlobalElementId, InspectorElementId, IntoElement, LayoutId, Pixels, Radians, SharedString,
+    Transformation, Window, anchored, deferred, div, img, point, prelude::*, px, relative, svg,
 };
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::f32::consts::{FRAC_PI_2, PI};
+use std::rc::Rc;
 
 /// The side a tip's indicator sits on, or its popout opens to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,6 +169,217 @@ pub(super) struct Place {
 
 /// `animationContainer_hqoWiU`: the indicator is 36 by 36.
 pub(super) const INDICATOR: f32 = 36.;
+/// Extra pixels past the 36px indicator box reached by the pulsing `outer_ring` (`clamp(16., 44.)`).
+const OUTER_RING_BLEED: f32 = (44. - INDICATOR) / 2.;
+/// Vertical overlap of the docked floating `user-panel` over `sidebar-rows` (`sidebar` reserves
+/// `user_panel_height - 8`, `sidebar-rows` carries `mb(4.)`, and `user-panel` sits 8px off bottom).
+const USER_PANEL_OVERLAP: f32 = 12.;
+/// Deferred priority for channel-list indicators: above non-deferred `SidebarScrollbar`,
+/// `sidebar-resize-handle`, and sibling panes, and strictly below popouts/modals (`>= 1`).
+const INDICATOR_DEFERRED_PRIORITY: usize = 0;
+
+/// Bottom inset clipping deferred channel-list indicators above the docked floating user panel.
+fn channel_tip_bottom_inset(user_area_detached: bool, user_area_collapsed: bool) -> f32 {
+    if user_area_detached || user_area_collapsed {
+        0.
+    } else {
+        USER_PANEL_OVERLAP
+    }
+}
+
+/// Window-wide vertical clip `(top, bottom)` for a deferred channel-list indicator, or `None` when
+/// the indicator (including its pulsing outer ring) is completely outside the visible vertical band.
+fn deferred_vertical_clip(
+    indicator_top: f32,
+    indicator_bottom: f32,
+    mask_top: f32,
+    mask_bottom: f32,
+    bottom_inset: f32,
+) -> Option<(f32, f32)> {
+    let clip_bottom = (mask_bottom - bottom_inset).max(mask_top);
+    if clip_bottom <= mask_top {
+        return None;
+    }
+    if indicator_bottom + OUTER_RING_BLEED <= mask_top
+        || indicator_top - OUTER_RING_BLEED >= clip_bottom
+    {
+        return None;
+    }
+    Some((mask_top, clip_bottom))
+}
+
+/// Inner deferred wrapper that re-applies the vertical clip during `prepaint_deferred_draws` so
+/// hitboxes stay clipped to the scroll viewport (GPUI only applies `deferred_draw.content_mask`
+/// during paint).
+struct ClippedDeferredChild {
+    child: AnyElement,
+    clip: Rc<Cell<Option<ContentMask<Pixels>>>>,
+}
+
+impl Element for ClippedDeferredChild {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.with_content_mask(self.clip.get(), |window| {
+            self.child.prepaint(window, cx);
+        });
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
+}
+
+impl IntoElement for ClippedDeferredChild {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+/// Defers a channel-list indicator above `SidebarScrollbar` and the sidebar's right-edge clip
+/// (`.indicator_hqoWiU { z-index: 999 }`, module 600160 `P`) while keeping it vertically clipped to
+/// the scroll viewport above the floating user panel.
+struct DeferredIndicator {
+    child: Option<AnyElement>,
+    clip: Rc<Cell<Option<ContentMask<Pixels>>>>,
+    bottom_inset: f32,
+}
+
+impl DeferredIndicator {
+    fn new(child: AnyElement, bottom_inset: f32) -> Self {
+        let clip = Rc::new(Cell::new(None));
+        let wrapped = ClippedDeferredChild {
+            child,
+            clip: clip.clone(),
+        }
+        .into_any_element();
+        Self {
+            child: Some(wrapped),
+            clip,
+            bottom_inset,
+        }
+    }
+}
+
+impl Element for DeferredIndicator {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let layout_id = self.child.as_mut().unwrap().request_layout(window, cx);
+        (layout_id, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        _cx: &mut App,
+    ) {
+        let Some(child) = self.child.take() else {
+            return;
+        };
+        let mask = window.content_mask().bounds;
+        let Some((clip_top, clip_bottom)) = deferred_vertical_clip(
+            f32::from(bounds.top()),
+            f32::from(bounds.bottom()),
+            f32::from(mask.top()),
+            f32::from(mask.bottom()),
+            self.bottom_inset,
+        ) else {
+            return;
+        };
+        let clip = ContentMask {
+            bounds: Bounds::new(
+                point(px(0.), px(clip_top)),
+                gpui::size(window.viewport_size().width, px(clip_bottom - clip_top)),
+            ),
+        };
+        self.clip.set(Some(clip));
+        let element_offset = window.element_offset();
+        window.defer_draw(
+            child,
+            element_offset,
+            INDICATOR_DEFERRED_PRIORITY,
+            Some(clip),
+        );
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) {
+    }
+}
+
+impl IntoElement for DeferredIndicator {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
 
 /// `updateCache` of module 600160: the indicator's top left, from the anchor's box `(x, y, width, height)`.
 pub(super) fn indicator_origin(anchor: (f32, f32, f32, f32), place: Place) -> (f32, f32) {
@@ -587,7 +800,8 @@ impl Root {
                 CATEGORY_PLACE,
                 self.category_space_before() + 24.,
             ),
-            // GAP: the list clips the 16px the indicator reaches past the row's right edge.
+            // Module 616740 mounts `voice-conversations` without `inlineSpecs`, so module 600160 `P`
+            // draws it at `z-index: 999` past the sidebar's right edge and above its scrollbar.
             ChannelKind::Voice => (
                 "voice-conversations",
                 first_voice,
@@ -600,10 +814,18 @@ impl Root {
             ),
             _ => return None,
         };
-        if first != Some(channel.id) || !tips.should_show(id) {
+        if first != Some(channel.id) || !tips.should_show(id) || self.tutorial_has_layers() {
             return None;
         }
-        Some(self.tutorial_indicator(definition(id)?, inset(place, height), cx))
+        let indicator = self.tutorial_indicator(definition(id)?, inset(place, height), cx);
+        if self.splash_active() {
+            return Some(indicator);
+        }
+        let bottom_inset = channel_tip_bottom_inset(
+            super::plugin_hooks::collapsible_ui::user_area_detached(),
+            super::plugin_hooks::collapsible_ui::user_area_collapsed(),
+        );
+        Some(DeferredIndicator::new(indicator, bottom_inset).into_any_element())
     }
 
     /// `create-first-server`, or `create-more-servers` once the account owns a server (module 396655 `tX`), on the
@@ -767,12 +989,20 @@ impl Root {
         line
     }
 
-    /// The open tip's popout, beside its indicator (the indicators themselves are drawn in their targets, as module
-    /// 728321 renders `inlineSpecs` tips). Nothing while a layer (a dialog or Settings) is open (`hasLayers` of
-    /// component `P` in module 600160).
+    /// Approximates `LayerStore.hasLayers()` (module 186111) so tutorial indicators and popouts stay
+    /// hidden while a full-window layer is open (module 600160 `P`).
+    fn tutorial_has_layers(&self) -> bool {
+        self.settings.is_some()
+            || self.server_settings.is_some()
+            || self.channel_settings.is_some()
+            || self.quick_switcher.is_some()
+    }
+
+    /// The open tip's popout, beside its indicator (channel-list indicators defer above the sidebar
+    /// scrollbar via `DeferredIndicator`; other targets draw inline). Nothing while a layer (Settings
+    /// or Quick Switcher) or the loading splash is open (`hasLayers` of component `P` in module 600160).
     pub(super) fn tutorial_layer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        // GAP: `hasLayers` is approximated by Settings and the Quick Switcher.
-        if self.settings.is_some() || self.quick_switcher.is_some() {
+        if self.tutorial_has_layers() || self.splash_active() {
             return None;
         }
         let id = self.tutorial_tips.open?;
@@ -1507,5 +1737,242 @@ mod tests {
                 .1
                 .contains("next to any channel")
         );
+    }
+
+    #[test]
+    fn channel_tip_bottom_inset_tracks_docked_user_panel() {
+        assert_eq!(channel_tip_bottom_inset(false, false), USER_PANEL_OVERLAP);
+        assert_eq!(channel_tip_bottom_inset(true, false), 0.);
+        assert_eq!(channel_tip_bottom_inset(false, true), 0.);
+        assert_eq!(channel_tip_bottom_inset(true, true), 0.);
+    }
+
+    #[test]
+    fn deferred_clip_keeps_visible_indicators_and_culls_offscreen() {
+        // Viewport [80, 400] with 12px floating user-panel overlap -> clip band [80, 388].
+        assert_eq!(
+            deferred_vertical_clip(140., 176., 80., 400., 12.),
+            Some((80., 388.))
+        );
+        // Partially overlapping top header or bottom user-panel edge stays clipped, not culled.
+        assert_eq!(
+            deferred_vertical_clip(60., 96., 80., 400., 12.),
+            Some((80., 388.))
+        );
+        assert_eq!(
+            deferred_vertical_clip(370., 406., 80., 400., 12.),
+            Some((80., 388.))
+        );
+        // Outer ring bleed (4px) keeps an indicator just kissing the edge alive, then culls beyond it.
+        assert_eq!(
+            deferred_vertical_clip(41., 77., 80., 400., 12.),
+            Some((80., 388.))
+        );
+        assert_eq!(deferred_vertical_clip(40., 76., 80., 400., 12.), None);
+        assert_eq!(
+            deferred_vertical_clip(391., 427., 80., 400., 12.),
+            Some((80., 388.))
+        );
+        assert_eq!(deferred_vertical_clip(392., 428., 80., 400., 12.), None);
+        // Collapsed viewport band produces no deferred draw.
+        assert_eq!(deferred_vertical_clip(80., 116., 80., 92., 12.), None);
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod deferred_tests {
+    use super::*;
+    use gpui::{DispatchPhase, HitboxBehavior, MouseButton, Render, ScrollHandle, canvas};
+
+    struct SidebarFixture {
+        scroll: ScrollHandle,
+        paint_order: Rc<RefCell<Vec<&'static str>>>,
+        indicator_mask: Rc<RefCell<Option<Bounds<Pixels>>>>,
+        indicator_clicks: Rc<Cell<usize>>,
+        scrollbar_clicks: Rc<Cell<usize>>,
+        row_top: f32,
+    }
+
+    impl Render for SidebarFixture {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let paint_ind = self.paint_order.clone();
+            let mask_cell = self.indicator_mask.clone();
+            let clicks_ind = self.indicator_clicks.clone();
+            let paint_bar = self.paint_order.clone();
+            let clicks_bar = self.scrollbar_clicks.clone();
+
+            let probe = canvas(
+                |_, _, _| {},
+                move |_, _, window, _| {
+                    paint_ind.borrow_mut().push("indicator");
+                    *mask_cell.borrow_mut() = Some(window.content_mask().bounds);
+                },
+            )
+            .absolute()
+            .size_full();
+
+            let indicator = div()
+                .id("test-tutorial-indicator")
+                .occlude()
+                .absolute()
+                .right(px(-16.))
+                .top(px(self.row_top))
+                .size(px(INDICATOR))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    clicks_ind.set(clicks_ind.get() + 1);
+                })
+                .child(probe)
+                .into_any_element();
+
+            let scrollbar_overlay = canvas(
+                |bounds, window, _| {
+                    let gutter = Bounds::new(
+                        point(bounds.right() - px(12.), bounds.top()),
+                        gpui::size(px(8.), bounds.size.height),
+                    );
+                    window.insert_hitbox(gutter, HitboxBehavior::Normal)
+                },
+                move |_, hit, window, _| {
+                    paint_bar.borrow_mut().push("scrollbar");
+                    let clicks = clicks_bar.clone();
+                    window.on_mouse_event(
+                        move |event: &gpui::MouseDownEvent, phase, window, cx| {
+                            if phase == DispatchPhase::Bubble
+                                && event.button == MouseButton::Left
+                                && hit.is_hovered(window)
+                            {
+                                clicks.set(clicks.get() + 1);
+                                cx.stop_propagation();
+                            }
+                        },
+                    );
+                },
+            )
+            .absolute()
+            .inset_0();
+
+            // Window 400x300: 40px header, then 200x200 clipped sidebar with sibling scrollbar overlay.
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(div().flex_none().h(px(40.)))
+                .child(
+                    div()
+                        .w(px(200.))
+                        .h(px(200.))
+                        .relative()
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .id("test-sidebar-scroll")
+                                .track_scroll(&self.scroll)
+                                .overflow_y_scroll()
+                                .size_full()
+                                .child(
+                                    div().relative().w_full().h(px(600.)).child(
+                                        DeferredIndicator::new(indicator, USER_PANEL_OVERLAP),
+                                    ),
+                                ),
+                        )
+                        .child(scrollbar_overlay),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn channel_indicator_paints_above_scrollbar_and_clips_only_vertically(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let paint_order = Rc::new(RefCell::new(Vec::new()));
+        let indicator_mask = Rc::new(RefCell::new(None));
+        let indicator_clicks = Rc::new(Cell::new(0));
+        let scrollbar_clicks = Rc::new(Cell::new(0));
+        let (view, cx) = cx.add_window_view(|_, _| SidebarFixture {
+            scroll: ScrollHandle::new(),
+            paint_order: paint_order.clone(),
+            indicator_mask: indicator_mask.clone(),
+            indicator_clicks: indicator_clicks.clone(),
+            scrollbar_clicks: scrollbar_clicks.clone(),
+            row_top: 60.,
+        });
+        cx.update(|window, _| {
+            window.resize(gpui::size(px(400.), px(300.)));
+            window.activate_window();
+            paint_order.borrow_mut().clear();
+            *indicator_mask.borrow_mut() = None;
+            window.refresh();
+        });
+        cx.run_until_parked();
+
+        // On every painted frame, the indicator draws strictly AFTER the sibling scrollbar overlay.
+        {
+            let order = paint_order.borrow();
+            assert!(!order.is_empty(), "expected at least one painted frame");
+            for pair in order.chunks(2) {
+                assert_eq!(pair, &["scrollbar", "indicator"]);
+            }
+        }
+
+        // Horizontally unclipped past the 200px sidebar; vertically clipped to [40, 240 - 12].
+        let mask = indicator_mask
+            .borrow()
+            .expect("visible indicator should paint");
+        assert_eq!(f32::from(mask.left()), 0.);
+        assert!(f32::from(mask.right()) >= 399.);
+        assert!((f32::from(mask.top()) - 40.).abs() < 1.);
+        assert!((f32::from(mask.bottom()) - 228.).abs() < 1.);
+
+        // Clicking inside the scrollbar gutter (x=192) over the indicator (x=180..216, y=100..136)
+        // must hit the indicator instead of the scrollbar beneath it.
+        cx.simulate_click(point(px(192.), px(118.)), gpui::Modifiers::default());
+        assert_eq!(indicator_clicks.get(), 1);
+        assert_eq!(scrollbar_clicks.get(), 0);
+
+        // Partially straddling the docked user-panel edge (y=216..252 across clip_bottom=228):
+        // the visible portion intercepts clicks over the scrollbar, while the clipped portion below
+        // y=228 does not steal clicks.
+        paint_order.borrow_mut().clear();
+        *indicator_mask.borrow_mut() = None;
+        view.update(cx, |fixture, cx| {
+            fixture.row_top = 176.;
+            cx.notify();
+        });
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        assert!(indicator_mask.borrow().is_some());
+        cx.simulate_click(point(px(192.), px(222.)), gpui::Modifiers::default());
+        assert_eq!(indicator_clicks.get(), 2);
+        assert_eq!(scrollbar_clicks.get(), 0);
+        cx.simulate_click(point(px(192.), px(234.)), gpui::Modifiers::default());
+        assert_eq!(indicator_clicks.get(), 2);
+        assert_eq!(scrollbar_clicks.get(), 1);
+
+        // Moving the indicator into the docked user-panel overlap (y=233..269, past 228 + 4 bleed)
+        // culls both paint and hit-testing.
+        paint_order.borrow_mut().clear();
+        *indicator_mask.borrow_mut() = None;
+        view.update(cx, |fixture, cx| {
+            fixture.row_top = 193.;
+            cx.notify();
+        });
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        {
+            let order = paint_order.borrow();
+            assert!(!order.is_empty(), "expected scrollbar frame after scroll");
+            assert!(order.iter().all(|&entry| entry == "scrollbar"), "{order:?}");
+        }
+        assert!(indicator_mask.borrow().is_none());
+
+        // Clicking the scrollbar gutter at y=234 still reaches the scrollbar with no ghost hitbox.
+        cx.simulate_click(point(px(192.), px(234.)), gpui::Modifiers::default());
+        assert_eq!(indicator_clicks.get(), 2);
+        assert_eq!(scrollbar_clicks.get(), 2);
     }
 }

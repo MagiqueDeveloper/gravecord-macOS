@@ -58,6 +58,14 @@ impl Clip {
         })
     }
 
+    /// Zero-copy variant of [`Self::from_file`] for an already-shared attachment buffer.
+    pub fn from_shared_file(bytes: Arc<Vec<u8>>) -> Result<Self, &'static str> {
+        let sound = crate::sound::decode_attachment_shared(bytes)?;
+        Ok(Self {
+            samples: crate::sound::render(&sound, RATE as u32, 1, 1.0),
+        })
+    }
+
     pub fn from_samples(samples: Vec<f32>) -> Self {
         Self { samples }
     }

@@ -100,6 +100,40 @@ pub fn rtp_ticks(elapsed: std::time::Duration) -> u32 {
     (elapsed.as_micros() * 90 / 1000) as u32
 }
 
+static OPENH264_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+#[cfg(test)]
+thread_local! {
+    static OPENH264_TEST_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether software OpenH264 H.264 encode/decode fallback is allowed (`voice_and_video_openh264`, default `true`).
+pub fn openh264_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = OPENH264_TEST_OVERRIDE.with(std::cell::Cell::get) {
+        return enabled;
+    }
+    OPENH264_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Enables or disables software OpenH264 H.264 encode/decode fallback.
+pub fn set_openh264_enabled(enabled: bool) {
+    OPENH264_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn with_openh264_override<R>(enabled: bool, run: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            OPENH264_TEST_OVERRIDE.with(|cell| cell.set(self.0));
+        }
+    }
+    let previous = OPENH264_TEST_OVERRIDE.with(|cell| cell.replace(Some(enabled)));
+    let _reset = Reset(previous);
+    run()
+}
+
 /// Releases pooled row-band conversion staging, worker output, scratch, and axis-cache buffers without spawning
 /// worker threads if the pool has not been used yet.
 pub fn trim_scratch() {

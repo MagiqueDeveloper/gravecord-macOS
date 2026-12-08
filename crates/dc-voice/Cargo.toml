@@ -41,6 +41,7 @@ tract-hir.workspace = true
 tract-onnx.workspace = true
 tract-pulse.workspace = true
 serde_json.workspace = true
+socket2 = "0.6"
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 tracing.workspace = true

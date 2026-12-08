@@ -108,38 +108,80 @@ impl Root {
             }
         };
         let keys = self.clips.panel_keys();
-        let hint = (self.clips_enabled()
-            && !keys.is_empty()
+        let show_clips = self.clips_enabled()
             && self.pref_on("activity_privacy_setting", true)
-            && self.stores.status != "invisible")
-            .then(|| {
-                let runs = dc_intl::format_runs("ESZwQX", &[("keybind", keys.join("+").into())]);
-                let parts = runs.into_iter().map(|(text, tag)| {
-                    if tag.as_deref() == Some("keybindHook") {
-                        div()
-                            .flex()
-                            .gap(px(3.))
-                            .children(keys.iter().cloned().map(keycap))
-                            .into_any_element()
-                    } else {
-                        div().child(text.trim().to_owned()).into_any_element()
-                    }
-                });
-                div()
-                    .parity("running-game-clip-hint")
-                    // `clipKeybindHint_OAv3mC`: no height of its own and no `nowrap`, so a longer locale wraps
-                    // the words and the row grows instead of drawing over the next one.
-                    .mt(px(2.))
-                    .min_h(px(16.))
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .text_size(px(12.))
-                    .line_height(px(16.))
-                    .font_weight(FontWeight(500.))
-                    .text_color(color("--text-subtle"))
-                    .children(parts)
+            && self.stores.status != "invisible";
+        let clip_button = show_clips.then(|| {
+            let clip_tip = if keys.is_empty() {
+                dc_intl::t!("s52pju").to_owned()
+            } else {
+                format!("{} ({})", dc_intl::t!("s52pju"), keys.join("+"))
+            };
+            let btn = div()
+                .id("running-game-clip")
+                .parity("running-game-clip")
+                .size(px(32.))
+                .rounded(px(8.))
+                .text_color(color("--icon-subtle"))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|style| {
+                    style
+                        .bg(color("--control-secondary-background-hover"))
+                        .text_color(color("--interactive-text-hover"))
+                })
+                .on_click(cx.listener(|root, _, _, cx| {
+                    root.clips_save(cx);
+                    cx.notify();
+                }))
+                .child(svg().path("icons/clips_auto.svg").size(px(20.)));
+            let clip_handle = self.stop("tool-running-game-clip", cx);
+            let btn = super::keyboard::focusable(
+                btn,
+                &clip_handle,
+                self.modal_open() == 0,
+                self.keyboard_mode(),
+            );
+            self.with_tip(
+                "running-game-clip",
+                super::tooltip::Tip::body(
+                    super::tooltip::Body::Text(clip_tip.into()),
+                    super::tooltip::Side::Top,
+                ),
+                btn,
+                cx,
+            )
+        });
+        let hint = (show_clips && !keys.is_empty()).then(|| {
+            let runs = dc_intl::format_runs("ESZwQX", &[("keybind", keys.join("+").into())]);
+            let parts = runs.into_iter().map(|(text, tag)| {
+                if tag.as_deref() == Some("keybindHook") {
+                    div()
+                        .flex()
+                        .gap(px(3.))
+                        .children(keys.iter().cloned().map(keycap))
+                        .into_any_element()
+                } else {
+                    div().child(text.trim().to_owned()).into_any_element()
+                }
             });
+            div()
+                .parity("running-game-clip-hint")
+                // `clipKeybindHint_OAv3mC`: no height of its own and no `nowrap`, so a longer locale wraps
+                // the words and the row grows instead of drawing over the next one.
+                .mt(px(2.))
+                .min_h(px(16.))
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .font_weight(FontWeight(500.))
+                .text_color(color("--text-subtle"))
+                .children(parts)
+        });
         Some(
             div()
                 .id("running-game-panel")
@@ -172,7 +214,16 @@ impl Root {
                         )
                         .children(hint),
                 )
-                .child(div().ml(px(4.)).flex_none().child(button))
+                .child(
+                    div()
+                        .ml(px(4.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .children(clip_button)
+                        .child(button),
+                )
                 .into_any_element(),
         )
     }

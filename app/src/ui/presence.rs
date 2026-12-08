@@ -5,6 +5,25 @@ use dc_state::{Id, User, presence::activity_text};
 use gpui::{AnyElement, FontWeight, IntoElement, div, img, prelude::*, px};
 use serde_json::Value;
 
+/// Fallback voice presence line (`ActivityStatus`, module 342312): shown only when no higher-priority
+/// activity leads, while still incrementing the `+N` count alongside running activities.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum VoiceStatus {
+    Call,
+    Voice,
+    Stage,
+}
+
+impl VoiceStatus {
+    fn glyph_and_label(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Call => ("status_in_call", dc_intl::t("9FaEzi")),
+            Self::Voice => ("voice_status_in_voice", dc_intl::t("msxteM")),
+            Self::Stage => ("stage_channel", dc_intl::t("QygGCN")),
+        }
+    }
+}
+
 fn emoji_source(emoji: &Value) -> Option<String> {
     if let Some(id) = emoji["id"].as_str() {
         Some(format!(
@@ -178,7 +197,23 @@ impl Root {
         line: f32,
         tint: &'static str,
     ) -> Option<AnyElement> {
-        self.presence_line_inner(user, guild, compact, line, tint, None, false)
+        self.presence_line_inner(user, guild, compact, line, tint, None, false, None, false)
+    }
+
+    /// Account panel status line (`panels_pog62O`): follows `ActivityStatus` precedence so a running game/activity
+    /// stays visible with its `+N` count even while connected to a call, and falls back to `In a call` / `In voice`
+    /// / `In a stage` when no higher-priority activity leads (or while invisible/before presence arrives).
+    pub(super) fn account_presence_line(
+        &self,
+        user: &User,
+        own_voice: Option<VoiceStatus>,
+        sharing: bool,
+        line: f32,
+        tint: &'static str,
+    ) -> Option<AnyElement> {
+        self.presence_line_inner(
+            user, None, true, line, tint, None, false, own_voice, sharing,
+        )
     }
 
     /// The line where the pinned client draws module 342312's `ActivityStatus` (the member list and the DM list),
@@ -195,7 +230,17 @@ impl Root {
     ) -> Option<AnyElement> {
         let (icons, remove_game) = self.better_activities_status(user, guild, place, tint, cx);
         // Module 342312 gives the line no click of its own: a click on it is the row's (the member's popout, the DM).
-        self.presence_line_inner(user, guild, true, line, tint, icons, remove_game)
+        self.presence_line_inner(
+            user,
+            guild,
+            true,
+            line,
+            tint,
+            icons,
+            remove_game,
+            None,
+            false,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -208,22 +253,38 @@ impl Root {
         tint: &'static str,
         icons: Option<AnyElement>,
         remove_game: bool,
+        voice_override: Option<VoiceStatus>,
+        sharing_override: bool,
     ) -> Option<AnyElement> {
         if self.is_blocked(user.id) || self.stores.is_ignored(user.id) {
             return None;
         }
-        let presence = self.stores.presence.get(user.id, guild)?;
-        if matches!(presence.status.as_str(), "offline" | "invisible") {
+        let presence = self
+            .stores
+            .presence
+            .get(user.id, guild)
+            .filter(|presence| !matches!(presence.status.as_str(), "offline" | "invisible"));
+        if presence.is_none() && voice_override.is_none() && !sharing_override {
             return None;
         }
-        let custom = presence.custom();
-        let voice = self.voice_activity(user.id, guild);
-        let stream = voice.is_some() && self.streams_in(user.id, guild);
-        let (game_name, activities) =
-            stream_entries(&presence.activities, presence.visible_activities(), stream);
+        let custom = presence.and_then(|p| p.custom());
+        let voice = voice_override.or_else(|| {
+            self.voice_activity(user.id, guild).map(|stage| {
+                if stage {
+                    VoiceStatus::Stage
+                } else {
+                    VoiceStatus::Voice
+                }
+            })
+        });
+        let stream = sharing_override || (voice.is_some() && self.streams_in(user.id, guild));
+        let empty_activities: &[Value] = &[];
+        let raw_activities = presence.map_or(empty_activities, |p| p.activities.as_slice());
+        let visible_activities = presence.map_or_else(Vec::new, |p| p.visible_activities());
+        let (game_name, activities) = stream_entries(raw_activities, visible_activities, stream);
         let first = activities.first().copied();
         // `Y`: the activities, plus one for the stream or else for the voice channel.
-        let total = activities.len() + usize::from(voice.is_some());
+        let total = activities.len() + usize::from(stream || voice.is_some());
         if custom.is_none() && total == 0 {
             return None;
         }
@@ -237,7 +298,11 @@ impl Root {
             // `R`: the TV glyph and the game's name, or "Sharing their screen" (`eXan7B`).
             if !user.bot {
                 row = row.child(icon(
-                    "activity_tv",
+                    if sharing_override {
+                        "voice_status_sharing"
+                    } else {
+                        "activity_tv"
+                    },
                     if compact { 12. } else { 14. },
                     "--status-positive",
                 ));
@@ -280,20 +345,17 @@ impl Root {
         if !remove_game
             && !stream
             && first.is_none()
-            && let Some(stage) = voice
+            && let Some(kind) = voice
         {
+            let (glyph, label) = kind.glyph_and_label();
             row = row
                 .child(icon(
-                    "voice_status_in_voice",
+                    glyph,
                     if compact { 12. } else { 14. },
                     "--status-positive",
                 ))
                 .when(!hide_activity_text, |this| {
-                    this.child(truncated(dc_intl::t(if stage {
-                        "QygGCN"
-                    } else {
-                        "msxteM"
-                    })))
+                    this.child(truncated(label.to_owned()))
                 });
             has_content = true;
         }
@@ -566,42 +628,33 @@ mod layout_tests {
                     .flex_none()
                     .items_center()
                     .gap(px(3.))
-                    .child(
-                        div()
-                            .relative()
-                            .size(px(15.))
-                            .child(probe(slot)),
-                    )
+                    .child(div().relative().size(px(15.)).child(probe(slot)))
             };
-            div()
-                .flex()
-                .flex_col()
-                .items_start()
-                .child(
-                    div()
-                        .relative()
-                        .w(px(188.))
-                        .flex()
-                        .flex_col()
-                        .items_start()
-                        .child(probe(self.column.clone()))
-                        .child(
-                            sub_text().child(
-                                activity_row(true, 16.).child(icon_strip(self.lone_icon.clone())),
-                            ),
-                        )
-                        .child(
-                            sub_text().child(
-                                activity_row(true, 16.)
-                                    .child(
-                                        truncated("Fortnite")
-                                            .relative()
-                                            .child(probe(self.paired_text.clone())),
-                                    )
-                                    .child(icon_strip(self.paired_icon.clone())),
-                            ),
+            div().flex().flex_col().items_start().child(
+                div()
+                    .relative()
+                    .w(px(188.))
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .child(probe(self.column.clone()))
+                    .child(
+                        sub_text().child(
+                            activity_row(true, 16.).child(icon_strip(self.lone_icon.clone())),
                         ),
-                )
+                    )
+                    .child(
+                        sub_text().child(
+                            activity_row(true, 16.)
+                                .child(
+                                    truncated("Fortnite")
+                                        .relative()
+                                        .child(probe(self.paired_text.clone())),
+                                )
+                                .child(icon_strip(self.paired_icon.clone())),
+                        ),
+                    ),
+            )
         }
     }
 

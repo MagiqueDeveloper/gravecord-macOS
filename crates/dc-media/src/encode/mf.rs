@@ -287,6 +287,20 @@ const fn clips_vbv_buffer_bytes(target_bps: u32) -> u32 {
     target_bps / 4
 }
 
+/// 0.5-second VBV buffer size in bytes for live Go Live / camera CBR (`target_bps / 16`), clamped so
+/// startup bitrates scale cleanly as BWE ramps up while bounding IDR bursts.
+#[inline]
+const fn live_vbv_buffer_bytes(target_bps: u32) -> u32 {
+    let bytes = target_bps / 16;
+    if bytes < 32_000 {
+        32_000
+    } else if bytes > 1_500_000 {
+        1_500_000
+    } else {
+        bytes
+    }
+}
+
 /// Peak bitrate (`2x target`) for Clips `PeakConstrainedVBR`.
 #[inline]
 const fn clips_max_bitrate(target_bps: u32) -> u32 {
@@ -303,7 +317,9 @@ unsafe fn apply_codec_api(
     unsafe {
         let low_latency = !clips_preset;
         let _ = codec.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(low_latency));
-        // 0 is fastest, 100 slowest/highest GPU load: live WebRTC keeps balanced 50, standalone Clips uses 75.
+        // 0 is fastest, 100 slowest/highest GPU load: standalone Clips uses 75 for offline quality,
+        // while live screen shares and cameras use balanced 50 so busy GPUs stay comfortably inside
+        // the 16.6 ms 60 fps frame budget without stalling/reopening the MFT.
         let qvs = if clips_preset { 75_u32 } else { 50_u32 };
         let quality_ok = codec
             .SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(qvs))
@@ -339,12 +355,12 @@ unsafe fn apply_codec_api(
             max_bitrate_headroom(config.bitrate)
         };
         let _ = codec.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(max_bps));
-        if clips_preset {
-            let _ = codec.SetValue(
-                &CODECAPI_AVEncCommonBufferSize,
-                &VARIANT::from(clips_vbv_buffer_bytes(config.bitrate)),
-            );
-        }
+        let vbv_bytes = if clips_preset {
+            clips_vbv_buffer_bytes(config.bitrate)
+        } else {
+            live_vbv_buffer_bytes(config.bitrate)
+        };
+        let _ = codec.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(vbv_bytes));
         let _ = codec.SetValue(
             &CODECAPI_AVEncMPVDefaultBPictureCount,
             &VARIANT::from(0_u32),
@@ -699,26 +715,26 @@ impl Encoder {
             input_res?;
 
             // Re-apply and read back `ICodecAPI` rate-control properties AFTER media-type negotiation because hardware
-            // MFTs (e.g. `nvEncMFTH264`) can reset or ignore pre-negotiation settings.
-            if clips_preset {
-                let (post_q, post_vbr) =
-                    apply_codec_api(&codec, config, gop_override, clips_preset);
-                let rb = readback_codec_api(&codec);
-                tracing::debug!(
-                    negotiated_profile,
-                    bt709,
-                    post_q,
-                    post_vbr,
-                    low_latency = ?rb.low_latency,
-                    quality_vs_speed = ?rb.quality_vs_speed,
-                    rate_control_mode = ?rb.rate_control_mode,
-                    mean_bitrate = ?rb.mean_bitrate,
-                    max_bitrate = ?rb.max_bitrate,
-                    buffer_size_bytes = ?rb.buffer_size_bytes,
-                    b_pictures = ?rb.b_pictures,
-                    "clips hardware H.264 encoder codec API readback (post-negotiation)"
-                );
-            }
+            // MFTs (e.g. `nvEncMFTH264`) can reset or ignore pre-negotiation settings on both live and Clips sessions.
+            let (post_q, post_vbr) =
+                apply_codec_api(&codec, config, gop_override, clips_preset);
+            let rb = readback_codec_api(&codec);
+            tracing::debug!(
+                clips_preset,
+                content = ?config.content,
+                negotiated_profile,
+                bt709,
+                post_q,
+                post_vbr,
+                low_latency = ?rb.low_latency,
+                quality_vs_speed = ?rb.quality_vs_speed,
+                rate_control_mode = ?rb.rate_control_mode,
+                mean_bitrate = ?rb.mean_bitrate,
+                max_bitrate = ?rb.max_bitrate,
+                buffer_size_bytes = ?rb.buffer_size_bytes,
+                b_pictures = ?rb.b_pictures,
+                "hardware H.264 encoder codec API readback (post-negotiation)"
+            );
             let sequence_header = transform
                 .GetOutputCurrentType(0)
                 .ok()
@@ -797,12 +813,14 @@ impl Encoder {
             let _ = self
                 .codec
                 .SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(max_bps));
-            if self.clips_preset {
-                let _ = self.codec.SetValue(
-                    &CODECAPI_AVEncCommonBufferSize,
-                    &VARIANT::from(clips_vbv_buffer_bytes(bitrate)),
-                );
-            }
+            let vbv_bytes = if self.clips_preset {
+                clips_vbv_buffer_bytes(bitrate)
+            } else {
+                live_vbv_buffer_bytes(bitrate)
+            };
+            let _ = self
+                .codec
+                .SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(vbv_bytes));
             self.codec
                 .SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bitrate))
                 .map_err(|e| failed("set bitrate", e))

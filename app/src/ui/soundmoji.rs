@@ -7,8 +7,7 @@
 //! (`hsla(0,0%,100%,.5)`), its pressed background and its box shadows are not drawn (the inline layout has no
 //! per-piece border hover or shadow), and its line does not grow for the chip's 2px margins. The tooltip is the
 //! sound's name over "Click to hear sound" (`D6eYmf`), without the BETA banner and soundboard icon of 456086 `H`.
-//! The soundmoji volume is the setting's default (100, `soundmojiVolume` of module 253932): the app does not read
-//! that user setting yet.
+//! The soundmoji volume reads `voice_and_video.soundmoji_volume` (5.11, `audio.soundmoji_volume`, default 100).
 
 use super::{Root, color, icon};
 use crate::inline::BoxStyle;
@@ -336,7 +335,11 @@ impl Root {
             return;
         }
         let output_gain = dc_voice::prefs().output_gain();
-        let official = super::soundboard::playback_volume(sound.volume, 100., output_gain);
+        let official = super::soundboard::playback_volume(
+            sound.volume,
+            super::settings::soundmoji_volume(),
+            output_gain,
+        );
         let factor = super::soundboard::engine_factor(official, output_gain);
         let handle = dc_voice::sound::Handle::new();
         if let Some((_, before)) = PLAYING.with(|playing| {
@@ -592,6 +595,9 @@ impl Root {
                                 if let Some(s) = this.soundmoji_popout.as_mut() {
                                     s.volume_pct = step;
                                 }
+                                let volume = super::audio_menu::slider_to_volume(f32::from(step));
+                                super::settings::set_soundmoji_volume(volume);
+                                this.soundmoji_volume_moved();
                                 cx.notify();
                             }))
                     }),

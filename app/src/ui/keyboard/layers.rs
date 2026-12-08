@@ -639,12 +639,39 @@ impl Root {
 
     /// `ContextMenuStore` (module 712687): opening any context menu closes any other open context menu first.
     pub(in crate::ui) fn close_all_context_menus(&mut self) {
-        self.clear_transient_hovers();
+        self.close_all_context_menus_keeping_hover(None);
+    }
+
+    /// Like [`Self::close_all_context_menus`], keeping an owning interactive `hover_popout` open when the new
+    /// context menu was triggered from inside that hover card (e.g. an activity card's `...` More button).
+    pub(in crate::ui) fn close_all_context_menus_keeping_hover(&mut self, keep_hover: Option<&str>) {
+        let keep = keep_hover.filter(|owner| self.hover_popout.shown(owner));
+        if keep.is_none() {
+            self.clear_transient_hovers();
+        } else {
+            self.hovered = None;
+            self.hovered_rail_dm = None;
+            self.hovered_nameplate = None;
+            self.account_panel_hovered = false;
+            self.group_header_hover = false;
+            self.hovered_welcome = false;
+        }
+        self.distributor_menu = None;
+        if let Some(prev_owner) = self.distributor_menu_hover_owner.take()
+            && keep != Some(prev_owner.as_ref())
+        {
+            let _ = self.hover_popout.set_pinned(&prev_owner, false);
+        }
         self.tip = None;
         self.tip_pending = None;
         self.menu = None;
         self.submenu = None;
-        self.context.open = None;
+        if let Some(prev) = self.context.open.take()
+            && let Some(prev_owner) = prev.hover_owner
+            && keep != Some(prev_owner.as_ref())
+        {
+            let _ = self.hover_popout.set_pinned(&prev_owner, false);
+        }
         if matches!(
             self.vv.menu,
             Some(

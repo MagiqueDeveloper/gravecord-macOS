@@ -695,39 +695,73 @@ async fn run(
 #[cfg(windows)]
 pub(crate) fn protocol_registered() -> bool {
     use windows::{
-        Win32::UI::Shell::{
-            ASSOCF_IS_PROTOCOL, ASSOCF_NOFIXUPS, ASSOCSTR_EXECUTABLE, AssocQueryStringW,
+        Win32::{
+            System::Registry::{HKEY, HKEY_CLASSES_ROOT, KEY_READ, RegCloseKey, RegOpenKeyExW},
+            UI::Shell::{
+                ASSOCF_IS_PROTOCOL, ASSOCF_NOFIXUPS, ASSOCSTR, ASSOCSTR_COMMAND,
+                ASSOCSTR_EXECUTABLE, AssocQueryStringW,
+            },
         },
         core::{PWSTR, w},
     };
-    let mut length = 0;
-    // The first query sizes the UTF-16 output; the second resolves the registered protocol handler.
-    unsafe {
-        let _ = AssocQueryStringW(
-            ASSOCF_IS_PROTOCOL | ASSOCF_NOFIXUPS,
-            ASSOCSTR_EXECUTABLE,
-            w!("spotify"),
-            w!("open"),
-            None,
-            &mut length,
-        );
-        if !(2..=32768).contains(&length) {
-            return false;
+    let assoc_ok = |kind: ASSOCSTR| -> bool {
+        let mut length = 0;
+        unsafe {
+            let _ = AssocQueryStringW(
+                ASSOCF_IS_PROTOCOL | ASSOCF_NOFIXUPS,
+                kind,
+                w!("spotify"),
+                w!("open"),
+                None,
+                &mut length,
+            );
+            if !(2..=32768).contains(&length) {
+                return false;
+            }
+            let mut buffer = vec![0u16; length as usize];
+            AssocQueryStringW(
+                ASSOCF_IS_PROTOCOL | ASSOCF_NOFIXUPS,
+                kind,
+                w!("spotify"),
+                w!("open"),
+                Some(PWSTR(buffer.as_mut_ptr())),
+                &mut length,
+            )
+            .is_ok()
         }
-        let mut buffer = vec![0u16; length as usize];
-        AssocQueryStringW(
-            ASSOCF_IS_PROTOCOL | ASSOCF_NOFIXUPS,
-            ASSOCSTR_EXECUTABLE,
+    };
+    if assoc_ok(ASSOCSTR_EXECUTABLE) || assoc_ok(ASSOCSTR_COMMAND) {
+        return true;
+    }
+    // Microsoft Store (MSIX) and DelegateExecute handlers can register `HKCR\spotify` without
+    // returning a classic executable path from `AssocQueryStringW`.
+    unsafe {
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CLASSES_ROOT,
             w!("spotify"),
-            w!("open"),
-            Some(PWSTR(buffer.as_mut_ptr())),
-            &mut length,
+            Some(0),
+            KEY_READ,
+            &mut key,
         )
         .is_ok()
+        {
+            let _ = RegCloseKey(key);
+            return true;
+        }
     }
+    false
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub(crate) fn protocol_registered() -> bool {
+    std::process::Command::new("xdg-mime")
+        .args(["query", "default", "x-scheme-handler/spotify"])
+        .output()
+        .is_ok_and(|out| out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub(crate) fn protocol_registered() -> bool {
     false
 }

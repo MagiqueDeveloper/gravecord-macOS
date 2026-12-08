@@ -1856,6 +1856,11 @@ impl Root {
         self.clips.save();
         self.clips_sync_engine();
         self.sync_clips_hook();
+        if key == ENABLE
+            && let Some(call) = self.call.as_ref()
+        {
+            self.send_voice_state(call.guild, Some(call.channel));
+        }
         true
     }
 
@@ -2343,7 +2348,10 @@ mod tests {
         assert!(state.apply_recorded_part(KEYBOARD_KEY, 67));
         assert_eq!(state.keybind, vec![[0, 165, 1], [0, 67, 1]]);
         assert_eq!(state.keybind_label().as_deref(), Some("RIGHT ALT + C"));
-        assert_eq!(keybind_from_value(&json!(state.keybind)), Some(state.keybind.clone()));
+        assert_eq!(
+            keybind_from_value(&json!(state.keybind)),
+            Some(state.keybind.clone())
+        );
         assert!(!state.apply_recorded_release(KEYBOARD_KEY, 67));
         raw.observe(165, false);
         assert_eq!(state.apply_raw_modifier(true, 165, false), (false, true));
@@ -2354,10 +2362,19 @@ mod tests {
         state.recording = true;
         state.recording_held.clear();
         state.held_modifiers.clear();
-        assert_eq!(state.apply_modifier_codes(true, &[163], silent), (true, false));
-        assert_eq!(state.apply_modifier_codes(true, &[163, 161], silent), (true, false));
+        assert_eq!(
+            state.apply_modifier_codes(true, &[163], silent),
+            (true, false)
+        );
+        assert_eq!(
+            state.apply_modifier_codes(true, &[163, 161], silent),
+            (true, false)
+        );
         assert_eq!(state.keybind, vec![[0, 163, 1], [0, 161, 1]]);
-        assert_eq!(state.apply_modifier_codes(true, &[161], silent), (false, false));
+        assert_eq!(
+            state.apply_modifier_codes(true, &[161], silent),
+            (false, false)
+        );
         assert!(state.recording);
         assert_eq!(state.apply_modifier_codes(true, &[], silent), (false, true));
         assert!(!state.recording);

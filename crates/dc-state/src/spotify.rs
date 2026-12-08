@@ -663,6 +663,10 @@ impl SpotifyStore {
         !self.sockets.is_empty()
     }
 
+    pub fn protocol_registered(&self) -> bool {
+        self.protocol_registered
+    }
+
     pub fn syncing_with(&self) -> Option<&SyncingWith> {
         self.syncing.as_ref()
     }

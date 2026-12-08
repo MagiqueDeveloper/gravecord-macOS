@@ -651,7 +651,7 @@ impl Root {
             .unwrap_or_else(|| "Launch".to_owned());
         let commands: Vec<super::slash::Cmd> = index
             .as_ref()
-            .map(super::slash::index_commands)
+            .map(|index| super::slash::index_commands_for(index, me))
             .unwrap_or_default()
             .into_iter()
             .filter(|command| command.app_id == app_id)

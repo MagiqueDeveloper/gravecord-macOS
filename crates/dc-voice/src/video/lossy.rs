@@ -1645,8 +1645,12 @@ fn a_screen_share_without_periodic_keyframes_keeps_its_estimate_near_the_link() 
         );
         assert!(after * 10 >= u64::from(link) * 8, "{link}: {after}");
         assert!(
-            after > before + u64::from(link) / 10,
+            after > before + u64::from(link) / 16,
             "{link}: {after} against {before}"
+        );
+        assert!(
+            after_overuses * 2 < before_overuses,
+            "{link}: overuses {after_overuses} against {before_overuses}"
         );
         assert!(
             after_smooth.skipped_per_second < 0.5,

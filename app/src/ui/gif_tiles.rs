@@ -93,10 +93,11 @@ macro_rules! lost {
 const TOTAL_DECODED: usize = 64 * 1024 * 1024;
 /// Maximum frames in a looping tile eligible for in-memory playback caching after round 1.
 const MAX_CACHED_LOOP_FRAMES: usize = 240;
-/// Maximum decoded RGBA bytes kept for one cached looping tile (small avatars, icons, and decorations).
-const MAX_CACHED_LOOP_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum decoded RGBA bytes kept for one cached looping tile (avatars, decorations, icons, and profile banners so
+/// they promote out of software `gif-stream` re-decoding after round 1 instead of running slowly on CPU).
+const MAX_CACHED_LOOP_BYTES: usize = 10 * 1024 * 1024;
 /// Global cap on decoded RGBA bytes kept across all cached looping tiles together (LRU off-screen evicted first).
-const TOTAL_CACHED_LOOP_BYTES: usize = 8 * 1024 * 1024;
+const TOTAL_CACHED_LOOP_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum wake coalescing window between independent animation subsystems (nameplates and GIF tiles).
 const COALESCE_WINDOW: Duration = Duration::from_millis(34);
 /// Frames a playing tile's decoder may have ready ahead of the one shown.
@@ -120,6 +121,17 @@ pub(super) fn keeps_poster_off_screen(key: &str) -> bool {
 pub(super) fn shared_epoch() -> Instant {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     *EPOCH.get_or_init(Instant::now)
+}
+
+/// Whether an animation wake scheduler should arm a fresh timer for `next` given any stored `existing` deadline.
+/// Reschedules whenever no timer is armed, `next` is strictly earlier than `existing`, or `existing` has already
+/// elapsed (`old <= now`, preventing a stale past deadline from ever stalling future frames).
+pub(super) fn should_reschedule_deadline(
+    existing: Option<Instant>,
+    next: Instant,
+    now: Instant,
+) -> bool {
+    existing.is_none_or(|old| next < old || old <= now)
 }
 
 /// Aligns `deadline` forward to `other` when both are due within [`COALESCE_WINDOW`], letting independent
@@ -1615,7 +1627,7 @@ impl super::Root {
         let scheduled = {
             let mut cache = self.gif_tiles.borrow_mut();
             match coalesced_deadline {
-                Some(deadline) if cache.deadline.is_none_or(|old| deadline < old) => {
+                Some(deadline) if should_reschedule_deadline(cache.deadline, deadline, now) => {
                     cache.deadline = Some(deadline);
                     cache.generation += 1;
                     Some((cache.generation, deadline))
@@ -2625,6 +2637,13 @@ mod tests {
             coalesce_deadline(Some(near_b), Some(near_a), now),
             Some(near_b)
         );
+        // Past deadlines must always reschedule instead of locking out future wakes.
+        let past = now.checked_sub(Duration::from_millis(5)).unwrap_or(now);
+        assert!(should_reschedule_deadline(None, near_a, now));
+        assert!(should_reschedule_deadline(Some(past), near_a, now));
+        assert!(should_reschedule_deadline(Some(now), near_a, now));
+        assert!(should_reschedule_deadline(Some(near_b), near_a, now));
+        assert!(!should_reschedule_deadline(Some(near_a), near_b, now));
     }
 
     #[test]

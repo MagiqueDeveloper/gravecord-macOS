@@ -85,6 +85,13 @@ pub(in crate::ui) fn attach_drop_handlers(el: Div, cx: &mut Context<Root>) -> Di
             this.dragify_insert_user(drag.user_id, cx);
         }
     }))
+    .on_drop(cx.listener(
+        |this, drag: &super::super::voice_drag::VoiceUserDrag, _, cx| {
+            if on() {
+                this.dragify_insert_user(drag.user, cx);
+            }
+        },
+    ))
     .on_drop(
         cx.listener(|this, drag: &channel_drag::ChannelDrag, _, cx| {
             if on() {
