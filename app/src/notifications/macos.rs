@@ -154,10 +154,23 @@ pub(super) fn refresh_icon() {
         // SAFETY: The owned image is retained throughout the AppKit call on the main thread.
         unsafe { app.setApplicationIconImage(Some(&image)) };
         // Replacing the Dock icon drops the badge, so put the last badge state back and flush.
-        let state = *badge_state().lock().unwrap();
-        apply_badge(mtm, state);
+        reapply_badge(mtm);
     }
 }
+
+/// Puts the last badge state back on the Dock tile.
+fn reapply_badge(mtm: MainThreadMarker) {
+    let state = *badge_state().lock().unwrap();
+    apply_badge(mtm, state);
+}
+
+/// How long after posting a notification the Dock badge is put back. The notification center applies a delivered
+/// notification's (absent) badge to the app icon asynchronously, which wipes the label set on the Dock tile; and
+/// `Runtime::badge` skips unchanged counts, so nothing else would restore it until the count changed.
+const BADGE_REAPPLY: [std::time::Duration; 2] = [
+    std::time::Duration::from_millis(250),
+    std::time::Duration::from_millis(1500),
+];
 
 fn badge_state() -> &'static std::sync::Mutex<BadgeState> {
     static STATE: std::sync::OnceLock<std::sync::Mutex<BadgeState>> = std::sync::OnceLock::new();
@@ -200,6 +213,17 @@ pub(super) fn start(
                             actions: Vec::new(),
                         });
                     });
+                    // The Dock tile's badge is the app's, not the notification center's: restore it once the
+                    // delivery has settled.
+                    cx.spawn(async move |cx| {
+                        for delay in BADGE_REAPPLY {
+                            cx.background_executor().timer(delay).await;
+                            if let Some(mtm) = MainThreadMarker::new() {
+                                reapply_badge(mtm);
+                            }
+                        }
+                    })
+                    .detach();
                 }
                 Command::Clear(channel) => {
                     clear_unseen_notifications();

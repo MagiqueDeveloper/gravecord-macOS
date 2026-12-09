@@ -6888,19 +6888,6 @@ index 4bfd952..95af6f3 100644
                  &completion,
              );
      }
-@@ -293,9 +297,9 @@ define_class!(
-             _notification: &UNNotification,
-             completion_handler: &block2::DynBlock<dyn Fn(UNNotificationPresentationOptions)>,
-         ) {
--            completion_handler
--                .call((UNNotificationPresentationOptions::Banner
--                    | UNNotificationPresentationOptions::List,));
-+            completion_handler.call((UNNotificationPresentationOptions::Banner
-+                | UNNotificationPresentationOptions::List
-+                | UNNotificationPresentationOptions::Badge,));
-         }
-     }
- );
 diff --git a/crates/gpui_macos/src/window.rs b/crates/gpui_macos/src/window.rs
 index 32a6a54..b0addd5 100644
 --- a/crates/gpui_macos/src/window.rs
