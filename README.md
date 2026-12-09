@@ -8,7 +8,7 @@
 No Electron and no browser engine behind the interface. It looks and behaves like the official client, and it ships with 328 Vencord and Equicord plugins built in.
 
 <a href="https://github.com/MagiqueDeveloper/gravecord-macOS/releases/latest"><img src="https://img.shields.io/badge/Download%20for%20macOS-5865F2?style=for-the-badge&logo=apple&logoColor=white" alt="Download gravecord for macOS"></a>
-<a href="https://www.patreon.com/loreanxavier"><img src="https://img.shields.io/badge/Support%20upstream%20gravecord%20on%20Patreon-F96854?style=for-the-badge&logo=patreon&logoColor=white" alt="Support upstream gravecord on Patreon"></a>
+<a href="https://www.patreon.com/loreanxavier"><img src="https://img.shields.io/badge/Support%20gravecord%20on%20Patreon-F96854?style=for-the-badge&logo=patreon&logoColor=white" alt="Support gravecord on Patreon"></a>
 
 ![Release](https://img.shields.io/github/v/release/MagiqueDeveloper/gravecord-macOS?style=flat-square&label=release&color=5865F2)
 ![Downloads](https://img.shields.io/github/downloads/MagiqueDeveloper/gravecord-macOS/total?style=flat-square&color=2b2b2b)
@@ -23,7 +23,7 @@ No Electron and no browser engine behind the interface. It looks and behaves lik
 </div>
 
 > [!IMPORTANT]
-> **gravecord-macOS is a fork of [gravecord](https://github.com/LoreanXavier/gravecord) focused on native Apple Silicon macOS.** Upstream gravecord is made by one person in their spare time; if you want to see that project finished, please consider supporting it on [**Patreon**](https://www.patreon.com/loreanxavier).
+> **gravecord-macOS is a fork of [gravecord](https://github.com/LoreanXavier/gravecord) focused on native Apple Silicon macOS.** gravecord is made by one person in their spare time; if you want to see that project finished, please consider supporting it on [**Patreon**](https://www.patreon.com/loreanxavier).
 
 > [!WARNING]
 > gravecord-macOS is an unofficial client. It is not made or endorsed by Discord, and third-party clients are against Discord's terms: using one is your own decision, on your own account. It is pre-1.0, so some screens are still missing (see [Status](#status)).
@@ -673,7 +673,7 @@ Developer and Log Out:
 
 ## Install
 
-This fork is positioned for native Apple Silicon macOS. The Windows and Linux sections below are inherited from upstream [gravecord](https://github.com/LoreanXavier/gravecord) and remain available when building from source.
+This fork is positioned for native Apple Silicon macOS. The Windows and Linux sections below are inherited from [gravecord](https://github.com/LoreanXavier/gravecord) and remain available when building from source.
 
 ### macOS
 
@@ -968,7 +968,7 @@ Noise suppression uses the DeepFilterNet machine-learning model when enabled.
 
 ## Support
 
-Upstream [gravecord](https://github.com/LoreanXavier/gravecord) is built in spare time by one person. If you want to see it reach 1.0 and beyond, supporting it
+[gravecord](https://github.com/LoreanXavier/gravecord) is built in spare time by one person. If you want to see it reach 1.0 and beyond, supporting it
 on Patreon is the way to help:
 
-<a href="https://www.patreon.com/loreanxavier"><img src="https://img.shields.io/badge/Support%20upstream%20gravecord%20on%20Patreon-F96854?style=for-the-badge&logo=patreon&logoColor=white" alt="Support upstream gravecord on Patreon"></a>
+<a href="https://www.patreon.com/loreanxavier"><img src="https://img.shields.io/badge/Support%20gravecord%20on%20Patreon-F96854?style=for-the-badge&logo=patreon&logoColor=white" alt="Support gravecord on Patreon"></a>
