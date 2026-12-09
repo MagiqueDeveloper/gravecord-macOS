@@ -316,6 +316,20 @@ pub(crate) fn icon_data_url(extension: &str, bytes: &[u8]) -> Option<String> {
     ))
 }
 
+fn field_editor(
+    placeholder: &str,
+    text: &str,
+    style: crate::editor::EditorStyle,
+    cx: &mut Context<Editor>,
+) -> Editor {
+    let mut editor = Editor::new(style, cx);
+    editor.set_single_line(true);
+    editor.set_keeps_text(true);
+    editor.set_placeholder(placeholder.to_owned());
+    editor.set_text(text);
+    editor
+}
+
 impl Root {
     /// Module 356343 (`iconContainer_YUKqn_`, 80px): the picked icon in an 80px circle on `--background-mod-normal`
     /// (`filledIcon_YUKqn_`, "Your icon"), else the dashed ring with its camera and "+" badge and "Upload"
@@ -455,12 +469,7 @@ impl Root {
             .unwrap_or_default();
         let mut events = Vec::new();
         let mut field = |placeholder: &str, text: &str, cx: &mut Context<Self>| {
-            let editor = cx.new(|cx| {
-                let mut editor = Editor::new(editor_style(), cx);
-                editor.set_placeholder(placeholder.to_owned());
-                editor.set_text(text);
-                editor
-            });
+            let editor = cx.new(|cx| field_editor(placeholder, text, editor_style(), cx));
             events.push(cx.subscribe_in(
                 &editor,
                 window,
@@ -1726,10 +1735,7 @@ impl Root {
             })
             .unwrap_or_else(|| "My Server".to_owned());
         let name_editor = cx.new(|cx| {
-            let mut ed = Editor::new(editor_style(), cx);
-            ed.set_placeholder(dc_intl::t("dBih7e").to_owned());
-            ed.set_text(&default_name);
-            ed
+            field_editor(dc_intl::t("dBih7e"), &default_name, editor_style(), cx)
         });
         let sub = cx.subscribe(&name_editor, |this, ed, ev: &EditorEvent, cx| {
             if matches!(ev, EditorEvent::Edited) {
@@ -2700,5 +2706,72 @@ mod tests {
             payload["message"].as_str(),
             Some("Maximum number of guilds reached (100)")
         );
+    }
+}
+
+// gpui's test context comes with the capture feature's `test-support`.
+#[cfg(all(test, feature = "capture"))]
+mod editor_tests {
+    use super::{Editor, EditorEvent, field_editor, invite_code};
+    use gpui::{
+        AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Subscription,
+        Window, div,
+    };
+
+    #[gpui::test]
+    fn join_server_enter_keeps_invite_text_for_submit(cx: &mut gpui::TestAppContext) {
+        struct Host {
+            invite: Entity<Editor>,
+            submitted: Option<Option<String>>,
+            _sub: Subscription,
+        }
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().child(self.invite.clone())
+            }
+        }
+        let style = crate::editor::EditorStyle {
+            font: gpui::font("Arial"),
+            size: 16.,
+            line_height: 22.,
+            text: gpui::white().into(),
+            placeholder: gpui::white().into(),
+            placeholder_italic: false,
+            selection: gpui::black().into(),
+            caret: gpui::white().into(),
+        };
+        let window = cx.add_window(|window, cx| {
+            let invite = cx.new(|cx| field_editor("https://discord.gg/hTKzmak", "", style, cx));
+            let _sub = cx.subscribe_in(
+                &invite,
+                window,
+                |this: &mut Host, _, event: &EditorEvent, _, cx| {
+                    if matches!(event, EditorEvent::Submit(_)) {
+                        let text = this.invite.read(cx).text().to_owned();
+                        this.submitted = Some(invite_code(&text));
+                    }
+                },
+            );
+            Host {
+                invite,
+                submitted: None,
+                _sub,
+            }
+        });
+        window
+            .update(cx, |host, _, cx| {
+                host.invite.update(cx, |editor, cx| {
+                    editor.set_text("https://discord.gg/hTKzmak");
+                    editor.submit(cx);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |host, _, cx| {
+                assert_eq!(host.invite.read(cx).text(), "https://discord.gg/hTKzmak");
+                assert_eq!(host.submitted, Some(Some("hTKzmak".to_owned())));
+            })
+            .unwrap();
     }
 }
