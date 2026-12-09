@@ -446,13 +446,36 @@ impl Drop for Worker {
             self._audio = None;
         }
         self._app_audio = None;
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        if let Some(thread) = self.thread.take()
+            && !join_within(thread, STOP_TIMEOUT)
+        {
+            tracing::warn!(
+                "screen capture thread did not stop within {STOP_TIMEOUT:?}; left to finish on its own"
+            );
         }
         *self.state.preview.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.state.local.lock().unwrap_or_else(|e| e.into_inner()) = None;
         crate::trim_scratch();
     }
+}
+
+/// How long stopping a share waits for its capture thread. A worker is dropped on the UI thread (Clips follows the
+/// running game, a share ends), and closing a Windows Graphics Capture session is a call into the capture service
+/// (`GraphicsCaptureSession::Close` -> `StopCapture`) that can stay unanswered: waiting for it without a limit froze the
+/// whole window. A thread that has not stopped by then is left to finish on its own.
+const STOP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Joins `thread` if it ends within `timeout`; otherwise lets it go (detached) and returns `false`.
+fn join_within(thread: JoinHandle<()>, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while !thread.is_finished() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let _ = thread.join();
+    true
 }
 
 /// Whose sound a share sends: for a shared window, only its process tree (the official `soundshareId`, the pid of
@@ -1600,6 +1623,27 @@ impl WindowDrop {
 
 #[cfg(test)]
 mod tests {
+    /// A capture thread stuck closing its session (an unanswered `StopCapture`) no longer holds the caller: stopping
+    /// gives up after the limit and leaves it running. One that stops in time is joined.
+    #[test]
+    fn stopping_waits_a_bounded_time_for_the_capture_thread() {
+        let (release, stuck) = mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let _ = stuck.recv();
+        });
+        let started = Instant::now();
+        assert!(!join_within(thread, Duration::from_millis(100)));
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_millis(100) && waited < Duration::from_secs(2),
+            "{waited:?}"
+        );
+        let _ = release.send(());
+
+        let quick = std::thread::spawn(|| std::thread::sleep(Duration::from_millis(10)));
+        assert!(join_within(quick, Duration::from_secs(2)));
+    }
+
     #[test]
     fn a_picture_that_comes_while_the_encoder_is_busy_replaces_the_waiting_one() {
         let (send, receive) = mpsc::sync_channel::<u32>(1);
