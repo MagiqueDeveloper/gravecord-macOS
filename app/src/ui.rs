@@ -8911,6 +8911,7 @@ impl Root {
                     .absolute()
                     .right(px(0.))
                     .top(px(0.))
+                    .bottom(px(0.))
                     .flex()
                     .items_center()
                     // Only drawn when `2026-02-friends-list` gives `hasFriendList` (module 291445, read by
