@@ -828,15 +828,22 @@ pub fn is_lone_link(source: &str) -> bool {
         && (link.starts_with("https://") || link.starts_with("http://"))
 }
 
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
 /// The first closing mark with text before it. As in the original `\*\*(?!\*)`, a closer cannot be followed by more of
-/// its own character, and `~~` cannot be followed by `_`.
+/// its own character, `~~` cannot be followed by `_`, and `_` emphasis requires a word boundary after the closing `_`
+/// (`^\b_..._\b` in module 478676).
 fn closing(body: &str, mark: &str) -> Option<usize> {
     let repeat = mark.chars().next()?;
     let mut from = 0;
     while let Some(found) = body[from..].find(mark) {
         let end = from + found;
         let after = &body[end + mark.len()..];
-        let blocked = after.starts_with(repeat) || (mark == "~~" && after.starts_with('_'));
+        let blocked = after.starts_with(repeat)
+            || (mark == "~~" && after.starts_with('_'))
+            || (mark == "_" && after.chars().next().is_some_and(is_word_char));
         if end > 0 && !blocked {
             return Some(end);
         }
@@ -1102,7 +1109,13 @@ fn walk(source: &str, style: Style, rules: Rules, spans: &mut Vec<Span>) {
             continue;
         }
         let mark = MARKS.iter().find_map(|(mark, apply)| {
+            if *mark == "_" && source[..at].chars().next_back().is_some_and(is_word_char) {
+                return None;
+            }
             let body = rest.strip_prefix(mark)?;
+            if *mark == "_" && body.starts_with('_') {
+                return None;
+            }
             let end = closing(body, mark)?;
             Some((mark.len(), end, apply))
         });
@@ -1277,6 +1290,72 @@ mod tests {
     #[test]
     fn strike_cannot_close_before_an_underscore() {
         assert!(!inline("~~a~~_ b")[0].style.strike);
+    }
+
+    #[test]
+    fn underscore_italics_require_word_boundaries() {
+        let italic = Style {
+            italic: true,
+            ..Style::default()
+        };
+        let underline = Style {
+            underline: true,
+            ..Style::default()
+        };
+        let both = Style {
+            italic: true,
+            underline: true,
+            ..Style::default()
+        };
+
+        for plain in [
+            "nome_do_arquivo",
+            "snake_case_name",
+            "a_b_c",
+            "ação_de_arquivo",
+            "_foo_bar",
+            "foo_bar_",
+            "__foo_",
+        ] {
+            assert_eq!(styled(&inline(plain)), [(plain, Style::default())], "{plain}");
+        }
+
+        assert_eq!(styled(&inline("_text_")), [("text", italic)]);
+        assert_eq!(
+            styled(&inline("hello _text_ there")),
+            [
+                ("hello ", Style::default()),
+                ("text", italic),
+                (" there", Style::default()),
+            ]
+        );
+        assert_eq!(
+            styled(&inline("(_text_)")),
+            [
+                ("(", Style::default()),
+                ("text", italic),
+                (")", Style::default()),
+            ]
+        );
+        assert_eq!(styled(&inline("_foo_bar_")), [("foo_bar", italic)]);
+        assert_eq!(styled(&inline("__text__")), [("text", underline)]);
+        assert_eq!(styled(&inline("___text___")), [("text", both)]);
+        assert_eq!(
+            styled(&inline("a*b*c")),
+            [
+                ("a", Style::default()),
+                ("b", italic),
+                ("c", Style::default()),
+            ]
+        );
+        assert_eq!(
+            styled(&inline("a__b__c")),
+            [
+                ("a", Style::default()),
+                ("b", underline),
+                ("c", Style::default()),
+            ]
+        );
     }
 
     #[test]
