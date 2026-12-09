@@ -1270,7 +1270,7 @@ impl Root {
                                 cx.stop_propagation();
                                 match &link {
                                     Link::Game(app) => this.open_game_profile(app.clone(), cx),
-                                    Link::Url(url) => cx.open_url(url),
+                                    Link::Url(url) => this.follow_untrusted_link(url, cx),
                                 }
                             }))
                     }

@@ -51,8 +51,25 @@ use tokio::sync::mpsc::UnboundedSender;
 #[cfg(test)]
 pub const DEFAULT_FEED: &str =
     "https://api.github.com/repos/MagiqueDeveloper/gravecord-macOS/releases/latest";
-/// The renderer checks again every hour (`HOUR` in module 578152).
+/// The renderer checks again every hour on the stable channel (`HOUR` in module 578152).
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// Nightly builds publish more frequently, so check every 10 minutes while idle.
+pub const NIGHTLY_CHECK_INTERVAL: Duration = Duration::from_secs(10 * 60);
+/// Once an update is already staged on disk, re-check every 3 minutes (ETag `If-None-Match` makes
+/// unchanged 304 responses free against GitHub's rate limit) so a newer nightly or hotfix silently
+/// replaces the staged installer before the user restarts.
+pub const STAGED_CHECK_INTERVAL: Duration = Duration::from_secs(3 * 60);
+
+/// How long the background updater sleeps before checking again.
+pub(crate) fn next_check_interval(channel: Channel, has_staged: bool) -> Duration {
+    if has_staged {
+        STAGED_CHECK_INTERVAL
+    } else if channel == Channel::Nightly {
+        NIGHTLY_CHECK_INTERVAL
+    } else {
+        CHECK_INTERVAL
+    }
+}
 /// A release answer larger than this is not read (release notes and assets make it some kilobytes).
 const MAX_FEED_BYTES: usize = 1024 * 1024;
 /// The last release answer with its ETag, for a conditional request next time.
@@ -1620,8 +1637,10 @@ pub fn attach(sender: UnboundedSender<Update>) {
                                 continue;
                             }
                         }
+                        let has_staged = READY.lock().ok().is_some_and(|ready| ready.is_some());
+                        let sleep_for = next_check_interval(channel(), has_staged);
                         requested = tokio::select! {
-                            _ = tokio::time::sleep(CHECK_INTERVAL) => false,
+                            _ = tokio::time::sleep(sleep_for) => false,
                             _ = CHECK_REQUESTS.wake.notified() => true,
                         };
                     }

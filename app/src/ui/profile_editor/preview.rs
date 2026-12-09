@@ -332,7 +332,7 @@ impl Root {
         let geometry = open.geometry;
         let premium = self.profile_editor_premium();
         let guild_upsell = super::servers::guild_upsell_opens(open_guild, premium);
-        let banner = super::panel::banner_color(open, user);
+        let banner = self.profile_editor_banner_color(open, user);
         let custom_avatar = (open.avatar_image.is_some()
             || matches!(open.pending.avatar, Some(None)))
         .then(|| self.profile_editor_avatar_image(user))
@@ -922,18 +922,27 @@ impl Root {
         };
         let connections = (!nitro).then(|| {
             let muted = palette.token("--text-muted");
-            // Module 927071: the button opens the Add Connection grid (`tQ`).
-            section(dc_intl::tr("Connections"), &palette).child(
-                div()
-                    .id("profile-editor-add-connection")
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap(px(2.))
-                    .child(tinted_icon("plus_small", 18., muted))
-                    .child(tinted_text(dc_intl::tr("Add Connection"), 12., 16., 500., muted))
-                    .on_click(cx.listener(|this, _, _, cx| this.open_add_connection(cx))),
-            )
+            let profile_body = self.fetched.get(&format!("profile:{}", user.id)).cloned();
+            let existing = self.full_profile_connections(
+                user.id,
+                profile_body.as_ref(),
+                &palette,
+                cx,
+            );
+            // Module 927071: existing connected accounts, then the button that opens Add Connection (`tQ`).
+            section(dc_intl::tr("Connections"), &palette)
+                .children(existing)
+                .child(
+                    div()
+                        .id("profile-editor-add-connection")
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.))
+                        .child(tinted_icon("plus_small", 18., muted))
+                        .child(tinted_text(dc_intl::tr("Add Connection"), 12., 16., 500., muted))
+                        .on_click(cx.listener(|this, _, _, cx| this.open_add_connection(cx))),
+                )
         });
         // `profileBody_s3DB6Y`: the card's padding, scrolling under the header when it does not fit.
         let body = div()

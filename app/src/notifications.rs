@@ -128,6 +128,18 @@ pub fn restore_window(window: &gpui::Window) {
     window.activate_window();
 }
 
+/// Hides the main window without destroying it (used when a background launch update check discovers an
+/// available update and hands off to the update splash window).
+pub fn hide_window(window: &gpui::Window) {
+    if storage::is_capture_run() {
+        return;
+    }
+    #[cfg(windows)]
+    window_hook::hide(window);
+    #[cfg(not(windows))]
+    window.minimize_window();
+}
+
 pub struct Notice {
     pub channel: Id,
     pub message: Id,

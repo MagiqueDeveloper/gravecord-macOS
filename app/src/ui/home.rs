@@ -550,6 +550,7 @@ impl Root {
                         .h(px(42.))
                         .w(px(self.sidebar_row_width()))
                         .pl(px(8.))
+                        .pr(px(8.))
                         .rounded(px(8.))
                         .flex()
                         .items_center()
@@ -606,6 +607,7 @@ impl Root {
                                 .relative()
                                 .flex_1()
                                 .min_w(px(0.))
+                                .overflow_hidden()
                                 .flex()
                                 .flex_col()
                                 .items_start()
@@ -734,10 +736,17 @@ impl Root {
                                     (!system)
                                         .then(|| {
                                             // Module 181254 draws module 342312's `ActivityStatus` here
-                                            // (BetterActivities).
+                                            // (BetterActivities). While the recipient is actively in a DM call,
+                                            // keep the live call status (`In a call` / screen share) visible even
+                                            // when `MessagePeek` is enabled.
+                                            let in_call = self.voice_activity(recipient.id, None)
+                                                == Some(super::presence::VoiceStatus::Call);
                                             let presence = self.activity_status_line(
                                                 &recipient, None, 16., look.text, "dm", cx,
                                             );
+                                            if in_call && presence.is_some() {
+                                                return presence;
+                                            }
                                             match self.message_peek(
                                                 channel,
                                                 Some(&recipient),
@@ -754,43 +763,38 @@ impl Root {
                                         .flatten(),
                                 ),
                         )
-                        // `callDuration_zln_tS` in `iconsContainer_zln_tS` (4px before, 8px after): the running call's
-                        // time, `body-xs/normal` 12px / 16px in the code font, `--text-feedback-positive`.
+                        // `callDuration_zln_tS` in `iconsContainer_zln_tS` (4px before, 8px after via row `.pr(px(8.))`):
+                        // the running call's time, `body-xs/normal` 12px / 16px in the code font, `--text-feedback-positive`.
                         .children(timer.filter(|_| !hovered).map(|start| {
                             div()
                                 .flex_none()
                                 .pl(px(4.))
-                                .pr(px(8.))
                                 .child(self.elapsed_timer(start, cx).parity("dm-call-timer"))
                         }))
                         .children(match accessory {
-                            // `favoriteIcon_zln_tS`: blocked / ignored / pinned mark, 16px with 8px after it (`181254` `ez`/`eF`/`eH`).
+                            // `favoriteIcon_zln_tS`: blocked / ignored / pinned mark, 16px (8px right inset via row `.pr(px(8.))`).
                             DmRightAccessory::Blocked => Some(
                                 div()
-                                    .mr(px(8.))
                                     .flex_none()
                                     .child(icon("blocked", 16., tint))
                                     .into_any_element(),
                             ),
                             DmRightAccessory::Ignored => Some(
                                 div()
-                                    .mr(px(8.))
                                     .flex_none()
                                     .child(icon("eye_slash", 16., tint))
                                     .into_any_element(),
                             ),
                             DmRightAccessory::Pinned => Some(
                                 div()
-                                    .mr(px(8.))
                                     .flex_none()
                                     .child(icon("pin", 16., tint))
                                     .into_any_element(),
                             ),
                             DmRightAccessory::Close => Some(
-                                // `closeButton_zln_tS` "Close DM": 18px (24px plated), 8px from the right, only visible on row hover.
+                                // `closeButton_zln_tS` "Close DM": 18px (24px plated), 8px from the right via row `.pr(px(8.))`, only visible on row hover.
                                 div()
                                     .id(SharedString::from(format!("dm-close-{id}")))
-                                    .mr(px(8.))
                                     .size(px(if show_nameplate { 24. } else { 18. }))
                                     .flex_none()
                                     .rounded_full()

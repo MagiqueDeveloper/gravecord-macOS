@@ -54,6 +54,7 @@ mod swatches;
 mod system;
 pub(in crate::ui) mod theme_mix_tokens;
 mod theme_state;
+mod themes;
 mod voice;
 pub(in crate::ui) mod voice_camera;
 pub(super) use actions::State as ActionsState;
@@ -111,6 +112,7 @@ pub(super) enum Page {
     /// The Gravecord group (`mods.rs`): built-in plugins, not in the pinned client.
     Mods,
     Plugins,
+    Themes,
     Backup,
     /// The Gravecord group (`tester.rs`): the updater and bug reports, not in the pinned client.
     Updates,
@@ -145,6 +147,16 @@ struct Entry {
     icon: &'static str,
     /// Subnav entries: label and whether a NEW badge follows it.
     anchors: &'static [(&'static str, bool)],
+}
+
+impl Entry {
+    /// Unique sidebar identifier (distinct from `icon` when two pages share an icon asset, e.g. `Page::Themes`).
+    const fn nav_id(&self) -> &'static str {
+        match self.page {
+            Page::Themes => "themes",
+            _ => self.icon,
+        }
+    }
 }
 
 const fn entry(page: Page, label: &'static str, icon: &'static str) -> Entry {
@@ -242,6 +254,7 @@ const GRAVECORD_SECTION: (Option<&str>, &[Entry]) = (
     &[
         entry(Page::Mods, crate::branding::PRODUCT_NAME, "mods"),
         entry(Page::Plugins, "Plugins", "plugins"),
+        entry(Page::Themes, "Themes", "appearance"),
         entry(Page::Backup, "Backup & Restore", "backup"),
         entry(Page::Updates, "Updates", "updates"),
         entry(Page::ReportBug, "Report a Bug", "report_bug"),
@@ -1447,13 +1460,13 @@ impl Root {
         // closes.
         let anchors = anchors_of(entry);
         let page = entry.page;
-        let icon = entry.icon;
+        let nav_id = entry.nav_id();
         // The sidebar is a list: one tab stop on the open page, the arrows, Home and End move between items.
-        let handle = self.stop(&format!("settings-nav-{}", entry.icon), cx);
+        let handle = self.stop(&format!("settings-nav-{nav_id}"), cx);
         self.join("settings-nav", super::keyboard::Nav::List, &handle);
         // Only the page's own layer is open: a dialog above it takes the tab order.
         let item = super::keyboard::focusable(
-            div().id(SharedString::from(format!("settings-nav-{}", entry.icon))),
+            div().id(SharedString::from(format!("settings-nav-{nav_id}"))),
             &handle,
             active && self.modal_open() <= 1,
             false,
@@ -1478,7 +1491,7 @@ impl Root {
         // `.item_xyJHva.active_xyJHva`: `transition: background-color .3s ease`. A row that is not the open one has
         // no transition (`:hover:not(.active) { transition: none }`), so the fill only fades in.
         .map(|this| {
-            let key = motion::key(&("settings-nav-fill", entry.icon));
+            let key = motion::key(&("settings-nav-fill", nav_id));
             let fill = color("--background-mod-normal");
             if active {
                 this.bg(motion::color(
@@ -1521,7 +1534,7 @@ impl Root {
             if page == Page::LogOut {
                 this.logout_confirm = true;
             } else {
-                this.settings_nav_clicked(page, icon);
+                this.settings_nav_clicked(page, nav_id);
             }
             cx.notify();
         }))
@@ -1557,7 +1570,7 @@ impl Root {
             |this| this.child(super::keyboard::hollow_ring(8.)),
         );
         let anchors_map = self.tip_anchors.clone();
-        let probe_key = SharedString::from(format!("nav-item-{}", entry.icon));
+        let probe_key = SharedString::from(format!("nav-item-{nav_id}"));
         let item = item.child(
             gpui::canvas(
                 move |bounds, _, _| {
@@ -1578,7 +1591,7 @@ impl Root {
         let subnav = (!anchors.is_empty()).then(|| {
             let full = self.settings_subnav_height(&anchors, window);
             let height = motion::value(
-                motion::key(&("settings-subnav-height", entry.icon)),
+                motion::key(&("settings-subnav-height", nav_id)),
                 if active { full } else { 0. },
                 if instant {
                     motion::css(0., motion::Ease::Linear)
@@ -1587,7 +1600,7 @@ impl Root {
                 },
             );
             let opacity = motion::value(
-                motion::key(&("settings-subnav-opacity", entry.icon)),
+                motion::key(&("settings-subnav-opacity", nav_id)),
                 if active { 1. } else { 0. },
                 if instant {
                     motion::css(0., motion::Ease::Linear)
@@ -1610,7 +1623,7 @@ impl Root {
                             .overflow_hidden()
                             .opacity(opacity)
                             .child(self.settings_subnav(
-                                &anchors, entry.icon, active, expanded, window, cx,
+                                &anchors, nav_id, active, expanded, window, cx,
                             )),
                     )
                 },
@@ -2771,6 +2784,7 @@ impl Root {
                 Page::Experiments => self.experiments_page(cx),
                 Page::Mods => self.mods_page(cx),
                 Page::Plugins => unreachable!(),
+                Page::Themes => self.themes_page(cx),
                 Page::Backup => self.backup_page(cx),
                 Page::Updates => self.updates_page(cx),
                 Page::ReportBug => self.report_bug_page(cx),
@@ -3633,5 +3647,24 @@ mod scroll_tests {
         assert_eq!(panel_nudge(1280.), 1.);
         assert_eq!(panel_nudge(1281.), 0.);
         assert_eq!(panel_nudge(600.), 0.);
+    }
+
+    #[test]
+    fn sidebar_nav_ids_are_unique_across_all_sections() {
+        let mut seen = std::collections::HashSet::new();
+        for (_, entries) in SECTIONS
+            .iter()
+            .chain(std::iter::once(&GRAVECORD_SECTION))
+            .chain(std::iter::once(&STAFF_SECTION))
+        {
+            for entry in *entries {
+                assert!(
+                    seen.insert(entry.nav_id()),
+                    "duplicate settings sidebar nav_id {:?} on {:?}",
+                    entry.nav_id(),
+                    entry.page
+                );
+            }
+        }
     }
 }

@@ -567,6 +567,10 @@ impl Root {
             .opacity(pose.opacity)
             .paint_scale(pose.scale, gpui::point(0.5, 0.5))
             .occlude()
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(gpui::MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
             .relative()
             .w(px(MODAL_WIDTH))
             .pt(px(8.))
@@ -616,12 +620,16 @@ impl Root {
                     .flex()
                     .items_center()
                     .justify_center()
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(gpui::MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.chat_extra.graphic = None;
                         cx.notify();
                     }))
                     .child(panel),
             )
+            .with_priority(120)
             .into_any_element(),
         )
     }

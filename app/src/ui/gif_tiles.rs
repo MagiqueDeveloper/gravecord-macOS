@@ -1309,10 +1309,33 @@ impl Cache {
         size: (u32, u32),
         cover: bool,
     ) -> bool {
+        self.warm_with_wanted(key, image, size, cover, true)
+    }
+
+    /// Like [`Self::warm`], but keeps `wanted = false` so only the first frame (poster) is decoded and held ready
+    /// without starting a background playback stream early (used by profile-effect lookahead / loop-delay windows).
+    pub(super) fn warm_still(
+        &mut self,
+        key: &str,
+        image: &Arc<gpui::Image>,
+        size: (u32, u32),
+        cover: bool,
+    ) -> bool {
+        self.warm_with_wanted(key, image, size, cover, false)
+    }
+
+    fn warm_with_wanted(
+        &mut self,
+        key: &str,
+        image: &Arc<gpui::Image>,
+        size: (u32, u32),
+        cover: bool,
+        wanted: bool,
+    ) -> bool {
         let new = !self.entries.contains_key(key);
         let newly_seen =
             self.visible.get(key) != Some(&true) && self.seen.get(key) != Some(&true);
-        let reset = self.register(key, image, size, cover, None, true);
+        let reset = self.register(key, image, size, cover, None, wanted);
         self.seen.insert(key.to_owned(), true);
         let needs_decode = self
             .entries
@@ -1468,6 +1491,39 @@ fn stream(job: StreamJob) {
     }
 }
 
+/// Scales straight-alpha RGBA frames in premultiplied space so translucent edges (profile effects,
+/// stickers, decorations) never darken or wash out when downscaled.
+fn scale_premultiplied(mut image: RgbaImage, width: u32, height: u32) -> RgbaImage {
+    let mut has_partial_alpha = false;
+    for pixel in image.pixels_mut() {
+        let alpha = u32::from(pixel.0[3]);
+        if alpha < 255 {
+            has_partial_alpha = true;
+            if alpha == 0 {
+                pixel.0[0] = 0;
+                pixel.0[1] = 0;
+                pixel.0[2] = 0;
+            } else {
+                for channel in &mut pixel.0[..3] {
+                    *channel = ((u32::from(*channel) * alpha + 127) / 255) as u8;
+                }
+            }
+        }
+    }
+    let mut scaled = image::imageops::resize(&image, width, height, FilterType::Triangle);
+    if has_partial_alpha {
+        for pixel in scaled.pixels_mut() {
+            let alpha = u32::from(pixel.0[3]);
+            if alpha > 0 && alpha < 255 {
+                for channel in &mut pixel.0[..3] {
+                    *channel = ((u32::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
+                }
+            }
+        }
+    }
+    scaled
+}
+
 /// `image` scaled (never up) to fill `size` without cropping.
 fn fit(image: RgbaImage, size: (u32, u32)) -> RgbaImage {
     let (width, height) = image.dimensions();
@@ -1476,11 +1532,10 @@ fn fit(image: RgbaImage, size: (u32, u32)) -> RgbaImage {
         .min(box_height / height as f32)
         .min(1.);
     if scale < 1. {
-        image::imageops::resize(
-            &image,
+        scale_premultiplied(
+            image,
             ((width as f32 * scale).round() as u32).max(1),
             ((height as f32 * scale).round() as u32).max(1),
-            FilterType::Triangle,
         )
     } else {
         image
@@ -1495,11 +1550,10 @@ fn cover(image: RgbaImage, size: (u32, u32)) -> RgbaImage {
         .max(box_height / height as f32)
         .min(1.);
     let scaled = if scale < 1. {
-        image::imageops::resize(
-            &image,
+        scale_premultiplied(
+            image,
             ((width as f32 * scale).round() as u32).max(1),
             ((height as f32 * scale).round() as u32).max(1),
-            FilterType::Triangle,
         )
     } else {
         image
@@ -2770,6 +2824,41 @@ mod tests {
         assert!(!cache.has_frame("avatar"));
         assert!(cache.warm("avatar", &img3, (40, 40), true));
         assert!(!cache.warm("avatar", &img3, (40, 40), true));
+    }
+
+    #[test]
+    fn scale_premultiplied_preserves_bright_translucent_edges() {
+        let mut image = RgbaImage::new(2, 1);
+        image.put_pixel(0, 0, image::Rgba([255, 255, 255, 255]));
+        image.put_pixel(1, 0, image::Rgba([0, 0, 0, 0]));
+        let scaled = scale_premultiplied(image, 1, 1);
+        let pixel = scaled.get_pixel(0, 0).0;
+        assert!(pixel[3] > 100 && pixel[3] < 160, "expected mid alpha: {pixel:?}");
+        assert!(
+            pixel[0] > 240 && pixel[1] > 240 && pixel[2] > 240,
+            "premultiplied resize must not darken translucent edges: {pixel:?}"
+        );
+    }
+
+    #[test]
+    fn warm_still_decodes_poster_without_starting_playback_stream() {
+        let image = Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Gif,
+            gif(3, 10, Some(0)),
+        ));
+        let mut cache = Cache::default();
+        assert!(cache.warm_still("pe-lookahead", &image, (16, 16), false));
+        let now = Instant::now();
+        let work = cache.step_for_test(true, now, &HashSet::new());
+        assert_eq!(work.posters.len(), 1);
+        assert!(work.streams.is_empty());
+        let generation = work.posters[0].5;
+        cache.poster_decoded("pe-lookahead", generation, Some(RgbaImage::new(16, 16)));
+        assert!(cache.has_frame_for("pe-lookahead", &image, (16, 16), false));
+        // Even after poster is ready, warm_still keeps wanted=false so no stream thread spawns early.
+        let _ = cache.warm_still("pe-lookahead", &image, (16, 16), false);
+        let work2 = cache.step_for_test(true, now + Duration::from_millis(50), &HashSet::new());
+        assert!(work2.streams.is_empty());
     }
 
     #[test]

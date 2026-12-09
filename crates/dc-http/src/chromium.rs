@@ -7,10 +7,11 @@
 
 use dc_proto::pin;
 use std::borrow::Cow;
-use std::net::SocketAddr;
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 use tracing::info;
@@ -27,8 +28,131 @@ const WS_RETRY_HEDGE_AFTER: Duration = Duration::from_millis(1500);
 const TLS_PROFILE_TTL_SECS: u64 = 14 * 24 * 60 * 60;
 
 static COMPACT_TLS_FALLBACK: AtomicBool = AtomicBool::new(false);
+static DOH_FALLBACK: AtomicBool = AtomicBool::new(false);
 static TLS_PROFILE_FILE: OnceLock<std::path::PathBuf> = OnceLock::new();
 static DNS_ROTATION: AtomicUsize = AtomicUsize::new(0);
+
+const DOH_TIMEOUT: Duration = Duration::from_secs(3);
+const DOH_MIN_TTL_SECS: u64 = 60;
+const DOH_MAX_TTL_SECS: u64 = 600;
+/// Direct-IP DoH endpoints with valid IP-SAN TLS certificates so resolving Discord hosts never touches
+/// poisoned UDP:53 or IPv6 ISP router DNS servers.
+const DOH_ENDPOINTS: &[&str] = &["https://1.1.1.1/dns-query", "https://8.8.8.8/resolve"];
+
+struct DohCacheEntry {
+    addrs: Vec<SocketAddr>,
+    expires_at: Instant,
+}
+
+fn doh_cache() -> &'static Mutex<HashMap<String, DohCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, DohCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Whether Discord host resolution has switched to DNS-over-HTTPS after system DNS connect/TLS failures.
+pub fn doh_fallback_active() -> bool {
+    DOH_FALLBACK.load(Ordering::Relaxed)
+}
+
+/// Switches Discord connection pools in this session to resolve Discord hosts via direct-IP DoH
+/// (`1.1.1.1` / `8.8.8.8`), bypassing ISP DNS poisoning on IPv4/IPv6 router DNS.
+pub fn enable_doh_fallback() -> bool {
+    let was = DOH_FALLBACK.swap(true, Ordering::Relaxed);
+    if !was {
+        info!("enabled DNS-over-HTTPS fallback for Discord hosts after system DNS connect failure");
+        return true;
+    }
+    false
+}
+
+fn is_routable_ipv4(ip: Ipv4Addr) -> bool {
+    !(ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_broadcast())
+}
+
+fn parse_doh_ipv4_answers(body: &serde_json::Value) -> Option<(Vec<SocketAddr>, Duration)> {
+    if body["Status"].as_u64() != Some(0) {
+        return None;
+    }
+    let answers = body["Answer"].as_array()?;
+    let mut addrs = Vec::new();
+    let mut min_ttl = DOH_MAX_TTL_SECS;
+    for answer in answers {
+        if answer["type"].as_u64() != Some(1) {
+            continue;
+        }
+        let Some(data) = answer["data"].as_str() else {
+            continue;
+        };
+        let Ok(ip) = data.parse::<Ipv4Addr>() else {
+            continue;
+        };
+        if !is_routable_ipv4(ip) {
+            continue;
+        }
+        if let Some(ttl) = answer["TTL"].as_u64() {
+            min_ttl = min_ttl.min(ttl);
+        }
+        let addr = SocketAddr::new(IpAddr::V4(ip), 0);
+        if !addrs.contains(&addr) {
+            addrs.push(addr);
+        }
+    }
+    if addrs.is_empty() {
+        return None;
+    }
+    let ttl = min_ttl.clamp(DOH_MIN_TTL_SECS, DOH_MAX_TTL_SECS);
+    Some((addrs, Duration::from_secs(ttl)))
+}
+
+async fn resolve_discord_doh(host: &str) -> Option<Vec<SocketAddr>> {
+    if !crate::plain::is_discord_host(host) {
+        return None;
+    }
+    let key = host.trim_end_matches('.').to_ascii_lowercase();
+    if let Some(entry) = doh_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        && Instant::now() < entry.expires_at
+    {
+        return Some(entry.addrs.clone());
+    }
+    let client = crate::plain::client();
+    for endpoint in DOH_ENDPOINTS {
+        let Ok(response) = client
+            .get(*endpoint)
+            .query(&[("name", key.as_str()), ("type", "A")])
+            .header(reqwest::header::ACCEPT, "application/dns-json")
+            .timeout(DOH_TIMEOUT)
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !response.status().is_success() {
+            continue;
+        }
+        let Ok(body) = response.json::<serde_json::Value>().await else {
+            continue;
+        };
+        if let Some((addrs, ttl)) = parse_doh_ipv4_answers(&body) {
+            doh_cache().lock().unwrap_or_else(|e| e.into_inner()).insert(
+                key,
+                DohCacheEntry {
+                    addrs: addrs.clone(),
+                    expires_at: Instant::now() + ttl,
+                },
+            );
+            return Some(addrs);
+        }
+    }
+    None
+}
 
 fn now_unix_secs() -> u64 {
     SystemTime::now()
@@ -97,7 +221,20 @@ pub fn enable_compact_tls_fallback() -> bool {
     false
 }
 
-fn chrome_152_emulation() -> wreq::Emulation {
+/// Restores the default Chrome 152 PQ TLS profile when compact TLS fails to connect and PQ succeeds.
+pub fn disable_compact_tls_fallback() -> bool {
+    let was = COMPACT_TLS_FALLBACK.swap(false, Ordering::Relaxed);
+    if was {
+        info!("restoring default Chrome 152 TLS profile after compact TLS connect failure");
+        if let Some(path) = TLS_PROFILE_FILE.get() {
+            let _ = std::fs::remove_file(path);
+        }
+        return true;
+    }
+    false
+}
+
+pub(crate) fn chrome_152_emulation() -> wreq::Emulation {
     let mut emulation = wreq::IntoEmulation::into_emulation(
         wreq_util::Emulation::builder()
             .profile(wreq_util::Profile::Chrome152)
@@ -142,18 +279,38 @@ fn order_compact_addrs(addrs: Vec<SocketAddr>, rotation: usize) -> Vec<SocketAdd
     v4
 }
 
-/// DNS resolver for compact DPI-resilient connections: puts rotated IPv4 addresses ahead of IPv6 so `wreq`'s
-/// Happy Eyeballs tries IPv4 first on dual-stack machines while falling back to IPv6 when needed.
+/// DNS resolver for Discord connections: puts rotated IPv4 addresses ahead of IPv6 and resolves Discord hosts via
+/// direct-IP DoH (`1.1.1.1` / `8.8.8.8`) when `force_doh` or `doh_fallback_active()` is enabled.
 #[derive(Clone, Default)]
-pub(crate) struct CompactDnsResolver;
+pub(crate) struct CompactDnsResolver {
+    force_doh: bool,
+}
+
+impl CompactDnsResolver {
+    pub(crate) fn system() -> Self {
+        Self { force_doh: false }
+    }
+
+    pub(crate) fn doh() -> Self {
+        Self { force_doh: true }
+    }
+}
 
 impl wreq::dns::Resolve for CompactDnsResolver {
     fn resolve(&self, name: wreq::dns::Name) -> wreq::dns::Resolving {
+        let force_doh = self.force_doh;
         Box::pin(async move {
             let rotation = DNS_ROTATION.fetch_add(1, Ordering::Relaxed);
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((name.as_str(), 0))
-                .await?
-                .collect();
+            let use_doh = force_doh || doh_fallback_active();
+            let addrs = if use_doh
+                && let Some(doh_addrs) = resolve_discord_doh(name.as_str()).await
+            {
+                doh_addrs
+            } else {
+                tokio::net::lookup_host((name.as_str(), 0))
+                    .await?
+                    .collect()
+            };
             let ordered = order_compact_addrs(addrs, rotation);
             Ok(Box::new(ordered.into_iter()) as wreq::dns::Addrs)
         })
@@ -161,7 +318,11 @@ impl wreq::dns::Resolve for CompactDnsResolver {
 }
 
 pub(crate) fn compact_dns_resolver() -> CompactDnsResolver {
-    CompactDnsResolver
+    CompactDnsResolver::system()
+}
+
+pub(crate) fn doh_dns_resolver() -> CompactDnsResolver {
+    CompactDnsResolver::doh()
 }
 
 /// The Chromium of the pinned build (`Chrome/152.0.7977.169`, `pin::USER_AGENT`) on Windows. wreq-util's profile for
@@ -376,10 +537,15 @@ pub fn builder_with(emulation: wreq::Emulation) -> wreq::ClientBuilder {
 /// A builder for a client that talks to Discord, choosing either the single-packet compact TLS + IPv4-first profile
 /// (`compact = true`) or the default Chromium TLS profile.
 pub fn builder_for(compact: bool) -> wreq::ClientBuilder {
-    if compact {
-        builder_with(emulation_compact()).dns_resolver(CompactDnsResolver)
+    let builder = if compact {
+        builder_with(emulation_compact())
     } else {
         builder_with(chrome_152_emulation())
+    };
+    if compact || doh_fallback_active() {
+        builder.dns_resolver(CompactDnsResolver::system())
+    } else {
+        builder
     }
 }
 
@@ -394,25 +560,27 @@ const SHARED_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The shared client for a file from a Discord host outside the API routes (an attachment, a sound, a video).
 pub fn client() -> wreq::Client {
-    static CLIENT: OnceLock<Mutex<(wreq::Client, bool)>> = OnceLock::new();
+    static CLIENT: OnceLock<Mutex<(wreq::Client, bool, bool)>> = OnceLock::new();
     let cache = CLIENT.get_or_init(|| {
         let compact = compact_tls_active();
+        let doh = doh_fallback_active();
         let built = builder_for(compact)
             .pool_idle_timeout(SHARED_POOL_IDLE_TIMEOUT)
             .pool_max_idle_per_host(8)
             .build()
             .unwrap_or_else(|_| wreq::Client::new());
-        Mutex::new((built, compact))
+        Mutex::new((built, compact, doh))
     });
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if !guard.1
-        && compact_tls_active()
-        && let Ok(fresh) = builder_for(true)
+    let want_compact = compact_tls_active();
+    let want_doh = doh_fallback_active();
+    if (guard.1 != want_compact || guard.2 != want_doh)
+        && let Ok(fresh) = builder_for(want_compact)
             .pool_idle_timeout(SHARED_POOL_IDLE_TIMEOUT)
             .pool_max_idle_per_host(8)
             .build()
     {
-        *guard = (fresh, true);
+        *guard = (fresh, want_compact, want_doh);
     }
     guard.0.clone()
 }
@@ -487,8 +655,8 @@ async fn open_with(
         .retry(wreq::retry::Policy::never());
     if let Some((host, addrs)) = resolved {
         builder = builder.resolve_to_addrs(host.to_owned(), addrs.iter().copied());
-    } else if compact {
-        builder = builder.dns_resolver(CompactDnsResolver);
+    } else if compact || doh_fallback_active() {
+        builder = builder.dns_resolver(CompactDnsResolver::system());
     }
     let mut request = builder
         .build()?
@@ -770,5 +938,41 @@ mod tests {
             head.contains("\r\nAccept-Encoding: gzip, deflate, br, zstd\r\n"),
             "{head}"
         );
+    }
+
+    #[test]
+    fn parse_doh_ipv4_answers_filters_non_routable_and_clamps_ttl() {
+        let valid = serde_json::json!({
+            "Status": 0,
+            "Answer": [
+                {"name": "discord.com", "type": 5, "TTL": 300, "data": "alias.example"},
+                {"name": "discord.com", "type": 1, "TTL": 15, "data": "127.0.0.1"},
+                {"name": "discord.com", "type": 1, "TTL": 15, "data": "10.0.0.1"},
+                {"name": "discord.com", "type": 1, "TTL": 15, "data": "162.159.135.232"},
+                {"name": "discord.com", "type": 1, "TTL": 900, "data": "162.159.136.232"},
+                {"name": "discord.com", "type": 1, "TTL": 900, "data": "162.159.135.232"}
+            ]
+        });
+        let (addrs, ttl) = parse_doh_ipv4_answers(&valid).expect("valid DoH answers");
+        assert_eq!(
+            addrs,
+            vec![
+                "162.159.135.232:0".parse::<SocketAddr>().unwrap(),
+                "162.159.136.232:0".parse::<SocketAddr>().unwrap(),
+            ]
+        );
+        assert_eq!(ttl, Duration::from_secs(DOH_MIN_TTL_SECS));
+
+        let nxdomain = serde_json::json!({
+            "Status": 3,
+            "Answer": [{"name": "discord.com", "type": 1, "TTL": 120, "data": "162.159.135.232"}]
+        });
+        assert!(parse_doh_ipv4_answers(&nxdomain).is_none());
+
+        let private_only = serde_json::json!({
+            "Status": 0,
+            "Answer": [{"name": "discord.com", "type": 1, "TTL": 120, "data": "192.168.1.1"}]
+        });
+        assert!(parse_doh_ipv4_answers(&private_only).is_none());
     }
 }

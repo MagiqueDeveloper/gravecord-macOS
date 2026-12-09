@@ -34,7 +34,7 @@ pub trait Windowed: Clone {
     }
 
     fn is_tail_message(&self) -> bool {
-        self.message_state() != crate::MessageState::Sent
+        self.message_state() == crate::MessageState::Sending
     }
 }
 
@@ -48,7 +48,7 @@ impl Windowed for crate::Message {
     }
 
     fn is_tail_message(&self) -> bool {
-        self.state != crate::MessageState::Sent || self.author.id == 1
+        self.state == crate::MessageState::Sending
     }
 }
 
@@ -337,7 +337,8 @@ fn position<T: Windowed>(array: &[T], id: Id) -> Option<usize> {
     array.iter().position(|known| known.message_id() == id)
 }
 
-/// `_insertInOrder`: pending/failed rows and Clyde notices stay after received messages.
+/// `_insertInOrder`: actively sending rows stay at the tail while in flight; failed sends and Clyde notices
+/// remain in chronological id order so newer received messages appear below them at the bottom of the chat.
 pub(crate) fn insert_in_order<T: Windowed>(array: &mut Vec<T>, message: T) {
     if let Some(at) = position(array, message.message_id()) {
         array[at] = message;
@@ -1092,33 +1093,30 @@ mod tests {
     }
 
     #[test]
-    fn clyde_and_cached_failed_sends_remain_after_received_messages() {
+    fn sending_stays_at_tail_while_failed_sends_and_clyde_sort_chronologically() {
         let mut window = ChannelWindow::<crate::Message>::default();
         let mut array = vec![stateful_message(100, "SENT")];
-        let mut clyde = stateful_message(90, "SENT");
-        clyde.author.id = 1;
-        window.receive_message(&mut array, clyde);
         window.receive_message(&mut array, stateful_message(101, "SENDING"));
+        // While still in flight, a received message inserts before the Sending row.
         window.receive_message(&mut array, stateful_message(200, "SENT"));
         assert_eq!(
             array.iter().map(|message| message.id).collect::<Vec<_>>(),
-            [100, 200, 90, 101]
+            [100, 200, 101]
         );
-        window.truncate_bottom(&mut array, 2);
+        // Once the send fails and Clyde posts a notice right after it, newer sent messages appear below them.
         window.update(&mut array, 101, |message| {
             message.state = crate::MessageState::SendFailed
         });
-        assert_eq!(
-            window.after_cache().messages[1].state,
-            crate::MessageState::SendFailed
-        );
-        window.load_from_cache(&mut array, false, 2);
+        let mut clyde = stateful_message(201, "SENT");
+        clyde.author.id = 1;
+        window.receive_message(&mut array, clyde);
         window.receive_message(&mut array, stateful_message(300, "SENT"));
         assert_eq!(
             array.iter().map(|message| message.id).collect::<Vec<_>>(),
-            [100, 200, 300, 90, 101]
+            [100, 200, 101, 201, 300]
         );
-        assert_eq!(array.last().unwrap().state, crate::MessageState::SendFailed);
+        assert_eq!(array.last().unwrap().id, 300);
+        assert_eq!(array.last().unwrap().state, crate::MessageState::Sent);
     }
 
     #[test]

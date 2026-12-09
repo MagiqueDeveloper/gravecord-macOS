@@ -545,6 +545,90 @@ pub(crate) fn play_external_cached(cache_name: &str, url: &str, volume: f32) -> 
     handle
 }
 
+/// Fetches (and disk-caches) a full-length audio track (up to 10 minutes via `decode_attachment`) and loops it
+/// with live-adjustable gain (`Handle::set_live_gain`) until stopped.
+pub(crate) fn play_external_loop(cache_name: &str, url: &str, initial_gain: f32) -> Handle {
+    let handle = Handle::new();
+    handle.set_live_gain(initial_gain);
+    if streamer_sounds_disabled()
+        || storage::is_capture_run()
+        || std::env::var_os("GRAVECORD_INERT").is_some()
+    {
+        return handle;
+    }
+    if let Some(decoded) = external_cache()
+        .lock()
+        .ok()
+        .and_then(|files| files.get(cache_name).cloned())
+    {
+        dc_voice::sound::play_looped(decoded, 1.0, Output::Default, &handle);
+        return handle;
+    }
+    let cache_key = cache_name.to_owned();
+    let fetch_url = url.to_owned();
+    let waiting = handle.clone();
+    let _ = std::thread::Builder::new()
+        .name("gravecord-loop-sound".into())
+        .spawn(move || {
+            let decoded = if let Some(bytes) =
+                external_disk_path(&cache_key).and_then(|p| std::fs::read(p).ok())
+                && let Ok(d) = dc_voice::sound::decode_attachment(bytes)
+            {
+                Ok(Arc::new(d))
+            } else {
+                static LOOP_RT: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
+                LOOP_RT
+                    .get_or_init(|| {
+                        tokio::runtime::Builder::new_multi_thread()
+                            .worker_threads(1)
+                            .enable_all()
+                            .build()
+                            .ok()
+                    })
+                    .as_ref()
+                    .ok_or_else(|| "no runtime".to_owned())
+                    .and_then(|rt| {
+                        let u = fetch_url.clone();
+                        rt.block_on(async move {
+                            let fetch = dc_http::download::Fetch {
+                                max_bytes: 12 * 1024 * 1024,
+                                timeout: Some(std::time::Duration::from_secs(30)),
+                                redirects: 5,
+                                https_redirects: true,
+                            };
+                            dc_http::download::get(&u, fetch)
+                                .await
+                                .map(|f| f.bytes)
+                                .map_err(|e| e.to_string())
+                        })
+                    })
+                    .and_then(|bytes| {
+                        let d = dc_voice::sound::decode_attachment(bytes.clone())
+                            .map_err(str::to_owned)?;
+                        if let Some(path) = external_disk_path(&cache_key) {
+                            if let Some(dir) = path.parent() {
+                                let _ = std::fs::create_dir_all(dir);
+                            }
+                            let tmp = path.with_extension("tmp");
+                            if std::fs::write(&tmp, &bytes).is_ok() {
+                                let _ = std::fs::rename(&tmp, &path);
+                            }
+                        }
+                        Ok(Arc::new(d))
+                    })
+            };
+            if let Ok(arc) = decoded {
+                if let Ok(mut files) = external_cache().lock() {
+                    files.insert(cache_key, arc.clone());
+                }
+                if !waiting.is_stopped() {
+                    dc_voice::sound::play_looped(arc, 1.0, Output::Default, &waiting);
+                }
+            }
+        });
+    handle
+}
+
 fn play_local_file(
     path: &std::path::Path,
     volume: f32,

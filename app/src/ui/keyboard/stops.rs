@@ -195,7 +195,7 @@ impl Stops {
         self.first_row.set(first_row);
         self.menu_had_focus
             .set(focused.is_some_and(|handle| self.in_group("menu", handle)));
-        crate::ui::modal::begin_frame();
+        crate::ui::modal::begin_frame(focused);
         let root = crate::ui::motion::current_view();
         self.clear_view(|view| view.is_none() || view == root);
         *self.focused.borrow_mut() = focused.cloned();

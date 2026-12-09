@@ -574,11 +574,12 @@ impl Root {
         };
         // `USER_PROFILE_FETCH_SUCCESS` fills the one `UserProfileStore` every surface reads: the badges, the
         // effect and the theme of the main profile are the account's own profile there too.
-        if !initial
-            && guild.is_none()
+        if guild.is_none()
             && let Some(me) = self.stores.current_user.as_ref().map(|user| user.id)
         {
-            self.fetched.insert(format!("profile:{me}"), body.clone());
+            if !initial {
+                self.fetched.insert(format!("profile:{me}"), body.clone());
+            }
             self.request_profile_images(me);
         }
         let main_widgets = guild
@@ -605,7 +606,15 @@ impl Root {
         };
         open.saved.bio = profile["bio"].as_str().unwrap_or_default().to_owned();
         open.saved.pronouns = profile["pronouns"].as_str().unwrap_or_default().to_owned();
-        open.saved.banner = profile["banner"].as_str().map(str::to_owned);
+        open.saved.banner = profile["banner"]
+            .as_str()
+            .or_else(|| {
+                guild
+                    .is_none()
+                    .then(|| body["user"]["banner"].as_str())
+                    .flatten()
+            })
+            .map(str::to_owned);
         open.saved.accent_color = color(&profile["accent_color"]).or_else(|| {
             guild
                 .is_none()
@@ -615,6 +624,7 @@ impl Root {
         open.saved.theme_colors = profile["theme_colors"]
             .as_array()
             .and_then(|list| Some([color(list.first()?)?, color(list.get(1)?)?]));
+        open.saved.equipped = Equipped::default();
         for entry in profile["collectibles"]
             .as_array()
             .into_iter()
@@ -634,6 +644,14 @@ impl Root {
                 Some(3) => open.saved.equipped.profile_frame = sku,
                 _ => {}
             }
+        }
+        if open.saved.equipped.profile_effect.is_none() {
+            open.saved.equipped.profile_effect = dc_state::profile_effects::Equipped::from_profile(
+                body,
+                guild,
+                super::profile_effects::wall_now_ms(),
+            )
+            .map(|effect| effect.sku_id);
         }
         if let Some(widgets) = parsed_widgets {
             if open.pending.widgets.is_none() {

@@ -1134,8 +1134,55 @@ impl Root {
                     self.open_quests(cx);
                 }
             }
-            CtaAction::OpenGameLink | CtaAction::LaunchActivity => {
+            CtaAction::OpenGameLink => {
                 if !cta_link.is_empty() {
+                    cx.open_url(cta_link);
+                } else {
+                    self.open_quests(cx);
+                }
+            }
+            CtaAction::LaunchActivity => {
+                // Modules 452411 (`L` / `tg`), 61387 (`zW`), 792620 (`TP`), 787389:
+                // enroll if not yet enrolled, then launch the quest's embedded activity frame.
+                let info = self
+                    .quests
+                    .store
+                    .quests
+                    .iter()
+                    .find(|q| q.id == quest_id)
+                    .map(|q| {
+                        let name = if !q.config.game_title.is_empty() {
+                            Some(q.config.game_title.clone())
+                        } else if !q.config.quest_name.is_empty() {
+                            Some(q.config.quest_name.clone())
+                        } else {
+                            None
+                        };
+                        (
+                            q.is_enrolled(),
+                            q.is_any_activity_quest(),
+                            q.activity_application_id().map(str::to_owned),
+                            name,
+                        )
+                    });
+                if let Some((enrolled, is_any_activity, app_id, name)) = info {
+                    if !enrolled {
+                        self.send_quest_enroll(
+                            quest_id,
+                            super::quest_menu::QuestSurface::QuestHome,
+                            cx,
+                        );
+                    }
+                    if is_any_activity {
+                        self.open_discover(super::discover::Place::Apps, cx);
+                    } else if let Some(app_id) = app_id {
+                        self.launch_frame_activity(&app_id, name, cx);
+                    } else if !cta_link.is_empty() {
+                        cx.open_url(cta_link);
+                    } else {
+                        self.open_quests(cx);
+                    }
+                } else if !cta_link.is_empty() {
                     cx.open_url(cta_link);
                 } else {
                     self.open_quests(cx);

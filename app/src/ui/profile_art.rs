@@ -39,6 +39,7 @@ pub(super) fn banner_source_at(
     } else {
         body["user_profile"]["banner"]
             .as_str()
+            .or_else(|| body["user"]["banner"].as_str())
             .map(|hash| format!("https://cdn.discordapp.com/banners/{user}/{hash}.png?size={side}"))
     };
     // Not in the pinned client: USRBG's banner in its place (`plugin_hooks/usrbg.rs`).

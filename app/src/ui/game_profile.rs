@@ -454,7 +454,12 @@ fn paint_open_critic_arc(
 impl Root {
     /// `ie`: OpenCritic with the tier's badge and the top critics' rating ring, or "Not Enough Top Critic Reviews"
     /// without either; shown when the record has an OpenCritic review and page, beside the store reviews (`h`).
-    fn open_critic_row(&self, game: &Value, divider: bool) -> Option<AnyElement> {
+    fn open_critic_row(
+        &self,
+        game: &Value,
+        divider: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let review = &game["reviews"]["opencritic"];
         let url = game["opencritic_url"].as_str()?.to_owned();
         if review.is_null() {
@@ -534,7 +539,9 @@ impl Root {
                             )
                         }),
                 )
-                .on_click(move |_, _, cx| cx.open_url(&url))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.follow_untrusted_link(&url, cx);
+                }))
                 .into_any_element(),
         )
     }
@@ -1113,18 +1120,24 @@ impl Root {
                             .child(div().text_color(color("--text-strong")).child(rating_text))
                             .child(div().text_color(color("--text-subtle")).child(count_text)),
                     )
-                    .on_click(move |_, _, cx| cx.open_url(&url))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                    this.follow_untrusted_link(&url, cx);
+                }))
                     .into_any_element()
             })
             .collect();
         let mut review_rows = review_rows;
         if let Some(row) = game
             .as_ref()
-            .and_then(|game| self.open_critic_row(game, !review_rows.is_empty()))
+            .and_then(|game| self.open_critic_row(game, !review_rows.is_empty(), cx))
         {
             review_rows.push(row);
         }
-        let render_store_btn = |id: SharedString, category: u64, url: String, flex_fill: bool| {
+        let render_store_btn = |id: SharedString,
+                                category: u64,
+                                url: String,
+                                flex_fill: bool,
+                                cx: &mut Context<Self>| {
             let (label, glyph) = store_button(category)?;
             Some(
                 div()
@@ -1152,7 +1165,9 @@ impl Root {
                             .text_color(color("--control-secondary-text-default"))
                             .child(label),
                     )
-                    .on_click(move |_, _, cx| cx.open_url(&url))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.follow_untrusted_link(&url, cx);
+                    }))
                     .into_any_element(),
             )
         };
@@ -1160,7 +1175,7 @@ impl Root {
             0 => None,
             1 => {
                 let (category, url) = stores[0].clone();
-                render_store_btn("game-profile-store".into(), category, url, false)
+                render_store_btn("game-profile-store".into(), category, url, false, cx)
             }
             2 => {
                 let btns: Vec<AnyElement> = stores
@@ -1172,6 +1187,7 @@ impl Root {
                             *cat,
                             url.clone(),
                             true,
+                            cx,
                         )
                     })
                     .collect();
@@ -1309,7 +1325,9 @@ impl Root {
                                     .id(("game-profile-link-site", index))
                                     .cursor_pointer()
                                     .child(icon(glyph, 16., "--text-subtle"))
-                                    .on_click(move |_, _, cx| cx.open_url(&url))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                    this.follow_untrusted_link(&url, cx);
+                }))
                                     .into_any_element()
                             })
                             .collect(),
@@ -1325,7 +1343,9 @@ impl Root {
                         .line_height(px(18.))
                         .text_color(color("--text-link"))
                         .child("IGDB")
-                        .on_click(|_, _, cx| cx.open_url("https://www.igdb.com/about"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.follow_untrusted_link("https://www.igdb.com/about", cx);
+                        }))
                         .into_any_element(),
                     false,
                 ));
@@ -1461,11 +1481,10 @@ impl Root {
                                     .child(label),
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.open_url(&url);
                                 if let Some(gp) = this.game_profile.as_mut() {
                                     gp.platform_picker_open = false;
                                 }
-                                cx.notify();
+                                this.follow_untrusted_link(&url, cx);
                             }))
                             .into_any_element(),
                     )

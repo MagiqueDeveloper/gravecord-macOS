@@ -35,8 +35,10 @@ pub struct Marks {
 impl Marks {
     pub(super) fn of(state: &VoiceState, local_mute: bool) -> Self {
         Self {
+            // Official `VoiceState::isVoiceMuted()`: selfMute || mute || suppress || requestToSpeakTimestamp != null.
+            // Does NOT include `self_deaf`, so music bots that join self-deafened without muting their mic
+            // show only headphones-slash rather than a false mic-slash icon.
             mute: state.self_mute
-                || state.self_deaf
                 || state.mute
                 || state.suppress
                 || state.request_to_speak_timestamp.is_some(),
@@ -128,19 +130,32 @@ mod tests {
     }
 
     #[test]
-    fn self_deafen_alone_shows_both_row_marks_and_prioritizes_headphones_on_tiles() {
-        // Some clients send only self_deaf for the implicit microphone mute.
-        let marks = Marks::of(
+    fn self_deafen_alone_shows_only_headphones_and_both_when_also_self_muted() {
+        // Official `isVoiceMuted()` does not include `self_deaf`, so bots that self-deafen to play audio
+        // without muting their mic only show headphones-slash.
+        let deaf_only = Marks::of(
             &VoiceState {
                 self_deaf: true,
                 ..state()
             },
             false,
         );
-        assert_eq!(marks.call_avatar(), Some(HEADPHONES_SLASH));
-        assert_eq!(marks.tile(), Some(HEADPHONES_SLASH));
+        assert_eq!(deaf_only.call_avatar(), Some(HEADPHONES_SLASH));
+        assert_eq!(deaf_only.tile(), Some(HEADPHONES_SLASH));
+        assert_eq!(deaf_only.voice_user(), [(HEADPHONES_SLASH, false)]);
+
+        let deaf_and_muted = Marks::of(
+            &VoiceState {
+                self_deaf: true,
+                self_mute: true,
+                ..state()
+            },
+            false,
+        );
+        assert_eq!(deaf_and_muted.call_avatar(), Some(HEADPHONES_SLASH));
+        assert_eq!(deaf_and_muted.tile(), Some(HEADPHONES_SLASH));
         assert_eq!(
-            marks.voice_user(),
+            deaf_and_muted.voice_user(),
             [(MIC_SLASH, false), (HEADPHONES_SLASH, false)]
         );
     }

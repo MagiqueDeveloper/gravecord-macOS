@@ -53,10 +53,10 @@ const GREY_3: u32 = 0x737f8d;
 /// `.progress-bar { background-color: rgba(255, 255, 255, 0.1) }`.
 const BAR_TRACK: u32 = 0xffffff1a;
 
-/// Laid out by Chromium from the official `index.css` and the preload's markup, at 300 x 350: the picture's line box
-/// (the 200px picture on the baseline of the default 16px Times New Roman: 204px), and the status line
-/// (`gg sans` 16px, `line-height: normal`: 21px). `.splash-inner` is then 200 x 243 at (50, 48.5).
-const IMAGE_LINE: f32 = 204.;
+/// Status line height (`gg sans` 16px, `line-height: normal`: 21px) and breathing room below the
+/// 200 x 200 gravestone animation so the status text never collides with the soil mound at the
+/// bottom of the artwork (matching `crates/dc-setup/src/update_ui.rs`).
+const IMAGE_STATUS_GAP: f32 = 10.;
 const STATUS_LINE: f32 = 21.;
 /// `.splash-inner`'s width: the picture's, which every line of it is centred in.
 const INNER_WIDTH: f32 = 200.;
@@ -366,7 +366,7 @@ impl Render for UpdateSplash {
                         .justify_center()
                         .child(
                             svg()
-                                .path("icons/sb_discord.svg")
+                                .path("icons/gravecord_mark.svg")
                                 .size(px(52.))
                                 .text_color(rgb(WHITE)),
                         ),
@@ -423,13 +423,9 @@ impl Render for UpdateSplash {
                             .flex_none()
                             .child(artwork),
                     )
-                    // The rest of the picture's line box, below its baseline.
-                    .child(div().h(px(IMAGE_LINE - 200.)).flex_none())
                     .child(
-                        // `.splash-text { position: relative; top: -30px }`.
                         div()
-                            .relative()
-                            .top(px(-30.))
+                            .mt(px(IMAGE_STATUS_GAP))
                             .w_full()
                             .flex()
                             .flex_col()
@@ -437,7 +433,7 @@ impl Render for UpdateSplash {
                             .child(
                                 div()
                                     .parity("update-splash-status")
-                                    .w_full()
+                                    .w(px(260.))
                                     .h(px(STATUS_LINE))
                                     .font_family(SANS)
                                     .text_size(px(16.))

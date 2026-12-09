@@ -46,6 +46,18 @@ use std::collections::{HashMap, HashSet};
 const ID: &str = "BetterActivities";
 /// `xboxUrl` in `utils.tsx`.
 const XBOX: &str = "/assets/9a15d086141be29d9fcd.png";
+/// Cap visible circular icons on compact DM / member rows so 4+ simultaneous activities never crush
+/// the preview/status text or overflow the row; extra activities collapse into a compact `+N` badge.
+const MAX_ROW_ICONS: usize = 3;
+
+fn cap_row_icons(mut icons: Vec<ActivityIcon>, max_visible: usize) -> (Vec<ActivityIcon>, usize) {
+    if icons.len() <= max_visible {
+        return (icons, 0);
+    }
+    let extra = icons.len() - max_visible;
+    icons.truncate(max_visible);
+    (icons, extra)
+}
 
 #[derive(Clone, Debug, PartialEq)]
 struct Settings {
@@ -322,26 +334,40 @@ impl Root {
             Some(Tail::Default) => {
                 Some(icon("inventory_unknown_game", 12., tint).into_any_element())
             }
-            Some(Tail::Icons(icons)) => Some(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(3.))
-                    .children(icons.into_iter().enumerate().map(|(index, entry)| {
-                        self.better_activities_icon(
-                            user.id,
-                            guild,
-                            activities,
-                            entry,
-                            format!("{place}-{}-{index}", user.id).into(),
-                            settings.icon_size,
-                            tint,
-                            cx,
-                        )
-                    }))
-                    .into_any_element(),
-            ),
+            Some(Tail::Icons(icons)) => {
+                let (visible, extra) = cap_row_icons(icons, MAX_ROW_ICONS);
+                Some(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(3.))
+                        .children(visible.into_iter().enumerate().map(|(index, entry)| {
+                            self.better_activities_icon(
+                                user.id,
+                                guild,
+                                activities,
+                                entry,
+                                format!("{place}-{}-{index}", user.id).into(),
+                                settings.icon_size,
+                                tint,
+                                cx,
+                            )
+                        }))
+                        .when(extra > 0, |row| {
+                            row.child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(11.))
+                                    .line_height(px(14.))
+                                    .font_weight(gpui::FontWeight(600.))
+                                    .text_color(color(tint))
+                                    .child(format!("+{extra}")),
+                            )
+                        })
+                        .into_any_element(),
+                )
+            }
         };
         (element, remove_game)
     }
@@ -820,5 +846,22 @@ mod tests {
                 "https://cdn.discordapp.com/app-assets/432980957394370572/rpc_hash.png".to_owned()
             )
         );
+    }
+
+    #[test]
+    fn row_icons_cap_at_three_and_count_overflow() {
+        let make = |n: usize| -> Vec<ActivityIcon> {
+            (0..n)
+                .map(|i| ActivityIcon {
+                    glyph: Glyph::Picture(format!("https://cdn.example/{i}.png")),
+                    activity: i,
+                })
+                .collect()
+        };
+        let (vis3, extra3) = super::cap_row_icons(make(3), super::MAX_ROW_ICONS);
+        assert_eq!((vis3.len(), extra3), (3, 0));
+
+        let (vis5, extra5) = super::cap_row_icons(make(5), super::MAX_ROW_ICONS);
+        assert_eq!((vis5.len(), extra5), (3, 2));
     }
 }

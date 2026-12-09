@@ -1378,7 +1378,7 @@ impl Root {
             .into_any_element()
     }
 
-    /// The panel's channel name goes to the call's channel.
+    /// The panel's channel name goes to the call's channel and scrolls the left channel list to it.
     pub(in crate::ui) fn panel_channel_clicked(
         &mut self,
         guild: Id,
@@ -1390,6 +1390,7 @@ impl Root {
             self.select_home(Some(channel));
         } else {
             self.open_voice_view(guild, channel, cx);
+            self.pending_sidebar_scroll_channel.set(Some(channel));
         }
     }
 
@@ -1411,6 +1412,27 @@ impl Root {
     ) {
         self.open_activity_shelf(window, cx);
     }
+}
+
+/// Computes the target vertical scroll offset for bringing a channel row `[row_top, row_bottom]` into view in the
+/// left channel sidebar. Returns `None` if the row is already comfortably visible (above the floating user panel).
+pub(super) fn sidebar_channel_scroll_target(
+    row_top: f32,
+    row_bottom: f32,
+    scroll_y: f32,
+    view_h: f32,
+) -> Option<f32> {
+    if view_h <= 1. {
+        return None;
+    }
+    const TOP_PAD: f32 = 8.;
+    // The floating user panel overlaps the bottom 16px of the sidebar scroller.
+    const BOTTOM_PAD: f32 = 16.;
+    if row_top >= scroll_y + TOP_PAD && row_bottom <= scroll_y + view_h - BOTTOM_PAD {
+        return None;
+    }
+    let row_h = (row_bottom - row_top).max(0.);
+    Some((row_top - (view_h - row_h) * 0.5).max(0.))
 }
 
 /// Module 773262 (`StreamPrivacyCodeModal`): displays a Go Live stream's 30-digit DAVE MLS epoch
@@ -1875,5 +1897,29 @@ mod tests {
         for key in ["tjbJbf", "QogHld", "qODBkW", "cgBTyO", "OpuAlK", "t5VZ88"] {
             assert!(!dc_intl::t(key).is_empty(), "missing 773262 key {key}");
         }
+    }
+
+    #[test]
+    fn sidebar_scroll_target_centers_offscreen_voice_channel_and_skips_visible_one() {
+        // Off-screen below: scrolled to top, channel at y=1200..1234 in a 600px viewport -> centers around 917.
+        assert_eq!(
+            sidebar_channel_scroll_target(1200., 1234., 0., 600.),
+            Some(917.)
+        );
+        // Off-screen above: scrolled to 1000, channel near top at y=100..134 -> clamps to 0.
+        assert_eq!(
+            sidebar_channel_scroll_target(100., 134., 1000., 600.),
+            Some(0.)
+        );
+        // Already comfortably visible inside [scroll_y + 8, scroll_y + view_h - 16]: no scroll jump.
+        assert_eq!(
+            sidebar_channel_scroll_target(700., 734., 500., 600.),
+            None
+        );
+        // Partially covered by the bottom floating user panel (last 16px): scrolls to center it.
+        assert_eq!(
+            sidebar_channel_scroll_target(1060., 1094., 500., 600.),
+            Some(777.)
+        );
     }
 }

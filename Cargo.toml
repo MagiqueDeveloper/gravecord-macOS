@@ -83,6 +83,7 @@ dc-markdown = { path = "crates/dc-markdown" }
 dc-overlay = { path = "crates/dc-overlay" }
 dc-state = { path = "crates/dc-state" }
 dc-tokens = { path = "crates/dc-tokens" }
+dc-themes = { path = "crates/dc-themes" }
 dc-http = { path = "crates/dc-http" }
 dc-media = { path = "crates/dc-media" }
 dc-proto = { path = "crates/dc-proto" }

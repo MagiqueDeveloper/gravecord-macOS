@@ -398,8 +398,9 @@ impl Element for Placed {
         let shake = point(px(self.shake.0), px(self.shake.1));
         let origin = point(origin.x + shake.x, origin.y + shake.y);
         let placed = Bounds::new(origin, laid_body.size);
-        // A web view under the tooltip steps aside while it shows (`web_frames.rs`).
-        super::web_frames::cover(window.window_handle().window_id(), placed);
+        // An inline web embed under the tooltip steps aside while it shows (`web_frames.rs`); live stage surfaces
+        // (`probe_stage`) stay visible so hovering call controls never hides an active Activity.
+        super::web_frames::cover_tooltip(window.window_handle().window_id(), placed);
         let caret_at = caret_origin(self.anchor, placed, side);
         window.with_element_offset(origin - laid_body.origin, |window| {
             self.body.prepaint(window, cx);

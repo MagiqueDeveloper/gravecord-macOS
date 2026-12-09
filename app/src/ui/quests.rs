@@ -2335,6 +2335,7 @@ impl Root {
         if matches!(state, QuestCtaState::Completed | QuestCtaState::Claimed)
             && quest.is_activity_quest()
         {
+            let qid = quest.id.clone();
             let link = quest.config.cta_link.clone();
             let short = primary_cta_label(quest, true);
             return div()
@@ -2357,10 +2358,13 @@ impl Root {
                         .items_center()
                         .justify_center()
                         .gap(px(6.))
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            if !link.is_empty() {
-                                cx.open_url(&link);
-                            }
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.handle_quest_cta_action(
+                                &qid,
+                                &link,
+                                CtaAction::LaunchActivity,
+                                cx,
+                            );
                         }))
                         .child(icon(
                             "bot_game_controller",

@@ -321,9 +321,15 @@ pub(crate) fn join_body(session: &str, guild: Option<Id>) -> Value {
     }
 }
 
-/// The body of `POST /applications/{app}/proxy-tickets`.
+/// The body of `POST /applications/{app}/proxy-tickets` (module 730602 `D2`).
+/// Channel-bound activities send `channel_id`; contextless main-frame activities
+/// (`channel == 0`, e.g. Quest activities) omit `channel_id` and send `surface: 0` (`MAIN`).
 pub(crate) fn ticket_body(channel: Id) -> Value {
-    json!({"use_stateless_ticket": true, "channel_id": channel.to_string()})
+    if channel == 0 {
+        json!({"use_stateless_ticket": true, "surface": 0})
+    } else {
+        json!({"use_stateless_ticket": true, "channel_id": channel.to_string()})
+    }
 }
 
 /// The route and body of the leave call.
@@ -513,6 +519,66 @@ impl Root {
         self.launch_after_leave(app, cx);
     }
 
+    /// Launches a contextless Main Frame activity (modules 787389, 273626, 456006 `launchFrame`,
+    /// 730602 `D2`), used by Quest activities (`PLAY_ACTIVITY` / `ACHIEVEMENT_IN_ACTIVITY`) where
+    /// no voice or text channel is required.
+    pub(super) fn launch_frame_activity(
+        &mut self,
+        app: &str,
+        name: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(running) = &self.activities.running {
+            if running.application_id == app {
+                self.activities.text_stage_minimized = false;
+                self.activities.pip_hidden = false;
+                cx.notify();
+                return;
+            }
+            self.leave_activity(cx);
+        }
+        let display_name = name
+            .filter(|n| !n.is_empty())
+            .or_else(|| {
+                self.shelf_application(app)
+                    .map(|(card, _, _)| card.name)
+                    .filter(|n| !n.is_empty())
+            })
+            .unwrap_or_else(|| app.to_owned());
+        let launch_id = format!("main:{app}");
+        let instance = Instance {
+            application_id: app.to_owned(),
+            launch_id: launch_id.clone(),
+            composite_instance_id: launch_id.clone(),
+            location_id: String::new(),
+            channel_id: None,
+            guild_id: None,
+            participants: Vec::new(),
+        };
+        self.activities.text_stage_minimized = false;
+        self.activities.pip_hidden = false;
+        self.activities.running = Some(Running {
+            application_id: app.to_owned(),
+            name: display_name,
+            launch_id,
+            location_id: String::new(),
+            channel: 0,
+            guild: 0,
+            instance,
+            ticket: None,
+            url: None,
+            frame_id: frame_id(),
+            started: std::time::Instant::now(),
+        });
+        let _ = self.requests.send(Request::Rest {
+            key: Some(format!("{ACTIVITY_PREFIX}ticket:{app}")),
+            method: reqwest::Method::POST,
+            route: format!("/applications/{app}/proxy-tickets"),
+            body: Some(ticket_body(0)),
+        });
+        cx.notify();
+    }
+
     /// The age gate, then the first-time notice, then the request.
     fn launch_after_leave(&mut self, app: &str, cx: &mut Context<Self>) {
         let Some((card, flags, verified)) = self.shelf_application(app) else {
@@ -645,6 +711,14 @@ impl Root {
             "ticket" => {
                 let ticket = body["body"]["ticket"].as_str().map(str::to_owned);
                 if body["ok"].as_bool() != Some(true) || ticket.is_none() {
+                    if self
+                        .activities
+                        .running
+                        .as_ref()
+                        .is_some_and(|r| r.application_id == app && r.channel == 0)
+                    {
+                        self.activities.running = None;
+                    }
                     failed(self, "proxy ticket", cx);
                     #[cfg(target_os = "macos")]
                     if self.activities.running.as_ref().is_some_and(|running| running.application_id == app) {
@@ -788,14 +862,16 @@ impl Root {
             self.activities.host = None;
             self.activities.stage_seen = false;
         }
-        let session = self.stores.session_id.clone().unwrap_or_default();
-        let (route, body) = leave_request(&running, &session);
-        let _ = self.requests.send(Request::Rest {
-            key: Some(format!("{ACTIVITY_PREFIX}leave:{}", running.application_id)),
-            method: reqwest::Method::POST,
-            route,
-            body: Some(body),
-        });
+        if !running.location_id.is_empty() {
+            let session = self.stores.session_id.clone().unwrap_or_default();
+            let (route, body) = leave_request(&running, &session);
+            let _ = self.requests.send(Request::Rest {
+                key: Some(format!("{ACTIVITY_PREFIX}leave:{}", running.application_id)),
+                method: reqwest::Method::POST,
+                route,
+                body: Some(body),
+            });
+        }
         cx.notify();
     }
 
@@ -1173,6 +1249,10 @@ mod tests {
         assert_eq!(
             ticket_body(55),
             json!({"use_stateless_ticket": true, "channel_id": "55"})
+        );
+        assert_eq!(
+            ticket_body(0),
+            json!({"use_stateless_ticket": true, "surface": 0})
         );
         let running = running_activity();
         assert_eq!(

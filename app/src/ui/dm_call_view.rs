@@ -208,7 +208,7 @@ impl Root {
                         .get(&state.user_id)
                         .is_some_and(|mix| mix.1),
                 ),
-                speaking: self.speaking.contains(&state.user_id),
+                speaking: self.voice_member_speaking(state),
                 video: state.self_video || state.self_stream,
             })
             .collect();

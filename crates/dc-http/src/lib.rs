@@ -6,10 +6,12 @@ use dc_proto::secrets::Token;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Method, StatusCode};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use thiserror::Error;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 pub mod chromium;
 pub mod download;
@@ -235,10 +237,18 @@ pub struct Client {
     limited_access: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Where routes are sent; a test points it at a local server.
     api_base: String,
+    /// Fallback API base (`https://discord.com/api/v9`) tried automatically when the primary origin (`discordapp.com`)
+    /// fails TCP/TLS connect (e.g. ISP DPI or split-tunnel rules that only allow `discord.com`).
+    alt_api_base: Option<String>,
+    /// Whether `alt_api_base` is currently active for this client after a connect failure on `api_base`.
+    alt_api_origin: AtomicBool,
     /// Snapshot of the `x-super-properties` header sent when a route returned a 400 CAPTCHA challenge, so the
     /// retry sends the exact same client properties even if solving the CAPTCHA shifted window focus.
     captcha_super_properties: std::sync::Mutex<std::collections::HashMap<String, String>>,
 }
+
+const ALT_WEBAPP_ORIGIN: &str = "https://discord.com";
+const ALT_API_BASE: &str = "https://discord.com/api/v9";
 
 #[derive(Clone, Copy)]
 struct PoolProfile {
@@ -272,6 +282,7 @@ struct PoolSlot {
     client: wreq::Client,
     generation: u64,
     compact_tls: bool,
+    doh: bool,
     warm: bool,
     warming: bool,
     warm_notify: Arc<tokio::sync::Notify>,
@@ -289,6 +300,7 @@ impl PoolSlot {
             client,
             generation: 0,
             compact_tls,
+            doh: chromium::doh_fallback_active(),
             warm: false,
             warming: false,
             warm_notify: Arc::new(tokio::sync::Notify::new()),
@@ -300,9 +312,10 @@ impl PoolSlot {
         }
     }
 
-    fn replace_client(&mut self, fresh: wreq::Client, compact_tls: bool, warm_now: bool) {
+    fn replace_client(&mut self, fresh: wreq::Client, compact_tls: bool, doh: bool, warm_now: bool) {
         self.client = fresh;
         self.compact_tls = compact_tls;
+        self.doh = doh;
         self.generation = self.generation.saturating_add(1);
         self.warm = warm_now;
         self.warming = false;
@@ -316,11 +329,12 @@ impl PoolSlot {
         identity: &Identity,
         profile: PoolProfile,
     ) -> (wreq::Client, u64, bool, bool) {
-        if chromium::compact_tls_active()
-            && !self.compact_tls
-            && let Ok(fresh) = build_pool(identity, profile, true)
+        let want_compact = chromium::compact_tls_active();
+        let want_doh = chromium::doh_fallback_active();
+        if (want_compact != self.compact_tls || want_doh != self.doh)
+            && let Ok(fresh) = build_pool_with_dns(identity, profile, want_compact, want_doh)
         {
-            self.replace_client(fresh, true, false);
+            self.replace_client(fresh, want_compact, want_doh, false);
         }
         (
             self.client.clone(),
@@ -376,7 +390,7 @@ impl PoolSlot {
 
     fn adopt_if_gen(&mut self, expected_gen: u64, fresh: wreq::Client, compact_tls: bool) -> bool {
         if self.generation == expected_gen {
-            self.replace_client(fresh, compact_tls, true);
+            self.replace_client(fresh, compact_tls, chromium::doh_fallback_active(), true);
             true
         } else {
             false
@@ -393,8 +407,9 @@ impl PoolSlot {
         }
         self.last_reset = Some(now);
         let compact = chromium::compact_tls_active();
-        if let Ok(fresh) = build_pool(identity, profile, compact) {
-            self.replace_client(fresh, compact, false);
+        let doh = chromium::doh_fallback_active();
+        if let Ok(fresh) = build_pool_with_dns(identity, profile, compact, doh) {
+            self.replace_client(fresh, compact, doh, false);
             return true;
         }
         false
@@ -593,7 +608,16 @@ pub fn locale() -> Option<String> {
 /// sleep, a changed network) is found by its pings and dropped, so the next requests open a new one instead of waiting
 /// on it. The connect timeout covers the TCP connect and the TLS handshake.
 fn build_pool(identity: &Identity, profile: PoolProfile, compact: bool) -> Result<wreq::Client, Error> {
-    pool_builder_with(identity, profile, compact)
+    build_pool_with_dns(identity, profile, compact, chromium::doh_fallback_active())
+}
+
+fn build_pool_with_dns(
+    identity: &Identity,
+    profile: PoolProfile,
+    compact: bool,
+    force_doh: bool,
+) -> Result<wreq::Client, Error> {
+    pool_builder_with_dns(identity, profile, compact, force_doh)
         .map(|builder| builder.build())?
         .map_err(Into::into)
 }
@@ -601,22 +625,27 @@ fn build_pool(identity: &Identity, profile: PoolProfile, compact: bool) -> Resul
 /// [`build_pool`] with its own retry policy, for the requests that must go out once ([`spends_money`]).
 fn pool_with(identity: &Identity, retry: wreq::retry::Policy) -> Result<wreq::Client, Error> {
     Ok(
-        pool_builder_with(identity, API_POOL, chromium::compact_tls_active())?
-            .retry(retry)
-            .build()?,
+        pool_builder_with_dns(
+            identity,
+            API_POOL,
+            chromium::compact_tls_active(),
+            chromium::doh_fallback_active(),
+        )?
+        .retry(retry)
+        .build()?,
     )
 }
 
-fn pool_builder_with(
+fn pool_builder_with_dns(
     identity: &Identity,
     profile: PoolProfile,
     compact: bool,
+    force_doh: bool,
 ) -> Result<wreq::ClientBuilder, Error> {
-    let compact = compact || chromium::compact_tls_active();
     let mut emulation = if compact {
         chromium::emulation_compact()
     } else {
-        chromium::emulation()
+        chromium::chrome_152_emulation()
     };
     if let Some(http2) = &mut emulation.http2_options {
         http2.keep_alive_interval = Some(profile.keep_alive_interval);
@@ -628,7 +657,9 @@ fn pool_builder_with(
         .tcp_nodelay(true)
         .pool_idle_timeout(profile.idle_timeout)
         .pool_max_idle_per_host(profile.max_idle_per_host);
-    if compact {
+    if force_doh {
+        builder = builder.dns_resolver(chromium::doh_dns_resolver());
+    } else if compact || chromium::doh_fallback_active() {
         builder = builder.dns_resolver(chromium::compact_dns_resolver());
     }
     Ok(builder)
@@ -772,8 +803,84 @@ impl Client {
             unauthorized: None,
             limited_access: None,
             api_base: pin::API_BASE.to_owned(),
+            alt_api_base: Some(ALT_API_BASE.to_owned()),
+            alt_api_origin: AtomicBool::new(false),
             captcha_super_properties: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
+    }
+
+    fn use_alt_origin(&self) -> bool {
+        self.alt_api_base.is_some() && self.alt_api_origin.load(Ordering::Relaxed)
+    }
+
+    fn has_alt_api_origin(&self) -> bool {
+        self.alt_api_base.is_some()
+    }
+
+    fn api_base_for(&self, alt: bool) -> &str {
+        if alt
+            && let Some(alt_base) = self.alt_api_base.as_deref()
+        {
+            alt_base
+        } else {
+            &self.api_base
+        }
+    }
+
+    fn current_api_base(&self) -> &str {
+        self.api_base_for(self.use_alt_origin())
+    }
+
+    fn webapp_origin_for(&self, alt: bool) -> &'static str {
+        if alt && self.api_base == pin::API_BASE {
+            ALT_WEBAPP_ORIGIN
+        } else {
+            pin::WEBAPP_ORIGIN
+        }
+    }
+
+    fn referer_for(&self, alt: bool) -> String {
+        let location = LOCATION.read().unwrap_or_else(|e| e.into_inner());
+        format!(
+            "{}{}",
+            self.webapp_origin_for(alt),
+            location.as_deref().unwrap_or("/channels/@me")
+        )
+    }
+
+    fn origin_for(&self, method: &Method, alt: bool) -> Option<&'static str> {
+        (method != Method::GET && method != Method::HEAD).then_some(self.webapp_origin_for(alt))
+    }
+
+    fn set_alt_api_origin(&self, alt: bool) {
+        if !self.has_alt_api_origin() {
+            return;
+        }
+        let prev = self.alt_api_origin.swap(alt, Ordering::Relaxed);
+        if prev != alt {
+            info!(
+                "switched Discord API origin to {} after connect failure",
+                self.api_base_for(alt)
+            );
+        }
+    }
+
+    fn effective_public_url<'a>(&self, url: &'a str) -> Cow<'a, str> {
+        if self.use_alt_origin()
+            && let Some(rest) = url.strip_prefix("https://discordapp.com/")
+        {
+            return Cow::Owned(format!("https://discord.com/{rest}"));
+        }
+        Cow::Borrowed(url)
+    }
+
+    fn alternate_public_url(url: &str) -> Option<String> {
+        if let Some(rest) = url.strip_prefix("https://discordapp.com/") {
+            Some(format!("https://discord.com/{rest}"))
+        } else {
+            url.strip_prefix("https://discord.com/")
+                .map(|rest| format!("https://discordapp.com/{rest}"))
+        }
     }
 
     fn http(&self) -> wreq::Client {
@@ -820,8 +927,12 @@ impl Client {
         slot.lock()
             .unwrap_or_else(|e| e.into_inner())
             .adopt_if_gen(expected_gen, http, compact_tls);
-        if compact_tls && !primary_compact && is_https {
-            chromium::enable_compact_tls_fallback();
+        if is_https && compact_tls != primary_compact {
+            if compact_tls {
+                chromium::enable_compact_tls_fallback();
+            } else {
+                chromium::disable_compact_tls_fallback();
+            }
         }
     }
 
@@ -1041,26 +1152,149 @@ impl Client {
     /// a host shares one connection, so a connection that stopped answering or stalled on a PQ handshake would hold it
     /// until the connect timeout or pings give up. When no answer has come after `after` (or immediately on a
     /// transport error), the request is raced on a coalesced fresh connection (using compact TLS if needed) and the
-    /// winning pool is adopted for later requests.
+    /// winning pool is adopted for later requests. If the primary origin (`discordapp.com`) still fails to connect,
+    /// transparently fails over to the alternate Discord origin (`discord.com`) and/or opposite TLS profile.
     pub async fn get_hedged(&self, route: &str, after: Duration) -> Result<Value, Error> {
-        let url = format!("{}{route}", self.api_base);
+        let primary_alt = self.use_alt_origin();
+        let url = format!("{}{route}", self.api_base_for(primary_alt));
         let is_https = dc_proto::replay::rewrite(&url).starts_with("https://");
         let _leader = acquire_cold_gate(&self.api_pool, is_https).await;
+        let primary_compact = self.snapshot_slot(&self.api_pool, API_POOL).2;
         let label = format!("GET {}", log_path(route));
-        self.race_slot_hedged(
-            &self.api_pool,
-            API_POOL,
-            is_https,
-            after,
-            &label,
-            |http| async move {
-                self.request_on(&http, Method::GET, route, None, None, None)
+        match self
+            .race_slot_hedged(
+                &self.api_pool,
+                API_POOL,
+                is_https,
+                after,
+                &label,
+                |http| async move {
+                    self.request_on_origin(&http, Method::GET, route, primary_alt, None, None, None)
+                        .await
+                },
+                is_retryable_transport,
+                is_http_reply_error,
+            )
+            .await
+        {
+            Ok(value) => Ok(value),
+            Err(error) if is_connect_or_timeout_transport(&error) => {
+                match self
+                    .try_alt_api_get(route, primary_alt, primary_compact, is_https)
                     .await
-            },
-            is_retryable_transport,
-            is_http_reply_error,
-        )
-        .await
+                {
+                    Some(result) => result,
+                    None => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn failover_candidates(
+        &self,
+        primary_alt: bool,
+        primary_compact: bool,
+        is_https: bool,
+    ) -> Vec<(bool, bool, bool)> {
+        let mut out = Vec::with_capacity(6);
+        let doh_active = chromium::doh_fallback_active();
+        if is_https && !doh_active {
+            // Try direct-IP DoH (1.1.1.1 / 8.8.8.8) first so ISP IPv4/IPv6 DNS poisoning recovers immediately.
+            out.push((primary_alt, primary_compact, true));
+            if self.has_alt_api_origin() {
+                out.push((!primary_alt, primary_compact, true));
+                out.push((!primary_alt, !primary_compact, true));
+            }
+        }
+        if self.has_alt_api_origin() {
+            out.push((!primary_alt, primary_compact, doh_active));
+            if is_https {
+                out.push((!primary_alt, !primary_compact, doh_active));
+            }
+        }
+        if is_https && primary_compact {
+            out.push((primary_alt, false, doh_active));
+        }
+        out
+    }
+
+    fn adopt_failover_pool(
+        &self,
+        fresh: wreq::Client,
+        alt: bool,
+        compact: bool,
+        used_doh: bool,
+        primary_compact: bool,
+        is_https: bool,
+    ) {
+        self.api_pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace_client(fresh, compact, used_doh, true);
+        if is_https && used_doh {
+            chromium::enable_doh_fallback();
+        }
+        if is_https && compact != primary_compact {
+            if compact {
+                chromium::enable_compact_tls_fallback();
+            } else {
+                chromium::disable_compact_tls_fallback();
+            }
+        }
+        self.set_alt_api_origin(alt);
+    }
+
+    async fn try_alt_api_get(
+        &self,
+        route: &str,
+        primary_alt: bool,
+        primary_compact: bool,
+        is_https: bool,
+    ) -> Option<Result<Value, Error>> {
+        for (alt, compact, use_doh) in
+            self.failover_candidates(primary_alt, primary_compact, is_https)
+        {
+            let Ok(fresh) = build_pool_with_dns(&self.identity, API_POOL, compact, use_doh) else {
+                continue;
+            };
+            debug!(
+                "GET {} failing over to {} (compact_tls={compact}, doh={use_doh})",
+                log_path(route),
+                self.api_base_for(alt)
+            );
+            match self
+                .request_on_origin(&fresh, Method::GET, route, alt, None, None, None)
+                .await
+            {
+                Ok(value) => {
+                    self.adopt_failover_pool(
+                        fresh,
+                        alt,
+                        compact,
+                        use_doh,
+                        primary_compact,
+                        is_https,
+                    );
+                    return Some(Ok(value));
+                }
+                Err(err) if !is_connect_or_timeout_transport(&err) => {
+                    if is_http_reply_error(&err) {
+                        self.adopt_failover_pool(
+                            fresh,
+                            alt,
+                            compact,
+                            use_doh,
+                            primary_compact,
+                            is_https,
+                        );
+                    }
+                    return Some(Err(err));
+                }
+                Err(_) => {}
+            }
+        }
+        None
     }
 
     /// Replaces every pool after disconnects or gateway reconnects, debounced to at most once every 5s per slot.
@@ -1101,6 +1335,14 @@ impl Client {
     /// Sends every route to `base` instead of the API (for tests against a local server).
     pub fn with_api_base(mut self, base: impl Into<String>) -> Self {
         self.api_base = base.into();
+        self.alt_api_base = None;
+        self.alt_api_origin = AtomicBool::new(false);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_alt_api_base(mut self, alt_base: impl Into<String>) -> Self {
+        self.alt_api_base = Some(alt_base.into());
         self
     }
 
@@ -1158,14 +1400,22 @@ impl Client {
         authorization: Option<String>,
         super_properties: Option<&str>,
     ) -> wreq::RequestBuilder {
-        self.api_request_on(&self.http(), method, url, authorization, super_properties)
+        self.api_request_on_origin(
+            &self.http(),
+            method,
+            url,
+            self.use_alt_origin(),
+            authorization,
+            super_properties,
+        )
     }
 
-    fn api_request_on(
+    fn api_request_on_origin(
         &self,
         client: &wreq::Client,
         method: Method,
         url: &str,
+        alt_origin: bool,
         authorization: Option<String>,
         super_properties: Option<&str>,
     ) -> wreq::RequestBuilder {
@@ -1179,14 +1429,14 @@ impl Client {
                 authorization.unwrap_or_else(|| self.authorization()),
             )
             .header("x-super-properties", super_props)
-            .header("referer", referer());
+            .header("referer", self.referer_for(alt_origin));
         if let Some(installation) = installation_id() {
             request = request.header("x-installation-id", installation);
         }
         if let Some(locale) = locale() {
             request = request.header("x-discord-locale", locale);
         }
-        if let Some(origin) = origin(&method) {
+        if let Some(origin) = self.origin_for(&method, alt_origin) {
             request = request.header("origin", origin);
         }
         request
@@ -1213,25 +1463,40 @@ impl Client {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn send_on(
+    async fn send_on_origin(
         &self,
         client: Option<&wreq::Client>,
         method: &Method,
         route: &str,
+        alt_origin: bool,
         body: Option<&Value>,
         context: Option<&str>,
         captcha: Option<&CaptchaHeaders>,
         super_properties: Option<&str>,
     ) -> Result<wreq::Response, Error> {
         let (route, reason) = split_audit_reason(route);
-        let url = format!("{}{route}", self.api_base);
+        let url = format!("{}{route}", self.api_base_for(alt_origin));
         let url = dc_proto::replay::rewrite(&url).into_owned();
         let mut request = if let Some(client) = client {
-            self.api_request_on(client, method.clone(), &url, None, super_properties)
+            self.api_request_on_origin(
+                client,
+                method.clone(),
+                &url,
+                alt_origin,
+                None,
+                super_properties,
+            )
         } else if single_shot(method, &route) || captcha.is_some() {
             // A pool of its own with wreq's protocol-NACK retries turned off: the request goes out once.
             let once = pool_with(&self.identity, wreq::retry::Policy::never())?;
-            self.api_request_on(&once, method.clone(), &url, None, super_properties)
+            self.api_request_on_origin(
+                &once,
+                method.clone(),
+                &url,
+                alt_origin,
+                None,
+                super_properties,
+            )
         } else {
             self.api_request(method.clone(), &url, None, super_properties)
         };
@@ -1272,6 +1537,63 @@ impl Client {
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn try_alt_api_send(
+        &self,
+        method: &Method,
+        route: &str,
+        primary_alt: bool,
+        primary_compact: bool,
+        is_https: bool,
+        body: Option<&Value>,
+        context: Option<&str>,
+        captcha: Option<&CaptchaHeaders>,
+        super_properties: Option<&str>,
+    ) -> Option<Result<wreq::Response, Error>> {
+        for (alt, compact, use_doh) in
+            self.failover_candidates(primary_alt, primary_compact, is_https)
+        {
+            let Ok(fresh) = build_pool_with_dns(&self.identity, API_POOL, compact, use_doh) else {
+                continue;
+            };
+            debug!(
+                "{method} {} failing over to {} (compact_tls={compact}, doh={use_doh})",
+                log_path(route),
+                self.api_base_for(alt)
+            );
+            match self
+                .send_on_origin(
+                    Some(&fresh),
+                    method,
+                    route,
+                    alt,
+                    body,
+                    context,
+                    captcha,
+                    super_properties,
+                )
+                .await
+            {
+                Ok(response) => {
+                    self.adopt_failover_pool(
+                        fresh,
+                        alt,
+                        compact,
+                        use_doh,
+                        primary_compact,
+                        is_https,
+                    );
+                    return Some(Ok(response));
+                }
+                Err(err) if !is_connect_or_timeout_transport(&err) => {
+                    return Some(Err(err));
+                }
+                Err(_) => {}
+            }
+        }
+        None
+    }
+
     async fn send_with_connect_recovery(
         &self,
         method: &Method,
@@ -1281,12 +1603,22 @@ impl Client {
         captcha: Option<&CaptchaHeaders>,
         super_properties: Option<&str>,
     ) -> Result<wreq::Response, Error> {
+        let primary_alt = self.use_alt_origin();
         if single_shot(method, route) || captcha.is_some() {
             return self
-                .send_on(None, method, route, body, context, captcha, super_properties)
+                .send_on_origin(
+                    None,
+                    method,
+                    route,
+                    primary_alt,
+                    body,
+                    context,
+                    captcha,
+                    super_properties,
+                )
                 .await;
         }
-        let url = format!("{}{route}", self.api_base);
+        let url = format!("{}{route}", self.api_base_for(primary_alt));
         let is_https = dc_proto::replay::rewrite(&url).starts_with("https://");
         let _leader = acquire_cold_gate(&self.api_pool, is_https).await;
         let (primary, generation, primary_compact, was_warm) =
@@ -1297,7 +1629,7 @@ impl Client {
         if hedge_on_cold_get {
             let label = format!("{method} {}", log_path(route));
             let never_http_reply = |_: &Error| false;
-            return self
+            return match self
                 .race_slot_hedged(
                     &self.api_pool,
                     API_POOL,
@@ -1305,10 +1637,11 @@ impl Client {
                     COLD_API_HEDGE_AFTER,
                     &label,
                     |http| async move {
-                        self.send_on(
+                        self.send_on_origin(
                             Some(&http),
                             method,
                             route,
+                            primary_alt,
                             body,
                             context,
                             captcha,
@@ -1319,13 +1652,37 @@ impl Client {
                     is_connect_or_timeout_transport,
                     never_http_reply,
                 )
-                .await;
+                .await
+            {
+                Ok(response) => Ok(response),
+                Err(error) if is_connect_or_timeout_transport(&error) => {
+                    match self
+                        .try_alt_api_send(
+                            method,
+                            route,
+                            primary_alt,
+                            primary_compact,
+                            is_https,
+                            body,
+                            context,
+                            captcha,
+                            super_properties,
+                        )
+                        .await
+                    {
+                        Some(result) => result,
+                        None => Err(error),
+                    }
+                }
+                Err(error) => Err(error),
+            };
         }
         match self
-            .send_on(
+            .send_on_origin(
                 Some(&primary),
                 method,
                 route,
+                primary_alt,
                 body,
                 context,
                 captcha,
@@ -1344,39 +1701,67 @@ impl Client {
                     error_chain(&error)
                 );
                 let want_compact = should_hedge_compact_https(is_https, primary_compact);
-                let Ok((hedge, hedge_compact)) =
-                    self.slot_hedge(&self.api_pool, API_POOL, generation, want_compact)
-                else {
-                    self.reset_slot_if_gen(&self.api_pool, API_POOL, generation);
-                    return Err(error);
-                };
-                match self
-                    .send_on(
-                        Some(&hedge),
-                        method,
-                        route,
-                        body,
-                        context,
-                        captcha,
-                        super_properties,
-                    )
-                    .await
-                {
-                    Ok(response) => {
-                        self.promote_slot(
-                            &self.api_pool,
-                            generation,
-                            hedge,
-                            hedge_compact,
-                            primary_compact,
-                            is_https,
-                        );
-                        Ok(response)
+                let hedged = match self.slot_hedge(
+                    &self.api_pool,
+                    API_POOL,
+                    generation,
+                    want_compact,
+                ) {
+                    Ok((hedge, hedge_compact)) => {
+                        match self
+                            .send_on_origin(
+                                Some(&hedge),
+                                method,
+                                route,
+                                primary_alt,
+                                body,
+                                context,
+                                captcha,
+                                super_properties,
+                            )
+                            .await
+                        {
+                            Ok(response) => {
+                                self.promote_slot(
+                                    &self.api_pool,
+                                    generation,
+                                    hedge,
+                                    hedge_compact,
+                                    primary_compact,
+                                    is_https,
+                                );
+                                return Ok(response);
+                            }
+                            Err(_) => {
+                                self.reset_slot_if_gen(&self.api_pool, API_POOL, generation);
+                                Err(error)
+                            }
+                        }
                     }
                     Err(_) => {
                         self.reset_slot_if_gen(&self.api_pool, API_POOL, generation);
                         Err(error)
                     }
+                };
+                match hedged {
+                    Ok(response) => Ok(response),
+                    Err(error) => match self
+                        .try_alt_api_send(
+                            method,
+                            route,
+                            primary_alt,
+                            primary_compact,
+                            is_https,
+                            body,
+                            context,
+                            captcha,
+                            super_properties,
+                        )
+                        .await
+                    {
+                        Some(result) => result,
+                        None => Err(error),
+                    },
                 }
             }
             Err(error) => Err(error),
@@ -1440,28 +1825,32 @@ impl Client {
         context: Option<&str>,
         captcha: Option<&CaptchaHeaders>,
     ) -> Result<Value, Error> {
-        self.request_with_client(None, method, route, body, context, captcha)
+        self.request_with_client(None, method, route, self.use_alt_origin(), body, context, captcha)
             .await
     }
 
-    async fn request_on(
+    #[allow(clippy::too_many_arguments)]
+    async fn request_on_origin(
         &self,
         client: &wreq::Client,
         method: Method,
         route: &str,
+        alt_origin: bool,
         body: Option<&Value>,
         context: Option<&str>,
         captcha: Option<&CaptchaHeaders>,
     ) -> Result<Value, Error> {
-        self.request_with_client(Some(client), method, route, body, context, captcha)
+        self.request_with_client(Some(client), method, route, alt_origin, body, context, captcha)
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn request_with_client(
         &self,
         client: Option<&wreq::Client>,
         method: Method,
         route: &str,
+        alt_origin: bool,
         body: Option<&Value>,
         context: Option<&str>,
         captcha: Option<&CaptchaHeaders>,
@@ -1473,10 +1862,11 @@ impl Client {
             let asked = std::time::Instant::now();
             let response = match client {
                 Some(client) => {
-                    self.send_on(
+                    self.send_on_origin(
                         Some(client),
                         &method,
                         route,
+                        alt_origin,
                         body,
                         context,
                         captcha,
@@ -1578,7 +1968,7 @@ impl Client {
     /// `GET` with an application's own OAuth2 access token as the bearer, for the Embedded App SDK's `AUTHENTICATE`
     /// (`GET /oauth2/@me`). The account's token is never sent: this is the activity's token, which the page handed over.
     pub async fn get_as_bearer(&self, route: &str, bearer: &str) -> Result<Value, Error> {
-        let url = format!("{}{route}", self.api_base);
+        let url = format!("{}{route}", self.current_api_base());
         let url = dc_proto::replay::rewrite(&url).into_owned();
         let response = self
             .api_request(Method::GET, &url, Some(format!("Bearer {bearer}")), None)
@@ -1602,7 +1992,7 @@ impl Client {
     /// `POST` with a form: its text fields, then one file. A rate limited attempt is sent again, so the form is rebuilt
     /// each time.
     pub async fn post_form(&self, route: &str, form: &Form) -> Result<Value, Error> {
-        let url = format!("{}{route}", self.api_base);
+        let url = format!("{}{route}", self.current_api_base());
         let url = dc_proto::replay::rewrite(&url).into_owned();
         let mut last_retry_after = None;
         for attempt in 0..=MAX_RATE_LIMIT_RETRIES {
@@ -1664,7 +2054,7 @@ impl Client {
         route: &str,
         files: &[(String, Vec<u8>)],
     ) -> Result<Value, Error> {
-        let url = format!("{}{route}", self.api_base);
+        let url = format!("{}{route}", self.current_api_base());
         let url = dc_proto::replay::rewrite(&url).into_owned();
         let mut body = wreq::multipart::Form::new();
         for (name, bytes) in files {
@@ -1792,12 +2182,40 @@ impl Client {
         if !plain::is_discord_url(url) {
             return self.fetch_plain_timed(url).await;
         }
-        let target = dc_proto::replay::rewrite(url).into_owned();
+        let primary_url = self.effective_public_url(url).into_owned();
+        match self.fetch_public_hedged_on(url, &primary_url, hedge_after).await {
+            Ok(fetched) => Ok(fetched),
+            Err(error)
+                if is_connect_or_timeout_transport(&error)
+                    && let Some(alt_url) = Self::alternate_public_url(&primary_url) =>
+            {
+                debug!(
+                    "CDN GET {} failing over to {}",
+                    log_path(&primary_url),
+                    log_path(&alt_url)
+                );
+                let fetched = self.fetch_public_hedged_on(url, &alt_url, hedge_after).await?;
+                if alt_url.starts_with("https://discord.com/") {
+                    self.set_alt_api_origin(true);
+                }
+                Ok(fetched)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn fetch_public_hedged_on(
+        &self,
+        original_url: &str,
+        fetch_url: &str,
+        hedge_after: Duration,
+    ) -> Result<PublicFetch, Error> {
+        let target = dc_proto::replay::rewrite(fetch_url).into_owned();
         let is_https = target.starts_with("https://");
-        let slot = self.cdn_slot(url)?;
+        let slot = self.cdn_slot(fetch_url)?;
         let _leader = acquire_cold_gate(&slot, is_https).await;
         let asked = std::time::Instant::now();
-        let label = format!("CDN GET {}", log_path(url));
+        let label = format!("CDN GET {}", log_path(fetch_url));
         let retryable = |err: &wreq::Error| !(err.is_builder() || err.is_redirect());
         let never_http_reply = |_: &wreq::Error| false;
         let response = self
@@ -1815,23 +2233,24 @@ impl Client {
                 never_http_reply,
             )
             .await?;
-        Self::finish_wreq_public_fetch(url, &target, asked, true, response)
+        Self::finish_wreq_public_fetch(original_url, &target, asked, true, response)
             .await
             .inspect_err(|err| {
                 if is_retryable_transport(err) {
-                    let _ = self.reset_host_pool(url);
+                    let _ = self.reset_host_pool(fetch_url);
                 }
             })
     }
 
     /// A public JSON POST: no authorization, so tokens never reach the other host.
     pub async fn post_public_json(&self, url: &str, body: &Value) -> Result<Vec<u8>, Error> {
-        with_http!(self.public_http(url), |http| {
+        let effective = self.effective_public_url(url);
+        with_http!(self.public_http(&effective), |http| {
             let mut request = http
-                .post(url)
+                .post(effective.as_ref())
                 .header(reqwest::header::ACCEPT, "application/json");
-            if plain::is_discord_url(url) {
-                request = request.header("origin", pin::WEBAPP_ORIGIN);
+            if plain::is_discord_url(&effective) {
+                request = request.header("origin", self.webapp_origin_for(self.use_alt_origin()));
             }
             let response = request.json(body).send().await?.error_for_status()?;
             Ok(response.bytes().await?.to_vec())
@@ -1855,9 +2274,10 @@ impl Client {
         }
         let mut bytes = Vec::new();
         if plain::is_discord_url(url) {
-            let target = dc_proto::replay::rewrite(url).into_owned();
+            let effective = self.effective_public_url(url).into_owned();
+            let target = dc_proto::replay::rewrite(&effective).into_owned();
             let (slot, generation, response) = self
-                .send_cdn_with_recovery(url, |http| http.get(target.as_str()))
+                .send_cdn_with_recovery(&effective, |http| http.get(target.as_str()))
                 .await?;
             if let Some(end) = early(response.status(), response.content_length(), limit) {
                 return Ok(end);
@@ -1926,10 +2346,11 @@ impl Client {
             }};
         }
         let asked = std::time::Instant::now();
-        let target = dc_proto::replay::rewrite(url).into_owned();
         if plain::is_discord_url(url) {
+            let effective = self.effective_public_url(url).into_owned();
+            let target = dc_proto::replay::rewrite(&effective).into_owned();
             let (_, _, response) = self
-                .send_cdn_with_recovery(url, |http| {
+                .send_cdn_with_recovery(&effective, |http| {
                     let mut req = http.get(target.as_str());
                     if let Some(tag) = etag {
                         req = req.header(reqwest::header::IF_NONE_MATCH, tag);
@@ -1939,6 +2360,7 @@ impl Client {
                 .await?;
             finish_conditional_response!(response, asked)
         } else {
+            let target = dc_proto::replay::rewrite(url).into_owned();
             let mut req = plain::client().get(&target);
             if let Some(tag) = etag {
                 req = req.header(reqwest::header::IF_NONE_MATCH, tag);
@@ -3439,5 +3861,88 @@ mod tests {
         assert!(com_names.iter().any(|n| n == "__sdcfduid"));
         assert!(app_names.iter().any(|n| n == "__dcfduid"));
         assert!(app_names.iter().any(|n| n == "__sdcfduid"));
+    }
+
+    #[tokio::test]
+    async fn api_origin_failover_switches_on_connect_error_and_sticks_for_post_and_get() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Reserve a port and close it immediately so TCP connect fails deterministically.
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let live_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live_listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = live_listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await.unwrap();
+                let body = r#"{"ok":true}"#;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = Client::new(Token::new("fixture"), Identity::new())
+            .unwrap()
+            .with_api_base(format!("http://{dead_addr}/api/v9"))
+            .with_alt_api_base(format!("http://{live_addr}/api/v9"));
+
+        assert!(!client.use_alt_origin());
+        let got = client
+            .get_hedged("/channels/1/messages", Duration::from_millis(200))
+            .await
+            .expect("get_hedged must fail over to alt origin on connect error");
+        assert_eq!(got["ok"], true);
+        assert!(client.use_alt_origin());
+
+        let posted = client
+            .post("/channels/1/messages", &serde_json::json!({"content": "hi"}))
+            .await
+            .expect("subsequent POST must stay on promoted alt origin");
+        assert_eq!(posted["ok"], true);
+
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn alt_origin_rewrites_webapp_assets_and_same_origin_headers() {
+        let client = Client::new(Token::new("fixture"), Identity::new()).unwrap();
+        assert_eq!(
+            client.effective_public_url("https://discordapp.com/assets/test.svg"),
+            "https://discordapp.com/assets/test.svg"
+        );
+        assert_eq!(
+            client.origin_for(&Method::POST, false),
+            Some("https://discordapp.com")
+        );
+        assert_eq!(
+            client.origin_for(&Method::POST, true),
+            Some("https://discord.com")
+        );
+        assert!(client.referer_for(true).starts_with("https://discord.com/"));
+
+        client.set_alt_api_origin(true);
+        assert_eq!(
+            client.effective_public_url("https://discordapp.com/assets/test.svg"),
+            "https://discord.com/assets/test.svg"
+        );
+        assert_eq!(
+            client.effective_public_url("https://cdn.discordapp.com/avatars/1/a.png"),
+            "https://cdn.discordapp.com/avatars/1/a.png"
+        );
+        assert_eq!(
+            Client::alternate_public_url("https://discordapp.com/assets/x.js").as_deref(),
+            Some("https://discord.com/assets/x.js")
+        );
+        assert_eq!(
+            Client::alternate_public_url("https://cdn.discordapp.com/avatars/1/a.png"),
+            None
+        );
     }
 }

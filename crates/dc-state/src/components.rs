@@ -24,6 +24,7 @@ pub const FILE: u64 = 13;
 pub const SEPARATOR: u64 = 14;
 pub const CONTAINER: u64 = 17;
 pub const LABEL: u64 = 18;
+pub const CHECKPOINT_CARD: u64 = 20;
 
 /// Message flags this module's callers read (`pr7`).
 pub const FLAG_EPHEMERAL: u64 = 1 << 6;
@@ -228,6 +229,11 @@ pub enum Component {
         description: Option<String>,
         component: Box<Component>,
     },
+    /// `CHECKPOINT_CARD` (20): shared Checkpoint year-in-review card (`257249` / `878358`).
+    CheckpointCard {
+        id: String,
+        data: Value,
+    },
 }
 
 impl Component {
@@ -243,7 +249,8 @@ impl Component {
             | Self::File { id, .. }
             | Self::Separator { id, .. }
             | Self::Container { id, .. }
-            | Self::Label { id, .. } => id,
+            | Self::Label { id, .. }
+            | Self::CheckpointCard { id, .. } => id,
             Self::Select(select) => &select.id,
             Self::TextInput(input) => &input.id,
         }
@@ -264,6 +271,7 @@ impl Component {
             Self::Separator { .. } => SEPARATOR,
             Self::Container { .. } => CONTAINER,
             Self::Label { .. } => LABEL,
+            Self::CheckpointCard { .. } => CHECKPOINT_CARD,
         }
     }
 
@@ -493,6 +501,10 @@ fn parse_one(value: &Value, path: &[usize]) -> Option<Component> {
                 component: Box::new(parse_one(&value["component"], &inner)?),
             }
         }
+        CHECKPOINT_CARD => Component::CheckpointCard {
+            id: own,
+            data: value["checkpoint_data"].clone(),
+        },
         _ => return None,
     })
 }

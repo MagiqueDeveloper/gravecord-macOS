@@ -54,8 +54,11 @@ pub(in crate::ui) fn active_ui_font() -> Option<String> {
     (!family.is_empty()).then_some(family)
 }
 
-/// Active code font override (`--font-code`), only when `applyOnCodeBlocks` is enabled.
+/// Active code font override (`--font-code`), from active CSS theme or FontLoader when `applyOnCodeBlocks` is enabled.
 pub(crate) fn active_code_font() -> Option<String> {
+    if let Some(theme_code) = crate::themes::active_code_font(crate::ui::theme()) {
+        return Some(theme_code);
+    }
     if apply_on_code_blocks() {
         active_ui_font()
     } else {

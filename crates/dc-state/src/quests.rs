@@ -890,6 +890,28 @@ impl Quest {
         self.task_application_ids(task::STREAM_ON_DESKTOP)
     }
 
+    /// `TP` of module 792620: activity application ID for `PLAY_ACTIVITY` or
+    /// `ACHIEVEMENT_IN_ACTIVITY`, falling back to `config.application_id` when the task omits
+    /// an explicit `applications` array.
+    pub fn activity_application_id(&self) -> Option<&str> {
+        for task_key in [task::PLAY_ACTIVITY, task::ACHIEVEMENT_IN_ACTIVITY] {
+            if let Some(app_id) = self
+                .config
+                .task_details
+                .get(task_key)
+                .and_then(|t| t.applications.first())
+                .map(String::as_str)
+                .filter(|id| !id.is_empty())
+            {
+                return Some(app_id);
+            }
+        }
+        self.config
+            .application_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+    }
+
     // ---- Official task predicates (modules 792620, 814793) ----
 
     /// `t` / `xZ` of module 792620.
@@ -2736,6 +2758,58 @@ mod tests {
         assert_eq!(
             q.play_on_desktop_application_ids(),
             vec!["main_app", "linked_1", "linked_2", "linked_3"]
+        );
+    }
+
+    #[test]
+    fn quest_resolves_activity_application_id_from_task_or_config() {
+        let achievement = Quest::from_value(&json!({
+            "id": "q_act_ach",
+            "config": {
+                "config_version": 2,
+                "starts_at": "2026-01-01T00:00:00Z",
+                "expires_at": "2099-01-01T00:00:00Z",
+                "application": {"id": "fallback_app"},
+                "task_config_v2": {
+                    "tasks": {
+                        "ACHIEVEMENT_IN_ACTIVITY": {
+                            "type": "ACHIEVEMENT_IN_ACTIVITY",
+                            "target": 1,
+                            "applications": [{"id": "123456789012345678"}]
+                        }
+                    }
+                },
+                "rewards_config": {"rewards": [], "platforms": [0]}
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            achievement.activity_application_id(),
+            Some("123456789012345678")
+        );
+
+        let fallback = Quest::from_value(&json!({
+            "id": "q_act_fallback",
+            "config": {
+                "config_version": 2,
+                "starts_at": "2026-01-01T00:00:00Z",
+                "expires_at": "2099-01-01T00:00:00Z",
+                "application": {"id": "987654321098765432"},
+                "task_config_v2": {
+                    "tasks": {
+                        "PLAY_ACTIVITY": {
+                            "type": "PLAY_ACTIVITY",
+                            "target": 900
+                        }
+                    }
+                },
+                "rewards_config": {"rewards": [], "platforms": [0]}
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            fallback.activity_application_id(),
+            Some("987654321098765432")
         );
     }
 }

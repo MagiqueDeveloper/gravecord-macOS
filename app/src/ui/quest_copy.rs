@@ -900,6 +900,8 @@ pub fn resolve_cta(quest: &Quest, ctx: CtaContext) -> CtaSpec {
                 CtaAction::WatchOnMobile
             } else if task_type == task::WATCH_VIDEO {
                 CtaAction::WatchVideo
+            } else if quest.is_activity_quest() {
+                CtaAction::LaunchActivity
             } else {
                 CtaAction::Enroll
             };
@@ -1421,5 +1423,41 @@ mod tests {
 
         q.user_status.as_mut().unwrap().claimed_at = Some("2026-06-03T00:00:00Z".to_owned());
         assert_eq!(resolve_cta(&q, ctx).label, "See Code");
+    }
+
+    #[test]
+    fn resolve_cta_launches_activity_for_unenrolled_and_enrolled_activity_quests() {
+        let now = 1_780_000_000_000;
+        let mut q = sample_quest(
+            json!({
+                "ACHIEVEMENT_IN_ACTIVITY": {
+                    "type": "ACHIEVEMENT_IN_ACTIVITY",
+                    "target": 1,
+                    "applications": [{"id": "123456789012345678"}]
+                }
+            }),
+            json!([{"type": 4, "orb_quantity": 500, "messages": {"name": "500 Orbs", "name_with_article": "500 Orbs"}}]),
+        );
+        let ctx = CtaContext {
+            surface: CtaSurface::QuestHomeTile,
+            now_ms: now,
+            is_progressing: false,
+            awaiting_console_connections: false,
+            active_screen: ActivePlatformScreen::Desktop,
+            has_linked_game_account: false,
+            animate_refresh_icon: true,
+        };
+        let unenrolled = resolve_cta(&q, ctx);
+        assert_eq!(unenrolled.label, "Launch Quest");
+        assert_eq!(unenrolled.action, CtaAction::LaunchActivity);
+
+        q.user_status = Some(dc_state::quests::UserStatus {
+            quest_id: "1001".to_owned(),
+            enrolled_at: Some("2026-06-01T00:00:00Z".to_owned()),
+            ..Default::default()
+        });
+        let enrolled = resolve_cta(&q, ctx);
+        assert_eq!(enrolled.label, "Launch Quest");
+        assert_eq!(enrolled.action, CtaAction::LaunchActivity);
     }
 }

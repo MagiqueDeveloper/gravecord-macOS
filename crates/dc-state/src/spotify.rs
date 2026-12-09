@@ -138,6 +138,9 @@ pub struct Device {
     pub name: String,
     pub kind: String,
     pub active: bool,
+    /// Whether Spotify Connect itself reported this device active (not just locally selected via
+    /// `SPOTIFY_SET_ACTIVE_DEVICE`). False means Listen Along should silently pre-activate it before `play`.
+    pub server_active: bool,
     pub restricted: bool,
     pub computer: bool,
 }
@@ -145,12 +148,14 @@ pub struct Device {
 impl Device {
     fn from_value(value: &Value) -> Option<Self> {
         let kind = value["type"].as_str().unwrap_or_default().to_owned();
+        let active = value["is_active"].as_bool().unwrap_or(false);
         Some(Self {
             id: value["id"].as_str()?.to_owned(),
             name: value["name"].as_str().unwrap_or_default().to_owned(),
             computer: kind == "Computer",
             kind,
-            active: value["is_active"].as_bool().unwrap_or(false),
+            active,
+            server_active: active,
             restricted: value["is_restricted"].as_bool().unwrap_or(false),
         })
     }
@@ -539,6 +544,8 @@ pub struct Play {
     pub generation: u64,
     /// When metadata lacked `type` and `state` was empty, retry once as `Resource::Episode` on 400/404.
     pub allow_episode_fallback: bool,
+    /// True when the chosen device was only selected locally and not yet reported `is_active` by Spotify.
+    pub device_needs_activate: bool,
 }
 
 impl Play {
@@ -1217,7 +1224,9 @@ impl SpotifyStore {
                 socket.devices.push(device);
             }
             for device in &mut socket.devices {
-                device.active = device.id == selected;
+                let is_selected = device.id == selected;
+                device.active = is_selected;
+                device.server_active = is_selected;
             }
         }
         let is_ad = data["playingType"].as_str() == Some("ad");
@@ -1449,6 +1458,7 @@ impl SpotifyStore {
             host_ahead_bias_ms: 0,
             generation: 0,
             allow_episode_fallback: false,
+            device_needs_activate: !device.server_active,
         })
     }
 
@@ -1656,6 +1666,7 @@ impl SpotifyStore {
         let (account, device) = self.active_device()?;
         let account_id = account.to_owned();
         let device_id = device.id.clone();
+        let device_needs_activate = !device.server_active;
         let pos = clamp_position(
             now_ms
                 .saturating_sub(sync.host_start_ms)
@@ -1713,6 +1724,7 @@ impl SpotifyStore {
             host_ahead_bias_ms: sync.host_ahead_bias_ms,
             generation,
             allow_episode_fallback: sync.artist_text.is_empty(),
+            device_needs_activate,
         }))
     }
 

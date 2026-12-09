@@ -194,9 +194,9 @@ fn clipboard_files(item: &ClipboardItem) -> Vec<PathBuf> {
 }
 
 impl Root {
-    /// The longest message the account may send.
+    /// The longest message the account may send (server-enforced tier, never spoofed by `NoNitroUpsell`).
     pub(super) fn max_message_length(&self) -> usize {
-        self.premium().max_message_length()
+        self.account_premium().max_message_length()
     }
 
     fn take_listed_for_image_editor(

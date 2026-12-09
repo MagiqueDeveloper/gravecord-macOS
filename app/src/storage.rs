@@ -7,12 +7,24 @@
 //! do not write it either unless the run sets `GRAVECORD_STORAGE_WRITE=1`.
 
 use serde_json::{Map, Value};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const WRITE_DEBOUNCE: Duration = Duration::from_millis(150);
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+const IO_RETRY_DELAYS: [Duration; 5] = [
+    Duration::from_millis(15),
+    Duration::from_millis(30),
+    Duration::from_millis(60),
+    Duration::from_millis(120),
+    Duration::from_millis(250),
+];
+/// Set when an existing `storage.json` could not be read at startup due to an I/O error, so
+/// in-session writes never overwrite an intact file on disk with an empty map.
+static LOAD_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// The folder under `%LOCALAPPDATA%` that holds the storage file: `gravecord-<profile>` for a profile that
 /// `GRAVECORD_PROFILE` names (`dc_auth::credentials::profile`), which also keeps its own login entry.
@@ -101,18 +113,109 @@ fn path() -> Option<PathBuf> {
     local_app_data().map(|dir| file_in(&dir, is_capture_run()))
 }
 
+fn is_transient_io_error(error: &std::io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::PermissionDenied
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::Interrupted
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(error.raw_os_error(), Some(5 | 32)) {
+        return true;
+    }
+    false
+}
+
+fn retry_io<T>(
+    delays: &[Duration],
+    mut op: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let mut attempt = 0;
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(error) if attempt < delays.len() && is_transient_io_error(&error) => {
+                std::thread::sleep(delays[attempt]);
+                attempt += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct LoadOutcome {
+    map: Map<String, Value>,
+    protect_existing: bool,
+}
+
+fn load_snapshot(path: &Path, delays: &[Duration]) -> LoadOutcome {
+    match retry_io(delays, || std::fs::read(path)) {
+        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+            Ok(Value::Object(map)) => LoadOutcome {
+                map,
+                protect_existing: false,
+            },
+            Ok(_) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    "storage.json root is not a JSON object; starting with empty storage"
+                );
+                LoadOutcome {
+                    map: Map::new(),
+                    protect_existing: false,
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    %error,
+                    "storage.json could not be parsed; starting with empty storage"
+                );
+                LoadOutcome {
+                    map: Map::new(),
+                    protect_existing: false,
+                }
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => LoadOutcome {
+            map: Map::new(),
+            protect_existing: false,
+        },
+        Err(error) => {
+            tracing::warn!(
+                path = %path.display(),
+                %error,
+                "storage.json could not be read; keeping existing file untouched for this session"
+            );
+            LoadOutcome {
+                map: Map::new(),
+                protect_existing: true,
+            }
+        }
+    }
+}
+
 fn cell() -> &'static Mutex<Map<String, Value>> {
     static CELL: OnceLock<Mutex<Map<String, Value>>> = OnceLock::new();
     CELL.get_or_init(|| {
         if cfg!(test) {
             return Mutex::new(Map::new());
         }
-        let loaded = path()
-            .and_then(|path| std::fs::read(path).ok())
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .and_then(|value| value.as_object().cloned())
-            .unwrap_or_default();
-        Mutex::new(loaded)
+        let outcome = path().map_or_else(
+            || LoadOutcome {
+                map: Map::new(),
+                protect_existing: false,
+            },
+            |path| load_snapshot(&path, &IO_RETRY_DELAYS),
+        );
+        if outcome.protect_existing {
+            LOAD_FAILED.store(true, Ordering::Release);
+        }
+        Mutex::new(outcome.map)
     })
 }
 
@@ -151,12 +254,25 @@ fn write_snapshot(path: &Path, map: &Map<String, Value>) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    if let Ok(bytes) = serde_json::to_vec_pretty(map) {
-        // Write beside and rename, so a crash mid-write never leaves half a file.
-        let temporary = path.with_extension("json.tmp");
-        if std::fs::write(&temporary, bytes).is_ok() {
-            let _ = std::fs::rename(&temporary, path);
-        }
+    let Ok(bytes) = serde_json::to_vec_pretty(map) else {
+        return;
+    };
+    // Write beside, flush to disk, and rename so a crash or power loss never leaves half a file.
+    let temporary = path.with_extension("json.tmp");
+    let written = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&temporary)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&temporary);
+        tracing::warn!(path = %path.display(), %error, "failed to write storage.json.tmp");
+        return;
+    }
+    if let Err(error) = retry_io(&IO_RETRY_DELAYS, || std::fs::rename(&temporary, path)) {
+        let _ = std::fs::remove_file(&temporary);
+        tracing::warn!(path = %path.display(), %error, "failed to replace storage.json");
     }
 }
 
@@ -237,7 +353,7 @@ fn writes_through(capture: bool, asked: bool) -> bool {
 }
 
 fn schedule_write() {
-    if cfg!(test) {
+    if cfg!(test) || LOAD_FAILED.load(Ordering::Acquire) {
         return;
     }
     let asked = std::env::var("GRAVECORD_STORAGE_WRITE").as_deref() == Ok("1");
@@ -254,7 +370,7 @@ fn schedule_write() {
 
 /// Flushes any pending debounced `storage.json` write synchronously before exit.
 pub fn flush() {
-    if cfg!(test) {
+    if cfg!(test) || LOAD_FAILED.load(Ordering::Acquire) {
         return;
     }
     let asked = std::env::var("GRAVECORD_STORAGE_WRITE").as_deref() == Ok("1");
@@ -341,6 +457,72 @@ mod tests {
         write_snapshot(&target, &map);
         let read: Value = serde_json::from_slice(&std::fs::read(&target).unwrap()).unwrap();
         assert_eq!(read["theme"], "dark");
+        assert!(!target.with_extension("json.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retry_io_recovers_from_transient_errors_and_stops_on_permanent() {
+        let mut attempts = 0usize;
+        let value = retry_io(&[Duration::ZERO, Duration::ZERO], || {
+            attempts += 1;
+            if attempts < 3 {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "locked",
+                ))
+            } else {
+                Ok(42)
+            }
+        })
+        .unwrap();
+        assert_eq!(value, 42);
+        assert_eq!(attempts, 3);
+
+        let mut not_found_attempts = 0usize;
+        let err = retry_io(&[Duration::ZERO, Duration::ZERO], || {
+            not_found_attempts += 1;
+            Err::<(), _>(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "missing",
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(not_found_attempts, 1);
+    }
+
+    #[test]
+    fn load_snapshot_protects_existing_path_on_io_error_but_not_on_missing_file() {
+        let dir =
+            std::env::temp_dir().join(format!("gravecord-storage-load-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let missing = dir.join("missing.json");
+        let missing_outcome = load_snapshot(&missing, &[]);
+        assert!(missing_outcome.map.is_empty());
+        assert!(!missing_outcome.protect_existing);
+
+        // Passing a directory path forces a non-NotFound I/O error on read.
+        let io_error_outcome = load_snapshot(&dir, &[]);
+        assert!(io_error_outcome.map.is_empty());
+        assert!(io_error_outcome.protect_existing);
+
+        let target = dir.join("storage.json");
+        let mut map = Map::new();
+        map.insert(
+            "audio.push_to_talk_shortcut".to_owned(),
+            serde_json::json!([[0, 20, 1]]),
+        );
+        write_snapshot(&target, &map);
+        let loaded = load_snapshot(&target, &[]);
+        assert!(!loaded.protect_existing);
+        assert_eq!(
+            loaded.map.get("audio.push_to_talk_shortcut"),
+            Some(&serde_json::json!([[0, 20, 1]]))
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

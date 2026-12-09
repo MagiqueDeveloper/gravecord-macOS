@@ -417,6 +417,7 @@ struct SyncTiming {
     poll_attempts: usize,
     desktop_wait: Duration,
     settle_delay: Duration,
+    transfer_settle: Duration,
     rate_limit_inline_max: Duration,
 }
 
@@ -427,6 +428,7 @@ impl SyncTiming {
         poll_attempts: 2,
         desktop_wait: Duration::from_millis(3600),
         settle_delay: Duration::from_millis(700),
+        transfer_settle: Duration::from_millis(250),
         rate_limit_inline_max: Duration::from_secs(5),
     };
 }
@@ -970,6 +972,18 @@ where
     let mut retried_no_device = false;
     let mut retried_episode = false;
 
+    // Spotify Desktop frequently ignores `position_ms` (starting at 0:00) or drops `PUT /me/player/play`
+    // on an inactive Connect device. Silently pre-activate (`play: false`) and let Connect settle before
+    // issuing the live-positioned `play` so the very first audible frame starts at the host's second.
+    if working.host_start_ms.is_some() && working.device_needs_activate {
+        if api.transfer_with_play(&device_id, false).await.is_ok()
+            && !timing.transfer_settle.is_zero()
+        {
+            tokio::time::sleep(timing.transfer_settle).await;
+        }
+        working.device_needs_activate = false;
+    }
+
     let (cmd_sent_mono, used_lead_ms, last_sent_pos) = loop {
         let (play_lead, _) = device_leads(latencies, &device_id, api.rtt_ms());
         let lead = if working.host_start_ms.is_some() {
@@ -1015,9 +1029,12 @@ where
                     "SPOTIFY_SET_ACTIVE_DEVICE",
                     json!({"accountId": account, "deviceId": device_id}),
                 );
-                api.transfer(&device_id)
+                api.transfer_with_play(&device_id, false)
                     .await
                     .map_err(|err| FailureReason::from(&err))?;
+                if !timing.transfer_settle.is_zero() {
+                    tokio::time::sleep(timing.transfer_settle).await;
+                }
                 continue;
             }
             Err(err)
@@ -1057,7 +1074,10 @@ where
 
     if confirmed.is_none() {
         tracing::info!("Spotify play request did not take; transferring playback");
-        if api.transfer(&device_id).await.is_ok() {
+        if api.transfer_with_play(&device_id, false).await.is_ok() {
+            if !timing.transfer_settle.is_zero() {
+                tokio::time::sleep(timing.transfer_settle).await;
+            }
             let (play_lead, _) = device_leads(latencies, &device_id, api.rtt_ms());
             let lead = if working.host_start_ms.is_some() {
                 play_lead
@@ -1159,7 +1179,10 @@ where
     let mut drift_ms = working
         .host_start_ms
         .map(|host_start| compute_drift_ms(host_start, working.host_ahead_bias_ms, &obs));
-    if direct_play && let Some(drift) = drift_ms {
+    if direct_play
+        && let Some(drift) = drift_ms
+        && drift.abs() <= 2_000
+    {
         record_play_latency(latencies, &device_id, api.rtt_ms(), confirmed_lead, drift);
     }
 
@@ -1170,14 +1193,17 @@ where
     );
     sync_confirmed(updates, working.generation, drift_ms);
 
-    // One settling micro-seek when initial startup drift exceeds 400ms and >8s remain on the track.
+    // Correct startup drift when >400ms and >8s remain on the track. If Spotify ignored `position_ms`
+    // and started far from the host (>2s, e.g. from 0:00), seek immediately with zero settle sleep.
     if let (Some(host_start), Some(initial_drift)) = (working.host_start_ms, drift_ms)
         && initial_drift.abs() > 400
         && working
             .host_end_ms
             .is_none_or(|end| end.saturating_sub(api.server_now_ms()) > 8_000)
     {
-        tokio::time::sleep(timing.settle_delay).await;
+        if initial_drift.abs() <= 2_000 && !timing.settle_delay.is_zero() {
+            tokio::time::sleep(timing.settle_delay).await;
+        }
         let (_, seek_lead) = device_leads(latencies, &device_id, api.rtt_ms());
         let settle_pos = working.live_position_ms(api.server_now_ms(), seek_lead);
         let seek_mono = Instant::now();
@@ -1958,6 +1984,7 @@ mod tests {
             poll_attempts: 1,
             desktop_wait: Duration::from_millis(40),
             settle_delay: Duration::from_millis(10),
+            transfer_settle: Duration::ZERO,
             rate_limit_inline_max: Duration::from_millis(100),
         }
     }
@@ -1976,6 +2003,7 @@ mod tests {
             host_ahead_bias_ms: 0,
             generation: 1,
             allow_episode_fallback: false,
+            device_needs_activate: false,
         }
     }
 
@@ -2573,5 +2601,144 @@ mod tests {
         deliver(&mut store, &dealer_frame(false, 9_000), 1_700_000_012_000);
         assert_eq!(op3(&store, false, "online"), before);
         assert!(last.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn cold_listen_along_silently_transfers_before_play_at_host_position() {
+        let (discord_base, _broker) =
+            http_stub(vec![(200, r#"{"access_token":"tok"}"#.into())]).await;
+        let (api_base, api_task) = http_stub(vec![
+            (204, String::new()),
+            (204, String::new()),
+        ])
+        .await;
+        let api = loopback_spotify(discord_base, api_base, "ws://127.0.0.1:1/".into());
+        let (updates, _rx) = mpsc::unbounded_channel();
+        let (obs_tx, mut obs_rx) = watch::channel(None);
+        let now_ms = api.server_now_ms();
+        let host_start_ms = now_ms - 65_000;
+        let mut plan = sample_plan("trkCold", Resource::Track);
+        plan.host_start_ms = Some(host_start_ms);
+        plan.host_end_ms = Some(host_start_ms + 200_000);
+        plan.device_needs_activate = true;
+
+        let pusher = obs_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = pusher.send(Some(ObservedPlayer {
+                captured_mono: Instant::now(),
+                captured_server_ms: now_ms + 200,
+                track_id: Some("trkCold".into()),
+                raw_id: Some("trkCold".into()),
+                linked_from_id: None,
+                is_playing: true,
+                is_ad: false,
+                position_ms: 65_200,
+            }));
+        });
+
+        let res = sync_play_verified_with(
+            &api,
+            &updates,
+            "spot",
+            &plan,
+            &LastContext::default(),
+            &obs_tx,
+            &mut obs_rx,
+            &LatencyMap::default(),
+            SyncTiming {
+                watch_wait: Duration::from_secs(2),
+                ..fast_sync_timing()
+            },
+            |_| panic!("should not fall back to desktop URI"),
+        )
+        .await;
+        assert!(res.is_ok());
+        let seen = api_task.await.unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].contains("PUT /me/player HTTP"));
+        assert!(
+            seen[0].contains(r#""play":false"#),
+            "expected silent transfer before play, got: {}",
+            seen[0]
+        );
+        assert!(seen[1].contains("PUT /me/player/play?device_id=pc"));
+        let body: Value = serde_json::from_str(seen[1].split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let pos = body["position_ms"].as_i64().unwrap();
+        assert!(pos >= 64_000, "play should start at host timestamp, got {pos}");
+    }
+
+    #[tokio::test]
+    async fn large_initial_drift_seeks_immediately_without_settle_delay() {
+        let (discord_base, _broker) =
+            http_stub(vec![(200, r#"{"access_token":"tok"}"#.into())]).await;
+        let (api_base, api_task) = http_stub(vec![
+            (204, String::new()),
+            (204, String::new()),
+        ])
+        .await;
+        let api = loopback_spotify(discord_base, api_base, "ws://127.0.0.1:1/".into());
+        let (updates, _rx) = mpsc::unbounded_channel();
+        let (obs_tx, mut obs_rx) = watch::channel(None);
+        let now_ms = api.server_now_ms();
+        let host_start_ms = now_ms - 75_000;
+        let mut plan = sample_plan("trkZero", Resource::Track);
+        plan.host_start_ms = Some(host_start_ms);
+        plan.host_end_ms = Some(host_start_ms + 240_000);
+
+        let pusher = obs_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            // Simulate Spotify Desktop ignoring position_ms and starting at 0:00.
+            let _ = pusher.send(Some(ObservedPlayer {
+                captured_mono: Instant::now(),
+                captured_server_ms: now_ms + 15,
+                track_id: Some("trkZero".into()),
+                raw_id: Some("trkZero".into()),
+                linked_from_id: None,
+                is_playing: true,
+                is_ad: false,
+                position_ms: 0,
+            }));
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let _ = pusher.send(Some(ObservedPlayer {
+                captured_mono: Instant::now(),
+                captured_server_ms: now_ms + 40,
+                track_id: Some("trkZero".into()),
+                raw_id: Some("trkZero".into()),
+                linked_from_id: None,
+                is_playing: true,
+                is_ad: false,
+                position_ms: 75_040,
+            }));
+        });
+
+        let t0 = Instant::now();
+        let res = sync_play_verified_with(
+            &api,
+            &updates,
+            "spot",
+            &plan,
+            &LastContext::default(),
+            &obs_tx,
+            &mut obs_rx,
+            &LatencyMap::default(),
+            SyncTiming {
+                watch_wait: Duration::from_secs(2),
+                // Huge settle_delay proves >2s drift bypasses it completely.
+                settle_delay: Duration::from_secs(5),
+                ..fast_sync_timing()
+            },
+            |_| panic!("should not fall back to desktop URI"),
+        )
+        .await;
+        assert!(res.is_ok());
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "large drift should seek immediately without waiting settle_delay"
+        );
+        let seen = api_task.await.unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[1].contains("PUT /me/player/seek?position_ms="));
     }
 }

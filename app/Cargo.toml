@@ -1,6 +1,6 @@
 [package]
 name = "gravecord"
-version = "0.5.0"
+version = "0.5.4"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
@@ -37,6 +37,7 @@ dc-rpc.workspace = true
 dc-detect.workspace = true
 dc-state.workspace = true
 dc-tokens.workspace = true
+dc-themes.workspace = true
 dc-voice.workspace = true
 # BetterAudioPlayer's analyser (plugins/better_audio_player.rs); already in the tree through dc-voice.
 realfft.workspace = true

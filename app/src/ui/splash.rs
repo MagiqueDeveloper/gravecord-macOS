@@ -806,7 +806,7 @@ impl Root {
                 .justify_center()
                 .child(
                     svg()
-                        .path("icons/sb_discord.svg")
+                        .path("icons/gravecord_mark.svg")
                         .size(px(52. * look.spinner_scale))
                         .text_color(color("--text-default")),
                 )

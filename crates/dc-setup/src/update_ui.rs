@@ -9,12 +9,14 @@ use crate::install;
 use crate::paths::{self, Options};
 use crate::payload;
 use crate::{winsys, wording};
+use image::{AnimationDecoder, codecs::webp::WebPDecoder};
 use std::ffi::c_void;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -40,6 +42,101 @@ const SPLASH_BG: (u8, u8, u8) = (0x28, 0x2b, 0x30);
 const SPLASH_BORDER: (u8, u8, u8) = (0x3a, 0x3e, 0x45);
 const SPLASH_TRACK: (u8, u8, u8) = (0x3c, 0x40, 0x46);
 const SPLASH_MUTED: (u8, u8, u8) = (0xb5, 0xba, 0xc1);
+
+/// Embedded 200 x 200 @ 60 fps Gravecord soil-gravestone loop shared with `app/src/spinner.rs`.
+const SPINNER_WEBP: &[u8] = include_bytes!("../../../app/assets/branding/gravecord/spinner.webp");
+const SPINNER_FPS: f32 = 60.0;
+const SPINNER_SLOT: i32 = 200;
+
+/// Decoded animation frames pre-composited over [`SPLASH_BG`] as 32-bit top-down BGRX DIBs so
+/// `StretchDIBits` paints any DPI cleanly with zero per-frame allocation.
+struct SpinnerClip {
+    width: u32,
+    height: u32,
+    frames: Vec<Vec<u8>>,
+}
+
+impl SpinnerClip {
+    fn decode() -> Option<Self> {
+        let decoder = WebPDecoder::new(Cursor::new(SPINNER_WEBP)).ok()?;
+        let decoded = decoder.into_frames().collect_frames().ok()?;
+        let first = decoded.first()?;
+        let (width, height) = first.buffer().dimensions();
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let (bg_r, bg_g, bg_b) = (
+            SPLASH_BG.0 as u32,
+            SPLASH_BG.1 as u32,
+            SPLASH_BG.2 as u32,
+        );
+        let mut frames = Vec::with_capacity(decoded.len());
+        for frame in decoded {
+            let (num, den) = frame.delay().numer_denom_ms();
+            let ms = if den == 0 {
+                0.0
+            } else {
+                num as f32 / den as f32
+            };
+            let repeats = ((ms * SPINNER_FPS / 1000.0).round() as usize).max(1);
+            let raw = frame.into_buffer().into_raw();
+            let mut bgrx = Vec::with_capacity(raw.len());
+            for &[r, g, b, a] in raw.as_chunks::<4>().0 {
+                let alpha = a as u32;
+                let inv = 255 - alpha;
+                let out_r = ((r as u32 * alpha + bg_r * inv + 127) / 255) as u8;
+                let out_g = ((g as u32 * alpha + bg_g * inv + 127) / 255) as u8;
+                let out_b = ((b as u32 * alpha + bg_b * inv + 127) / 255) as u8;
+                bgrx.extend_from_slice(&[out_b, out_g, out_r, 0]);
+            }
+            for _ in 1..repeats {
+                frames.push(bgrx.clone());
+            }
+            frames.push(bgrx);
+        }
+        (!frames.is_empty()).then_some(Self {
+            width,
+            height,
+            frames,
+        })
+    }
+
+    unsafe fn draw(&self, hdc: HDC, frame_index: usize, left: i32, top: i32, size: i32) {
+        let pixels = &self.frames[frame_index % self.frames.len()];
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: self.width as i32,
+                biHeight: -(self.height as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        unsafe {
+            let prev_mode = SetStretchBltMode(hdc, HALFTONE);
+            let _ = SetBrushOrgEx(hdc, 0, 0, None);
+            let _ = StretchDIBits(
+                hdc,
+                left,
+                top,
+                size,
+                size,
+                0,
+                0,
+                self.width as i32,
+                self.height as i32,
+                Some(pixels.as_ptr() as *const c_void),
+                &info,
+                DIB_RGB_COLORS,
+                SRCCOPY,
+            );
+            SetStretchBltMode(hdc, STRETCH_BLT_MODE(prev_mode));
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Button {
@@ -114,7 +211,9 @@ struct SplashApp {
     dir: PathBuf,
     options: Options,
     shared: Arc<Shared>,
-    tick: u32,
+    spinner: Arc<OnceLock<SpinnerClip>>,
+    started: Instant,
+    fixed_frame: Option<usize>,
     hover: Option<Button>,
     pressed: Option<Button>,
     tracking: bool,
@@ -332,59 +431,41 @@ impl SplashApp {
         let version = self.shared.version.lock().ok().and_then(|v| v.clone());
 
         unsafe {
-            // Subtle breathing ring around the centered logo so users can always tell the updater is alive.
-            let phase = ((self.tick % 48) as f32 / 48.0) * std::f32::consts::TAU;
-            let pulse = (phase.sin() * 0.5 + 0.5) * 10.0;
-            let ring_r = self.px(44 + pulse as i32);
-            let cx = self.px(WIDTH / 2);
-            let cy = self.px(124);
-            let shade = (50.0_f32 + (1.0 - pulse / 10.0) * 16.0) as u8;
-            let ring_color =
-                COLORREF((shade as u32) | ((shade as u32 + 4) << 8) | ((shade as u32 + 18) << 16));
-            draw::disc(
-                hdc,
-                RECT {
-                    left: cx - ring_r,
-                    top: cy - ring_r,
-                    right: cx + ring_r,
-                    bottom: cy + ring_r,
-                },
-                ring_color,
-            );
-
-            let logo_size = self.px(72);
-            let logo_colors = Palette {
-                window: ring_color,
-                ..*colors
-            };
-            draw::logo(
-                hdc,
-                &logo_colors,
-                cx - logo_size / 2,
-                cy - logo_size / 2,
-                logo_size,
-            );
+            let slot_size = self.px(SPINNER_SLOT);
+            let slot_left = (self.px(WIDTH) - slot_size) / 2;
+            let slot_top = self.px(14);
+            let elapsed = self.started.elapsed().as_secs_f32();
+            if let Some(clip) = self.spinner.get() {
+                let frame = self
+                    .fixed_frame
+                    .unwrap_or_else(|| (elapsed * SPINNER_FPS) as usize % clip.frames.len());
+                clip.draw(hdc, frame, slot_left, slot_top, slot_size);
+            }
 
             draw::text(
                 hdc,
                 self.fonts.strong,
                 colors.white,
-                self.rect(20, 198, WIDTH - 20, 224),
+                self.rect(20, 220, WIDTH - 20, 246),
                 &status,
                 DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
             );
 
             // Progress bar: 180 x 8 centered (matches `app/src/ui/update_splash.rs`).
-            let bar = self.rect(60, 236, 240, 244);
+            let bar = self.rect(60, 256, 240, 264);
             let bar_w = bar.right - bar.left;
             let bar_h = bar.bottom - bar.top;
             draw::round(hdc, bar, bar_h / 2, colors.track);
             if permille == INDETERMINATE {
                 let seg_w = (bar_w * 32 / 100).max(bar_h * 2);
-                let cycle = 44i32;
-                let step = (self.tick as i32) % cycle;
-                let travel = bar_w + seg_w;
-                let offset = step * travel / cycle - seg_w;
+                let cycle_secs = 1.45_f32;
+                let phase = if self.fixed_frame.is_some() {
+                    0.35
+                } else {
+                    (elapsed / cycle_secs).fract()
+                };
+                let travel = (bar_w + seg_w) as f32;
+                let offset = (phase * travel).round() as i32 - seg_w;
                 let left = (bar.left + offset).max(bar.left);
                 let right = (bar.left + offset + seg_w).min(bar.right);
                 if right > left + 1 {
@@ -415,7 +496,7 @@ impl SplashApp {
                 hdc,
                 self.fonts.caption,
                 colors.muted,
-                self.rect(20, 256, WIDTH - 20, 278),
+                self.rect(20, 274, WIDTH - 20, 296),
                 &sub,
                 DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
             );
@@ -425,7 +506,7 @@ impl SplashApp {
                     hdc,
                     self.fonts.caption,
                     draw::rgb((0x7d, 0x82, 0x8c)),
-                    self.rect(20, 316, WIDTH - 20, 336),
+                    self.rect(20, 318, WIDTH - 20, 338),
                     &format!("v{ver}"),
                     DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
                 );
@@ -692,7 +773,6 @@ unsafe extern "system" fn splash_proc(
             WM_TIMER => {
                 if wparam.0 == TIMER_ANIM {
                     if !app.is_failed() {
-                        app.tick = app.tick.wrapping_add(1);
                         app.repaint();
                     }
                 } else if wparam.0 == TIMER_COPIED {
@@ -769,6 +849,7 @@ pub fn run_update(options: Options, exe: &Path, default_dir: PathBuf) -> anyhow:
         *slot = Some(lock);
     }
 
+    let spinner = Arc::new(OnceLock::new());
     let app = Box::new(SplashApp {
         hwnd: HWND::default(),
         scale: Scale(96),
@@ -777,7 +858,9 @@ pub fn run_update(options: Options, exe: &Path, default_dir: PathBuf) -> anyhow:
         dir,
         options,
         shared: shared.clone(),
-        tick: 0,
+        spinner: spinner.clone(),
+        started: Instant::now(),
+        fixed_frame: None,
         hover: None,
         pressed: None,
         tracking: false,
@@ -864,7 +947,16 @@ pub fn run_update(options: Options, exe: &Path, default_dir: PathBuf) -> anyhow:
             let _ = UpdateWindow(hwnd);
         }
 
-        let _ = SetTimer(Some(hwnd), TIMER_ANIM, 33, None);
+        let spinner_decode = spinner.clone();
+        let decode_hwnd_raw = hwnd.0 as isize;
+        std::thread::spawn(move || {
+            if let Some(clip) = SpinnerClip::decode() {
+                let _ = spinner_decode.set(clip);
+                post(HWND(decode_hwnd_raw as *mut c_void), WM_STATE);
+            }
+        });
+
+        let _ = SetTimer(Some(hwnd), TIMER_ANIM, 16, None);
         app.start_worker();
 
         let mut msg = MSG::default();
@@ -906,6 +998,10 @@ pub fn screenshot(
             *d = "Copying files".into();
         }
     }
+    let spinner = Arc::new(OnceLock::new());
+    if let Some(clip) = SpinnerClip::decode() {
+        let _ = spinner.set(clip);
+    }
     let scale = Scale(dpi.unwrap_or(96) as i32);
     let app = SplashApp {
         hwnd: HWND::default(),
@@ -918,7 +1014,9 @@ pub fn screenshot(
             .unwrap_or_default(),
         options: Options::default(),
         shared,
-        tick: 12,
+        spinner,
+        started: Instant::now(),
+        fixed_frame: Some(72),
         hover: None,
         pressed: None,
         tracking: false,
@@ -962,5 +1060,22 @@ pub fn screenshot(
         let _ = DeleteDC(mem);
         ReleaseDC(None, screen);
         std::fs::write(path, crate::icon_gen::png(w as u32, h as u32, &rgba)).is_ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SPLASH_BG, SpinnerClip};
+
+    #[test]
+    fn spinner_clip_decodes_full_60fps_loop_over_splash_bg() {
+        let clip = SpinnerClip::decode().expect("embedded spinner.webp decodes");
+        assert_eq!(clip.width, 200);
+        assert_eq!(clip.height, 200);
+        assert_eq!(clip.frames.len(), 144);
+        assert_eq!(clip.frames[0].len(), 200 * 200 * 4);
+        // Top-left transparent corner is composited cleanly onto SPLASH_BG in BGRX order.
+        assert_eq!(&clip.frames[0][0..4], &[SPLASH_BG.2, SPLASH_BG.1, SPLASH_BG.0, 0]);
+        assert_ne!(clip.frames[0], clip.frames[72]);
     }
 }

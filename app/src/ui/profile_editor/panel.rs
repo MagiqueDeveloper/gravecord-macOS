@@ -288,7 +288,7 @@ impl Root {
             || matches!(open.pending.avatar, Some(None)))
         .then(|| avatar_image.clone())
         .flatten();
-        let banner = banner_color(open, user);
+        let banner = self.profile_editor_banner_color(open, user);
         let effect = open
             .pending
             .profile_effect
@@ -1055,7 +1055,7 @@ impl Root {
             .profile_editor
             .as_ref()
             .zip(self.stores.current_user.as_ref())
-            .map(|(open, user)| banner_color(open, user))
+            .map(|(open, user)| self.profile_editor_banner_color(open, user))
             .unwrap_or(0x5c64f4);
         if let Some(open) = self.profile_editor.as_mut() {
             open.banner_color = Some(super::colour::State::new(
@@ -1094,11 +1094,16 @@ impl Root {
         }
         cx.notify();
     }
+    /// The banner colour the profile shows: the pending choice, the saved accent/theme colour,
+    /// or the avatar's extracted dominant colour (matching `dm_profile::profile_banner_fill`).
+    pub(super) fn profile_editor_banner_color(&self, open: &Open, user: &User) -> u32 {
+        banner_color_with_fallback(open, self.avatar_palette_pair(user).map(|[first, _]| first))
+    }
 }
 
-/// The banner colour the profile shows: the pending choice, the saved accent colour, or the colour of the default
-/// avatar (module 927071 suggests a colour from the avatar when none is set).
-pub(super) fn banner_color(open: &Open, user: &User) -> u32 {
+/// The banner colour the profile shows: the pending choice, the saved accent/theme colour, or `fallback`
+/// (module 927071 suggests a colour from the avatar when none is set).
+pub(super) fn banner_color_with_fallback(open: &Open, fallback: Option<u32>) -> u32 {
     open.pending
         .accent_color
         .flatten()
@@ -1110,11 +1115,8 @@ pub(super) fn banner_color(open: &Open, user: &User) -> u32 {
                 .or(open.saved.theme_colors)
                 .map(|pair| pair[0])
         })
-        .unwrap_or_else(|| default_banner_color(user))
-}
-
-fn default_banner_color(_user: &User) -> u32 {
-    0x5c64f4
+        .or(fallback)
+        .unwrap_or(0x5c64f4)
 }
 
 #[cfg(test)]

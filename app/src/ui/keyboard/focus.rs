@@ -595,6 +595,13 @@ impl Root {
         if self.composer_reachable() {
             return true;
         }
+        if self.vv.fullscreen
+            && self.call.is_some()
+            && self.voice_chat_docked()
+            && self.video_hub.borrow().fullscreen.is_none()
+        {
+            return true;
+        }
         let member_view_active = self
             .member_view
             .as_ref()

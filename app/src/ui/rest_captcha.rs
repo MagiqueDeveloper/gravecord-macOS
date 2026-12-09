@@ -26,6 +26,8 @@ pub(super) enum CaptchaContext {
     ShopPurchase,
     NitroPurchase,
     BoostPurchase,
+    GiftRedeem,
+    GameGiftRedeem,
 }
 
 #[derive(Clone, Debug)]
@@ -712,6 +714,16 @@ impl Root {
                 if let Some(modal) = self.boost_purchase.as_mut() {
                     modal.submitting = false;
                     modal.last_submit_request = None;
+                }
+            }
+            CaptchaContext::GiftRedeem => {
+                if let Some(modal) = self.settings_extra.gift.modal.as_mut() {
+                    modal.accepting = false;
+                }
+            }
+            CaptchaContext::GameGiftRedeem => {
+                if let Some(modal) = self.game_gift_redeem_modal.as_mut() {
+                    modal.busy = false;
                 }
             }
         }

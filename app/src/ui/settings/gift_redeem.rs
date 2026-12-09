@@ -160,6 +160,7 @@ const UNKNOWN_GIFT_CODE: i64 = 10038;
 const INVALID_GIFT_REDEMPTION_EXHAUSTED: i64 = 50050;
 const INVALID_GIFT_REDEMPTION_OWNED: i64 = 50051;
 const INVALID_GIFT_SELF_REDEMPTION: i64 = 50054;
+const INVALID_GIFT_SUBSCRIPTION_SELF_REDEMPTION: i64 = 100168;
 const INVALID_GIFT_REDEMPTION_FRAUD_REJECTED: i64 = 50097;
 const INVALID_GIFT_REDEMPTION_SUBSCRIPTION_MANAGED: i64 = 100021;
 const INVALID_GIFT_REDEMPTION_SUBSCRIPTION_INCOMPATIBLE: i64 = 100023;
@@ -171,7 +172,7 @@ const BILLING_NON_REFUNDABLE_PAYMENT_SOURCE: i64 = 100060;
 pub(super) fn error_message(code: Option<i64>, nitro: bool) -> String {
     match code {
         // `wa9h7F`
-        Some(INVALID_GIFT_SELF_REDEMPTION) => {
+        Some(INVALID_GIFT_SELF_REDEMPTION | INVALID_GIFT_SUBSCRIPTION_SELF_REDEMPTION) => {
             dc_intl::tr("You can't accept this gift. You need to give this gift to someone else.").to_owned()
         }
         // `Iw2TUW`
@@ -662,16 +663,50 @@ impl Root {
                         gift.error = true;
                     }
                     Some(found) => {
+                        let code = found.code.clone();
                         gift.error = false;
                         gift.modal = Some(Modal::new(found, None));
                         if let Some(editor) = gift.editor.as_ref() {
                             editor.update(cx, |editor, _| editor.set_text(""));
                         }
+                        self.request_gift_art(&code);
                     }
                     None => gift.error = true,
                 }
             }
             REDEEM_KEY => {
+                if !ok
+                    && let Some((challenge, invalid_retry)) =
+                        crate::ui::rest_captcha::parse_captcha_response(body)
+                    && let Some((code, channel, ps_id)) =
+                        self.settings_extra.gift.modal.as_ref().map(|modal| {
+                            (
+                                modal.gift.code.clone(),
+                                modal.channel,
+                                modal.payment_source_id.clone(),
+                            )
+                        })
+                {
+                    if let Some(modal) = self.settings_extra.gift.modal.as_mut() {
+                        modal.accepting = true;
+                        modal.error = None;
+                    }
+                    let pending = crate::ui::rest_captcha::PendingRestRequest {
+                        key: REDEEM_KEY.to_owned(),
+                        method: reqwest::Method::POST,
+                        route: redeem_route(&code),
+                        body: Some(redeem_body_with_source(channel, ps_id.as_deref())),
+                        rest_context: None,
+                        context: crate::ui::rest_captcha::CaptchaContext::GiftRedeem,
+                    };
+                    self.open_rest_captcha(
+                        challenge,
+                        pending,
+                        crate::ui::rest_captcha::invalid_retry_note(invalid_retry),
+                        cx,
+                    );
+                    return true;
+                }
                 let mut redeemed_sub = true;
                 if let Some((code, is_sub)) = self
                     .settings_extra
@@ -781,6 +816,15 @@ impl Root {
                 ))
                 .cloned()
         });
+        let sku_thumb = art_pic
+            .is_none()
+            .then(|| {
+                let key = format!("gift-thumb:{}", modal.gift.sku_id);
+                self.images.get(&key).cloned()
+            })
+            .flatten();
+        let show_default_badge =
+            step != Step::Error && art_pic.is_none() && sku_thumb.is_none() && !modal.gift.sku_id.is_empty();
         let custom_msg = modal
             .custom_message
             .as_deref()
@@ -788,10 +832,38 @@ impl Root {
             .filter(|s| !s.is_empty());
         let gift_info = modal.gift_info.as_ref();
 
-        let body_el = (art_pic.is_some() || custom_msg.is_some() || gift_info.is_some()).then(|| {
+        let body_el = (art_pic.is_some()
+            || sku_thumb.is_some()
+            || show_default_badge
+            || custom_msg.is_some()
+            || gift_info.is_some())
+        .then(|| {
             let mut col = div().w_full().flex().flex_col().items_center().gap(px(10.));
             if let Some(pic) = art_pic {
                 col = col.child(img(pic).w(px(150.)).h(px(116.)));
+            } else if let Some(pic) = sku_thumb {
+                col = col.child(
+                    img(pic)
+                        .size(px(96.))
+                        .rounded(px(12.))
+                        .object_fit(gpui::ObjectFit::Contain),
+                );
+            } else if show_default_badge {
+                let badge_icon = if modal.gift.is_subscription() {
+                    "nitro_wheel"
+                } else {
+                    "shop_gift"
+                };
+                col = col.child(
+                    div()
+                        .size(px(72.))
+                        .rounded_full()
+                        .bg(color("--control-primary-background-default"))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(badge_icon, 36., "--white")),
+                );
             }
             if let Some(msg) = custom_msg {
                 col = col.child(
@@ -802,11 +874,31 @@ impl Root {
                         .bg(solid("--background-base-lower"))
                         .border_1()
                         .border_color(color("--border-subtle"))
-                        .text_size(px(13.))
-                        .line_height(px(18.))
-                        .text_color(color("--text-default"))
-                        .text_center()
-                        .child(format!("\"{msg}\"")),
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(4.))
+                        .when(!modal.gift.sender.is_empty(), |box_el| {
+                            box_el.child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight(600.))
+                                    .text_color(color("--text-muted"))
+                                    .child(dc_intl::format(
+                                        "DDO4Wz",
+                                        &[("sender", modal.gift.sender.as_str().into())],
+                                    )),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .line_height(px(18.))
+                                .font_weight(FontWeight(600.))
+                                .text_color(color("--text-strong"))
+                                .text_center()
+                                .child(msg.to_owned()),
+                        ),
                 );
             }
             if let Some(info) = gift_info {
@@ -905,7 +997,10 @@ impl Root {
                 .or(second.map(|text| div().child(text).into_any_element())),
             body: body_el,
             buttons,
-            close: Box::new(|this, _, _| this.settings_extra.gift.close()),
+            close: Box::new(|this, _, _| {
+                this.cancel_rest_captcha_if(&crate::ui::rest_captcha::CaptchaContext::GiftRedeem);
+                this.settings_extra.gift.close();
+            }),
         })
     }
 
@@ -1215,6 +1310,7 @@ mod tests {
                 .starts_with("You couldn't claim this gift because someone")
         );
         assert!(error_message(Some(50054), true).starts_with("You can't accept this gift."));
+        assert!(error_message(Some(100168), true).starts_with("You can't accept this gift."));
         assert!(error_message(Some(100023), true).ends_with("subscribed to Nitro."));
         assert!(error_message(Some(100023), false).ends_with("subscribed to Nitro Classic."));
         assert!(error_message(Some(100021), true).contains("external provider"));

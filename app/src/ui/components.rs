@@ -203,6 +203,9 @@ fn collect_wanted(message: Id, component: &Component, out: &mut Vec<(String, Str
                 ));
             }
         }
+        Component::CheckpointCard { data, .. } => {
+            out.extend(Root::checkpoint_card_wanted_images(data));
+        }
         _ => {}
     }
 }
@@ -459,6 +462,13 @@ impl Root {
             Component::TextInput(_) | Component::Label { .. } => {
                 // These belong to a modal; in a message the official renderer shows its placeholder.
                 self.unsupported()
+            }
+            Component::CheckpointCard { data, .. } => {
+                if self.checkpoint_cards_enabled() || data["version"].as_u64() == Some(1) {
+                    self.render_checkpoint_card_component(data, cx)
+                } else {
+                    self.unsupported()
+                }
             }
             Component::Section {
                 components,

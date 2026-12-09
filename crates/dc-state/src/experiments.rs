@@ -84,6 +84,15 @@ impl Assignments {
         )
     }
 
+    /// Applies `STATE_UPDATE.apex_experiments` (`CONNECTION_OPEN_STATE_UPDATE`), replacing the user's Apex
+    /// assignments when the server sends a new list while keeping legacy, guild, and client overrides intact.
+    pub fn update_apex_from_state(&mut self, apex_experiments: &Value, user_id: &str) {
+        if let Some(list) = apex_experiments["assignments"]["1"][user_id]["assignments"].as_array()
+        {
+            self.0 = parse_assignment_list(Some(list));
+        }
+    }
+
     /// Loads per-guild Apex experiment assignments from `READY.guilds` (`guilds[*].experiments`).
     pub fn with_guild_experiments(mut self, guilds: &Value) -> Self {
         for guild in guilds.as_array().into_iter().flatten() {

@@ -398,7 +398,8 @@ impl Root {
             }
         };
         let chat = self.vv.chat_open.contains(&channel.id);
-        let chat_room = if chat { super::voice_view::CHAT_WIDTH } else { 0. };
+        let (chat_room, chat_width) =
+            super::voice_view::voice_chat_layout(self.call_column_width(0.), chat);
         let mut container = div()
             .relative()
             .flex_1()
@@ -416,7 +417,7 @@ impl Root {
                     .child(stage_body),
             );
         if chat && let Some(guild) = self.guild {
-            container = container.child(self.voice_chat_panel(guild, channel.id, cx));
+            container = container.child(self.voice_chat_panel(guild, channel.id, chat_width, cx));
         }
         container.into_any_element()
     }
@@ -457,7 +458,7 @@ impl Root {
                         username: format!("Speaker {}", state.user_id),
                         ..Default::default()
                     });
-                speakers.push((user, self.speaking.contains(&state.user_id)));
+                speakers.push((user, self.voice_member_speaking(state)));
             }
         }
         let speaker_names: Vec<String> = speakers

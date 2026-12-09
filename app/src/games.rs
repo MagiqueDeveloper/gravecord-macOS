@@ -698,9 +698,50 @@ fn normalize_title(s: &str) -> String {
         .collect()
 }
 
+fn is_non_game_window_host(exe_name: &str) -> bool {
+    matches!(
+        exe_name,
+        "steam.exe"
+            | "steamwebhelper.exe"
+            | "explorer.exe"
+            | "discord.exe"
+            | "discordptb.exe"
+            | "discordcanary.exe"
+            | "gravecord.exe"
+            | "chrome.exe"
+            | "msedge.exe"
+            | "firefox.exe"
+            | "brave.exe"
+            | "opera.exe"
+            | "opera_gx.exe"
+            | "vivaldi.exe"
+            | "arc.exe"
+            | "zen.exe"
+            | "waterfox.exe"
+    )
+}
+
+fn title_matches_game(title_norm: &str, game: &dc_detect::DetectableGame) -> bool {
+    if title_norm.is_empty() {
+        return false;
+    }
+    std::iter::once(game.name.as_ref())
+        .chain(game.aliases.iter().map(AsRef::as_ref))
+        .any(|candidate| {
+            let candidate_norm = normalize_title(candidate);
+            candidate_norm.len() >= 4
+                && (title_norm == candidate_norm
+                    || (candidate_norm.len() >= 5 && title_norm.contains(&candidate_norm)))
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn append_steam_detected_games(
     lists: &Detectables,
     index: &dc_detect::Index,
+    processes: &[dc_detect::Process],
+    windows: &std::collections::HashSet<u32>,
+    observed_pids: &std::collections::HashSet<u32>,
     games: &mut Vec<Detected>,
     steam_app_ids: &[u32],
     window_titles: &std::collections::HashMap<u32, String>,
@@ -718,19 +759,25 @@ fn append_steam_detected_games(
         }) {
             continue;
         }
-        let game_norm = normalize_title(&game.name);
-        let matched_pid = if game_norm.len() >= 4 {
-            window_titles.iter().find_map(|(pid, title)| {
-                let title_norm = normalize_title(title);
-                (!title_norm.is_empty()
-                    && (title_norm == game_norm
-                        || (game_norm.len() >= 5 && title_norm.contains(&game_norm))))
-                .then_some(*pid)
-            })
-        } else {
-            None
+        let matched_pid = window_titles.iter().find_map(|(pid, title)| {
+            if !windows.contains(pid) || observed_pids.contains(pid) {
+                return None;
+            }
+            if let Some(process) = processes.iter().find(|p| p.pid == *pid) {
+                let exe_path = dc_detect::normalize_path(&process.path);
+                let exe_name = process.name.to_ascii_lowercase();
+                if is_non_game_window_host(&exe_name)
+                    || lists.should_block(None, &exe_path, dc_detect::matcher::WINDOWS)
+                {
+                    return None;
+                }
+            }
+            let title_norm = normalize_title(title);
+            title_matches_game(&title_norm, game).then_some(*pid)
+        });
+        let Some(pid) = matched_pid else {
+            continue;
         };
-        let pid = matched_pid.unwrap_or(0x8000_0000 | (app_id & 0x7FFF_FFFF));
         games.push(Detected {
             pid,
             exe_path: format!("steam://rungameid/{app_id}"),
@@ -772,9 +819,20 @@ fn scan_with_inputs(
         .filter(|(_, kind)| matches!(kind, dc_detect::matcher::Kind::NonGame))
         .map(|(app, _)| app.clone())
         .collect();
+    let observed_pids: std::collections::HashSet<u32> =
+        scan.observed.iter().map(|(app, _)| app.pid).collect();
     let mut games = scan.games;
     dc_detect::matcher::keep_windowed(&mut games, windows);
-    append_steam_detected_games(lists, index, &mut games, steam_app_ids, window_titles);
+    append_steam_detected_games(
+        lists,
+        index,
+        processes,
+        windows,
+        &observed_pids,
+        &mut games,
+        steam_app_ids,
+        window_titles,
+    );
     let spotify_running = scan.observed.iter().any(|(app, _)| app.name == "Spotify");
     // Prefer real game executables over launchers in visible-game selection.
     games.sort_by_key(|game| game.is_launcher);
@@ -793,7 +851,14 @@ fn scan_with(lists: &Detectables, index: &dc_detect::Index) -> GameScan {
         return GameScan::default();
     };
     let windows = dc_detect::visible_window_pids();
-    let steam_app_ids = dc_detect::steam_running_app_ids();
+    let steam_running = processes
+        .iter()
+        .any(|process| process.name.eq_ignore_ascii_case("steam.exe"));
+    let steam_app_ids = if steam_running {
+        dc_detect::steam_running_app_ids()
+    } else {
+        Vec::new()
+    };
     let window_titles = dc_detect::window_titles_by_pid();
     scan_with_inputs(
         lists,
@@ -1371,6 +1436,89 @@ mod tests {
         let out = shared_local_activities(&local, None, Some(activity), true, "online");
         assert_eq!(out.len(), 1);
         assert_eq!(out[0]["application_id"], "1547094342005686332");
+    }
+
+    #[test]
+    fn stale_steam_app_ids_without_matching_game_window_are_not_detected() {
+        let lists = Detectables {
+            games: DetectableGame::list_from_json(&json!([
+                {
+                    "id": "1001",
+                    "name": "Ready or Not",
+                    "executables": [{"os": "win32", "name": "readyornot-win64-shipping.exe"}],
+                    "third_party_skus": [{"distributor": "steam", "id": "1144200"}]
+                },
+                {
+                    "id": "1002",
+                    "name": "Dying Light 2: Stay Human - Reloaded Edition",
+                    "executables": [{"os": "win32", "name": "dyinglightgame_x64_rwdi.exe"}],
+                    "third_party_skus": [{"distributor": "steam", "id": "534380"}]
+                }
+            ])),
+            non_games: Vec::new(),
+            overrides: Vec::new(),
+            blocklist: Blocklist::default(),
+        };
+        let index = dc_detect::Index::build(&lists, dc_detect::matcher::WINDOWS);
+        let scan = scan_with_inputs(
+            &lists,
+            &index,
+            &[],
+            &std::collections::HashSet::new(),
+            &[1144200, 534380],
+            &std::collections::HashMap::new(),
+            None,
+        );
+        assert!(scan.games.is_empty());
+    }
+
+    #[test]
+    fn steam_registry_match_ignores_browser_and_steam_windows_with_game_title() {
+        let lists = Detectables {
+            games: DetectableGame::list_from_json(&json!([
+                {
+                    "id": "1002",
+                    "name": "Dying Light 2",
+                    "executables": [],
+                    "third_party_skus": [{"distributor": "steam", "id": "534380"}]
+                }
+            ])),
+            non_games: Vec::new(),
+            overrides: Vec::new(),
+            blocklist: Blocklist::default(),
+        };
+        let index = dc_detect::Index::build(&lists, dc_detect::matcher::WINDOWS);
+        let processes = vec![
+            dc_detect::Process {
+                pid: 2001,
+                name: "chrome.exe".to_owned(),
+                path: r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_owned(),
+                cmdline: None,
+                elevated: false,
+            },
+            dc_detect::Process {
+                pid: 2002,
+                name: "steamwebhelper.exe".to_owned(),
+                path: r"C:\Program Files (x86)\Steam\bin\cef\steamwebhelper.exe".to_owned(),
+                cmdline: None,
+                elevated: false,
+            },
+        ];
+        let windows = std::collections::HashSet::from([2001, 2002]);
+        let titles = std::collections::HashMap::from([
+            (2001_u32, "Dying Light 2 - YouTube - Google Chrome".to_owned()),
+            (2002_u32, "Dying Light 2 on Steam".to_owned()),
+        ]);
+        let scan = scan_with_inputs(
+            &lists,
+            &index,
+            &processes,
+            &windows,
+            &[534380],
+            &titles,
+            Some(2001),
+        );
+        assert!(scan.games.is_empty());
     }
 
     #[test]

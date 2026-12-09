@@ -835,7 +835,14 @@ impl Root {
     /// `sendBotMessage`: a private message from Clyde, kept here only.
     pub(super) fn clyde_says(&mut self, channel: Id, text: &str, name: &str) {
         let now = chrono::Utc::now();
-        let id = ((now.timestamp_millis() as u64).saturating_sub(DISCORD_EPOCH_MS)) << 22;
+        let now_id = ((now.timestamp_millis() as u64).saturating_sub(DISCORD_EPOCH_MS)) << 22;
+        let msg_latest = self
+            .stores
+            .messages
+            .get(&channel)
+            .and_then(|list| list.iter().map(|m| m.id).max())
+            .unwrap_or(0);
+        let id = self.send_ui.next_local_id(now_id, msg_latest);
         let Some(message) = Message::from_value(&notice_value(id, channel, text, name, now)) else {
             return;
         };

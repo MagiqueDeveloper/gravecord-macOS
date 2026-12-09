@@ -11,9 +11,9 @@ use windows::{
         UI::{
             Shell::{DefSubclassProc, GetWindowSubclass, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::{
-                DestroyIcon, HICON, IsIconic, PostMessageW, RegisterWindowMessageW, SW_RESTORE,
-                SW_SHOW, SendMessageW, SetForegroundWindow, ShowWindow, WM_CLOSE, WM_NCDESTROY,
-                WM_SETICON,
+                DestroyIcon, HICON, IsIconic, PostMessageW, RegisterWindowMessageW, SW_HIDE,
+                SW_RESTORE, SW_SHOW, SendMessageW, SetForegroundWindow, ShowWindow, WM_CLOSE,
+                WM_NCDESTROY, WM_SETICON,
             },
         },
     },
@@ -104,6 +104,10 @@ fn restore_message() -> u32 {
     static MESSAGE: OnceLock<u32> = OnceLock::new();
     *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(w!("gravecord.RestoreWindow")) })
 }
+fn hide_message() -> u32 {
+    static MESSAGE: OnceLock<u32> = OnceLock::new();
+    *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(w!("gravecord.HideWindow")) })
+}
 pub(super) fn restore(window: &gpui::Window) {
     let Some(hwnd) = hwnd(window) else {
         return;
@@ -115,6 +119,21 @@ pub(super) fn restore(window: &gpui::Window) {
             .as_bool()
     {
         // Post so ShowWindow's synchronous activation callbacks run after GPUI releases App's borrow.
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), message, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+pub(super) fn hide(window: &gpui::Window) {
+    let Some(hwnd) = hwnd(window) else {
+        return;
+    };
+    let message = hide_message();
+    let mut pointer = 0;
+    if message != 0
+        && unsafe { GetWindowSubclass(hwnd, Some(callback), SUBCLASS_ID, Some(&mut pointer)) }
+            .as_bool()
+    {
         unsafe {
             let _ = PostMessageW(Some(hwnd), message, WPARAM(0), LPARAM(0));
         }
@@ -230,6 +249,11 @@ unsafe extern "system" fn callback(
             };
             let _ = ShowWindow(hwnd, command);
             let _ = SetForegroundWindow(hwnd);
+        }
+        return LRESULT(0);
+    } else if msg == hide_message() {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
         }
         return LRESULT(0);
     } else if msg == message() {

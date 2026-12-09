@@ -37,16 +37,34 @@ use std::rc::Rc;
 /// scrims) is.
 const SAMPLE_STEP: f32 = 24.;
 
-thread_local! {
-    /// Layers drawn this frame that take no pointer, so no hitbox says they are there (tooltips, toasts, coachmarks):
-    /// their window and box.
-    static TIP_COVERS: RefCell<Vec<(WindowId, Bounds<Pixels>)>> = const { RefCell::new(Vec::new()) };
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoverKind {
+    /// A non-pointer-blocking overlay card (incoming call card, toast, tutorial coachmark).
+    Layer,
+    /// An ephemeral hover tooltip (`tooltip.rs`).
+    Tooltip,
 }
 
-/// A layer that takes no pointer is drawn at `bounds` in `window`: a web view under it steps aside
+thread_local! {
+    /// Layers drawn this frame that take no pointer, so no hitbox says they are there (tooltips, toasts, coachmarks):
+    /// their window, box, and kind.
+    static TIP_COVERS: RefCell<Vec<(WindowId, Bounds<Pixels>, CoverKind)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A non-pointer-blocking overlay card is drawn at `bounds` in `window`: a web view under it steps aside
 /// ([`covered_by_layers`]).
 pub(super) fn cover(window: WindowId, bounds: Bounds<Pixels>) {
-    TIP_COVERS.with(|covers| covers.borrow_mut().push((window, bounds)));
+    TIP_COVERS.with(|covers| covers.borrow_mut().push((window, bounds, CoverKind::Layer)));
+}
+
+/// An ephemeral hover tooltip is drawn at `bounds` in `window`: inline web embeds with still fallbacks step aside,
+/// while live stage surfaces (`WebFrames::probe_stage`) stay visible.
+pub(super) fn cover_tooltip(window: WindowId, bounds: Bounds<Pixels>) {
+    TIP_COVERS.with(|covers| {
+        covers
+            .borrow_mut()
+            .push((window, bounds, CoverKind::Tooltip));
+    });
 }
 
 /// Laid over a layer's card (absolute, its full size) when the card blocks no pointer: records where it is drawn, so a
@@ -233,6 +251,8 @@ pub(super) struct Painted {
     pub(super) layered: HashSet<String>,
     /// The region view that last built each box (keeps boxes in reused regions from hiding during paint).
     views: HashMap<String, Option<EntityId>>,
+    /// Boxes (such as the live activity stage) that stay visible when only an ephemeral hover tooltip grazes them.
+    ignore_tooltips: HashSet<String>,
     /// Boxes whose initial WebHost open failed on the current mount, so sweep does not spin trying every frame.
     failed_opens: HashSet<String>,
 }
@@ -315,27 +335,48 @@ impl Painted {
         self.hits.clear();
         self.views
             .retain(|anchor, _| self.last_built.contains_key(anchor));
+        self.ignore_tooltips
+            .retain(|anchor| self.last_built.contains_key(anchor));
         self.failed_opens
             .retain(|anchor| self.last_built.contains_key(anchor));
+    }
+
+    /// Filters `TIP_COVERS` for one window into `(all_covers, layer_only_covers)`.
+    fn partition_covers(covers: &[(Bounds<Pixels>, CoverKind)]) -> (Vec<Bounds<Pixels>>, Vec<Bounds<Pixels>>) {
+        let mut all = Vec::with_capacity(covers.len());
+        let mut layers = Vec::new();
+        for &(bounds, kind) in covers {
+            all.push(bounds);
+            if kind == CoverKind::Layer {
+                layers.push(bounds);
+            }
+        }
+        (all, layers)
     }
 
     /// After a frame is drawn (its hitboxes are the window's last rendered frame): which of its boxes another layer
     /// lies over. Returns whether that changed.
     fn test_layers(&mut self, window: &Window) -> bool {
         let id = window.window_handle().window_id();
-        let tips: Vec<Bounds<Pixels>> = TIP_COVERS.with(|covers| {
+        let covers: Vec<(Bounds<Pixels>, CoverKind)> = TIP_COVERS.with(|covers| {
             covers
                 .borrow()
                 .iter()
-                .filter(|(at, _)| *at == id)
-                .map(|(_, bounds)| *bounds)
+                .filter(|(at, _, _)| *at == id)
+                .map(|(_, bounds, kind)| (*bounds, *kind))
                 .collect()
         });
+        let (all_covers, layer_covers) = Self::partition_covers(&covers);
         let layered: HashSet<String> = self
             .last_hits
             .iter()
-            .filter(|(_, (hitbox, area))| {
-                covered_by_layers(*area, &tips, |at| hitbox.is_hovered_at(at, window))
+            .filter(|(anchor, (hitbox, area))| {
+                let non_pointer = if self.ignore_tooltips.contains(*anchor) {
+                    &layer_covers
+                } else {
+                    &all_covers
+                };
+                covered_by_layers(*area, non_pointer, |at| hitbox.is_hovered_at(at, window))
             })
             .map(|(anchor, _)| anchor.clone())
             .collect();
@@ -450,12 +491,33 @@ impl WebFrames {
     /// Records the box `anchor` as built this frame and returns the element that reports where it is painted. Laid
     /// over the box (absolute, its full size).
     pub(super) fn probe(&self, anchor: String, page: Option<String>) -> impl IntoElement {
+        self.probe_inner(anchor, page, false)
+    }
+
+    /// Like [`WebFrames::probe`], for a live full-stage surface (embedded Activity) that has no still fallback: it
+    /// steps aside for mouse-blocking menus/popouts/modals and overlay cards (`layer_probe`), but stays visible when
+    /// an ephemeral hover tooltip (e.g. over the bottom call bar) grazes its edge.
+    pub(super) fn probe_stage(&self, anchor: String) -> impl IntoElement {
+        self.probe_inner(anchor, None, true)
+    }
+
+    fn probe_inner(
+        &self,
+        anchor: String,
+        page: Option<String>,
+        ignore_tooltips: bool,
+    ) -> impl IntoElement {
         {
             let mut painted = self.painted.borrow_mut();
             painted.built.insert(anchor.clone(), page);
             painted
                 .views
                 .insert(anchor.clone(), super::motion::current_view());
+            if ignore_tooltips {
+                painted.ignore_tooltips.insert(anchor.clone());
+            } else {
+                painted.ignore_tooltips.remove(&anchor);
+            }
         }
         let painted = self.painted.clone();
         let hit_painted = self.painted.clone();
@@ -988,6 +1050,34 @@ mod tests {
         // A tooltip, which takes no pointer, over its top edge.
         assert!(!shown(vec![], &[bounds(560., 180., 80., 30.)]));
         assert!(shown(vec![], &[bounds(560., 150., 80., 30.)]));
+    }
+
+    #[test]
+    fn activity_stage_stays_visible_for_hover_tooltips_but_hides_for_menus_and_overlay_cards() {
+        // Voice channel activity stage (`top: 56`, `bottom: 96` in a 1280x720 call view -> y=56..624).
+        let stage = bounds(8., 56., 1264., 568.);
+        // A bottom call bar button tooltip (`Side::Top`) extending into the bottom 15px of the stage.
+        let bottom_bar_tooltip = (bounds(580., 609., 90., 34.), CoverKind::Tooltip);
+        // An incoming call card / toast (`layer_probe`) overlapping the stage.
+        let overlay_card = (bounds(500., 220., 280., 200.), CoverKind::Layer);
+
+        // Hovering the bottom call bar: tooltip-only cover hides inline embeds (which have stills),
+        // but leaves the live activity stage visible.
+        let (all_covers, layer_covers) = Painted::partition_covers(&[bottom_bar_tooltip]);
+        assert!(covered_by_layers(stage, &all_covers, blocked_by(vec![])));
+        assert!(!covered_by_layers(stage, &layer_covers, blocked_by(vec![])));
+
+        // A real overlay card (`layer_probe`) still hides the activity stage.
+        let (_, layer_covers) = Painted::partition_covers(&[bottom_bar_tooltip, overlay_card]);
+        assert!(covered_by_layers(stage, &layer_covers, blocked_by(vec![])));
+
+        // A mouse-blocking popout/menu (e.g. microphone/camera picker or activity shelf) still hides it.
+        let (_, layer_covers) = Painted::partition_covers(&[bottom_bar_tooltip]);
+        assert!(covered_by_layers(
+            stage,
+            &layer_covers,
+            blocked_by(vec![bounds(500., 400., 220., 240.)])
+        ));
     }
 
     #[test]

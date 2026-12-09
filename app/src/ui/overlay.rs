@@ -3438,9 +3438,9 @@ impl Root {
                     id: state.user_id,
                     name,
                     avatar: self.images.get(&key).cloned(),
-                    speaking: self.speaking.contains(&state.user_id)
-                        || self.soundboard.user_playing(state.user_id),
-                    // `isVoiceMuted()`: also deafened and a raised hand.
+                    speaking: self.voice_member_speaking(state)
+                        || self.voice_member_soundboard_playing(state.user_id),
+                    // `isVoiceMuted()` (module 288737): self mute, server mute, suppress, or raised hand.
                     mute: super::voice_marks::Marks::of(state, false).mute,
                     server_mute: state.mute || state.suppress,
                     deaf: state.self_deaf,

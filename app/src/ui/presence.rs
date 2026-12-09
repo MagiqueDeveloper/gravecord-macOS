@@ -145,6 +145,10 @@ impl Root {
         if self.is_blocked(user.id) || self.stores.is_ignored(user.id) {
             return false;
         }
+        let voice = self.voice_activity(user.id, guild);
+        if voice == Some(VoiceStatus::Call) {
+            return true;
+        }
         let Some(presence) = self.stores.presence.get(user.id, guild) else {
             return false;
         };
@@ -153,14 +157,15 @@ impl Root {
         }
         presence.custom().is_some()
             || !presence.visible_activities().is_empty()
-            || self.voice_activity(user.id, guild).is_some()
+            || voice.is_some()
     }
 
-    /// Whether this person goes live in a voice channel of this server (`applicationStream` of module 342312, which
+    /// Whether this person goes live in a voice channel or DM call (`applicationStream` of module 342312, which
     /// the streaming store keeps from the voice states' `self_stream`).
     fn streams_in(&self, user: Id, guild: Option<Id>) -> bool {
-        guild
-            .and_then(|guild| self.stores.voice_states.get(&guild))
+        self.stores
+            .voice_states
+            .get(&guild.unwrap_or(0))
             .is_some_and(|states| {
                 states
                     .iter()
@@ -168,10 +173,21 @@ impl Root {
             })
     }
 
-    /// Module 342312 `F`: the line a person in a voice channel of this server gets after their activities, "In voice"
-    /// (`msxteM`) or "In a stage" (`QygGCN`) for a Stage channel; `Some(true)` for the Stage.
-    fn voice_activity(&self, user: Id, guild: Option<Id>) -> Option<bool> {
-        let guild = guild?;
+    /// Module 342312 `F`: the line a person in voice gets after their activities:
+    /// - in a guild (`Some(guild)`): "In voice" (`msxteM`) or "In a stage" (`QygGCN`);
+    /// - outside a guild (`None`, DM list and Friends list): "In a call" (`9FaEzi`) when in an active DM/group call.
+    pub(super) fn voice_activity(&self, user: Id, guild: Option<Id>) -> Option<VoiceStatus> {
+        let Some(guild) = guild else {
+            let state = self
+                .stores
+                .voice_states
+                .get(&0)?
+                .iter()
+                .find(|state| {
+                    state.user_id == user && !self.stores.calls.is_call_unavailable(state.channel_id)
+                })?;
+            return (state.channel_id != 0).then_some(VoiceStatus::Call);
+        };
         let state = self
             .stores
             .voice_states
@@ -184,7 +200,11 @@ impl Root {
             .channels
             .iter()
             .find(|channel| channel.id == state.channel_id)?;
-        Some(channel.kind == dc_state::ChannelKind::Other(13))
+        Some(if channel.kind == dc_state::ChannelKind::Other(13) {
+            VoiceStatus::Stage
+        } else {
+            VoiceStatus::Voice
+        })
     }
 
     /// The same line at another line height and colour: the user panel draws it 13px high in its own text colour
@@ -264,19 +284,15 @@ impl Root {
             .presence
             .get(user.id, guild)
             .filter(|presence| !matches!(presence.status.as_str(), "offline" | "invisible"));
-        if presence.is_none() && voice_override.is_none() && !sharing_override {
+        let voice = voice_override.or_else(|| self.voice_activity(user.id, guild));
+        if presence.is_none()
+            && voice != Some(VoiceStatus::Call)
+            && voice_override.is_none()
+            && !sharing_override
+        {
             return None;
         }
         let custom = presence.and_then(|p| p.custom());
-        let voice = voice_override.or_else(|| {
-            self.voice_activity(user.id, guild).map(|stage| {
-                if stage {
-                    VoiceStatus::Stage
-                } else {
-                    VoiceStatus::Voice
-                }
-            })
-        });
         let stream = sharing_override || (voice.is_some() && self.streams_in(user.id, guild));
         let empty_activities: &[Value] = &[];
         let raw_activities = presence.map_or(empty_activities, |p| p.activities.as_slice());

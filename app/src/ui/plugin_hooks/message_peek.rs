@@ -840,10 +840,12 @@ impl Root {
         let line = self.peek_inline(spans, base, cx);
         let mut preview = div()
             .flex()
+            .flex_shrink(1.)
             .items_center()
             .gap(px(4.))
             .min_w(px(0.))
             .max_w_full()
+            .overflow_hidden()
             .child(
                 div()
                     .min_w(px(0.))
@@ -867,6 +869,7 @@ impl Root {
                 .gap(px(4.))
                 .min_w(px(0.))
                 .max_w_full()
+                .overflow_hidden()
                 .child(preview)
                 .child(icons)
                 .into_any_element(),

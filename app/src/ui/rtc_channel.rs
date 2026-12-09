@@ -293,8 +293,8 @@ impl Root {
                     ),
                     None => name,
                 };
-                let is_playing_sound = self.soundboard.user_playing(state.user_id);
-                let is_speaking = self.speaking.contains(&state.user_id);
+                let is_playing_sound = self.voice_member_soundboard_playing(state.user_id);
+                let is_speaking = self.voice_member_speaking(state);
                 // Module 556525 (`T_.v`) + 551826 (`VOICE_USER` sound shake): inset speaking ring
                 // (`--status-speaking` or `--brand-500` when playing soundboard) + subtle shake offset.
                 let ring_token = if is_playing_sound {

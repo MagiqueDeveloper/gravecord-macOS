@@ -28,7 +28,8 @@ pub(super) use focus::State;
 pub(super) use grid::{first as grid_first, reveal_row, step as grid_step};
 pub(super) use layers::{Layer, outside};
 pub(super) use stops::{
-    Nav, Stops, focusable, hollow_ring, inset_ring_when_focused, ring_when_focused, tab_stop,
+    Nav, Stops, focusable, hollow_ring, inset_ring_when_focused, keyboard_mode_on,
+    ring_when_focused, tab_stop,
 };
 
 /// One action of the official table (`IWg` in module 652215).

@@ -428,7 +428,7 @@ impl Root {
 
     /// A card's pictures: the box file of any styled gift (falling back to Standard Box assets), else the
     /// listing's thumbnail at 600 (`YE` of module 371794: `app-assets/{application}/store/{thumbnail}.webp?size=600`).
-    fn request_gift_art(&mut self, code: &str) {
+    pub(super) fn request_gift_art(&mut self, code: &str) {
         let Some(gift) = self.stores.gift_code(code).cloned() else {
             return;
         };

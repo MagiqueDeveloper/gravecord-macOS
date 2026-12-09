@@ -5,8 +5,9 @@
 use super::{Root, color, icon};
 use dc_proto::pin;
 use gpui::{
-    AnyElement, Bounds, BoxShadow, Context, ExternalPaths, FontWeight, Image, ImageFormat,
-    IntoElement, PathPromptOptions, ScrollHandle, SharedString, canvas, div, fill, hsla, img,
+    AnyElement, Bounds, BoxShadow, Context, DispatchPhase, ExternalPaths, FontWeight,
+    HitboxBehavior, Image, ImageFormat, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PathPromptOptions, ScrollHandle, SharedString, canvas, div, fill, hsla, img,
     point, prelude::*, px, rgb, size,
 };
 use std::path::PathBuf;
@@ -320,34 +321,118 @@ fn row_content_width(count: usize) -> f32 {
     10. + count as f32 * 218. + count.saturating_sub(1) as f32 * 24. + ROW_TAIL
 }
 
-/// `scrollbarGhost_s8JExU`: a 14px bar under the row whose track (8% black) and thumb (40% black) keep a 3px margin
-/// (module 415695's CSS); the thumb is the viewport's share of the content.
+/// `scrollbarGhost_s8JExU`: a 14px interactive bar under the row whose track (8% black) and thumb (40% black) keep a
+/// 3px margin (module 415695's CSS). Supports clicking anywhere on the track and dragging the thumb directly.
 fn upload_scrollbar(handle: ScrollHandle) -> impl IntoElement {
+    use std::cell::RefCell;
+    thread_local! {
+        static DRAG_GRAB: RefCell<Option<f32>> = const { RefCell::new(None) };
+    }
     canvas(
-        |_, _, _| {},
-        move |bounds, _, window, _| {
-            let max = handle.max_offset().x;
-            if max <= px(0.) {
+        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |bounds, hitbox, window, _| {
+            let max = f32::from(handle.max_offset().x);
+            if max <= 0.5 {
                 return;
             }
             let track = Bounds::new(
                 point(bounds.left() + px(3.), bounds.top() + px(3.)),
-                size(bounds.size.width - px(6.), px(8.)),
+                size((bounds.size.width - px(6.)).max(px(1.)), px(8.)),
             );
-            let viewport = bounds.size.width;
-            let thumb = (track.size.width * (viewport / (viewport + max))).max(px(40.));
-            let scrolled = (-f32::from(handle.offset().x) / f32::from(max)).clamp(0., 1.);
-            let left = track.left() + (track.size.width - thumb) * scrolled;
-            window.paint_quad(fill(track, hsla(0., 0., 0., 0.08)).corner_radii(px(4.)));
+            let track_w = f32::from(track.size.width);
+            let viewport = f32::from(bounds.size.width);
+            let thumb_w = (track_w * (viewport / (viewport + max)))
+                .max(40.)
+                .min(track_w);
+            let travel = (track_w - thumb_w).max(0.);
+            let scrolled = (-f32::from(handle.offset().x) / max).clamp(0., 1.);
+            let thumb_local = travel * scrolled;
+            let current_view = window.current_view();
+
+            {
+                let handle = handle.clone();
+                let hitbox = hitbox.clone();
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Bubble
+                        || event.button != MouseButton::Left
+                        || !hitbox.is_hovered(window)
+                    {
+                        return;
+                    }
+                    let local_x = f32::from(event.position.x - track.left());
+                    let grab = if local_x >= thumb_local && local_x <= thumb_local + thumb_w {
+                        local_x - thumb_local
+                    } else {
+                        let desired = (local_x - thumb_w / 2.).clamp(0., travel);
+                        let target = if travel > 0.5 {
+                            (desired / travel) * max
+                        } else {
+                            0.
+                        };
+                        handle.set_offset(point(px(-target), handle.offset().y));
+                        thumb_w / 2.
+                    };
+                    DRAG_GRAB.with(|slot| *slot.borrow_mut() = Some(grab));
+                    cx.stop_propagation();
+                    cx.notify(current_view);
+                });
+            }
+
+            {
+                let handle = handle.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                    if phase != DispatchPhase::Bubble {
+                        return;
+                    }
+                    let grab = DRAG_GRAB.with(|slot| *slot.borrow());
+                    if let Some(grab) = grab {
+                        if event.pressed_button == Some(MouseButton::Left) {
+                            let local_x = f32::from(event.position.x - track.left());
+                            let desired = (local_x - grab).clamp(0., travel);
+                            let target = if travel > 0.5 {
+                                (desired / travel) * max
+                            } else {
+                                0.
+                            };
+                            handle.set_offset(point(px(-target), handle.offset().y));
+                        } else {
+                            DRAG_GRAB.with(|slot| *slot.borrow_mut() = None);
+                        }
+                        cx.stop_propagation();
+                        cx.notify(current_view);
+                    }
+                });
+            }
+
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
+                    let ended = DRAG_GRAB.with(|slot| slot.borrow_mut().take().is_some());
+                    if ended {
+                        cx.notify(current_view);
+                    }
+                }
+            });
+
+            let dragging = DRAG_GRAB.with(|slot| slot.borrow().is_some());
+            let thumb_alpha = if dragging || hitbox.is_hovered(window) {
+                0.55
+            } else {
+                0.4
+            };
+            window.paint_quad(fill(track, hsla(0., 0., 0., 0.12)).corner_radii(px(4.)));
             window.paint_quad(
                 fill(
-                    Bounds::new(point(left, track.top()), size(thumb, px(8.))),
-                    hsla(0., 0., 0., 0.4),
+                    Bounds::new(
+                        point(track.left() + px(thumb_local), track.top()),
+                        size(px(thumb_w), px(8.)),
+                    ),
+                    hsla(0., 0., 0., thumb_alpha),
                 )
                 .corner_radii(px(4.)),
             );
         },
     )
+    .cursor_pointer()
     .mr(px(12.))
     .h(px(14.))
 }
@@ -927,6 +1012,26 @@ impl Root {
                         .mr(px(12.))
                         .overflow_x_scroll()
                         .track_scroll(&handle)
+                        .on_scroll({
+                            let wheel_handle = handle.clone();
+                            move |event: &gpui::ScrollEvent, _, cx| {
+                                let max_x = f32::from(wheel_handle.max_offset().x);
+                                if max_x <= 0.5 {
+                                    return;
+                                }
+                                let delta = event.delta.pixel_delta(px(20.));
+                                let dx = f32::from(delta.x);
+                                let dy = f32::from(delta.y);
+                                let move_x = if dx.abs() > 0.01 { dx } else { dy };
+                                if move_x.abs() <= 0.01 {
+                                    return;
+                                }
+                                let cur = wheel_handle.offset();
+                                let next_x = (f32::from(cur.x) + move_x).clamp(-max_x, 0.);
+                                wheel_handle.set_offset(point(px(next_x), cur.y));
+                                cx.stop_propagation();
+                            }
+                        })
                         .children(cards),
                 )
                 .when(overflows, |this| {

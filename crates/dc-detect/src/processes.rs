@@ -519,16 +519,12 @@ mod native {
 
     pub fn steam_running_app_ids() -> Vec<u32> {
         use windows_sys::Win32::System::Registry::{
-            HKEY_CURRENT_USER, KEY_ENUMERATE_SUB_KEYS, KEY_READ, RegCloseKey, RegEnumKeyExW,
-            RegOpenKeyExW,
+            HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegOpenKeyExW,
         };
         let mut ids = Vec::new();
-        let mut push_id = |id: u32| {
-            if id != 0 && !ids.contains(&id) {
-                ids.push(id);
-            }
-        };
-        // SAFETY: read-only HKCU Steam keys opened and closed promptly.
+        // SAFETY: read-only HKCU Steam key opened and closed promptly.
+        // Only read `RunningAppID` (reset by Steam to 0 when no game is running); per-app
+        // `Apps\<id>\Running` flags are routinely left stuck at 1 after crashes or unclean exits.
         unsafe {
             let steam_subkey: Vec<u16> = "Software\\Valve\\Steam\0".encode_utf16().collect();
             let mut steam_key = std::ptr::null_mut();
@@ -541,56 +537,12 @@ mod native {
             ) == 0
             {
                 let val_name: Vec<u16> = "RunningAppID\0".encode_utf16().collect();
-                if let Some(app_id) = reg_read_u32(steam_key, &val_name) {
-                    push_id(app_id);
+                if let Some(app_id) = reg_read_u32(steam_key, &val_name)
+                    && app_id != 0
+                {
+                    ids.push(app_id);
                 }
                 let _ = RegCloseKey(steam_key);
-            }
-
-            let apps_subkey: Vec<u16> = "Software\\Valve\\Steam\\Apps\0".encode_utf16().collect();
-            let mut apps_key = std::ptr::null_mut();
-            if RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                apps_subkey.as_ptr(),
-                0,
-                KEY_READ | KEY_ENUMERATE_SUB_KEYS,
-                &mut apps_key,
-            ) == 0
-            {
-                let running_val: Vec<u16> = "Running\0".encode_utf16().collect();
-                let mut index = 0u32;
-                loop {
-                    let mut name_buf = [0u16; 64];
-                    let mut name_len = name_buf.len() as u32;
-                    let status = RegEnumKeyExW(
-                        apps_key,
-                        index,
-                        name_buf.as_mut_ptr(),
-                        &mut name_len,
-                        std::ptr::null(),
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                    );
-                    if status != 0 {
-                        break;
-                    }
-                    index += 1;
-                    let sub_name = wide(&name_buf[..name_len as usize]);
-                    let Ok(app_id) = sub_name.parse::<u32>() else {
-                        continue;
-                    };
-                    let mut sub_z: Vec<u16> = name_buf[..name_len as usize].to_vec();
-                    sub_z.push(0);
-                    let mut app_key = std::ptr::null_mut();
-                    if RegOpenKeyExW(apps_key, sub_z.as_ptr(), 0, KEY_READ, &mut app_key) == 0 {
-                        if reg_read_u32(app_key, &running_val) == Some(1) {
-                            push_id(app_id);
-                        }
-                        let _ = RegCloseKey(app_key);
-                    }
-                }
-                let _ = RegCloseKey(apps_key);
             }
         }
         ids

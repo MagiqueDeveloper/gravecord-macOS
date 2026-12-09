@@ -82,6 +82,7 @@ mod channel_status;
 mod chat_notices;
 mod chat_skeleton;
 mod checkpoint;
+mod checkpoint_data;
 mod clips;
 mod code_copy;
 mod command_feedback;
@@ -644,7 +645,8 @@ fn desaturated(colour: Rgba, factor: f32) -> Rgba {
 pub(crate) fn color(name: &str) -> Rgba {
     // Not in the pinned client: a plugin's colour scope (MessageLogger's deleted text, `plugin_hooks/message_logger.rs`).
     let name = plugin_hooks::scoped_token(name).unwrap_or(name);
-    let colour = settings::client_theme::overlay(name)
+    let colour = crate::themes::color_override(name, theme())
+        .or_else(|| settings::client_theme::overlay(name))
         .or_else(|| plugin_hooks::client_theme::overlay(name, theme()))
         .or_else(|| settings::client_theme::high_contrast(name, theme()))
         .unwrap_or_else(|| rgba(theme().color(name)));
@@ -975,6 +977,9 @@ pub struct Root {
     guild_guide_scroll: gpui::ScrollHandle,
     rail_scroll: gpui::ScrollHandle,
     sidebar_scroll: sidebar_scroll::SidebarScrollbar,
+    /// Channel id to scroll into view in the left channel list on the next sidebar render (e.g. clicking the active
+    /// voice channel name in the bottom-left Voice Connected panel).
+    pending_sidebar_scroll_channel: std::cell::Cell<Option<Id>>,
     dm_scroll: sidebar_scroll::SidebarScrollbar,
     /// The full-window Server Boost page (`boost_page.rs`).
     boost_page: Option<boost_page::BoostPage>,
@@ -1313,8 +1318,10 @@ pub struct Root {
     conjure_workspace: Option<conjure_workspace::ConjureWorkspaceState>,
     /// Server-driven Nitro Announcement Modal Variant 1 (module 962263).
     premium_announcement_modal: Option<premium_announcement_modal::PremiumAnnouncementModalState>,
-    /// Checkpoint 2026 full-screen interactive overlay (module 925433).
+    /// Checkpoint 2026 full-screen interactive overlay (module 925433 / 103254).
     checkpoint_2026: Option<checkpoint::CheckpointState>,
+    /// Avatar relaunch coachmark (`BUILD_A_BEAR_RELAUNCH_COACHMARK = 913`) shown after closing Checkpoint.
+    checkpoint_relaunch_coachmark: bool,
     /// Game Server Created / Updated celebratory success modal (module 978084).
     game_server_success_modal: Option<shop::game_server_success::GameServerSuccessModal>,
     /// Stream Privacy Code modal (module 773262, DAVE MLS stream epoch authenticator).
@@ -1774,6 +1781,8 @@ pub struct Root {
     /// Friend currently followed by FollowVoiceUser.
     followed_voice_user: Option<crate::plugins::follow_voice_user::FollowedTarget>,
     pub ready: bool,
+    /// Bounded automatic retry count per channel after `Update::MessagesFailed`.
+    messages_retry_attempts: HashMap<Id, u8>,
     hydrated_from_cache: bool,
     /// Members the start cache brought (server, user): asked for again once the gateway is up, so none stays as the
     /// last run knew it.
@@ -1813,11 +1822,21 @@ impl Root {
         // `beforeunload` (module 84046): quitting saves the open channel's text at once.
         cx.on_app_quit(|this, cx| {
             this.flush_draft(cx);
-            async {}
+            this.flush_audio_sync();
+            crate::storage::flush();
+            let requests = this.requests.clone();
+            let executor = cx.background_executor().clone();
+            async move {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+                while requests.settings_writes_pending() && std::time::Instant::now() < deadline {
+                    executor.timer(std::time::Duration::from_millis(25)).await;
+                }
+            }
         })
         .detach();
         cx.on_release(|this, cx| {
             this.flush_draft(cx);
+            this.flush_audio_sync();
             this.release_nameplates(cx);
             this.release_member_avatars(cx);
             this.release_inline_videos(cx);
@@ -1881,6 +1900,7 @@ impl Root {
         })
         .detach();
         let persisted_full_view = voice_view::PersistedFullView::load();
+        let (self_mute, self_deaf) = local_audio::load_self_voice();
         Self {
             stores: {
                 let mut stores = Stores::default();
@@ -1931,6 +1951,7 @@ impl Root {
             guild_guide_scroll: gpui::ScrollHandle::new(),
             rail_scroll: gpui::ScrollHandle::new(),
             sidebar_scroll: Default::default(),
+            pending_sidebar_scroll_channel: std::cell::Cell::new(None),
             dm_scroll: sidebar_scroll::SidebarScrollbar::with_handle(home::home_sidebar_scroll()),
             boost_page: None,
             boost_apply: None,
@@ -2137,6 +2158,7 @@ impl Root {
             conjure_workspace: None,
             premium_announcement_modal: None,
             checkpoint_2026: None,
+            checkpoint_relaunch_coachmark: false,
             game_server_success_modal: None,
             stream_privacy_code_modal: None,
             quest_bar_bounty: None,
@@ -2398,8 +2420,8 @@ impl Root {
             modifier_record_tap: None,
             raw_modifiers: settings::RawModifierTrack::default(),
             ptt_down: false,
-            self_mute: false,
-            self_deaf: false,
+            self_mute,
+            self_deaf,
             vad: vad_permission::VadState::default(),
             speaking: HashSet::new(),
             texts: HashMap::new(),
@@ -2448,6 +2470,7 @@ impl Root {
             copied_file_attachment: None,
             followed_voice_user: None,
             ready: false,
+            messages_retry_attempts: HashMap::new(),
             hydrated_from_cache: false,
             start_members: Vec::new(),
             start_member_list: None,
@@ -2572,6 +2595,25 @@ impl Root {
     }
 
     pub(super) fn call_column_width(&self, extra_right: f32) -> f32 {
+        if self.voice_view_open() || self.stage_view_open() {
+            // Voice and Stage views take the full main column beside the left sidebar (and optional
+            // SidebarChat): they never mount a guild member list, search panel, thread panel, or Mod View.
+            let left_w = (if plugin_hooks::collapsible_ui::guild_bar_collapsed() {
+                0.
+            } else {
+                72. + Self::better_folders_width()
+            }) + (if plugin_hooks::collapsible_ui::channel_list_collapsed() {
+                0.
+            } else {
+                self.sidebar_width()
+            });
+            let sidebar_chat_w = if plugin_hooks::sidebar_chat::active_sidebar_channel().is_some() {
+                crate::plugins::sidebar_chat::current_width()
+            } else {
+                0.
+            };
+            return (self.viewport.0 - left_w - sidebar_chat_w - extra_right).max(1.);
+        }
         self.chat_column_width(false, extra_right).max(1.)
     }
 
@@ -3027,6 +3069,9 @@ impl Root {
                 ) {
                     self.call_timer_observe(cx);
                 }
+                if matches!(name.as_str(), "READY" | "STATE_UPDATE") {
+                    self.prefetch_checkpoint_coachmark(cx);
+                }
                 self.official_messages.dispatch(&name, &data);
                 self.birthday_dispatch(&name, &data);
                 self.tutorial_tips.dispatch(&name, &data);
@@ -3034,8 +3079,9 @@ impl Root {
                 self.channel_info_check();
                 // Another session changed the status or the custom status: the account's own presence follows.
                 if name == "USER_SETTINGS_PROTO_UPDATE" {
-                    // Another session's change (`nC(!0)`); the answer to our own write (`wasSaved`) is ours already.
-                    if data["wasSaved"] != true {
+                    // Another session's change (`nC(!0)`); the answer to our own write (`wasSaved`) is ours already,
+                    // and partial updates without field 16 (`audio_context_settings`) must not prune local volumes.
+                    if local_audio::proto_update_should_sync_audio(&data) {
                         self.account_audio_changed(true);
                     }
                     self.keep_settings_for_start();
@@ -3459,6 +3505,7 @@ impl Root {
                 let hooked = self.plugins_loaded_page(channel, true, false, &page);
                 let for_open = Some(channel) == self.channel;
                 let anchor = for_open.then(|| self.scroll_anchor()).flatten();
+                self.messages_retry_attempts.remove(&channel);
                 self.stores.load_messages_since(
                     channel,
                     hooked.as_ref().unwrap_or(&page),
@@ -3489,13 +3536,18 @@ impl Root {
                 }
                 self.kb_sync_hooks();
             }
-            Update::MessagesLoaded { spec, page } => self.window_loaded(spec, page, cx),
+            Update::MessagesLoaded { spec, page } => {
+                self.messages_retry_attempts.remove(&spec.channel);
+                self.window_loaded(spec, page, cx);
+            }
             Update::MessagesFailed { channel } => {
                 self.stores.messages_failed(channel);
                 // The open channel's first page failed: the first content is as in as it will get, so the
                 // connecting screen ends (`splash_check` runs after every update).
                 if Some(channel) == self.channel {
                     self.ready = true;
+                    regions::wake_kinds(cx, &[regions::Kind::Messages]);
+                    self.schedule_messages_retry(channel, cx);
                 }
                 cx.notify();
             }
@@ -3530,16 +3582,17 @@ impl Root {
             Update::SettingsWritten(answer) => {
                 // The last write was answered: what the server holds now, the changes of other sessions that were
                 // left out in between included. Merged, since everything this app wrote is in it already.
-                if let Some(proto) = answer
-                    && !self.requests.settings_writes_pending()
-                {
-                    self.apply_update(
-                        Update::Dispatch {
-                            name: "USER_SETTINGS_PROTO_UPDATE".to_owned(),
-                            data: serde_json::json!({"settings": {"type": 1, "proto": proto}, "partial": true, "wasSaved": true}),
-                        },
-                        cx,
-                    );
+                if !self.requests.settings_writes_pending() {
+                    self.audio_writes_settled();
+                    if let Some(proto) = answer {
+                        self.apply_update(
+                            Update::Dispatch {
+                                name: "USER_SETTINGS_PROTO_UPDATE".to_owned(),
+                                data: serde_json::json!({"settings": {"type": 1, "proto": proto}, "partial": true, "wasSaved": true}),
+                            },
+                            cx,
+                        );
+                    }
                 }
             }
             Update::Fetched { key, body } => {
@@ -3714,6 +3767,7 @@ impl Root {
                     || self.review_db_fetched(&key, &body, cx)
                     || self.dragify_fetched(&key, &body, cx)
                     || self.font_loader_fetched(&key, &body, cx)
+                    || self.themes_fetched(&key, &body, cx)
                     || self.keyboard_navigation_fetched(&key, &body, cx)
                     || self.rich_presence_fetched(&key, &body, cx)
                     || self.shiki_fetched(&key, &body, cx)
@@ -3825,6 +3879,9 @@ impl Root {
                     return;
                 }
                 if self.handle_game_gift_redeem_response(&key, &body, cx) {
+                    return;
+                }
+                if self.handle_checkpoint_response(&key, &body, cx) {
                     return;
                 }
                 if key == billing_address::BILLING_INVOICE_KEY {
@@ -7143,6 +7200,132 @@ impl Root {
         )
     }
 
+    /// Schedules a bounded automatic retry (`2s`, `5s`, `12s`) when loading the currently open channel's first page
+    /// fails, so transient network/TLS hiccups recover without stranding the chat on a blank pane.
+    fn schedule_messages_retry(&mut self, channel: Id, cx: &mut Context<Self>) {
+        if cfg!(test) || crate::storage::is_capture_run() {
+            return;
+        }
+        if self
+            .stores
+            .messages
+            .get(&channel)
+            .is_some_and(|list| !list.is_empty())
+        {
+            return;
+        }
+        const DELAYS_SECS: [u64; 3] = [2, 5, 12];
+        let attempt = self.messages_retry_attempts.entry(channel).or_insert(0);
+        let Some(&delay_secs) = DELAYS_SECS.get(usize::from(*attempt)) else {
+            return;
+        };
+        *attempt = attempt.saturating_add(1);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(delay_secs))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.channel != Some(channel) {
+                    return;
+                }
+                let still_empty = this
+                    .stores
+                    .messages
+                    .get(&channel)
+                    .is_none_or(Vec::is_empty);
+                let still_failed = this
+                    .stores
+                    .windows
+                    .get(&channel)
+                    .is_some_and(|window| window.error && !window.loading_more);
+                if still_empty && still_failed {
+                    this.begin_messages_retry(channel, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn begin_messages_retry(&mut self, channel: Id, cx: &mut Context<Self>) {
+        let window = self.stores.windows.entry(channel).or_default();
+        window.error = false;
+        window.loading_more = true;
+        let _ = self.requests.send(Request::LoadMessages { channel });
+        regions::wake_kinds(cx, &[regions::Kind::Messages]);
+        cx.notify();
+    }
+
+    /// Manual "Try again" action from the message load error state.
+    pub(super) fn retry_load_messages(&mut self, channel: Id, cx: &mut Context<Self>) {
+        self.messages_retry_attempts.remove(&channel);
+        self.begin_messages_retry(channel, cx);
+    }
+
+    /// Centered load-error state with a Retry button shown when a channel's initial message page failed and no
+    /// messages are loaded, so the message pane never stays an unrecoverable blank area.
+    pub(super) fn messages_load_error(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let channel = self.channel?;
+        let window = self.stores.windows.get(&channel)?;
+        if !window.error || window.loading_more {
+            return None;
+        }
+        if self
+            .stores
+            .messages
+            .get(&channel)
+            .is_some_and(|list| !list.is_empty())
+        {
+            return None;
+        }
+        Some(
+            div()
+                .parity("messages-load-error")
+                .absolute()
+                .inset_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(12.))
+                .px(px(24.))
+                .child(
+                    div()
+                        .text_size(px(16.))
+                        .line_height(px(20.))
+                        .font_weight(FontWeight(600.))
+                        .text_color(color("--text-default"))
+                        .child(dc_intl::t("1zUvlw")),
+                )
+                .child(
+                    div()
+                        .id(gpui::SharedString::from(format!(
+                            "messages-load-retry-{channel}"
+                        )))
+                        .h(px(36.))
+                        .px(px(16.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(color("--control-secondary-border-default"))
+                        .bg(color("--control-secondary-background-default"))
+                        .hover(|style| style.bg(color("--control-secondary-background-hover")))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .text_size(px(14.))
+                        .line_height(px(18.))
+                        .font_weight(FontWeight(500.))
+                        .text_color(color("--control-secondary-text-default"))
+                        .child(dc_intl::t("hxmQ/e"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.retry_load_messages(channel, cx);
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn rebuild_rows(&mut self) {
         let epoch = self.row_height_epoch();
         if self.row_heights_epoch != Some(epoch) {
@@ -9006,6 +9189,7 @@ impl Root {
                 .children(self.server_search_button(cx))
                 .children(self.ghosted_rail_indicator(cx))
                 .children(self.favorites_tile(cx))
+                .children(self.checkpoint_rail_tile(cx))
                 .children(self.unread_dm_rail(cx))
                 .child(
                     div()
@@ -9710,6 +9894,20 @@ fn guild_banner_scroll_state(scroll_y: f32) -> BannerScrollState {
     }
 }
 
+/// The `sectionDivider_ysO7Gy` under the sidebar's top rows: an 11px margin and its 1px line.
+const SECTION_DIVIDER_HEIGHT: f32 = 12.;
+
+/// Whether the sidebar draws the section divider, and the gap above its first channel row. A Boost Goal bar with no
+/// row after it ends the top rows with its own border, and the official client starts a first channel row right
+/// under that border, with neither the divider nor the 14px gap.
+fn sidebar_section_divider(boost_bar_closes_top: bool, first_row_gap: f32) -> (bool, f32) {
+    if boost_bar_closes_top && first_row_gap > 0. {
+        (false, 0.)
+    } else {
+        (true, first_row_gap)
+    }
+}
+
 impl Root {
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let guild = self.current_guild();
@@ -9737,7 +9935,8 @@ impl Root {
         let safety_row = self.member_safety_row(cx);
         let game_shop_row = self.guild_game_shop_row(cx);
         let has_boosts = self.sidebar_has_boosts();
-        let mut top_content_height = if has_banner { 81. } else { 0. } + 12. + 12.;
+        let mut top_content_height =
+            if has_banner { 81. } else { 0. } + 12. + SECTION_DIVIDER_HEIGHT;
         if channel_notice.is_some() {
             top_content_height += 56.;
         }
@@ -9816,7 +10015,19 @@ impl Root {
             // A first category follows the `sectionDivider_ysO7Gy` directly: its own 16px top padding is the gap.
             0.
         };
+        let boost_bar_closes_top = boost_row.is_some()
+            && !has_events
+            && browser_row.is_none()
+            && safety_row.is_none()
+            && game_shop_row.is_none()
+            && !has_boosts;
+        let (section_divider, rows_pt) = sidebar_section_divider(boost_bar_closes_top, rows_pt);
+        if !section_divider {
+            top_content_height -= SECTION_DIVIDER_HEIGHT;
+        }
         let mut sidebar_items: Vec<(f32, f32, bool, bool)> = Vec::new();
+        let pending_scroll = self.pending_sidebar_scroll_channel.get();
+        let mut pending_scroll_span: Option<(f32, f32)> = None;
         self.tutorial_sidebar_begin();
         let rows: Vec<AnyElement> = guild
             .map(|guild| {
@@ -9907,6 +10118,9 @@ impl Root {
                         if unread || mentions > 0 {
                             sidebar_items.push((y, y + h, unread, mentions > 0));
                         }
+                        if pending_scroll == Some(row.id) {
+                            pending_scroll_span = Some((y, y + h));
+                        }
                         y += h;
                     }
                     if row.kind == ChannelKind::Text || row.is_forum() {
@@ -9970,6 +10184,23 @@ impl Root {
             .unwrap_or_default();
         let view_h = f32::from(self.sidebar_scroll.handle.bounds().size.height);
         let max_scroll = f32::from(self.sidebar_scroll.handle.max_offset().y);
+        if view_h > 1. {
+            if let Some((row_top, row_bottom)) = pending_scroll_span {
+                self.pending_sidebar_scroll_channel.set(None);
+                if let Some(target_y) = voice_panel::sidebar_channel_scroll_target(
+                    row_top,
+                    row_bottom,
+                    raw_scroll_y,
+                    view_h,
+                ) {
+                    self.sidebar_scroll
+                        .handle
+                        .set_offset(gpui::point(px(0.), px(-target_y)));
+                }
+            } else if pending_scroll.is_some() {
+                self.pending_sidebar_scroll_channel.set(None);
+            }
+        }
         let (top_bar, bottom_bar) = if view_h > 1. && max_scroll > 0.5 {
             let scroll_y = raw_scroll_y.clamp(0., max_scroll);
             let mut top_mentions = false;
@@ -10274,14 +10505,16 @@ impl Root {
                                                 })),
                                         )
                                     })
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .mt(px(11.))
-                                            .mx(px(16.))
-                                            .h(px(1.))
-                                            .bg(color("--background-mod-subtle")),
-                                    )
+                                    .when(section_divider, |content| {
+                                        content.child(
+                                            div()
+                                                .flex_none()
+                                                .mt(px(SECTION_DIVIDER_HEIGHT - 1.))
+                                                .mx(px(16.))
+                                                .h(px(1.))
+                                                .bg(color("--background-mod-subtle")),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .id("sidebar-channel-list")
@@ -10603,11 +10836,12 @@ impl Root {
         // Module 993382 draws `useMicrophoneLottie(muted ? "unmute" : "mute")` and
         // `useDeafenLottie(deafened ? "undeafen" : "deafen")` (348858), the hover events on the button.
         let ptt_indicator = self.call.is_some() && self.kb_push_to_talk();
-        let self_speaking = self
-            .stores
-            .current_user
-            .as_ref()
-            .is_some_and(|me| self.speaking.contains(&me.id));
+        let self_speaking = !self.engine_mute()
+            && self
+                .stores
+                .current_user
+                .as_ref()
+                .is_some_and(|me| self.speaking.contains(&me.id));
         let toggle = |anim: lottie_icon::Anim,
                       state: &'static str,
                       muted: bool,
@@ -15413,7 +15647,7 @@ impl Root {
     /// it. Mirrors the layout widths in `render` without the 200px floor used for `content_width`.
     fn message_row_width(&self) -> f32 {
         if self.voice_chat_docked() {
-            return 450. - 2. - 16.;
+            return (self.active_voice_chat_width() - 2. - 16.).max(0.);
         }
         if self.channel_browser_open && self.channel.is_some() {
             return (self.browser_preview_width() - 2. - 16.).max(0.);
@@ -17795,6 +18029,7 @@ impl Render for Root {
         // Not in the pinned client: VoiceStats follows its own switch (`plugin_hooks/voice_stats.rs`).
         self.voice_stats_observe(cx);
         self.font_loader_ensure_registered(window);
+        self.themes_sync_runtime(window, cx);
         self.shiki_ensure_custom_theme();
         self.rich_presence_ensure_poller(cx);
         dc_gateway::set_json_encoding(equi_tweaks_json_gateway());
@@ -18018,6 +18253,7 @@ impl Render for Root {
                     settings::client_theme::active().map(|swatch| swatch.name),
                     settings::client_theme::previewing(),
                     settings::client_theme::generation(),
+                    crate::themes::generation(),
                     self.pref_index(settings::prefs::TIME_FORMAT, 0),
                     dc_intl::generation(),
                     self.combined_sidebar_width().to_bits(),
@@ -18048,11 +18284,22 @@ impl Render for Root {
         self.prepare_inventory_popout();
         self.search_field(window, cx);
         // The chat column less the message's 72px gutter and its 24 + 16px right padding.
-        // The member list in a guild, the profile beside a DM.
+        // The member list in a guild or group DM, the profile beside a 1:1 DM.
+        let members_collapsed = plugin_hooks::collapsible_ui::members_list_collapsed();
+        let search_open = self.search.as_ref().is_some_and(|s| s.shown.is_some());
+        let sidebar_chat_w = if plugin_hooks::sidebar_chat::active_sidebar_channel().is_some() {
+            crate::plugins::sidebar_chat::current_width()
+        } else {
+            0.
+        };
         let members = if self.mod_view.is_some() {
             // The Mod View panel (480) opens beside the member list on wide windows; hide members below 1200px so
             // chat never collapses to zero.
-            480. + if self.show_members && self.guild.is_some() && self.viewport.0 >= 1200. {
+            480. + if !members_collapsed
+                && self.show_members
+                && self.guild.is_some()
+                && self.viewport.0 >= 1200.
+            {
                 self.member_list_width() + 1.
             } else {
                 0.
@@ -18066,17 +18313,28 @@ impl Render for Root {
                 self.thread_side_width()
             }) + 8.
                 + 1.
-        } else if self.current_dm().is_some() {
+        } else if search_open {
+            419.
+        } else if !members_collapsed && self.group_members_shown() {
+            // Must be checked before `current_dm()`, which also matches group DMs (`kind == 3`).
+            self.member_list_width() + 1.
+        } else if !members_collapsed && self.current_dm().is_some() {
             self.dm_profile_width(self.viewport.0)
-        } else if self.show_members && self.guild.is_some() {
-            self.member_list_width()
-        } else if self.group_members_shown() {
+        } else if !members_collapsed && self.show_members && self.guild.is_some() {
             self.member_list_width() + 1.
         } else {
             0.
         };
-        self.content_width =
-            (self.viewport.0 - self.combined_sidebar_width() - members - 112.).max(200.);
+        let left_w = (if plugin_hooks::collapsible_ui::guild_bar_collapsed() {
+            0.
+        } else {
+            72. + Self::better_folders_width()
+        }) + (if plugin_hooks::collapsible_ui::channel_list_collapsed() {
+            0.
+        } else {
+            self.sidebar_width()
+        });
+        self.content_width = (self.viewport.0 - left_w - members - sidebar_chat_w - 112.).max(200.);
         crate::net::SHOP_SCALE.store(
             (window.scale_factor().max(1.) * 100.).round() as u32,
             std::sync::atomic::Ordering::Relaxed,
@@ -18086,8 +18344,8 @@ impl Render for Root {
             std::sync::atomic::Ordering::Relaxed,
         );
         if self.voice_chat_docked() {
-            // The docked voice chat is 450 wide with its 1px border.
-            self.content_width = 450. - 2. - 112.;
+            // The docked voice chat is up to 450px wide with its 1px border.
+            self.content_width = (self.active_voice_chat_width() - 2. - 112.).max(160.);
         }
         if self.channel_browser_open && self.channel.is_some() {
             self.content_width = self.browser_preview_width() - 2. - 112.;
@@ -18435,6 +18693,19 @@ impl Render for Root {
                     this.picker = None;
                     this.skin_menu = false;
                     window.focus(&this.focus, cx);
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                // Topmost link/download confirmation dialogs ("Leaving Discord", "Dangerous Website Ahead",
+                // "Potential Dangerous Download") sit above profiles, popouts, settings, and shop modals,
+                // so Escape must close them first before dismissing anything underneath.
+                if keys.key == "escape" && this.leaving.take().is_some() {
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                if keys.key == "escape" && this.graphic_dialog_escape() {
                     cx.notify();
                     cx.stop_propagation();
                     return;
@@ -19127,7 +19398,9 @@ impl Render for Root {
             .flex()
             .flex_col()
             .font_family(
-                plugin_hooks::font_loader::active_ui_font().unwrap_or_else(|| SANS.to_owned()),
+                crate::themes::active_ui_font(theme())
+                    .or_else(plugin_hooks::font_loader::active_ui_font)
+                    .unwrap_or_else(|| SANS.to_owned()),
             )
             // The locale's `--font-primary` after gg sans (`crate::intl`).
             .map(|mut root| {
@@ -19138,7 +19411,7 @@ impl Render for Root {
             .text_size(px(16.))
             .line_height(px(22.))
             .text_color(color("--text-default"))
-            .bg(if settings::client_theme::active().is_some() {
+            .bg(if settings::client_theme::active().is_some() || crate::themes::has_backdrop() {
                 gpui::rgba(0)
             } else {
                 color("--background-base-lowest")
@@ -20141,6 +20414,7 @@ impl Render for Root {
             .children(self.activity_dialog_layer(cx))
             .children(self.update_dialog_layer(cx))
             .children(self.oauth_layer(window, cx))
+            .children(self.frame_activity_stage_layer(cx))
             .children(self.activity_pip_layer(window, cx))
             .children(self.video_pip_layer(window, cx))
             .children(self.notify_menu(window, cx))
@@ -20153,7 +20427,7 @@ impl Render for Root {
             .children(self.remediation_modal(cx))
             .children(self.report_modal(cx))
             .children(self.custom_reminder_modal(cx))
-            .children(self.interaction_modal(cx))
+            .children(self.interaction_modal(window, cx))
             .children(self.interaction_iframe_modal(window, cx))
             .children(self.status_popout_layer(window, cx))
             .children(self.custom_status_modal(cx))
@@ -20239,6 +20513,8 @@ impl Render for Root {
             .children(self.powerup_coachmark_layer(cx))
             .children(self.safety_flows_modal_layer(cx))
             .children(self.conjure_workspace_layer(cx))
+            .children(self.checkpoint_coachmark_layer(cx))
+            .children(self.checkpoint_relaunch_coachmark_layer(cx))
             .children(self.checkpoint_2026_layer(cx))
             .children(self.game_server_success_modal_layer(cx))
             .children(self.spotify_premium_layer(cx))
@@ -21641,6 +21917,20 @@ mod tests {
         assert_eq!(far.progress, 1.0);
         assert_eq!(far.visible_height, 0.0);
         assert_eq!(far.header_bg_alpha, 1.0);
+    }
+
+    #[test]
+    fn a_closing_boost_goal_bar_takes_the_divider_and_gap_above_a_first_channel() {
+        use super::{SECTION_DIVIDER_HEIGHT, sidebar_section_divider};
+        // Measured against the official client: Boost Goal bar top to the first channel's icon is 59px there and
+        // was 85px here, the divider (12px) and the gap (14px).
+        assert_eq!(sidebar_section_divider(true, 14.), (false, 0.));
+        assert_eq!(SECTION_DIVIDER_HEIGHT + 14., 85. - 59.);
+        // Without the bar, or with rows after it, the divider and gap stay as they were.
+        assert_eq!(sidebar_section_divider(false, 14.), (true, 14.));
+        assert_eq!(sidebar_section_divider(false, 0.), (true, 0.));
+        // A first category keeps the divider: its own 16px top padding is the gap, not measured under the bar.
+        assert_eq!(sidebar_section_divider(true, 0.), (true, 0.));
     }
 
     #[test]

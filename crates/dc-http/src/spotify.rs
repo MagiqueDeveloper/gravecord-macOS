@@ -1136,11 +1136,22 @@ impl Spotify {
 
     /// `PUT /me/player`: playback moves to `device` and plays there (Spotify Connect's transfer).
     pub async fn transfer(&self, device: &str) -> Result<CommandOutcome, Error> {
+        self.transfer_with_play(device, true).await
+    }
+
+    /// `PUT /me/player`: activates `device` on Spotify Connect with explicit `play` flag.
+    /// Passing `play = false` wakes an inactive desktop client silently without resuming stale audio
+    /// so a subsequent `PUT /me/player/play` with `position_ms` starts directly at the requested timestamp.
+    pub async fn transfer_with_play(
+        &self,
+        device: &str,
+        play: bool,
+    ) -> Result<CommandOutcome, Error> {
         self.request(
             Method::PUT,
             "/me/player",
             &[],
-            Some(&serde_json::json!({ "device_ids": [device], "play": true })),
+            Some(&serde_json::json!({ "device_ids": [device], "play": play })),
             true,
         )
         .await

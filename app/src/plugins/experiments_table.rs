@@ -2158,4 +2158,18 @@ pub(crate) const DEFINITIONS: &[Definition] = &[
         system: System::Apex,
         buckets: &[(0, "Variant 0"), (1, "Variant 1")],
     },
+    Definition {
+        name: "2026-11-build-a-bear-images",
+        title: "2026-11-build-a-bear-images",
+        kind: Kind::User,
+        system: System::Apex,
+        buckets: &[(0, "Variant 0"), (1, "Variant 1")],
+    },
+    Definition {
+        name: "2026-11-checkpoint-intro",
+        title: "2026-11-checkpoint-intro",
+        kind: Kind::User,
+        system: System::Apex,
+        buckets: &[(0, "Variant 0"), (1, "Variant 1")],
+    },
 ];

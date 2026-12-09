@@ -659,6 +659,7 @@ pub(super) fn windows_code(key: &str) -> Option<u32> {
         "pageup" => "page up",
         "pagedown" => "page down",
         "delete" => "del",
+        "capslock" | "caps_lock" => "caps lock",
         "menu" => "right meta",
         "!" => "1",
         "@" => "2",
@@ -3586,5 +3587,21 @@ mod tests {
             reloaded.shortcut,
             vec![[KEYBOARD_KEY, 160, WINDOWS], [KEYBOARD_KEY, 161, WINDOWS]]
         );
+    }
+
+    #[test]
+    fn caps_lock_records_from_raw_tap_and_maps_key_name() {
+        assert_eq!(windows_code("caps lock"), Some(20));
+        assert_eq!(windows_code("capslock"), Some(20));
+        assert_eq!(windows_code("caps_lock"), Some(20));
+
+        let mut voice = VoiceState::restore();
+        voice.recording = true;
+        assert_eq!(voice.apply_raw_modifier(20, true), (true, false));
+        assert_eq!(voice.stored.shortcut, vec![[KEYBOARD_KEY, 20, WINDOWS]]);
+        assert_eq!(shortcut_text(&voice.stored.shortcut), "CAPS LOCK");
+        assert!(voice.recording);
+        assert_eq!(voice.apply_raw_modifier(20, false), (false, true));
+        assert!(!voice.recording);
     }
 }

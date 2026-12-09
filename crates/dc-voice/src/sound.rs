@@ -9,7 +9,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::io::Cursor;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant};
 use symphonia::core::{
@@ -195,10 +195,21 @@ fn decode_with<B: AsRef<[u8]> + Send + Sync + 'static>(
 }
 
 /// A sound being played or about to be: `stop()` ends it, and one that never started never will.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Handle {
     stopped: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
+    live_gain: Arc<AtomicU32>,
+}
+
+impl Default for Handle {
+    fn default() -> Self {
+        Self {
+            stopped: Arc::new(AtomicBool::new(false)),
+            finished: Arc::new(AtomicBool::new(false)),
+            live_gain: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+        }
+    }
 }
 
 impl Handle {
@@ -211,6 +222,14 @@ impl Handle {
     }
     pub fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
+    }
+    /// Sets a live playback gain multiplier (`0.0..=2.0`) applied in real time on the audio callback.
+    pub fn set_live_gain(&self, gain: f32) {
+        self.live_gain
+            .store(gain.clamp(0.0, 2.0).to_bits(), Ordering::Release);
+    }
+    pub fn live_gain(&self) -> f32 {
+        f32::from_bits(self.live_gain.load(Ordering::Acquire))
     }
     /// The sound played to its end, was stopped, or could not play.
     pub fn is_finished(&self) -> bool {
@@ -379,18 +398,38 @@ fn run(
     let position = Arc::new(AtomicUsize::new(0));
     let stream_config = crate::audio::pulse_buffer(&host, config.config());
     let stream = match config.sample_format() {
-        cpal::SampleFormat::F32 => {
-            stream::<f32>(&device, &stream_config, &samples, &position, looped)
-        }
-        cpal::SampleFormat::I16 => {
-            stream::<i16>(&device, &stream_config, &samples, &position, looped)
-        }
-        cpal::SampleFormat::I32 => {
-            stream::<i32>(&device, &stream_config, &samples, &position, looped)
-        }
-        cpal::SampleFormat::U16 => {
-            stream::<u16>(&device, &stream_config, &samples, &position, looped)
-        }
+        cpal::SampleFormat::F32 => stream::<f32>(
+            &device,
+            &stream_config,
+            &samples,
+            &position,
+            &handle.live_gain,
+            looped,
+        ),
+        cpal::SampleFormat::I16 => stream::<i16>(
+            &device,
+            &stream_config,
+            &samples,
+            &position,
+            &handle.live_gain,
+            looped,
+        ),
+        cpal::SampleFormat::I32 => stream::<i32>(
+            &device,
+            &stream_config,
+            &samples,
+            &position,
+            &handle.live_gain,
+            looped,
+        ),
+        cpal::SampleFormat::U16 => stream::<u16>(
+            &device,
+            &stream_config,
+            &samples,
+            &position,
+            &handle.live_gain,
+            looped,
+        ),
         _ => Err("Speaker sample format is not supported"),
     }?;
     stream
@@ -502,19 +541,21 @@ fn stream<T>(
     config: &cpal::StreamConfig,
     samples: &Arc<Vec<f32>>,
     position: &Arc<AtomicUsize>,
+    live_gain: &Arc<AtomicU32>,
     looped: bool,
 ) -> Result<cpal::Stream, &'static str>
 where
     T: cpal::SizedSample + cpal::FromSample<f32>,
 {
-    let (samples, position) = (samples.clone(), position.clone());
+    let (samples, position, live_gain) = (samples.clone(), position.clone(), live_gain.clone());
     device
         .build_output_stream(
             *config,
             move |data: &mut [T], _| {
                 let start = position.load(Ordering::Acquire);
+                let scale = f32::from_bits(live_gain.load(Ordering::Acquire));
                 for (offset, slot) in data.iter_mut().enumerate() {
-                    let value = next_sample(&samples, start, offset, looped);
+                    let value = (next_sample(&samples, start, offset, looped) * scale).clamp(-1.0, 1.0);
                     *slot = T::from_sample(value);
                 }
                 position.store(

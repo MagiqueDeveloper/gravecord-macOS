@@ -327,6 +327,7 @@ impl Root {
                     .h(px(42.))
                     .w(px(self.sidebar_row_width()))
                     .pl(px(8.))
+                    .pr(px(8.))
                     .rounded(px(8.))
                     .flex()
                     .items_center()
@@ -359,6 +360,7 @@ impl Root {
                         div()
                             .flex_1()
                             .min_w(px(0.))
+                            .overflow_hidden()
                             .flex()
                             .flex_col()
                             // `subtext_zln_tS` takes the row's (or the highlighted layout's) colour.
@@ -402,9 +404,15 @@ impl Root {
                                             .into_any_element(),
                                     ),
                                     super::plugin_hooks::Peek::Empty => None,
-                                    super::plugin_hooks::Peek::Line(line) => {
-                                        Some(div().mt(px(-2.)).child(line).into_any_element())
-                                    }
+                                    super::plugin_hooks::Peek::Line(line) => Some(
+                                        div()
+                                            .mt(px(-2.))
+                                            .min_w(px(0.))
+                                            .max_w_full()
+                                            .overflow_hidden()
+                                            .child(line)
+                                            .into_any_element(),
+                                    ),
                                 },
                             ),
                     )
@@ -412,13 +420,11 @@ impl Root {
                         div()
                             .flex_none()
                             .pl(px(4.))
-                            .pr(px(8.))
                             .child(self.elapsed_timer(start, cx).parity("dm-call-timer"))
                     }))
                     .children(match accessory {
                         super::home::DmRightAccessory::Pinned => Some(
                             div()
-                                .mr(px(8.))
                                 .flex_none()
                                 .child(icon("pin", 16., tint))
                                 .into_any_element(),
@@ -426,7 +432,6 @@ impl Root {
                         super::home::DmRightAccessory::Close => Some(
                             div()
                                 .id(SharedString::from(format!("dm-close-{id}")))
-                                .mr(px(8.))
                                 .size(px(18.))
                                 .flex_none()
                                 .rounded_full()

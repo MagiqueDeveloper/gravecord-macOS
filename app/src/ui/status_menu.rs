@@ -365,6 +365,9 @@ impl Root {
     }
 
     pub(super) fn patch_settings(&mut self, patch: String) {
+        if patch.is_empty() {
+            return;
+        }
         // Headless runs set this so a scripted click can never change the account's visible status.
         #[cfg(feature = "capture")]
         if std::env::var_os("GRAVECORD_NO_SETTINGS_WRITE").is_some() {
@@ -1197,6 +1200,10 @@ impl Root {
                         .into_iter()
                         .map(|card| div().mt(px(12.)).child(card)),
                     )
+                    .children(
+                        self.checkpoint_status_menu_card(cx)
+                            .map(|card| div().mt(px(12.)).child(card)),
+                    )
                     .child(div().mt(px(12.)).child(first))
                     .child(div().mt(px(12.)).child(second)),
             )
@@ -1212,6 +1219,9 @@ impl Root {
                 this.profile_effect_hover("status-popout", *inside, cx);
             }))
             .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .relative()
             .w(px(304.))
             .max_h((window.viewport_size().height - px(80. + height_cut)).max(px(164.)))
@@ -1465,21 +1475,31 @@ impl Root {
         let row = |index: usize| {
             let key = STATUS_KEYS[index];
             let (label, detail) = status_label_and_detail(key);
+            let shown_detail = detail.filter(|_| {
+                !(key == "invisible"
+                    && super::plugin_hooks::declutter::hides_invisible_warning())
+            });
+            let has_detail = shown_detail.is_some();
             let lit = open == Submenu::Durations(index);
-            let height = if detail.is_some() { 52. } else { 36. };
             div()
                 .id(SharedString::from(format!("set-status-submenu-{key}")))
-                .h(px(height))
-                .pl(px(13.))
-                .pr(px(8.))
-                .rounded(px(2.))
+                .min_h(px(36.))
+                .py(px(if has_detail { 8. } else { 6. }))
+                .px(px(10.))
+                .rounded(px(4.))
                 .flex()
-                .items_center()
-                .gap(px(13.))
+                .when(has_detail, |this| this.items_start())
+                .when(!has_detail, |this| this.items_center())
+                .gap(px(10.))
                 .cursor_pointer()
                 .when(lit, |this| this.bg(color("--interactive-background-hover")))
                 .hover(|style| style.bg(color("--interactive-background-hover")))
-                .child(icon(status_menu_icon(key), 10., status_tint(key)))
+                .child(
+                    div()
+                        .flex_none()
+                        .when(has_detail, |this| this.mt(px(4.)))
+                        .child(icon(status_menu_icon(key), 10., status_tint(key))),
+                )
                 .child(
                     // The text may shrink: the chevron keeps its place at the row's end on every row.
                     div()
@@ -1487,6 +1507,7 @@ impl Root {
                         .min_w_0()
                         .flex()
                         .flex_col()
+                        .gap(px(2.))
                         .child(
                             div()
                                 .text_size(px(14.))
@@ -1495,25 +1516,22 @@ impl Root {
                                 .text_color(color("--text-strong"))
                                 .child(label),
                         )
-                        .children(
-                            detail
-                                .filter(|_| {
-                                    !(key == "invisible"
-                                        && super::plugin_hooks::declutter::hides_invisible_warning(
-                                        ))
-                                })
-                                .map(|detail| {
-                                    div()
-                                        .text_size(px(12.))
-                                        .line_height(px(16.))
-                                        .font_weight(FontWeight(500.))
-                                        .text_color(color("--text-muted"))
-                                        .child(detail)
-                                }),
-                        ),
+                        .children(shown_detail.map(|detail| {
+                            div()
+                                .text_size(px(12.))
+                                .line_height(px(16.))
+                                .font_weight(FontWeight(400.))
+                                .text_color(color("--text-muted"))
+                                .child(detail)
+                        })),
                 )
                 .when(key != "online", |this| {
-                    this.child(icon("pm_chevron", 16., "--interactive-icon-default"))
+                    this.child(
+                        div()
+                            .flex_none()
+                            .when(has_detail, |this| this.mt(px(1.)))
+                            .child(icon("pm_chevron", 16., "--interactive-icon-default")),
+                    )
                 })
                 .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                     if *hovered && let Some(popout) = this.status_popout.as_mut() {
@@ -1526,22 +1544,22 @@ impl Root {
                     }
                 }))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if key == "online" {
-                        this.choose_status(key, None, cx);
-                    } else if let Some(popout) = this.status_popout.as_mut() {
-                        popout.submenu = Submenu::Durations(index);
-                        cx.notify();
-                    }
+                    // Clicking any status row applies it immediately (Forever), matching official Discord;
+                    // hovering opens the timed duration submenu beside it.
+                    this.choose_status(key, None, cx);
                     cx.stop_propagation();
                 }))
         };
         let list = div()
             .id("status-menu")
             .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .absolute()
             .left(px(STATUS_MENU_LEFT))
             .bottom(px(79.))
-            .w(px(300.))
+            .w(px(STATUS_MENU_WIDTH))
             .p(px(MENU_PADDING))
             .rounded(px(8.))
             .bg(menu_bg)
@@ -1576,15 +1594,18 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let key = STATUS_KEYS[index];
-        // Hung 9px above the hovered row: anchored relative to `self.viewport.1` (483 at 720px height).
-        let top: f32 = (self.viewport.1 - 237. + [0., 36., 88.][index.saturating_sub(1)])
-            .clamp(8., (self.viewport.1 - 230.).max(8.));
-        div()
+        // Anchor cleanly beside `#status-menu` above the user panel so "Forever" is never clipped
+        // off the bottom edge of the window.
+        let bottom: f32 = match index {
+            1 => 115.,
+            _ => 79.,
+        };
+        let menu = div()
             .id("status-durations")
             .occlude()
-            .absolute()
-            .left(px(DURATIONS_LEFT))
-            .top(px(top))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .w(px(188.))
             .p(px(MENU_PADDING))
             .rounded(px(8.))
@@ -1607,7 +1628,7 @@ impl Root {
                                 .h(px(34.))
                                 .flex_none()
                                 .px(px(8.))
-                                .rounded(px(2.))
+                                .rounded(px(4.))
                                 .flex()
                                 .items_center()
                                 .cursor_pointer()
@@ -1637,7 +1658,7 @@ impl Root {
                                 )))
                                 .h(px(34.))
                                 .px(px(8.))
-                                .rounded(px(2.))
+                                .rounded(px(4.))
                                 .flex()
                                 .items_center()
                                 .cursor_pointer()
@@ -1654,7 +1675,15 @@ impl Root {
                         },
                     ))
                 },
-            )
+            );
+        // Include a 4px transparent left bridge so sliding the pointer from `#status-menu` into
+        // `#status-durations` never hits the outside backdrop.
+        div()
+            .absolute()
+            .left(px(STATUS_MENU_LEFT + STATUS_MENU_WIDTH))
+            .bottom(px(bottom))
+            .pl(px(DURATIONS_LEFT - (STATUS_MENU_LEFT + STATUS_MENU_WIDTH)))
+            .child(menu)
             .into_any_element()
     }
 
@@ -2112,10 +2141,12 @@ fn status_tint(status: &str) -> &'static str {
     }
 }
 
-/// `menu_M3qk4j` of the status picker (`popouts/profile-status-durations`, `menus/status-menu`): 296,430, 300 x 211,
-/// its rows at x 305 inside the 1px border and the scroller's 8px padding; the durations `submenu_M3qk4j` at x 591.
+/// `menu_M3qk4j` of the status picker (`popouts/profile-status-durations`, `menus/status-menu`):
+/// left 296, width 300; durations submenu sits 4px to its right (600) with a transparent hover bridge
+/// so it never overlaps the parent menu's right border.
 const STATUS_MENU_LEFT: f32 = 296.;
-const DURATIONS_LEFT: f32 = 591.;
+const STATUS_MENU_WIDTH: f32 = 300.;
+const DURATIONS_LEFT: f32 = STATUS_MENU_LEFT + STATUS_MENU_WIDTH + 4.;
 /// `scroller_M3qk4j`: 8px inside the 1px border.
 const MENU_PADDING: f32 = 8.;
 
@@ -2147,11 +2178,10 @@ mod tests {
 
     #[test]
     fn the_status_menu_rows_start_where_the_capture_has_them() {
-        // `item_M3qk4j` at x 305 (296 + 1px border + 8px padding); the 211px menu is 2 + 16 + 36 + 17 + 36 + 52 + 52.
+        // `item_M3qk4j` at x 305 (296 + 1px border + 8px padding); durations submenu sits strictly
+        // to the right of `#status-menu` without overlapping its right border.
         assert_eq!(STATUS_MENU_LEFT + 1. + MENU_PADDING, 305.);
-        assert_eq!(2. + 2. * MENU_PADDING + 36. + 17. + 36. + 52. + 52., 211.);
-        // The durations submenu's scroller content at 600 (591 + 1 + 8).
-        assert_eq!(DURATIONS_LEFT + 1. + MENU_PADDING, 600.);
+        const { assert!(DURATIONS_LEFT > STATUS_MENU_LEFT + STATUS_MENU_WIDTH) };
     }
 
     #[test]
@@ -2278,5 +2308,111 @@ mod tests {
         assert_eq!(format_orbs_label(None, 0, Some(300)), "300 Orbs");
         assert_eq!(format_orbs_label(None, 0, Some(-5)), "0 Orbs");
         assert_eq!(format_orbs_label(None, 0, None), "0 Orbs");
+    }
+
+    #[cfg(feature = "capture")]
+    #[gpui::test]
+    fn status_menu_and_duration_rows_receive_clicks_without_outside_dismissal(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{Modifiers, Render, size};
+        struct Harness {
+            chosen: Vec<(&'static str, Option<u64>)>,
+            dismissed: usize,
+        }
+        impl Render for Harness {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let dnd_row = div()
+                    .id("set-status-submenu-dnd")
+                    .min_h(px(36.))
+                    .py(px(8.))
+                    .px(px(10.))
+                    .child("Do Not Disturb")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.chosen.push(("dnd", None));
+                        cx.stop_propagation();
+                    }));
+                let list = div()
+                    .id("status-menu")
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .absolute()
+                    .left(px(STATUS_MENU_LEFT))
+                    .bottom(px(79.))
+                    .w(px(STATUS_MENU_WIDTH))
+                    .p(px(MENU_PADDING))
+                    .flex()
+                    .flex_col()
+                    .child(dnd_row);
+                let forever = div()
+                    .id("set-status-submenu-dnd--5")
+                    .h(px(34.))
+                    .px(px(8.))
+                    .child("Forever")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.chosen.push(("dnd", Some(15 * MINUTE)));
+                        cx.stop_propagation();
+                    }));
+                let durations = div()
+                    .absolute()
+                    .left(px(STATUS_MENU_LEFT + STATUS_MENU_WIDTH))
+                    .bottom(px(79.))
+                    .pl(px(DURATIONS_LEFT - (STATUS_MENU_LEFT + STATUS_MENU_WIDTH)))
+                    .child(
+                        div()
+                            .id("status-durations")
+                            .occlude()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .w(px(188.))
+                            .p(px(MENU_PADDING))
+                            .flex()
+                            .flex_col()
+                            .child(forever),
+                    );
+                div().size_full().child(
+                    deferred(
+                        div()
+                            .id("status-popout-layer")
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.dismissed += 1;
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .size_full()
+                                    .child(list)
+                                    .child(durations),
+                            ),
+                    )
+                    .with_priority(1),
+                )
+            }
+        }
+        let window = cx.open_window(size(px(1000.), px(720.)), |_, _| Harness {
+            chosen: Vec::new(),
+            dismissed: 0,
+        });
+        let view = window.entity(cx).unwrap();
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+        // Click "Do Not Disturb" inside `#status-menu` (x: 296..596, bottom: 79).
+        vcx.simulate_click(point(px(350.), px(720. - 79. - 24.)), Modifiers::default());
+        // Click "Forever" inside `#status-durations` (x: 600..788, bottom: 79).
+        vcx.simulate_click(point(px(640.), px(720. - 79. - 24.)), Modifiers::default());
+        assert_eq!(
+            view.read_with(&vcx, |h, _| (h.chosen.clone(), h.dismissed)),
+            (vec![("dnd", None), ("dnd", Some(15 * MINUTE))], 0)
+        );
+        // Clicking outside dismisses the popout layer.
+        vcx.simulate_click(point(px(50.), px(50.)), Modifiers::default());
+        assert_eq!(view.read_with(&vcx, |h, _| h.dismissed), 1);
     }
 }

@@ -326,17 +326,39 @@ fn should_stream_layer(info: Sniff, wanted: u32, budget: usize) -> bool {
 }
 
 fn stream_pixels(info: Sniff, wanted: u32) -> (u32, u32) {
-    // Keep native pixels up to 2x drawn width so `gif_tiles::fit` avoids straight-alpha CPU resizing
-    // and lets GPU bilinear filtering sample translucent edges sharply; cap giant sources cleanly.
-    let target_w = if info.width <= wanted.saturating_mul(2).max(1) {
-        info.width
-    } else {
-        wanted.max(1)
-    };
+    // Decode at the exact drawn device-pixel width (never upscaling past source) so GPUI's
+    // `Window::image_fit` returns `None` instead of running straight-alpha Catmull-Rom downscaling
+    // on the UI thread every frame, while `gif_tiles::fit` performs premultiplied downscaling off-thread.
+    let target_w = wanted.min(info.width).max(1);
     let target_h = ((f64::from(target_w) * f64::from(info.height) / f64::from(info.width)).round()
         as u32)
         .max(1);
     (target_w, target_h)
+}
+
+/// Which run of a streamed layer should be active or pre-warmed at `time_ms`:
+/// - Non-looping or zero-delay looping layers stay on run `0` (stable tile key, zero teardown).
+/// - Looping layers with `loop_delay_ms > 0` pre-warm `completed + 1` during the pause window so
+///   the next loop starts with frame 0 already decoded instead of flashing blank.
+fn stream_run_index(layer: &EffectLayer, time_ms: f64) -> u64 {
+    if !layer.looping {
+        return 0;
+    }
+    let Some(delay) = layer.loop_delay_ms.filter(|delay| *delay > 0.) else {
+        return 0;
+    };
+    let cycle = layer.duration_ms + delay;
+    if cycle <= 0. || time_ms < layer.start_ms {
+        return 0;
+    }
+    let local = time_ms - layer.start_ms;
+    let completed = (local / cycle).floor() as u64;
+    let within = local - (completed as f64) * cycle;
+    if within > layer.duration_ms {
+        completed + 1
+    } else {
+        completed
+    }
 }
 
 fn stream_format(bytes: &[u8]) -> Option<gpui::ImageFormat> {
@@ -613,7 +635,7 @@ impl Cache {
     }
 }
 
-fn wall_now_ms() -> f64 {
+pub(super) fn wall_now_ms() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0., |time| time.as_secs_f64() * 1000.)
@@ -706,6 +728,7 @@ impl Root {
         let mut retired = Vec::new();
         let mut decode_jobs: Vec<(ClipKey, Arc<Vec<u8>>, usize)> = Vec::new();
         let mut needs_art: Vec<String> = Vec::new();
+        let mut warm_streams: Vec<(String, Arc<gpui::Image>, (u32, u32))> = Vec::new();
         let painted = 'paint: {
             let mut guard = self.profile_effects.borrow_mut();
             let cache = &mut *guard;
@@ -719,15 +742,21 @@ impl Root {
             let pixel_width = ((surface.width * cache.scale.max(1.)).ceil() as u32).max(1);
             let pass = cache.pass;
             let frozen = cache.harness.as_ref().and_then(|over| over.frozen_ms);
-            let mut instance = match cache.instances.remove(key) {
-                Some(known) if known.sku == sku => known,
+            let (mut instance, fresh_instance) = match cache.instances.remove(key) {
+                Some(known) if known.sku == sku => (known, false),
                 _ => {
+                    // Switching to a different profile effect resets any stale hover state so the
+                    // newly opened profile starts crisp at full opacity unless actively hovered.
+                    cache.hovered.remove(key);
                     cache.opened += 1;
-                    Instance {
-                        sku,
-                        pick: cache.random(effect.pick_range()),
-                        ..Instance::default()
-                    }
+                    (
+                        Instance {
+                            sku,
+                            pick: cache.random(effect.pick_range()),
+                            ..Instance::default()
+                        },
+                        true,
+                    )
                 }
             };
             instance.pass = pass;
@@ -787,7 +816,7 @@ impl Root {
                 }
                 instance.mode = Some(wanted_mode);
             }
-            let target = if surface.hovering && surface.use_opacity_on_hover {
+            let target = if surface.hovering && !fresh_instance && surface.use_opacity_on_hover {
                 HOVER_OPACITY
             } else {
                 1.
@@ -850,6 +879,7 @@ impl Root {
             let per_clip_budget = (DECODED_BUDGET / sources.len().max(1)).min(CLIP_BUDGET);
             let allow_stream = wanted_mode == Mode::Live && instance.frozen_ms.is_none();
             let mut streamed: HashMap<usize, (Sniff, Arc<gpui::Image>)> = HashMap::new();
+            let mut stream_ready: HashSet<usize> = HashSet::new();
             let mut all_ready = wanted_mode != Mode::Hidden;
             let mut any_ready = false;
             for (index, url, width) in &sources {
@@ -870,7 +900,7 @@ impl Root {
                 if let Some(bytes) = known {
                     if allow_stream
                         && let Some(info) = sniff(&bytes)
-                        && should_stream_layer(info, *width, per_clip_budget)
+                        && should_stream_layer(info, *width, CLIP_BUDGET)
                         && super::gif_tiles::animated(&bytes)
                         && let Some(fmt) = stream_format(&bytes)
                     {
@@ -885,9 +915,24 @@ impl Root {
                                 .insert(url.clone(), (info, img_handle.clone(), pass));
                             img_handle
                         };
+                        let pixels = stream_pixels(info, *width);
+                        let run_index = stream_run_index(&effect.layers[*index], clock_ms);
+                        let tile_key = format!("pe-stream:{key}:{sku}:{index}:{run_index}");
+                        let has_frame = self
+                            .gif_tiles
+                            .borrow()
+                            .has_frame_for(&tile_key, &image, pixels, false);
+                        if !has_frame || effect.layers[*index].local_time(clock_ms).is_none() {
+                            warm_streams.push((tile_key, image.clone(), pixels));
+                        }
                         instance.stream_urls.push(url.clone());
                         streamed.insert(*index, (info, image));
-                        any_ready = true;
+                        if has_frame {
+                            stream_ready.insert(*index);
+                            any_ready = true;
+                        } else {
+                            all_ready = false;
+                        }
                         continue;
                     }
                     all_ready = false;
@@ -934,7 +979,7 @@ impl Root {
             // Once playback has started (or when a lookahead/failed layer is pending alongside ready layers),
             // keep painting the decoded layers instead of blanking out the entire profile effect.
             let pending_initial = sources.iter().any(|(index, url, width)| {
-                !streamed.contains_key(index)
+                !stream_ready.contains(index)
                     && !cache.clips.contains_key(&(url.clone(), *width))
                     && !cache.failed.contains(url)
             });
@@ -991,22 +1036,7 @@ impl Root {
                                 continue;
                             };
                             if let Some((info, image)) = streamed.get(&index) {
-                                let run_index = if layer.looping {
-                                    layer.loop_delay_ms.filter(|delay| *delay > 0.).map_or(
-                                        0u64,
-                                        |delay| {
-                                            let cycle = layer.duration_ms + delay;
-                                            if cycle > 0. {
-                                                ((time_ms - layer.start_ms).max(0.) / cycle).floor()
-                                                    as u64
-                                            } else {
-                                                0
-                                            }
-                                        },
-                                    )
-                                } else {
-                                    0
-                                };
+                                let run_index = stream_run_index(layer, time_ms);
                                 let width = surface.width;
                                 let height = width * info.height as f32 / info.width as f32;
                                 layers.push((
@@ -1120,6 +1150,20 @@ impl Root {
             }
             painted
         };
+        if !warm_streams.is_empty() {
+            let mut need_notify = false;
+            {
+                let mut tiles = self.gif_tiles.borrow_mut();
+                for (tile_key, image, pixels) in warm_streams {
+                    if tiles.warm_still(&tile_key, &image, pixels, false) {
+                        need_notify = true;
+                    }
+                }
+            }
+            if need_notify {
+                cx.notify();
+            }
+        }
         self.profile_effect_work(needs_art, decode_jobs, retired, cx);
         let painted = painted?;
         Some(
@@ -1718,7 +1762,7 @@ mod tests {
     }
 
     #[test]
-    fn oversized_multi_frame_layers_stream_at_native_resolution() {
+    fn oversized_multi_frame_layers_stream_at_drawn_device_resolution() {
         let large = Sniff {
             width: 450,
             height: 880,
@@ -1726,7 +1770,9 @@ mod tests {
             plays: 0,
         };
         assert!(should_stream_layer(large, 400, CLIP_BUDGET));
-        assert_eq!(stream_pixels(large, 400), (450, 880));
+        // Decodes at exact drawn device pixels (never exceeding source) so GPUI does not
+        // re-resize straight-alpha frames with Catmull-Rom on the UI thread.
+        assert_eq!(stream_pixels(large, 400), (400, 782));
         assert_eq!(stream_pixels(large, 600), (450, 880));
 
         let still = Sniff { frames: 1, ..large };
@@ -1747,6 +1793,32 @@ mod tests {
             plays: 0,
         };
         assert_eq!(stream_pixels(huge, 400), (400, 800));
+    }
+
+    #[test]
+    fn stream_run_index_prewarms_next_run_during_loop_delay() {
+        let delayed_loop = EffectLayer {
+            looping: true,
+            start_ms: 500.,
+            duration_ms: 2000.,
+            loop_delay_ms: Some(1000.),
+            ..EffectLayer::default()
+        };
+        assert_eq!(stream_run_index(&delayed_loop, 0.), 0);
+        assert_eq!(stream_run_index(&delayed_loop, 1500.), 0);
+        // Inside the 1000ms loop delay window (2500..3500): pre-warm run 1 before it mounts.
+        assert_eq!(stream_run_index(&delayed_loop, 2800.), 1);
+        assert_eq!(stream_run_index(&delayed_loop, 3600.), 1);
+        assert_eq!(stream_run_index(&delayed_loop, 5800.), 2);
+
+        let continuous_loop = EffectLayer {
+            looping: true,
+            start_ms: 0.,
+            duration_ms: 2000.,
+            loop_delay_ms: None,
+            ..EffectLayer::default()
+        };
+        assert_eq!(stream_run_index(&continuous_loop, 9500.), 0);
     }
 
     #[test]

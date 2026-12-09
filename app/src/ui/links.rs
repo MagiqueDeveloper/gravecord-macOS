@@ -6,8 +6,31 @@
 use super::{Root, color, icon};
 use crate::parity::Parity;
 use crate::ui::motion::Posed as _;
-use gpui::{AnyElement, Context, FontWeight, IntoElement, deferred, div, prelude::*, px, rgba};
+use gpui::{
+    AnyElement, Context, FontWeight, HighlightStyle, IntoElement, MouseButton, StyledText,
+    deferred, div, prelude::*, px, rgba,
+};
 use serde_json::{Value, json};
+
+/// Renders `dc_intl::format_runs` segments into a single wrapping [`StyledText`], bolding `$b` runs.
+fn styled_intl_runs(runs: Vec<(String, Option<Box<str>>)>) -> StyledText {
+    let mut full = String::new();
+    let mut highlights = Vec::new();
+    for (text, tag) in runs {
+        let start = full.len();
+        full.push_str(&text);
+        if tag.as_deref() == Some("$b") && start < full.len() {
+            highlights.push((
+                start..full.len(),
+                HighlightStyle {
+                    font_weight: Some(FontWeight(600.)),
+                    ..Default::default()
+                },
+            ));
+        }
+    }
+    StyledText::new(full).with_highlights(highlights)
+}
 
 /// `MaskedLinkStore`'s storage key.
 const STORE_KEY: &str = "MaskedLinkStore";
@@ -153,13 +176,17 @@ fn is_trusted_protocol(url: &str) -> bool {
 
 impl Root {
     /// Whether `url` with visible `label` opens without a confirmation modal (`W` and `G`/`x` in module 889558).
+    /// When `allow_bare_trust` is `false` (profile bios, connections, activity cards, game profiles), a bare URL
+    /// whose visible text equals the address still opens the "Leaving Discord" prompt unless its host is already
+    /// trusted, matching official Discord.
     /// Returns `(open_without_modal, is_non_http_protocol)`.
-    fn link_is_trusted(&self, url: &str, label: &str) -> (bool, bool) {
-        // `W`: the text being the address trusts it, except in a DM with someone who is not a friend.
-        let friendly = self
-            .current_dm()
-            .and_then(|channel| self.stores.dm_recipient(channel))
-            .is_none_or(|user| self.stores.relationships.get(&user.id) == Some(&1));
+    fn link_is_trusted(&self, url: &str, label: &str, allow_bare_trust: bool) -> (bool, bool) {
+        // `W`: in chat, the text being the address trusts it except in a DM with someone who is not a friend.
+        let friendly = allow_bare_trust
+            && self
+                .current_dm()
+                .and_then(|channel| self.stores.dm_recipient(channel))
+                .is_none_or(|user| self.stores.relationships.get(&user.id) == Some(&1));
         let trusted = friendly && label == url;
         let protocol = !matches!(protocol_of(url).as_str(), "http:" | "https:");
         let open = if protocol {
@@ -219,7 +246,7 @@ impl Root {
             cx.notify();
             return true;
         }
-        let (open, protocol) = self.link_is_trusted(url, label);
+        let (open, protocol) = self.link_is_trusted(url, label, true);
         if open {
             return false;
         }
@@ -233,8 +260,24 @@ impl Root {
         true
     }
 
-    /// A click on a link in rendered markdown. `label` is the link's visible text.
+    /// A click on a link in rendered chat markdown. `label` is the link's visible text.
     pub(super) fn follow_link(&mut self, url: &str, label: &str, cx: &mut Context<Self>) {
+        self.follow_link_inner(url, label, true, cx);
+    }
+
+    /// A click on an external link outside chat (profile bios, connections, activity cards, game profiles):
+    /// always shows the "Leaving Discord" prompt unless the host/protocol is already trusted (`trusted: false`).
+    pub(super) fn follow_untrusted_link(&mut self, url: &str, cx: &mut Context<Self>) {
+        self.follow_link_inner(url, "", false, cx);
+    }
+
+    fn follow_link_inner(
+        &mut self,
+        url: &str,
+        label: &str,
+        allow_bare_trust: bool,
+        cx: &mut Context<Self>,
+    ) {
         // Not in the pinned client: OpenInApp takes a link of an app first (`plugin_hooks/open_in_app.rs`).
         if self.open_in_app(url, cx) {
             return;
@@ -285,7 +328,7 @@ impl Root {
             cx.notify();
             return;
         }
-        let (open, protocol) = self.link_is_trusted(url, label);
+        let (open, protocol) = self.link_is_trusted(url, label, allow_bare_trust);
         if open {
             cx.open_url(url);
         } else {
@@ -370,6 +413,10 @@ impl Root {
             .parity_with_border("leaving-modal", 1.)
             .id("leaving-modal")
             .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
             .w(px(480.))
             .pt(px(8.))
             .pb(px(16.))
@@ -405,7 +452,7 @@ impl Root {
                                     .line_height(px(24.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--text-strong"))
-                                    .child("Leaving Discord"),
+                                    .child(dc_intl::t("3w1QGl")),
                             )
                             .child(
                                 div()
@@ -434,18 +481,10 @@ impl Root {
                             .text_size(px(16.))
                             .line_height(px(20.))
                             .text_color(color("--text-muted"))
-                            .flex()
                             .when(leaving.protocol, |this| {
-                                // `aCYv1z`: the tail is bold.
-                                this.child("This link is trying to open\u{a0}").child(
-                                    div()
-                                        .font_weight(FontWeight(600.))
-                                        .child("an application on your device"),
-                                )
+                                this.child(styled_intl_runs(dc_intl::format_runs("aCYv1z", &[])))
                             })
-                            .when(!leaving.protocol, |this| {
-                                this.child("This link is taking you to the following website")
-                            }),
+                            .when(!leaving.protocol, |this| this.child(dc_intl::t("soRxRe"))),
                     ),
             )
             .child(
@@ -483,7 +522,7 @@ impl Root {
                     .child(
                         div()
                             .id("leaving-trust")
-                            .h(px(20.))
+                            .min_h(px(20.))
                             .flex()
                             .items_center()
                             .gap(px(12.))
@@ -497,6 +536,7 @@ impl Root {
                             .child(
                                 div()
                                     .size(px(20.))
+                                    .flex_none()
                                     .rounded(px(4.))
                                     .border_1()
                                     .border_color(if checked {
@@ -518,14 +558,22 @@ impl Root {
                             )
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_wrap()
+                                    .flex_1()
+                                    .min_w_0()
                                     .text_size(px(16.))
                                     .line_height(px(20.))
                                     .text_color(color("--text-muted"))
-                                    .child("Trust\u{a0}")
-                                    .child(div().font_weight(FontWeight(600.)).child(trust_target))
-                                    .child("\u{a0}links from now on"),
+                                    .child(styled_intl_runs(if leaving.protocol {
+                                        dc_intl::format_runs(
+                                            "haA+Xw",
+                                            &[("protocol", trust_target.as_str().into())],
+                                        )
+                                    } else {
+                                        dc_intl::format_runs(
+                                            "ZgXDsI",
+                                            &[("domain", trust_target.as_str().into())],
+                                        )
+                                    })),
                             ),
                     ),
             )
@@ -538,7 +586,7 @@ impl Root {
                     .flex()
                     .gap(px(8.))
                     .child(
-                        button("leaving-back", "Go Back", false).on_click(cx.listener(
+                        button("leaving-back", dc_intl::t("/g10LC"), false).on_click(cx.listener(
                             |this, _, _, cx| {
                                 this.leaving = None;
                                 cx.notify();
@@ -549,9 +597,9 @@ impl Root {
                         button(
                             "leaving-visit",
                             if leaving.protocol {
-                                "Open Link"
+                                dc_intl::t("COq6kk")
                             } else {
-                                "Visit Site"
+                                dc_intl::t("NcJfJG")
                             },
                             true,
                         )
@@ -570,12 +618,18 @@ impl Root {
                     .flex()
                     .items_center()
                     .justify_center()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.leaving = None;
                         cx.notify();
                     }))
                     .child(modal.posed(pose)),
             )
+            // Above every profile, popout, settings, shop, and context-menu layer (1..=110),
+            // under the system titlebar (125) and tooltips (200+).
+            .with_priority(120)
             .into_any_element(),
         )
     }
@@ -612,6 +666,36 @@ mod tests {
         assert_eq!(parts.host, "example.com");
         assert_eq!(parts.rest, "/gravecord/test");
         assert_eq!(hostname("https://user@Example.COM:8080/x"), "example.com");
+    }
+
+    #[test]
+    fn profile_and_untrusted_external_domains_are_not_pretrusted() {
+        assert!(!is_trusted_domain("https://patreon.com/loreanxavier"));
+        assert!(!is_trusted_domain("https://www.twitch.tv/mikkylautner"));
+        assert!(!is_trusted_domain("https://kick.com/mikkylautner"));
+        assert!(is_trusted_domain("https://discord.com/developers"));
+        assert!(is_trusted_domain("https://open.spotify.com/track/123"));
+    }
+
+    #[test]
+    fn leaving_discord_intl_keys_format_domain_and_protocol_prompts() {
+        assert!(!dc_intl::t("3w1QGl").is_empty());
+        assert!(!dc_intl::t("soRxRe").is_empty());
+        assert!(!dc_intl::t("/g10LC").is_empty());
+        assert!(!dc_intl::t("NcJfJG").is_empty());
+        assert!(!dc_intl::t("COq6kk").is_empty());
+        let domain_runs = dc_intl::format_runs("ZgXDsI", &[("domain", "patreon.com".into())]);
+        assert!(
+            domain_runs
+                .iter()
+                .any(|(text, tag)| text == "patreon.com" && tag.as_deref() == Some("$b"))
+        );
+        let proto_runs = dc_intl::format_runs("haA+Xw", &[("protocol", "steam".into())]);
+        assert!(
+            proto_runs
+                .iter()
+                .any(|(text, tag)| text == "steam" && tag.as_deref() == Some("$b"))
+        );
     }
 
     #[test]

@@ -337,7 +337,7 @@ mod tests {
             .map(String::as_str)
             .collect();
         assert_eq!(keys, RECORDED_ORDER);
-        assert_eq!(value["client_build_number"], 681709);
+        assert_eq!(value["client_build_number"], pin::CLIENT_BUILD_NUMBER);
     }
 
     #[test]

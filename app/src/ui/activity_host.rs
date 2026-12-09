@@ -189,7 +189,8 @@ impl Root {
             .relative()
             .size_full()
             .child(self.anchor_probe("activity-stage"))
-            .child(self.web_frames.probe(STAGE_ANCHOR.to_owned(), None))
+            // Where the page's view sits, tested for layers drawn over it (`web_frames.rs`).
+            .child(self.web_frames.probe_stage(STAGE_ANCHOR.to_owned()))
             .into_any_element()
     }
 
@@ -897,11 +898,13 @@ impl Root {
 
     #[cfg(target_os = "macos")]
     pub(super) fn open_activity_stage(&mut self, guild: u64, channel: u64, cx: &mut Context<Self>) {
+        self.activities.stage_minimized = false;
+        self.activities.text_stage_minimized = false;
+        self.activities.pip_hidden = false;
         if channel == 0 {
+            cx.notify();
             return;
         }
-        self.activities.stage_minimized = false;
-        self.activities.pip_hidden = false;
         if guild == 0 {
             self.select_home(Some(channel));
         } else if self.stores.guild(guild).is_some_and(|guild| {
@@ -1004,9 +1007,17 @@ impl Root {
             .running
             .as_ref()
             .and_then(|running| Some((running.launch_id.clone(), running.url.clone()?)));
+        let frame_stage_open = self
+            .activities
+            .running
+            .as_ref()
+            .is_some_and(|running| running.channel == 0)
+            && !self.activities.text_stage_minimized
+            && !self.activities.pip_hidden;
         let stage_seen = std::mem::take(&mut self.activities.stage_seen)
             && (!cfg!(target_os = "macos")
                 || self.vv.fullscreen
+                || frame_stage_open
                 || self.activities.expanded_in(self.channel));
         self.activities.pip = self.activities.running.is_some() && !stage_seen;
         let Some((launch_id, url)) = wanted else {
@@ -1751,6 +1762,180 @@ pub(crate) fn pip_activity_title<'a>(
 }
 
 impl Root {
+    /// Whether an embedded Activity WebView stage is actively focused in the main view (voice call stage or
+    /// non-minimized text-channel stage). Ephemeral sidebar hover popouts (`VoiceUserPopout`) stay closed while this
+    /// is true so hovering over call participants in the sidebar does not occlude and hide the live Activity window.
+    pub(super) fn activity_stage_focused(&self) -> bool {
+        let Some(running) = self.activities.running.as_ref() else {
+            return false;
+        };
+        if running.url.is_none() || self.activities.pip_hidden {
+            return false;
+        }
+        let in_running_call = self
+            .call
+            .as_ref()
+            .is_some_and(|call| call.channel == running.channel);
+        let in_voice_stage = in_running_call
+            && (self.vv.fullscreen
+                || (self.channel == Some(running.channel)
+                    && self.voice_view_open()
+                    && !self.call_popped_out()));
+        let in_text_stage = !in_running_call
+            && self.channel == Some(running.channel)
+            && !self.activities.text_stage_minimized;
+        let in_frame_stage = running.channel == 0 && !self.activities.text_stage_minimized;
+        in_voice_stage || in_text_stage || in_frame_stage
+    }
+
+    /// Renders the focused overlay stage for a contextless Main Frame activity (`channel == 0`,
+    /// e.g. Quest activities launched from Quest Home / Quest Bar via `launch_frame_activity`).
+    pub(super) fn frame_activity_stage_layer(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let running = self.activities.running.as_ref()?;
+        if running.channel != 0
+            || self.activities.text_stage_minimized
+            || self.activities.pip_hidden
+        {
+            return None;
+        }
+        let app_name = if running.name.is_empty() {
+            self.activities
+                .names
+                .get(&running.application_id)
+                .cloned()
+                .unwrap_or_else(|| "Activity".to_owned())
+        } else {
+            running.name.clone()
+        };
+        self.activities.stage_seen = true;
+        let stage_inner: AnyElement = if running.url.is_some() {
+            div()
+                .relative()
+                .size_full()
+                .child(self.anchor_probe("activity-stage"))
+                .child(self.web_frames.probe_stage(STAGE_ANCHOR.to_owned()))
+                .into_any_element()
+        } else {
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(super::voice_view::spinner())
+                .into_any_element()
+        };
+        Some(
+            div()
+                .id("frame-activity-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(gpui::rgba(0x000000A6))
+                .p(px(28.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .id("frame-activity-stage")
+                        .size_full()
+                        .max_w(px(1160.))
+                        .max_h(px(740.))
+                        .rounded(px(12.))
+                        .border_1()
+                        .border_color(color("--border-subtle"))
+                        .bg(color("--black"))
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .h(px(40.))
+                                .flex_none()
+                                .px(px(12.))
+                                .bg(color("--background-surface-high"))
+                                .border_b_1()
+                                .border_color(color("--border-subtle"))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .min_w_0()
+                                        .child(icon("activity_game", 16., "--icon-subtle"))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(14.))
+                                                .font_weight(FontWeight(600.))
+                                                .text_color(color("--text-strong"))
+                                                .child(app_name),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .id("frame-activity-minimize")
+                                                .size(px(28.))
+                                                .rounded(px(6.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .hover(|s| {
+                                                    s.bg(color("--interactive-background-hover"))
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.activities.text_stage_minimized = true;
+                                                    cx.notify();
+                                                }))
+                                                .child(icon(
+                                                    "minimize",
+                                                    16.,
+                                                    "--interactive-icon-default",
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("frame-activity-leave")
+                                                .size(px(28.))
+                                                .rounded(px(6.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .hover(|s| {
+                                                    s.bg(color("--interactive-background-hover"))
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.leave_activity_by_hand(cx);
+                                                    cx.notify();
+                                                }))
+                                                .child(icon(
+                                                    "close",
+                                                    16.,
+                                                    "--interactive-icon-default",
+                                                )),
+                                        ),
+                                ),
+                        )
+                        .child(div().flex_1().min_h(px(0.)).w_full().child(stage_inner)),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// Renders the inline Activity stage panel when an activity is running in the currently viewed text/DM channel.
     pub(super) fn text_activity_stage(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let running = self.activities.running.as_ref()?;
@@ -1777,7 +1962,7 @@ impl Root {
                 .relative()
                 .size_full()
                 .child(self.anchor_probe("activity-stage"))
-                .child(self.web_frames.probe(STAGE_ANCHOR.to_owned(), None))
+                .child(self.web_frames.probe_stage(STAGE_ANCHOR.to_owned()))
                 .into_any_element()
         } else {
             div()

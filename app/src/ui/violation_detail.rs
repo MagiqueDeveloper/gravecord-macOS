@@ -454,6 +454,7 @@ impl Root {
                     }))
                     .child(dialog),
             )
+            .with_priority(4)
             .into_any_element(),
         )
     }

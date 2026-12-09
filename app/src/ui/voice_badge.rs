@@ -394,11 +394,13 @@ impl Root {
                 gpui::Anchor::LeftCenter,
             ),
             HoverCard::User(target) => {
-                // The row goes when the person leaves the channel; its popout with it.
-                if self
-                    .profile
-                    .as_ref()
-                    .is_some_and(|open| open.user == target.user)
+                // The row goes when the person leaves the channel; its popout with it. Also suppress while an
+                // embedded Activity stage is actively focused so hovering call participants never hides it.
+                if self.activity_stage_focused()
+                    || self
+                        .profile
+                        .as_ref()
+                        .is_some_and(|open| open.user == target.user)
                     || self.guild != Some(target.guild)
                     || !self.in_voice_with(target.guild, target.channel, target.user)
                 {

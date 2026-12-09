@@ -90,6 +90,9 @@ pub(super) struct Cache {
     drawn_in: HashMap<Id, Option<EntityId>>,
     /// The plates playing after the last `prepare`.
     playing: Vec<Id>,
+    /// The plates that may play after the last `prepare` (on screen, hovered or selected, their clip in budget):
+    /// the only ones whose frames `prepare` keeps in `composed`.
+    active: HashSet<Id>,
     /// Frames of the playing clips already scaled to a plate's height, by sku, frame index and height: a clip
     /// loops, and scaling a frame of the file's size down is most of what painting a plate costs.
     scaled: HashMap<(Id, usize, u32), Arc<RgbaImage>>,
@@ -118,6 +121,7 @@ impl Default for Cache {
             active_skus: Vec::new(),
             drawn_in: HashMap::new(),
             playing: Vec::new(),
+            active: HashSet::new(),
             scaled: HashMap::new(),
         }
     }
@@ -246,6 +250,7 @@ impl Cache {
             .collect();
         let active = active.as_slice();
         let active_users: HashSet<_> = active.iter().map(|(user, _, _)| *user).collect();
+        self.active.clone_from(&active_users);
         let member_users: HashSet<_> = members.iter().map(|(user, _)| *user).collect();
         let member_skus: HashSet<_> = members.iter().map(|(_, sku)| *sku).collect();
         let now = now_instant.saturating_duration_since(self.epoch);
@@ -392,8 +397,14 @@ impl Cache {
         let newly_seen = !self.visible.contains(&user);
         let frozen = self.frozen.get(&user).filter(|(known, _, _)| *known == sku);
         let index = frozen.map(|(_, index, _)| *index);
+        // A frame of a plate that may play goes with its clip's other frames in `composed`. A plate stopped on a frame
+        // (the clip played once on hover, then the pointer left) is a still: it is kept in `frames`, since `prepare`
+        // lets go of `composed` for every plate that may not play, and a still painted from there was dropped from the
+        // atlas while a reused view still drew it, so the plate blinked off until that view was built again.
+        let composed_index =
+            index.filter(|_| self.active.contains(&user) && self.animations.contains_key(&sku));
         let mut retired_extra = Vec::new();
-        if let Some(idx) = index {
+        if let Some(idx) = composed_index {
             if let Some(plate) = self.composed.get(&user)
                 && plate.sku == sku
                 && plate.spec == spec
@@ -461,7 +472,7 @@ impl Cache {
         }
         let frame_bytes = buffer.as_raw().len();
         let frame = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
-        if let Some(idx) = index
+        if let Some(idx) = composed_index
             && self.composed_bytes() + frame_bytes <= COMPOSED_BUDGET
         {
             let retired = self.frames.remove(&user).map(|old| old.image);
@@ -1787,6 +1798,58 @@ mod tests {
         assert_eq!(cleanup.retired.len(), 1);
         assert!(Arc::ptr_eq(&f3.image, &cleanup.retired[0]));
         assert!(cache.composed.is_empty());
+    }
+
+    /// The account panel blinked: once its plate had played on hover, its still was kept with the playing frames, which
+    /// every `prepare` let go of, so a reused panel drew a frame dropped from the atlas. A stopped plate's still stays.
+    #[test]
+    fn a_plate_stopped_on_a_frame_keeps_its_still_through_prepares() {
+        let spec = Spec {
+            width: 16,
+            height: 8,
+            mask_start: 0f32.to_bits(),
+            scale: 1f32.to_bits(),
+            tint: None,
+            hovered: false,
+            selected: false,
+            placement: Placement::Account { light: false },
+        };
+        let mut cache = Cache::default();
+        let clip = Clip::from_frames_scaled(
+            [
+                (
+                    std::time::Duration::from_millis(100),
+                    RgbaImage::from_pixel(16, 8, Rgba([10, 20, 30, 255])),
+                ),
+                (std::time::Duration::from_millis(100), RgbaImage::new(16, 8)),
+            ],
+            Some(8),
+        )
+        .unwrap();
+        let panel = ACCOUNT_PANEL_SLOT;
+        cache.animations.insert(10, Some(clip));
+        cache.seen.insert(panel);
+        // Hovered: the plate plays, its frame goes with the clip's.
+        cache.prepare(&[(panel, 10, true)], &[(panel, 10)], &HashSet::new());
+        cache.frame(panel, 10, &[], spec).unwrap();
+        assert!(cache.composed.contains_key(&panel));
+
+        // The pointer leaves: the playing frames go, the plate stops on a frame.
+        cache.prepare(&[], &[(panel, 10)], &HashSet::new());
+        assert!(cache.frozen.contains_key(&panel));
+        let still = cache.frame(panel, 10, &[], spec).unwrap();
+        assert!(cache.composed.is_empty());
+
+        // The window is drawn again and again (a stream playing elsewhere): each prepare keeps the still, and the
+        // panel paints that same picture.
+        for _ in 0..3 {
+            cache.seen.insert(panel);
+            let preparation = cache.prepare(&[], &[(panel, 10)], &HashSet::new());
+            assert!(preparation.retired.is_empty());
+            let again = cache.frame(panel, 10, &[], spec).unwrap();
+            assert!(Arc::ptr_eq(&still.image, &again.image));
+            assert!(again.retired.is_none() && again.retired_extra.is_empty());
+        }
     }
 
     #[test]

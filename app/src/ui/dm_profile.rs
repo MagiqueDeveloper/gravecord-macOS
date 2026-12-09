@@ -510,8 +510,8 @@ impl Root {
             crate::inline::inline(pieces, px(18.))
                 .direction(crate::inline::Direction::AutoStart)
                 .on_piece_click(move |piece, _, cx| {
-                if let Some(Some((url, label))) = links.get(piece).cloned() {
-                    let _ = root.update(cx, |this, cx| this.follow_link(&url, &label, cx));
+                if let Some(Some((url, _))) = links.get(piece).cloned() {
+                    let _ = root.update(cx, |this, cx| this.follow_untrusted_link(&url, cx));
                 }
             })
         }))
@@ -565,8 +565,8 @@ impl Root {
             .line_clamp(lines, cut)
             .direction(crate::inline::Direction::AutoStart)
             .on_piece_click(move |piece, _, cx| {
-                if let Some(Some((url, label))) = links.get(piece).cloned() {
-                    let _ = root.update(cx, |this, cx| this.follow_link(&url, &label, cx));
+                if let Some(Some((url, _))) = links.get(piece).cloned() {
+                    let _ = root.update(cx, |this, cx| this.follow_untrusted_link(&url, cx));
                 }
             })
             .into_any_element()
@@ -1920,6 +1920,30 @@ impl Root {
             .child(avatar)
     }
 
+    /// Custom status thought bubble beside the DM sidebar avatar (`.user-profile-sidebar .container_rmCN9_` in
+    /// `82171.06aa45b6c7dab2b3.css`: `inset-inline-start: 109px; top: calc(var(--custom-user-profile-banner-height) - 7px)`).
+    fn sidebar_status_bubble(
+        &self,
+        user: &User,
+        palette: &Palette,
+        banner_height: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if user.non_user_bot() {
+            return None;
+        }
+        let (left, top) = sidebar_status_bubble_origin(banner_height);
+        self.status_bubble_at(
+            user.id,
+            None,
+            palette,
+            ("dm-profile-status-bubble", left, top),
+            window,
+            cx,
+        )
+    }
+
     /// The buttons on the sidebar's banner: the friend button and "..." (`oM`), or for a non-user bot (`an`, module
     /// 289287) only module 35241's "..." when its menu has a row: Copy User ID (module 50268) in developer mode.
     fn sidebar_banner_buttons(&self, user: &User, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -2245,7 +2269,8 @@ impl Root {
                     }))
                     .children(self.live_banner(user_id, 300., 105., cx)),
             )
-            .child(self.sidebar_avatar(user, &palette, left, top, cx));
+            .child(self.sidebar_avatar(user, &palette, left, top, cx))
+            .children(self.sidebar_status_bubble(user, &palette, 105., window, cx));
         // `wrapper_xpwejc`: 8px from the top and the end, above the profile effect.
         let banner_buttons = div()
             .absolute()
@@ -2500,7 +2525,8 @@ impl Root {
                     }))
                     .children(self.live_banner(user_id, 340., 120., cx)),
             )
-            .child(self.sidebar_avatar(user, &palette, 16., 72., cx));
+            .child(self.sidebar_avatar(user, &palette, 16., 72., cx))
+            .children(self.sidebar_status_bubble(user, &palette, 120., window, cx));
         let banner_buttons = div()
             .absolute()
             .top(px(8.))
@@ -2630,6 +2656,11 @@ impl Root {
             .child(banner_buttons)
             .into_any_element()
     }
+}
+
+/// Origin `(left, top)` of `.user-profile-sidebar .container_rmCN9_` relative to the sidebar header.
+fn sidebar_status_bubble_origin(banner_height: f32) -> (f32, f32) {
+    (109., banner_height - 7.)
 }
 
 /// `--profile-gradient-end`: the overlay over the secondary colour, where the card's gradient ends.
@@ -3151,5 +3182,42 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn sidebar_status_bubble_origin_matches_discord_sidebar_css() {
+        // Redesign: 300px inner card, 105px banner, 144px header + 8px margin = 152px before body.
+        let (left, top) = sidebar_status_bubble_origin(105.);
+        assert_eq!((left, top), (109., 98.));
+        assert!(left + 181. <= 300.);
+        assert!(top + 54. <= 144. + 8.);
+
+        // Classic: 340px card, 120px banner, 159px header + 8px margin = 167px before body.
+        let (left, top) = sidebar_status_bubble_origin(120.);
+        assert_eq!((left, top), (109., 113.));
+        assert!(left + 181. <= 340.);
+        assert!(top + 54. <= 159. + 8.);
+    }
+
+    #[test]
+    fn dm_sidebar_presence_lookup_reads_custom_status_across_scopes() {
+        let mut store = dc_state::presence::PresenceStore::default();
+        store.dispatch(
+            "PRESENCE_UPDATE",
+            &json!({
+                "guild_id": "999",
+                "user": {"id": "42"},
+                "status": "dnd",
+                "activities": [{
+                    "type": 4,
+                    "name": "Custom Status",
+                    "state": "under control yall dw",
+                    "emoji": {"name": "\u{1f7e2}"}
+                }]
+            }),
+        );
+        let presence = store.get(42, None).expect("presence across scopes");
+        let custom = presence.custom().expect("custom status activity");
+        assert_eq!(custom["state"].as_str(), Some("under control yall dw"));
     }
 }

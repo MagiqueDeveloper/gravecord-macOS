@@ -2966,6 +2966,14 @@ impl Stores {
         self.thread_messages.dispatch(name, data);
         self.pin_states.dispatch(name, data);
         match name {
+            "STATE_UPDATE" => {
+                if data["apex_experiments"].is_object()
+                    && let Some(uid) = self.current_user.as_ref().map(|u| u.id.to_string())
+                {
+                    self.experiments
+                        .update_apex_from_state(&data["apex_experiments"], &uid);
+                }
+            }
             "READY" => {
                 // 963307 `CONNECTION_OPEN`: a new session starts with no member list.
                 self.member_lists.reset();

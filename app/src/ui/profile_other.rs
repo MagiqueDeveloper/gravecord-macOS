@@ -300,7 +300,7 @@ impl Root {
             .map(|known| known.display_name().to_owned())
             .unwrap_or_default();
         let palette = self.profile_palette(user, self.guild, false);
-        let max_len = self.premium().max_message_length();
+        let max_len = self.account_premium().max_message_length();
         let editor = cx.new(|cx| {
             // `editor_q6l9qz`: 14px on 22px lines on the profile's own tokens.
             let style = crate::editor::EditorStyle {
@@ -322,7 +322,8 @@ impl Root {
                 EditorEvent::Submit(text) => {
                     let content = text.trim().to_owned();
                     if !content.is_empty()
-                        && content.encode_utf16().count() <= this.premium().max_message_length()
+                        && content.encode_utf16().count()
+                            <= this.account_premium().max_message_length()
                     {
                         this.message_from_popout(user, content, cx);
                     }

@@ -1799,9 +1799,7 @@ impl Root {
                     cx,
                 );
                 let body = div()
-                    .id(SharedString::from(format!(
-                        "full-profile-status-bubble-{user}"
-                    )))
+                    .id(SharedString::from(format!("{parity}-{user}")))
                     .relative()
                     .rounded(px(16.))
                     .bg(bubble_bg)
@@ -1890,7 +1888,7 @@ impl Root {
 
     /// The Connections section's list (`t5` of module 927071, `container_O2KI4e` / `connectionList_O2KI4e`: a column,
     /// 16px apart): one `t2` row per connection.
-    fn full_profile_connections(
+    pub(in crate::ui) fn full_profile_connections(
         &self,
         user: Id,
         body: Option<&Value>,
@@ -1959,12 +1957,6 @@ impl Root {
                 let (account_kind, account_id) = (account.kind.clone(), account.id.clone());
                 let name: AnyElement = match account.url.clone() {
                     Some(url) => {
-                        let label = format!(
-                            "{}, {}, {}",
-                            account.platform_name,
-                            account.name,
-                            dc_intl::t!("q5jLJB")
-                        );
                         div()
                             .id(SharedString::from(format!(
                                 "full-profile-conn-name-{user}-{index}"
@@ -1989,7 +1981,7 @@ impl Root {
                                 if this.open_in_app_account(&account_kind, &account_id, cx) {
                                     return;
                                 }
-                                this.follow_link(&url, &label, cx);
+                                this.follow_untrusted_link(&url, cx);
                             }))
                             .into_any_element()
                     }

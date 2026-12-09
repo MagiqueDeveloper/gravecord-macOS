@@ -2816,9 +2816,15 @@ impl Root {
         )
     }
 
-    /// Whether the account has any Nitro (`premium_type`).
+    /// Whether the account has any Nitro (`premium_type`), including UI-only plugin overrides such as `NoNitroUpsell`.
     pub(super) fn premium(&self) -> PremiumType {
         PremiumType::from_wire(self.premium_wire())
+    }
+
+    /// The account's actual Nitro tier from Discord (`stores.account.premium_type`), never spoofed by UI-only
+    /// plugins like `NoNitroUpsell`. Use this for server-enforced limits such as message length and upload size.
+    pub(super) fn account_premium(&self) -> PremiumType {
+        PremiumType::from_wire(self.stores.account.premium_type)
     }
 
     /// The account's `premium_type` as `UserStore` gives it: `premiumTypeOverride ?? premiumType`. Not in the pinned

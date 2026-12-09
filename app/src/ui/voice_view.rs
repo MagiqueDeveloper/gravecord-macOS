@@ -229,9 +229,29 @@ pub(super) fn activity_participants_subtitle(
         )
     }
 }
-/// Width of the docked voice/stage chat panel (`518530`).
+/// Width of the docked voice/stage chat panel (`518530` / `812771`).
 pub(super) const CHAT_WIDTH: f32 = 450.;
+/// Minimum width the call grid keeps beside a docked voice chat panel (`maxSidebarWidth: o - 550` in module 540462).
+const CALL_MIN_BESIDE_CHAT: f32 = 550.;
 const MORE_WIDTH: f32 = 239.6;
+
+/// `(chat_room, panel_width)` for a voice/stage call area `container_width` wide when chat is open.
+///
+/// Matches modules 540462 (`maxSidebarWidth = width - 550`) and 812771 (`minWidth = 450`):
+/// when `container_width >= 1000`, the 450px chat docks beside the call (`chat_room = 450`);
+/// when narrower, the chat floats over the right edge (`chat_room = 0`) so call tiles and avatars
+/// keep their normal size instead of collapsing.
+pub(super) fn voice_chat_layout(container_width: f32, chat_open: bool) -> (f32, f32) {
+    if !chat_open {
+        return (0., 0.);
+    }
+    let panel_width = CHAT_WIDTH.min(container_width.max(1.));
+    if container_width - CALL_MIN_BESIDE_CHAT < CHAT_WIDTH {
+        (0., panel_width)
+    } else {
+        (panel_width, panel_width)
+    }
+}
 
 /// The four checkboxes of the More Options menu; all on until the person changes them.
 pub(super) fn call_setting(key: &str) -> bool {
@@ -1466,8 +1486,8 @@ impl Root {
                 .get(&state.user_id)
                 .is_some_and(|mix| mix.1);
             let marks = super::voice_marks::Marks::of(state, local_mute);
-            let speaking = self.speaking.contains(&state.user_id);
-            let playing_soundboard = self.soundboard.user_playing(state.user_id);
+            let speaking = self.voice_member_speaking(state);
+            let playing_soundboard = self.voice_member_soundboard_playing(state.user_id);
             let tile = Candidate {
                 user: state.user_id,
                 kind: TileKind::User,
@@ -1948,34 +1968,43 @@ impl Root {
             return None;
         }
         self.watch_call_idle(cx);
+        let chat = guild != 0 && self.vv.chat_open.contains(&channel);
+        let (chat_room, chat_width) = voice_chat_layout(width, chat);
+        let stage_width = (width - chat_room).max(1.);
         let body = self
-            .stage_fullscreen_body(guild, channel, width, cx)
-            .unwrap_or_else(|| self.call_view(guild, channel, width, height, cx));
-        Some(
-            gpui::deferred(
+            .stage_fullscreen_body(guild, channel, stage_width, cx)
+            .unwrap_or_else(|| self.call_view(guild, channel, stage_width, height, cx));
+        let mut layer = div()
+            .id("call-fullscreen")
+            .occlude()
+            .absolute()
+            .inset_0()
+            // Module 156652: a press wakes the controls as a move does; the pointer leaving the area makes it idle at once.
+            .capture_any_mouse_down(cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
+                this.voice_view_moved(cx);
+            }))
+            .on_hover(cx.listener(|this, inside: &bool, _, cx| {
+                if !*inside {
+                    this.voice_view_left(cx);
+                }
+            }))
+            .bg(mid("--background-base-lowest"))
+            .on_mouse_move(cx.listener(|this, _: &MouseMoveEvent, _, cx| {
+                this.voice_view_moved(cx);
+            }))
+            .child(
                 div()
-                    .id("call-fullscreen")
-                    .occlude()
                     .absolute()
-                    .inset_0()
-                    // Module 156652: a press wakes the controls as a move does; the pointer leaving the area makes it idle at once.
-                    .capture_any_mouse_down(cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
-                        this.voice_view_moved(cx);
-                    }))
-                    .on_hover(cx.listener(|this, inside: &bool, _, cx| {
-                        if !*inside {
-                            this.voice_view_left(cx);
-                        }
-                    }))
-                    .bg(mid("--background-base-lowest"))
-                    .on_mouse_move(cx.listener(|this, _: &MouseMoveEvent, _, cx| {
-                        this.voice_view_moved(cx);
-                    }))
+                    .top_0()
+                    .left_0()
+                    .bottom_0()
+                    .right(px(chat_room))
                     .child(body),
-            )
-            .with_priority(2)
-            .into_any_element(),
-        )
+            );
+        if chat {
+            layer = layer.child(self.voice_chat_panel(guild, channel, chat_width, cx));
+        }
+        Some(gpui::deferred(layer).with_priority(2).into_any_element())
     }
 
     /// The main area for a voice channel: the call while in it, else the disconnected state.
@@ -1988,10 +2017,11 @@ impl Root {
             .as_ref()
             .is_some_and(|call| call.channel == channel);
         let chat = (!in_call || !self.call_popped_out()) && self.vv.chat_open.contains(&channel);
-        // The docked chat sits beside the call, not over it: the call (its grid, the focused tile of module 699707
-        // and the bar) has the width that is left (`width` of `ChannelCall`).
-        let chat_room = if chat { CHAT_WIDTH } else { 0. };
-        let width = self.call_column_width(chat_room);
+        // The docked chat sits beside the call when there is room for both (550px for the call beside
+        // 450px chat, per modules 540462 and 812771); on narrower windows it floats over the right edge.
+        let total_width = self.call_column_width(0.);
+        let (chat_room, chat_width) = voice_chat_layout(total_width, chat);
+        let width = (total_width - chat_room).max(1.);
         let height = self.call_column_height(window, cx);
         let body = if in_call && self.call_popped_out() {
             self.call_popped_out_message()
@@ -2037,7 +2067,7 @@ impl Root {
                     .child(body),
             );
         if chat {
-            view = view.child(self.voice_chat_panel(guild, channel, cx));
+            view = view.child(self.voice_chat_panel(guild, channel, chat_width, cx));
         }
         view.into_any_element()
     }
@@ -3716,7 +3746,18 @@ impl Root {
             .size(px(24.))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(guild) = this.guild_of_channel(channel)
+                    && this.channel != Some(channel)
+                {
+                    this.select(guild, Some(channel));
+                }
                 this.vv.chat_open.insert(channel);
+                if !this.stores.messages.contains_key(&channel) {
+                    let _ = this
+                        .requests
+                        .send(crate::net::Request::LoadMessages { channel });
+                }
+                this.rebuild_rows();
                 cx.notify();
             }))
             .child(icon("voice_view_chat", 24., "--interactive-icon-default"));
@@ -5855,17 +5896,21 @@ impl Root {
         made
     }
 
-    /// The channel's own messages and composer, docked over the call's right edge (module 518530): 450px with a
-    /// pixel of border, a 49px header with the chat icon, the name and a close button.
+    /// The channel's own messages and composer, docked over the call's right edge (module 518530): up to 450px
+    /// with a pixel of border, a 49px header with the chat icon, the name and a close button.
     pub(super) fn voice_chat_panel(
         &self,
-        _guild: Id,
+        guild: Id,
         channel: Id,
+        panel_width: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let name = self
-            .current_channel()
-            .map(|channel| channel.name.clone())
+            .stores
+            .guild(guild)
+            .and_then(|g| g.channels.iter().find(|c| c.id == channel))
+            .map(|c| c.name.clone())
+            .or_else(|| self.current_channel().map(|channel| channel.name.clone()))
             .unwrap_or_default();
         let rows = gpui::list(
             self.list.clone(),
@@ -5877,7 +5922,7 @@ impl Root {
             .top_0()
             .right_0()
             .bottom_0()
-            .w(px(CHAT_WIDTH))
+            .w(px(panel_width))
             .flex()
             .flex_col()
             .occlude()
@@ -5945,10 +5990,23 @@ impl Root {
     }
 
     /// The first row of a voice channel's chat: "Welcome to General!".
-    /// Whether the call view or Stage view currently shows the docked chat.
+    /// Width of the docked voice/stage chat panel for the current layout (fullscreen or windowed).
+    pub(super) fn active_voice_chat_width(&self) -> f32 {
+        let container_width = if self.vv.fullscreen && self.call.is_some() {
+            self.viewport.0
+        } else {
+            self.call_column_width(0.)
+        };
+        voice_chat_layout(container_width, true).1
+    }
+
+    /// Whether the call view or Stage view currently shows the docked chat (including fullscreen).
     pub(super) fn voice_chat_docked(&self) -> bool {
-        if self.vv.fullscreen && self.call.is_some() {
-            return false;
+        if self.vv.fullscreen {
+            return self
+                .call
+                .as_ref()
+                .is_some_and(|call| call.guild != 0 && self.vv.chat_open.contains(&call.channel));
         }
         let in_voice = self.voice_view_open()
             && self.channel.is_some_and(|ch| {
@@ -6855,5 +6913,18 @@ mod tests {
                 "RTT: 18 ms",
             ]
         );
+    }
+
+    #[test]
+    fn voice_chat_layout_docks_when_wide_and_floats_when_narrow() {
+        assert_eq!(super::voice_chat_layout(1920., false), (0., 0.));
+        assert_eq!(super::voice_chat_layout(1920., true), (450., 450.));
+        assert_eq!(super::voice_chat_layout(1000., true), (450., 450.));
+        let (room, panel) = super::voice_chat_layout(738., true);
+        assert_eq!(room, 0.);
+        assert_eq!(panel, 450.);
+        let layout = super::grid_layout(2, 738. - room, 640.);
+        assert!(layout.tile_width >= 300.);
+        assert_eq!(super::voice_chat_layout(380., true), (0., 380.));
     }
 }

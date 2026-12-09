@@ -589,6 +589,14 @@ impl Root {
         extra.dialog = None;
         self.voice.extra.push_all();
         self.voice.reset_stored();
+        self.self_mute = false;
+        self.self_deaf = false;
+        crate::ui::local_audio::save_self_voice(false, false);
+        if let Some(call) = &self.call {
+            call.controls.set_self_mute(self.engine_mute());
+            call.controls.set_self_deaf(false);
+            self.send_voice_state(call.guild, Some(call.channel));
+        }
         self.sync_ptt_hook();
         let choices = self.voice.choices();
         self.setting_choices.extend(choices);

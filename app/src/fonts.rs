@@ -184,6 +184,56 @@ pub async fn load_deferred_paths(client: &dc_http::Client) -> Result<Vec<PathBuf
     load_path_set(client, &DEFERRED_FACES).await
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackgroundFontBatch {
+    pub paths: Vec<PathBuf>,
+    pub includes_core: bool,
+    pub includes_deferred: bool,
+}
+
+/// Resolves the next background font batch while ensuring `DEFERRED_FACES` (which contain
+/// `gg sans` 400-700 italic) are never registered before `CORE_FACES` (`gg sans` 400-700 upright).
+///
+/// Registering `DEFERRED_FACES` alone populates DirectWrite's custom font collection with
+/// `gg sans` italic faces and no upright faces for weights 400-700, causing all normal UI text
+/// to match the italic faces.
+pub fn resolve_background_font_batch<FC, FD>(
+    core_missing: bool,
+    deferred_registered: bool,
+    load_core: FC,
+    load_deferred: FD,
+) -> Option<BackgroundFontBatch>
+where
+    FC: FnOnce() -> Option<Vec<PathBuf>>,
+    FD: FnOnce() -> Option<Vec<PathBuf>>,
+{
+    if core_missing {
+        let mut paths = load_core()?;
+        let includes_deferred = if deferred_registered {
+            false
+        } else if let Some(deferred) = load_deferred() {
+            paths.extend(deferred);
+            true
+        } else {
+            false
+        };
+        return Some(BackgroundFontBatch {
+            paths,
+            includes_core: true,
+            includes_deferred,
+        });
+    }
+    if deferred_registered {
+        return None;
+    }
+    let paths = load_deferred()?;
+    Some(BackgroundFontBatch {
+        paths,
+        includes_core: false,
+        includes_deferred: true,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,5 +295,77 @@ mod tests {
         assert_eq!(total, 5);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn background_batch_never_registers_deferred_when_core_missing_and_fails() {
+        let mut deferred_called = false;
+        let batch = resolve_background_font_batch(
+            true,
+            false,
+            || None,
+            || {
+                deferred_called = true;
+                Some(vec![PathBuf::from("italic.ttf")])
+            },
+        );
+        assert!(batch.is_none());
+        assert!(
+            !deferred_called,
+            "deferred faces must not be loaded when core upright faces are missing"
+        );
+    }
+
+    #[test]
+    fn background_batch_registers_core_before_deferred_when_core_recovers() {
+        let batch = resolve_background_font_batch(
+            true,
+            false,
+            || Some(vec![PathBuf::from("upright-400.ttf")]),
+            || Some(vec![PathBuf::from("italic-400.ttf")]),
+        )
+        .expect("core + deferred batch");
+        assert_eq!(
+            batch.paths,
+            vec![
+                PathBuf::from("upright-400.ttf"),
+                PathBuf::from("italic-400.ttf"),
+            ]
+        );
+        assert!(batch.includes_core);
+        assert!(batch.includes_deferred);
+
+        // If deferred fetch fails after core recovers, still register core upright faces.
+        let core_only = resolve_background_font_batch(
+            true,
+            false,
+            || Some(vec![PathBuf::from("upright-400.ttf")]),
+            || None,
+        )
+        .expect("core-only batch");
+        assert_eq!(core_only.paths, vec![PathBuf::from("upright-400.ttf")]);
+        assert!(core_only.includes_core);
+        assert!(!core_only.includes_deferred);
+    }
+
+    #[test]
+    fn background_batch_loads_only_deferred_when_core_present_and_skips_when_done() {
+        let mut core_called = false;
+        let batch = resolve_background_font_batch(
+            false,
+            false,
+            || {
+                core_called = true;
+                Some(vec![PathBuf::from("upright-400.ttf")])
+            },
+            || Some(vec![PathBuf::from("italic-400.ttf")]),
+        )
+        .expect("deferred-only batch");
+        assert!(!core_called);
+        assert_eq!(batch.paths, vec![PathBuf::from("italic-400.ttf")]);
+        assert!(!batch.includes_core);
+        assert!(batch.includes_deferred);
+
+        assert!(resolve_background_font_batch(false, true, || None, || None).is_none());
     }
 }

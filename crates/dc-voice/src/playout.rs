@@ -15,7 +15,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 
 const INGRESS_PACKET_CAP: usize = 256;
-const INGRESS_CONTROL_CAP: usize = 128;
+// Sized above Discord's 300-entry `audio_context_settings` table so initial call setup never drops user mixes.
+const INGRESS_CONTROL_CAP: usize = 1024;
 const RETIRED_DECODER_CAP: usize = 512;
 const RENDER_TAP_RING: usize = 32;
 const CLIPS_TAP_RING: usize = 32;
@@ -123,6 +124,22 @@ impl PlayoutIngress {
     }
 
     fn push_control(&mut self, control: PlayoutControl) {
+        if let PlayoutControl::SetUserMix {
+            user,
+            volume,
+            muted,
+        } = control
+            && let Some(existing) = self.controls.iter_mut().rev().find(|queued| {
+                matches!(queued, PlayoutControl::SetUserMix { user: u, .. } if *u == user)
+            })
+        {
+            *existing = PlayoutControl::SetUserMix {
+                user,
+                volume,
+                muted,
+            };
+            return;
+        }
         if self.controls.len() >= INGRESS_CONTROL_CAP {
             let _ = self.controls.pop_front();
         }
@@ -517,6 +534,7 @@ pub(crate) struct CallPlayout {
     ingress: Arc<Mutex<PlayoutIngress>>,
     core: Arc<Mutex<PlayoutCore>>,
     roster: Mutex<RosterShadow>,
+    mix_shadow: Mutex<HashMap<u64, (f32, bool)>>,
     garbage_rx: Mutex<rtrb::Consumer<Box<NetEq>>>,
     clips_rx: Mutex<rtrb::Consumer<Frame>>,
     speaking_mask: Arc<AtomicU64>,
@@ -574,6 +592,7 @@ impl CallPlayout {
             ingress,
             core,
             roster: Mutex::new(RosterShadow::default()),
+            mix_shadow: Mutex::new(HashMap::new()),
             garbage_rx: Mutex::new(garbage_rx),
             clips_rx: Mutex::new(clips_rx),
             speaking_mask,
@@ -626,14 +645,25 @@ impl CallPlayout {
         roster.ssrc_to_user.insert(ssrc, user);
         drop(roster);
 
-        self.ingress
+        let saved_mix = self
+            .mix_shadow
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push_control(PlayoutControl::AnnounceVoice {
+            .get(&user)
+            .copied();
+        let mut ing = self.ingress.lock().unwrap_or_else(|e| e.into_inner());
+        ing.push_control(PlayoutControl::AnnounceVoice {
+            user,
+            ssrc,
+            decoder,
+        });
+        if let Some((volume, muted)) = saved_mix {
+            ing.push_control(PlayoutControl::SetUserMix {
                 user,
-                ssrc,
-                decoder,
+                volume,
+                muted,
             });
+        }
         Ok(())
     }
 
@@ -661,6 +691,14 @@ impl CallPlayout {
     }
 
     pub(crate) fn set_user_mix(&self, user: u64, volume: f32, muted: bool) {
+        {
+            let mut shadow = self.mix_shadow.lock().unwrap_or_else(|e| e.into_inner());
+            if volume == 1.0 && !muted {
+                shadow.remove(&user);
+            } else {
+                shadow.insert(user, (volume, muted));
+            }
+        }
         self.ingress
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -672,6 +710,11 @@ impl CallPlayout {
     }
 
     pub(crate) fn sync_user_mix_table(&self, table: &HashMap<u64, (f32, bool)>) {
+        {
+            let mut shadow = self.mix_shadow.lock().unwrap_or_else(|e| e.into_inner());
+            shadow.clear();
+            shadow.extend(table.iter().map(|(&u, &m)| (u, m)));
+        }
         let mut ing = self.ingress.lock().unwrap_or_else(|e| e.into_inner());
         for (&user, &(volume, muted)) in table {
             ing.push_control(PlayoutControl::SetUserMix {
@@ -1126,5 +1169,33 @@ mod tests {
         dc_clips::recorder().configure(was_enabled, 30_000);
         playout.clear_clips_tap();
         assert!(playout.pop_clips_20ms().is_none());
+    }
+
+    #[test]
+    fn set_user_mix_preserves_zero_volume_past_legacy_128_control_cap() {
+        let sidechain = Arc::new(AtomicU32::new(0));
+        let playout = CallPlayout::new(sidechain);
+        let (mut reader, _) = playout.open_reader();
+
+        // Push 320 user mixes before audio pull (simulating an account with >128 saved localVolumes).
+        // User 1 is pushed first at 0.0 volume so a small ring buffer would evict it first.
+        playout.set_user_mix(1, 0.0, false);
+        for user in 2..=320u64 {
+            playout.set_user_mix(user, 0.5, false);
+        }
+        playout.announce(1, 1001).unwrap();
+
+        let pkts = opus_sine(0.05, 8);
+        for (i, p) in pkts.iter().enumerate() {
+            playout.push_packet(1001, i as u16, i as u32 * 960, p);
+        }
+        let mut half = [0.0f32; 960];
+        for _ in 0..8 {
+            let _ = reader.pull_10ms(&mut half, true);
+            assert!(
+                half.iter().all(|&s| s == 0.0),
+                "0% user volume must remain silent even after 320 queued mix controls"
+            );
+        }
     }
 }

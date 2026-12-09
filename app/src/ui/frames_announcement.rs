@@ -20,9 +20,23 @@ use serde_json::json;
 /// `DismissibleContent.COLLECTIBLES_PROFILE_FRAMES_ANNOUNCEMENT` (module 554146).
 pub(super) const CONTENT: u16 = 745;
 
+const DIALOG_WIDTH: f32 = 680.;
+const DIALOG_INNER_WIDTH: f32 = DIALOG_WIDTH - 2.;
+const DIALOG_RADIUS: f32 = 12.;
+const BANNER_INNER_RADIUS: f32 = DIALOG_RADIUS - 1.;
+const DEFAULT_BANNER_HEIGHT: f32 = 350.;
+
 const ART: &str = "https://cdn.discordapp.com/assets/content/1a3e6059912682527c3fdd25719dbee27c89e23c2c3aba2acc9348e951e5acad.jpg";
 const CARD_LOOK: &str = "https://cdn.discordapp.com/assets/content/2c67362cb5834dffecbfce5e2b725245d0120a869b0d5245f2d8d71f6a4f5be9.png";
 const CARD_GIFT: &str = "https://cdn.discordapp.com/assets/content/ac2f61afc0a4de0533067bef49b716c95e9b05bba9ec10ffa634c5ed9662a533.png";
+
+/// `background-size: 100% auto`: scaled banner height at `target_width` keeping the artwork's ratio.
+fn banner_height(width_px: u32, height_px: u32, target_width: f32) -> f32 {
+    if width_px == 0 || height_px == 0 {
+        return DEFAULT_BANNER_HEIGHT;
+    }
+    target_width * (height_px as f32 / width_px as f32)
+}
 
 /// `maybeOpenAnnouncementModal`: a verified account whose settings arrived without the content dismissed.
 pub(super) fn announcement_due(loaded: bool, verified: bool, dismissed: bool) -> bool {
@@ -131,9 +145,9 @@ impl Root {
             .opacity(pose.opacity)
             .paint_scale(pose.scale, gpui::point(0.5, 0.5))
             .relative()
-            .w(px(680.))
+            .w(px(DIALOG_WIDTH))
             .p(px(24.))
-            .rounded(px(12.))
+            .rounded(px(DIALOG_RADIUS))
             .border_1()
             .border_color(color("--border-subtle"))
             .bg(base)
@@ -144,20 +158,126 @@ impl Root {
             .gap(px(16.))
             .on_click(|_, _, cx| cx.stop_propagation())
             .children(art.map(|art| {
-                // `background_2LEGNU`: the artwork at the full width from the top, fading out by half the height.
+                // `background_2LEGNU`: `background-position: top; background-size: 100% auto` with
+                // `mask-image: linear-gradient(180deg, #000, transparent 50%)` over the ~650px dialog.
+                let height = image::ImageReader::new(std::io::Cursor::new(&art.bytes))
+                    .with_guessed_format()
+                    .ok()
+                    .and_then(|reader| reader.into_dimensions().ok())
+                    .map_or(DEFAULT_BANNER_HEIGHT, |(w, h)| {
+                        banner_height(w, h, DIALOG_INNER_WIDTH)
+                    });
                 div()
                     .absolute()
                     .top_0()
                     .left_0()
                     .right_0()
-                    // `background-size: 100% auto`: the picture's own ratio sets its height.
-                    .child(img(art).w_full())
-                    .child(div().absolute().inset_0().bg(linear_gradient(
-                        180.,
-                        linear_color_stop(clear, 0.3),
-                        linear_color_stop(base, 1.),
-                    )))
+                    .h(px(height))
+                    .rounded_t(px(BANNER_INNER_RADIUS))
+                    .overflow_hidden()
+                    .child(
+                        img(art)
+                            .size_full()
+                            .object_fit(ObjectFit::Cover)
+                            .rounded_t(px(BANNER_INNER_RADIUS)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded_t(px(BANNER_INNER_RADIUS))
+                            .bg(linear_gradient(
+                                180.,
+                                linear_color_stop(clear, 0.),
+                                linear_color_stop(base, 0.92),
+                            )),
+                    )
             }))
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(16.))
+                    .child(
+                        // `titleContainer_2LEGNU`: 200px down, 8px between the title and its line,
+                        // with `:before` (`--background-base-lower` bottom scrim) behind the copy.
+                        div()
+                            .relative()
+                            .w_full()
+                            .pt(px(200.))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(8.))
+                            .text_center()
+                            .child(
+                                div()
+                                    .absolute()
+                                    .bottom(px(-8.))
+                                    .left(px(-24.))
+                                    .right(px(-24.))
+                                    .h(px(110.))
+                                    .bg(linear_gradient(
+                                        180.,
+                                        linear_color_stop(clear, 0.),
+                                        linear_color_stop(base, 0.65),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .relative()
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .font_family(super::nitro::NITRO_FONT)
+                                    .text_size(px(32.))
+                                    .line_height(px(34.))
+                                    .font_weight(FontWeight(700.))
+                                    .text_color(color("--text-strong"))
+                                    .children(title_lines),
+                            )
+                            .child(
+                                div()
+                                    .relative()
+                                    .text_size(px(14.))
+                                    .line_height(px(18.))
+                                    .font_weight(FontWeight(500.))
+                                    .text_color(color("--text-muted"))
+                                    .child(dc_intl::t("v72/pr")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .mt(px(8.))
+                            .w_full()
+                            .flex()
+                            .gap(px(16.))
+                            .child(card(CARD_LOOK, "zOtryQ", "azn85l"))
+                            .child(card(CARD_GIFT, "Ky01Mq", "VgVDbe")),
+                    )
+                    .child(
+                        div()
+                            .mt(px(8.))
+                            .w(px((DIALOG_WIDTH - 48.) * 0.6))
+                            .flex()
+                            .child(super::modal::footer_button(
+                                super::modal::button(
+                                    "frames-announcement-browse",
+                                    dc_intl::t("c7U9yf"),
+                                    super::modal::Tone::Primary,
+                                    |this, _, cx| {
+                                        // `TAKE_ACTION`, then the Shop (`Cz` of module 110676).
+                                        this.close_frames_announcement();
+                                        this.open_shop(cx);
+                                    },
+                                ),
+                                cx,
+                            )),
+                    ),
+            )
             .child(
                 div()
                     .id("frames-announcement-close")
@@ -181,69 +301,6 @@ impl Root {
                         this.close_frames_announcement();
                         cx.notify();
                     })),
-            )
-            .child(
-                div()
-                    .relative()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(16.))
-                    .child(
-                        // `titleContainer_2LEGNU`: 200px down, 8px between the title and its line.
-                        div()
-                            .pt(px(200.))
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap(px(8.))
-                            .text_center()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .items_center()
-                                    .font_family(super::nitro::NITRO_FONT)
-                                    .text_size(px(32.))
-                                    .line_height(px(34.))
-                                    .font_weight(FontWeight(700.))
-                                    .text_color(color("--text-strong"))
-                                    .children(title_lines),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(14.))
-                                    .line_height(px(18.))
-                                    .font_weight(FontWeight(500.))
-                                    .text_color(color("--text-muted"))
-                                    .child(dc_intl::t("v72/pr")),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .mt(px(8.))
-                            .w_full()
-                            .flex()
-                            .gap(px(16.))
-                            .child(card(CARD_LOOK, "zOtryQ", "azn85l"))
-                            .child(card(CARD_GIFT, "Ky01Mq", "VgVDbe")),
-                    )
-                    .child(div().mt(px(8.)).w(px((680. - 48.) * 0.6)).flex().child(
-                        super::modal::footer_button(
-                            super::modal::button(
-                                "frames-announcement-browse",
-                                dc_intl::t("c7U9yf"),
-                                super::modal::Tone::Primary,
-                                |this, _, cx| {
-                                    // `TAKE_ACTION`, then the Shop (`Cz` of module 110676).
-                                    this.close_frames_announcement();
-                                    this.open_shop(cx);
-                                },
-                            ),
-                            cx,
-                        ),
-                    )),
             );
         Some(
             deferred(
@@ -289,5 +346,22 @@ mod tests {
         assert!(!super::announcement_due(true, false, false));
         assert!(!super::announcement_due(true, true, true));
         assert_eq!(dc_intl::t("W3MtdV"), "New in the Shop:\nProfile Frames");
+    }
+
+    #[test]
+    fn banner_height_scales_art_to_dialog_width_without_vertical_letterboxing() {
+        // The official Profile Frames banner is 1360x700 (2x); at 678px inner width it must scale
+        // to ~349px rather than keeping its intrinsic 700px height (which letterboxed 175px at top
+        // and overflowed the bottom rounded corners).
+        let h = super::banner_height(1360, 700, super::DIALOG_INNER_WIDTH);
+        assert!((h - 348.97).abs() < 0.05, "unexpected height {h}");
+        assert_eq!(
+            super::banner_height(0, 700, super::DIALOG_INNER_WIDTH),
+            super::DEFAULT_BANNER_HEIGHT
+        );
+        assert_eq!(
+            super::banner_height(1360, 0, super::DIALOG_INNER_WIDTH),
+            super::DEFAULT_BANNER_HEIGHT
+        );
     }
 }

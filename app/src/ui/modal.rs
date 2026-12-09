@@ -87,15 +87,17 @@ pub(super) struct Spec {
 }
 
 thread_local! {
-    /// The handles of dialog primary buttons, one per button id, kept across frames.
-    static PRIMARY_HANDLES: std::cell::RefCell<std::collections::HashMap<&'static str, gpui::FocusHandle>> =
+    /// The handles of dialog buttons, one per button id, kept across frames.
+    static BUTTON_HANDLES: std::cell::RefCell<std::collections::HashMap<&'static str, gpui::FocusHandle>> =
         std::cell::RefCell::default();
     /// The primary button of the dialog the current frame laid out.
     static PRIMARY_NOW: std::cell::RefCell<Option<gpui::FocusHandle>> = const { std::cell::RefCell::new(None) };
+    /// What had focus when the current frame started.
+    static FOCUSED_NOW: std::cell::RefCell<Option<gpui::FocusHandle>> = const { std::cell::RefCell::new(None) };
 }
 
-fn primary_handle(id: &'static str, cx: &mut Context<Root>) -> gpui::FocusHandle {
-    PRIMARY_HANDLES.with(|handles| {
+fn button_handle(id: &'static str, cx: &mut Context<Root>) -> gpui::FocusHandle {
+    BUTTON_HANDLES.with(|handles| {
         handles
             .borrow_mut()
             .entry(id)
@@ -110,9 +112,17 @@ fn note_primary(handle: &gpui::FocusHandle) {
     });
 }
 
-/// A frame starts: no dialog button has been laid out yet.
-pub(super) fn begin_frame() {
+/// A frame starts with `focused` having focus: no dialog button has been laid out yet.
+pub(super) fn begin_frame(focused: Option<&gpui::FocusHandle>) {
     PRIMARY_NOW.with(|now| *now.borrow_mut() = None);
+    FOCUSED_NOW.with(|now| *now.borrow_mut() = focused.cloned());
+}
+
+/// Whether a dialog button drawn with `handle` shows the focus ring: it has focus and the keyboard is in use. The ring
+/// is `hollow_ring`, 4px outside the button's border: a shadow would show through a translucent fill (Cancel's
+/// `--control-secondary-background-default`), where the official ring leaves the button as it is.
+fn ringed(handle: &gpui::FocusHandle, keyboard_mode: bool) -> bool {
+    keyboard_mode && FOCUSED_NOW.with(|now| now.borrow().as_ref() == Some(handle))
 }
 
 /// The first primary button the frame laid out in a dialog footer.
@@ -245,26 +255,25 @@ fn footer_button_shape(
     } else {
         (background, border, text)
     };
-    // The primary button of a dialog keeps a handle across frames: it is what a dialog takes focus on when it opens,
-    // so that Enter confirms it (the footer's submit button of the official confirm modals).
-    let spec_focus = spec.focus.clone().or_else(|| {
-        (matches!(spec.tone, Tone::Primary | Tone::Critical | Tone::Active)).then(|| {
-            let handle = primary_handle(spec.id, cx);
+    // Every button of a dialog keeps a handle across frames, so its ring can be drawn from it. The primary one is what
+    // a dialog takes focus on when it opens, so that Enter confirms it (the footer's submit button of the official
+    // confirm modals).
+    let handle = spec.focus.clone().unwrap_or_else(|| {
+        let handle = button_handle(spec.id, cx);
+        if matches!(spec.tone, Tone::Primary | Tone::Critical | Tone::Active) {
             note_primary(&handle);
-            handle
-        })
+        }
+        handle
     });
-    let focus = spec_focus.clone();
+    let ring = ringed(&handle, super::keyboard::keyboard_mode_on());
+    let focus = Some(handle.clone());
     let icon_only = spec.icon.is_some() && spec.label.is_empty();
-    super::keyboard::ring_when_focused(div().id(spec.id))
-        // A button of a dialog is a tab stop; Enter and Space click it (gpui turns them into the click below).
-        .when(spec_focus.is_none() && !disabled, |button| {
-            button.focusable().tab_index(0)
-        })
-        .when_some(
-            spec_focus.map(|handle| handle.tab_index(0).tab_stop(!disabled)),
-            |button, focus| button.track_focus(&focus),
-        )
+    div()
+        .id(spec.id)
+        .relative()
+        // A button of a dialog is a tab stop; Enter and Space click it.
+        .track_focus(&handle.tab_index(0).tab_stop(!disabled))
+        .when(ring, |this| this.child(super::keyboard::hollow_ring(8.)))
         .when(fill, |this| this.flex_1().min_w(px(0.)))
         .when(icon_only, |this| this.w(px(40.)).flex_none())
         .when(!fill && !icon_only, |this| {
@@ -779,8 +788,9 @@ impl Root {
                     .window_control_area(gpui::WindowControlArea::Drag)
             })
             .child(super::window_controls());
-        // Above every dialog's scrim (priorities up to 4), under the motion driver.
-        Some(deferred(bar).with_priority(5).into_any_element())
+        // Above every dialog's scrim (including Leaving Discord / CAPTCHA / shop dialogs up to 120),
+        // under tooltips (200+) and the motion driver.
+        Some(deferred(bar).with_priority(125).into_any_element())
     }
 
     /// `message_LE5yVN`: a message as it appears in a confirmation, on `--background-base-low` with a 1px ring and a
@@ -940,5 +950,24 @@ mod tests {
         assert_eq!(super::tall_modal_height(380.), 320.);
         assert_eq!(super::tall_modal_height(720.), 608.);
         assert_eq!(super::tall_modal_height(1080.), 800.);
+    }
+}
+
+// gpui's test context comes with the capture feature's `test-support`.
+#[cfg(all(test, feature = "capture"))]
+mod ring_tests {
+    use super::{begin_frame, ringed};
+
+    /// The ring is drawn on the dialog button that had focus when the frame started, with the keyboard in use only.
+    #[gpui::test]
+    fn the_focused_dialog_button_alone_is_ringed_in_keyboard_mode(cx: &mut gpui::TestAppContext) {
+        let (cancel, submit) = cx.update(|cx| (cx.focus_handle(), cx.focus_handle()));
+        begin_frame(Some(&cancel));
+        assert!(ringed(&cancel, true));
+        assert!(!ringed(&submit, true));
+        // A click gives focus without the keyboard: no ring, as the official `:focus-visible`.
+        assert!(!ringed(&cancel, false));
+        begin_frame(None);
+        assert!(!ringed(&cancel, true));
     }
 }

@@ -15,6 +15,25 @@ use gpui::{
 /// `ZOOM`: `setZoomed(true)` scales to this.
 const ZOOM: f32 = 2.5;
 
+/// Where the zoomed picture goes after a wheel turn: the zoomed viewer scrolls it as an overflowing box does, down
+/// (positive `delta.1`) shows more of its bottom and right more of its right side, and it stops where its edge meets
+/// the viewer's (an axis it does not overflow stays centred). `delta` is in pixels.
+fn zoomed_wheel_offset(
+    offset: (f32, f32),
+    delta: (f32, f32),
+    picture: (f32, f32),
+    viewport: (f32, f32),
+) -> (f32, f32) {
+    let axis = |offset: f32, delta: f32, picture: f32, viewport: f32| {
+        let reach = ((picture - viewport) / 2.).max(0.);
+        (offset - delta).clamp(-reach, reach)
+    };
+    (
+        axis(offset.0, delta.0, picture.0, viewport.0),
+        axis(offset.1, delta.1, picture.1, viewport.1),
+    )
+}
+
 fn midnight(name: &str) -> gpui::Rgba {
     rgba(Theme::Midnight.color(name))
 }
@@ -762,6 +781,43 @@ impl Root {
         cx.notify();
     }
 
+    /// The wheel over the zoomed viewer scrolls the picture (Shift+wheel sideways); unzoomed it does nothing.
+    fn lightbox_wheel(&mut self, event: &gpui::ScrollEvent, cx: &mut Context<Self>) {
+        let viewport = self.viewport;
+        let Some(open) = self.lightbox.as_mut().filter(|open| open.zoomed) else {
+            return;
+        };
+        let Some(item) = open.items.get(open.index).filter(|item| !item.is_video) else {
+            return;
+        };
+        let (x, y) = match event.delta {
+            gpui::ScrollDelta::Lines(lines) => (
+                -lines.x * super::smooth_scroll::PIXELS_PER_LINE,
+                -lines.y * super::smooth_scroll::PIXELS_PER_LINE,
+            ),
+            gpui::ScrollDelta::Pixels(pixels) => (-f32::from(pixels.x), -f32::from(pixels.y)),
+        };
+        let delta = if event.modifiers.shift && x == 0. {
+            (y, 0.)
+        } else {
+            (x, y)
+        };
+        let (width, height) = stage(open.items.len() > 1, item.width, item.height, viewport);
+        let picture = (width as f32 * ZOOM, height as f32 * ZOOM);
+        let (offset_x, offset_y) = zoomed_wheel_offset(
+            (f32::from(open.offset.x), f32::from(open.offset.y)),
+            delta,
+            picture,
+            viewport,
+        );
+        let offset = Point::new(px(offset_x), px(offset_y));
+        if offset != open.offset {
+            open.offset = offset;
+            cx.notify();
+        }
+        cx.stop_propagation();
+    }
+
     /// Save Image (`saveImage` of module 253400) or Save Video: Save As named after the file.
     fn lightbox_save(&mut self, cx: &mut Context<Self>) {
         let Some(open) = self.lightbox.as_mut() else {
@@ -1376,7 +1432,9 @@ impl Root {
                 };
                 if this.image_zoom_scroll(delta, event.modifiers.shift, cx) {
                     cx.stop_propagation();
+                    return;
                 }
+                this.lightbox_wheel(event, cx);
             }))
             .child({
                 // Not in the pinned client: with the shared transition the picture is not faded, and the controls
@@ -1811,6 +1869,37 @@ mod details_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_wheel_scrolls_a_zoomed_picture_up_to_its_edges() {
+        // A 736x552 stage zoomed 2.5x (1840x1380) in a 1280x720 viewer overflows by 280px each side across and 330px
+        // each side down.
+        let (picture, viewport) = ((1840., 1380.), (1280., 720.));
+        // A notch down (100px) moves the picture up, showing more of its bottom.
+        assert_eq!(
+            zoomed_wheel_offset((0., 0.), (0., 100.), picture, viewport),
+            (0., -100.)
+        );
+        // Shift+wheel's sideways delta moves it left; up moves it back down.
+        assert_eq!(
+            zoomed_wheel_offset((0., -100.), (100., -100.), picture, viewport),
+            (-100., 0.)
+        );
+        // It stops where its edge meets the viewer's.
+        assert_eq!(
+            zoomed_wheel_offset((0., -300.), (0., 100.), picture, viewport),
+            (0., -330.)
+        );
+        assert_eq!(
+            zoomed_wheel_offset((250., 0.), (-100., 0.), picture, viewport),
+            (280., 0.)
+        );
+        // An axis the zoomed picture does not overflow stays centred.
+        assert_eq!(
+            zoomed_wheel_offset((0., 0.), (0., 100.), (1840., 600.), viewport),
+            (0., 0.)
+        );
+    }
 
     #[test]
     fn stepping_wraps_at_both_ends() {

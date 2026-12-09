@@ -371,6 +371,9 @@ impl Root {
             .get(&channel)
             .is_some_and(|window| window.loading_more || window.ready)
         {
+            if let Some(window) = self.stores.windows.get_mut(&channel) {
+                window.error = false;
+            }
             super::plugin_hooks::message_fetch_timer::begin_fetch(channel);
             let _ = self.requests.send(Request::LoadMessages { channel });
         } else if self.channel == Some(channel) {

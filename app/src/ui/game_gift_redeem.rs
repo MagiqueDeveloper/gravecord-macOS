@@ -38,6 +38,7 @@ pub(crate) struct GameGiftRedeemModal {
 
 impl Root {
     pub(crate) fn close_game_gift_redeem(&mut self) -> bool {
+        self.cancel_rest_captcha_if(&super::rest_captcha::CaptchaContext::GameGiftRedeem);
         self.game_gift_redeem_modal.take().is_some()
     }
 
@@ -105,6 +106,30 @@ impl Root {
             self.refresh_entitlements();
             self.show_success_toast("Game gift redeemed!".to_owned(), cx);
             cx.notify();
+            return true;
+        }
+        if let Some((challenge, invalid_retry)) =
+            super::rest_captcha::parse_captcha_response(body)
+            && !code.is_empty()
+        {
+            let channel_id = self
+                .game_gift_redeem_modal
+                .as_ref()
+                .and_then(|m| m.channel_id);
+            let pending = super::rest_captcha::PendingRestRequest {
+                key: GAME_GIFT_REDEEM_KEY.to_owned(),
+                method: reqwest::Method::POST,
+                route: format!("/entitlements/gift-codes/{code}/redeem"),
+                body: Some(super::settings::gift_redeem::redeem_body(channel_id)),
+                rest_context: None,
+                context: super::rest_captcha::CaptchaContext::GameGiftRedeem,
+            };
+            self.open_rest_captcha(
+                challenge,
+                pending,
+                super::rest_captcha::invalid_retry_note(invalid_retry),
+                cx,
+            );
             return true;
         }
         if !code.is_empty() {
@@ -566,6 +591,7 @@ impl Root {
                     }))
                     .child(dialog),
             )
+            .with_priority(4)
             .into_any_element(),
         )
     }

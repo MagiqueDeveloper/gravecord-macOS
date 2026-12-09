@@ -167,7 +167,7 @@ impl Root {
 
     /// Maximum attachment size in bytes for the given guild context.
     pub(in crate::ui) fn upload_limit_for_guild(&self, guild: Option<dc_state::Id>) -> u64 {
-        limit(self.premium(), self.guild_features(guild))
+        limit(self.account_premium(), self.guild_features(guild))
     }
 
     /// Current account/guild maximum attachment size in bytes.
@@ -182,7 +182,12 @@ impl Root {
         existing: usize,
         guild: Option<dc_state::Id>,
     ) -> bool {
-        match check(sizes, existing, self.premium(), self.guild_features(guild)) {
+        match check(
+            sizes,
+            existing,
+            self.account_premium(),
+            self.guild_features(guild),
+        ) {
             Ok(()) => false,
             Err(error) => {
                 self.upload_error = Some(error);
