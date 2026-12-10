@@ -2813,7 +2813,7 @@ impl Root {
                                     .bg(color("--background-mod-subtle"))
                                     .overflow_hidden()
                                     .child(div().max_h(px(220.)).overflow_hidden().child(
-                                        self.bio(&topic, super::hsla("--text-default"), cx),
+                                        self.markup_lines(&topic, super::hsla("--text-default"), cx),
                                     )),
                             ),
                     )

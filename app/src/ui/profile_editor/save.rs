@@ -794,6 +794,16 @@ mod tests {
         );
     }
 
+    /// A bio's line breaks go to the API as they are, inside the JSON string.
+    #[test]
+    fn a_multi_line_bio_is_sent_with_its_line_breaks() {
+        let mut p = Pending::new(None);
+        p.bio = Some("- item\n- item\n- item".into());
+        let w = p.profile_write(&Equipped::default()).unwrap();
+        assert_eq!(w.body, json!({"bio": "- item\n- item\n- item"}));
+        assert!(w.body.to_string().contains(r#""- item\n- item\n- item""#));
+    }
+
     #[test]
     fn collectibles_keep_the_other_kind() {
         let mut p = Pending::new(None);

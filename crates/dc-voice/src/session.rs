@@ -20,7 +20,7 @@ use crate::{
         OutboundStats, OutboundVideoStats, RtcStatsSnapshot, RtcStatsStore, TransportStats,
     },
     rtp::{self, MAX_PACKET, Mode, Transport},
-    signal::{self, CLOSE_DISCONNECTED, Context, DaveAt, Ids, MAX_SIGNAL},
+    signal::{self, CLOSE_DISCONNECTED, CodecTable, Context, DaveAt, Ids, MAX_SIGNAL, VideoCodec},
     video::{
         RemoteFrame, VideoHub, VideoSource,
         receive::{self, Decoders, Receivers},
@@ -847,7 +847,15 @@ pub(crate) async fn run(
     let mut remote_speaking = activity::RemoteSpeaking::default();
     let mut speakers_at = Instant::now();
     let mut speaking_buf: Vec<u64> = Vec::with_capacity(crate::dave::MAX_PARTICIPANTS);
+    struct ClearClipsSpeakingOnDrop;
+    impl Drop for ClearClipsSpeakingOnDrop {
+        fn drop(&mut self) {
+            dc_clips::recorder().clear_speaking();
+        }
+    }
+    let _clear_clips_speaking = ClearClipsSpeakingOnDrop;
     let mut last_speakers = BTreeSet::new();
+    let mut consented_clips = BTreeSet::new();
     let mut clients = BTreeSet::new();
     let mut stats_at = Instant::now() + Duration::from_millis(250);
     let mut fps_at = Instant::now() + Duration::from_secs(1);
@@ -861,7 +869,12 @@ pub(crate) async fn run(
 
     // Video: what arrives from the others, and our camera.
     let hub = shared.hub.clone();
-    let mut receivers = Receivers::default();
+    let mut codecs = CodecTable::build(
+        dc_media::video_capabilities(),
+        signal::disabled_encode_codecs(),
+        false,
+    );
+    let mut receivers = Receivers::with_codecs(codecs.clone());
     let mut decoders = Decoders::new(hub.clone(), |_| VideoSource::Camera);
     let mut wants_video = false;
     let mut wants_video_at = Instant::now();
@@ -1214,7 +1227,8 @@ pub(crate) async fn run(
                     send_pacer.tick(&capture, enabled && !muted, now.into_std(), &mut send_steps)
                 };
                 local_activity = if (enabled || waiting) && !muted {
-                    activity::local_hold(latest.as_ref(), prefs().processing.push_to_talk(), local_activity)
+                    let bridge_jitter = waiting && !prefs().processing.push_to_talk();
+                    activity::local_hold(latest.as_ref(), bridge_jitter, local_activity)
                 } else {
                     0
                 };
@@ -1289,27 +1303,16 @@ pub(crate) async fn run(
                     hub.clear_stream_audio();
                 }
                 was_playout_active = playout_active;
-                // Combined voice track for the clip buffer (off when no live stream tap is attached): local mic plus consented remote speakers.
-                let remote_clips = if playout_active {
-                    playout.pop_clips_20ms()
+                // Per-user voice tracks for the clip buffer (`{userId}:voice`): local mic plus each consented remote speaker.
+                for local in &sent_voice {
+                    dc_clips::recorder().push_user_voice(own, local);
+                }
+                if playout_active {
+                    while let Some((user_id, remote)) = playout.pop_user_clips_20ms() {
+                        dc_clips::recorder().push_user_voice(user_id, &remote);
+                    }
                 } else {
                     playout.clear_clips_tap();
-                    None
-                };
-                match (sent_voice.first().copied(), remote_clips) {
-                    (Some(mut mixed), Some(remote)) => {
-                        for (sample, r) in mixed.iter_mut().zip(remote.iter()) {
-                            *sample = (*sample + *r).clamp(-1.0, 1.0);
-                        }
-                        dc_clips::recorder().push_voice(&mixed);
-                    }
-                    (Some(local), None) => dc_clips::recorder().push_voice(&local),
-                    (None, Some(remote)) => dc_clips::recorder().push_voice(&remote),
-                    (None, None) => {}
-                }
-                // A tick that carried more than one frame: the rest of the microphone goes in too.
-                for local in sent_voice.iter().skip(1) {
-                    dc_clips::recorder().push_voice(local);
                 }
                 // Video never gates audio: every step here fails alone.
                 secure = enabled && dave.media_secure();
@@ -1328,6 +1331,24 @@ pub(crate) async fn run(
                 if secure {
                     // Repairs that expired since the last packet; arrivals are handed over as they come.
                     video_tally[2] += receive::hand_over(&mut receivers, &mut decoders, &mut dave, now);
+                    let unsupported = decoders.take_unsupported();
+                    if !unsupported.is_empty() {
+                        let mut changed = false;
+                        for failed in unsupported {
+                            if codecs.disable_decode(failed) {
+                                changed = true;
+                            }
+                        }
+                        if changed && ws.is_some() && transport.is_some() && !resuming {
+                            text_or_resume(
+                                &mut ws,
+                                &mut reconnect,
+                                true,
+                                signal::session_update(&codecs),
+                            )
+                            .await?;
+                        }
+                    }
                     if let (Some(crypto), Some(socket)) = (transport.as_mut(), udp.as_ref()) {
                         for (header, body) in receivers.feedback(ssrc, now) {
                             // Feedback is best effort: a failed send is only a lost datagram.
@@ -1410,6 +1431,13 @@ pub(crate) async fn run(
                 }
                 if camera.is_some() && !video_announced && ws.is_some() && transport.is_some() && !discovering && !resuming {
                     let mut sender = VideoSender::new(video_ssrc, rtx_ssrc, CAMERA_MIN_BITRATE, CALL_START_BITRATE, CAMERA_MAX_BITRATE);
+                    if let Some(h264) = codecs.entry_for(VideoCodec::H264) {
+                        sender.set_codec(
+                            VideoCodec::H264,
+                            h264.payload_type,
+                            h264.rtx_payload_type,
+                        );
+                    }
                     sender.set_framerate(camera::FPS);
                     sender.set_keyframe_interval(keyframe_interval);
                     sender.set_round_trip(
@@ -1612,9 +1640,13 @@ pub(crate) async fn run(
                         current.insert(own);
                     }
                     for user in last_speakers.difference(&current) {
+                        dc_clips::recorder().push_speaking(*user, false);
                         emit(&events, Event::SpeakingChanged { user_id: *user, speaking: false });
                     }
                     for user in current.difference(&last_speakers) {
+                        if *user == own || consented_clips.contains(user) {
+                            dc_clips::recorder().push_speaking(*user, true);
+                        }
                         emit(&events, Event::SpeakingChanged { user_id: *user, speaking: true });
                     }
                     // Global attenuation follows who speaks: this client, and anyone else.
@@ -1701,8 +1733,8 @@ pub(crate) async fn run(
                         inbound.entry(src.user).or_default().video = Some(InboundVideoStats {
                             ssrc: src.ssrc,
                             rtx_ssrc: src.rtx_ssrc,
-                            codec: "H264",
-                            payload_type: rtp::H264_PAYLOAD_TYPE,
+                            codec: src.codec.wire_name(),
+                            payload_type: src.payload_type,
                             width: dec.as_ref().map_or(0, |d| d.width),
                             height: dec.as_ref().map_or(0, |d| d.height),
                             bytes_received: src.bytes_received,
@@ -1758,7 +1790,9 @@ pub(crate) async fn run(
                         ssrc: vs.video_ssrc,
                         rtx_ssrc: vs.rtx_ssrc,
                         codec: "H264",
-                        payload_type: rtp::H264_PAYLOAD_TYPE,
+                        payload_type: video_sender
+                            .as_ref()
+                            .map_or(rtp::H264_PAYLOAD_TYPE, VideoSender::payload_type),
                         bitrate_target: avail_bitrate,
                         bitrate_actual: est.as_ref().map_or(0, |e| e.encoder_rate),
                         bytes_sent: vs.bytes_sent,
@@ -1851,7 +1885,7 @@ pub(crate) async fn run(
                     routing_time_ms = Some(elapsed_ms);
                     log_ws_stage_ok("call", "udp_discovery", &diag_host, diag_port, elapsed_ms, None);
                     let mode = mode.ok_or("Missing voice encryption mode")?;
-                    text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::select_protocol(address, port, mode, &credentials.rtc_connection_id)).await?;
+                    text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::select_protocol(address, port, mode, &credentials.rtc_connection_id, &codecs)).await?;
                     emit(&events, Event::ProtocolSelected);
                     discovering = false;
                     continue;
@@ -2142,7 +2176,11 @@ pub(crate) async fn run(
                                     return Ok(refuse(&mut ws, close::DAVE_DOWNGRADE_REFUSED, DaveAt::Init.as_str()).await);
                                 }
                                 let key = signal::session_description(data, mode)?;
-                                transport = Some(Transport::new(mode, &key));
+                                transport = Some(Transport::with_codecs(
+                                    mode,
+                                    &key,
+                                    codecs.payload_types(),
+                                ));
                                 secured_at = Some(Instant::now());
                                 last_healthy_at = Instant::now();
                                 log_ws_stage_ok(
@@ -2195,7 +2233,14 @@ pub(crate) async fn run(
                                 if let (Ok(user_id), Some(flags)) =
                                     (signal::id(data, "user_id"), data["flags"].as_u64())
                                 {
-                                    playout.set_user_clips(user_id, (flags & 2) != 0);
+                                    let allow = (flags & 2) != 0;
+                                    if allow {
+                                        consented_clips.insert(user_id);
+                                    } else {
+                                        consented_clips.remove(&user_id);
+                                        dc_clips::recorder().push_speaking(user_id, false);
+                                    }
+                                    playout.set_user_clips(user_id, allow);
                                     emit(&events, Event::Flags { user_id, flags });
                                 }
                             }
@@ -2221,6 +2266,8 @@ pub(crate) async fn run(
                                 let user = signal::id(data, "user_id")?;
                                 playout.remove(user);
                                 remote_speaking.remove(user);
+                                consented_clips.remove(&user);
+                                dc_clips::recorder().push_speaking(user, false);
                                 playout.set_user_clips(user, false);
                                 receivers.remove(user);
                                 decoders.remove(user);

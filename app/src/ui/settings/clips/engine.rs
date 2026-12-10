@@ -225,8 +225,13 @@ enum SaveFailure {
     Error(String),
 }
 
-/// Cuts the window, makes the thumbnail and writes the file. Runs off the interface thread.
-fn run_save(dir: PathBuf, mut meta: ClipMetadata) -> Result<Saved, SaveFailure> {
+/// Cuts the window, populates speaking participants/timeline/auto-clip metadata, makes the thumbnail,
+/// and writes the file. Runs off the interface thread.
+fn run_save(
+    dir: PathBuf,
+    mut meta: ClipMetadata,
+    auto_trigger: Option<dc_clips::AutoClipTrigger>,
+) -> Result<Saved, SaveFailure> {
     let snapshot = match dc_clips::recorder().snapshot() {
         Ok(snapshot) => snapshot,
         Err(SnapshotError::WarmingUp) => return Err(SaveFailure::WarmingUp),
@@ -234,6 +239,43 @@ fn run_save(dir: PathBuf, mut meta: ClipMetadata) -> Result<Saved, SaveFailure> 
     };
     meta.application_name = snapshot.source.name.clone();
     meta.application_id = snapshot.source.application_id.clone();
+    // Union existing participants (`[me]`) with everyone who spoke or contributed a voice track.
+    for uid in &snapshot.speaking_users {
+        let id_str = uid.to_string();
+        if !meta.users.contains(&id_str) {
+            meta.users.push(id_str);
+        }
+    }
+    // Prepend speaking transitions and anchor `decision.timestamp = snapshot.end_ms` so the
+    // speaking overlay aligns exactly with `[snapshot.start_ms, snapshot.end_ms]`.
+    let mut timeline = snapshot.speaking_timeline.clone();
+    if let Some(trigger) = auto_trigger {
+        meta.clip_method = "auto".to_owned();
+        let decision = trigger.decision_json(snapshot.end_ms);
+        timeline.push(decision.clone());
+        meta.decision = Some(decision);
+        meta.audio_events = Some(trigger.audio_events_json(snapshot.start_ms, snapshot.duration_ms));
+        let duration_s = snapshot.duration_ms as f64 / 1000.0;
+        let start_s = trigger.trim_start_ms.saturating_sub(snapshot.start_ms) as f64 / 1000.0;
+        let end_s = (trigger.trim_end_ms.saturating_sub(snapshot.start_ms) as f64 / 1000.0)
+            .min(duration_s);
+        if end_s >= start_s + 5.0 && (start_s > 0.5 || end_s + 0.5 < duration_s) {
+            meta.edit_metadata = Some(serde_json::json!({
+                "start": start_s,
+                "end": end_s,
+                "applicationAudio": true,
+                "voiceAudio": true,
+                "soundboardAudio": true,
+                "crop": {"preset": "original"},
+            }));
+        }
+    } else {
+        let signal = serde_json::json!({"type": "manual"});
+        let decision = serde_json::json!({"signal": signal, "timestamp": snapshot.end_ms});
+        timeline.push(decision.clone());
+        meta.decision = Some(decision);
+    }
+    meta.timeline = timeline;
     meta.thumbnail = thumbnail(&snapshot.first_keyframe);
     let path = dir.join(dc_clips::file_name(&meta.application_name, &meta.id));
     let size = snapshot
@@ -249,11 +291,24 @@ fn run_save(dir: PathBuf, mut meta: ClipMetadata) -> Result<Saved, SaveFailure> 
 }
 
 impl Root {
+    /// Whether Nitro Tier 2 Auto Clipping is active for this account.
+    pub(in crate::ui) fn clips_autoclip_active(&self) -> bool {
+        self.stores.account.premium_type == Some(2)
+            && self.clips_enabled()
+            && self
+                .clips
+                .store
+                .settings
+                .enable_autoclipping
+                .unwrap_or(false)
+    }
+
     /// The account's tier decides whether the recorder may keep anything; it is read where it can change (the
     /// connection opening, a stream starting, a setting changing).
     pub(in crate::ui) fn clips_sync_engine(&mut self) {
         self.clips.engine.listed.set(self.clips_listed());
         self.clips.engine.configure(&self.clips.store.settings);
+        dc_clips::recorder().set_autoclip_enabled(self.clips_autoclip_active());
     }
 
     /// The game the decoupled path records changed (`getVisibleGame()`): `None` when there is none or it has no window.
@@ -339,6 +394,7 @@ impl Root {
                     .update(cx, |this, cx| {
                         #[cfg(any(windows, target_os = "macos"))]
                         this.clips_sync_capture(cx);
+                        this.clips_poll_autoclip(cx);
                         this.clips_ui_tick(cx);
                     })
                     .is_err()
@@ -361,7 +417,7 @@ impl Root {
         let location = self.clips.store.settings.storage_location.clone();
         let location_set = !location.is_empty() && location != DEFAULT_LOCATION;
         let enabled = self.clips_enabled();
-        let own_stream = self.own_stream_active();
+        let own_stream = self.own_stream_active() && dc_clips::recorder().is_stream_attached();
         let engine = &mut self.clips.engine;
         if !engine.test_game
             && let Some(current) = engine.game.as_mut()
@@ -775,10 +831,10 @@ impl Root {
             let watched = id.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { run_save(dir, meta) })
+                .spawn(async move { run_save(dir, meta, None) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.clips_save_finished(&watched, result, sound, cx);
+                this.clips_save_finished(&watched, result, Some(sound), false, cx);
             });
         })
         .detach();
@@ -799,11 +855,121 @@ impl Root {
         SaveStart::Started
     }
 
+    /// Polls the real-time Nitro Auto Clipping detector on the 1-second tick and triggers a silent save when due.
+    fn clips_poll_autoclip(&mut self, cx: &mut Context<Self>) {
+        if !self.clips_autoclip_active() || self.clips.engine.in_flight >= MAX_SAVES_IN_FLIGHT {
+            return;
+        }
+        let Some(trigger) = dc_clips::recorder().take_due_autoclip() else {
+            return;
+        };
+        self.clips_save_auto(trigger, cx);
+    }
+
+    /// Saves a Nitro Auto Clip silently (no shutter sound, smart-trimmed to the highlight moment) and
+    /// enforces the configured `max_auto_clips` cap by pruning oldest unstarred auto clips.
+    fn clips_save_auto(&mut self, trigger: dc_clips::AutoClipTrigger, cx: &mut Context<Self>) {
+        let location = self.clips.store.settings.storage_location.clone();
+        if location == DEFAULT_LOCATION || location.is_empty() {
+            return;
+        }
+        self.clips.engine.in_flight += 1;
+        let toast_msg = match trigger.kind {
+            dc_clips::SignalKind::Shouting => "Auto Clip captured (Shouting)",
+            dc_clips::SignalKind::Laughter => "Auto Clip captured (LOL)",
+        };
+        self.clips.engine.note(format!(
+            "CLIPS_SAVE_CLIP_START clipMethod=auto signal={}",
+            trigger.kind.as_str()
+        ));
+        let me = self
+            .stores
+            .current_user
+            .as_ref()
+            .map(|user| user.id.to_string())
+            .into_iter()
+            .collect::<Vec<_>>();
+        let mut meta = ClipMetadata::new_manual(
+            uuid::Uuid::new_v4().to_string(),
+            epoch_ms(),
+            String::new(),
+            me,
+        );
+        meta.clip_method = "auto".to_owned();
+        if let Some(call) = &self.call {
+            meta.channel_id = Some(call.channel.to_string());
+            meta.guild_id = (call.guild != 0).then(|| call.guild.to_string());
+        }
+        let id = meta.id.clone();
+        let dir = PathBuf::from(location);
+        let debug_toast = self.clips.store.settings.debug_tooltips_enabled;
+        cx.spawn(async move |this, cx| {
+            let watched = id.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { run_save(dir, meta, Some(trigger)) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.clips_save_finished(&watched, result, None, true, cx);
+                if debug_toast && !crate::storage::is_capture_run() {
+                    this.show_app_toast(toast_msg, cx);
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Removes the oldest unstarred auto clips when the total auto-clip count exceeds `max_auto_clips`.
+    fn clips_prune_auto_clips(&mut self, cx: &mut Context<Self>) {
+        let limit = self.clips.store.settings.max_auto_clips as usize;
+        if limit == 0 {
+            return;
+        }
+        let mut auto_clips: Vec<(u64, String, PathBuf, bool)> = self
+            .clips
+            .engine
+            .clips
+            .values()
+            .filter(|clip| clip.meta.clip_method == "auto")
+            .map(|clip| {
+                (
+                    clip.meta.created_at,
+                    clip.meta.id.clone(),
+                    clip.filepath.clone(),
+                    clip.meta.is_favorite.unwrap_or(false),
+                )
+            })
+            .collect();
+        if auto_clips.len() <= limit {
+            return;
+        }
+        auto_clips.sort_by_key(|(created, _, _, _)| *created);
+        let mut excess = auto_clips.len() - limit;
+        for (_, id, path, fav) in auto_clips {
+            if excess == 0 {
+                break;
+            }
+            if fav {
+                continue;
+            }
+            self.clips.engine.clips.remove(&id);
+            self.clips.engine.new_clip_ids.retain(|new| *new != id);
+            if let Some(Some(old)) = self.clips.engine.ui.pictures.borrow_mut().remove(&id) {
+                cx.drop_image(old, None);
+            }
+            self.clips.engine.ui.thumb_fallback.borrow_mut().forget(&id);
+            let _ = std::fs::remove_file(&path);
+            excess -= 1;
+        }
+    }
+
     fn clips_save_finished(
         &mut self,
         id: &str,
         result: Result<Saved, SaveFailure>,
-        sound: dc_voice::sound::Handle,
+        sound: Option<dc_voice::sound::Handle>,
+        is_auto: bool,
         cx: &mut Context<Self>,
     ) {
         match result {
@@ -815,40 +981,50 @@ impl Root {
                     clip.meta.length
                 ));
                 self.clips.engine.clip_saved(clip);
-                self.clips_after_save(cx);
-                if !crate::storage::is_capture_run() {
-                    self.show_success_toast("Clip saved".to_owned(), cx);
+                if is_auto {
+                    self.clips_prune_auto_clips(cx);
+                } else {
+                    self.clips_after_save(cx);
+                    if !crate::storage::is_capture_run() {
+                        self.show_success_toast("Clip saved".to_owned(), cx);
+                    }
                 }
             }
             Err(SaveFailure::WarmingUp) => {
                 // A no-op that gives the counter back: the sound stops, nothing is shown.
-                sound.stop();
+                if let Some(sound) = sound {
+                    sound.stop();
+                }
                 self.clips.engine.in_flight = self.clips.engine.in_flight.saturating_sub(1);
                 self.clips.engine.note(format!(
                     "CLIPS_SAVE_CLIP_NO_OP reason={}",
                     NoOp::BufferWarmingUp.code()
                 ));
-                if !crate::storage::is_capture_run() {
+                if !is_auto && !crate::storage::is_capture_run() {
                     self.show_app_toast("Clip buffer is still warming up", cx);
                 }
             }
             Err(SaveFailure::Error(message)) => {
                 // `CLIPS_SAVE_CLIP_ERROR`: the sound stops, `clip_error` plays, "Unable to save clip" is shown.
-                sound.stop();
-                crate::sounds::play_with("clip_error", SAVE_SOUND_VOLUME, Output::Default);
+                if let Some(sound) = sound {
+                    sound.stop();
+                }
                 self.clips.engine.in_flight = self.clips.engine.in_flight.saturating_sub(1);
                 self.clips
                     .engine
                     .note(format!("CLIPS_SAVE_CLIP_ERROR {message}"));
-                self.clips.engine.note("sound clip_error volume=0.5");
-                self.clips
-                    .engine
-                    .note("notification \"Unable to save clip\" (not drawn: no capture of it)");
-                if !crate::storage::is_capture_run() {
-                    self.show_app_toast("Unable to save clip", cx);
-                    self.overlay_clip_notice("1ZbZuh", cx);
+                if !is_auto {
+                    crate::sounds::play_with("clip_error", SAVE_SOUND_VOLUME, Output::Default);
+                    self.clips.engine.note("sound clip_error volume=0.5");
+                    self.clips
+                        .engine
+                        .note("notification \"Unable to save clip\" (not drawn: no capture of it)");
+                    if !crate::storage::is_capture_run() {
+                        self.show_app_toast("Unable to save clip", cx);
+                        self.overlay_clip_notice("1ZbZuh", cx);
+                    }
+                    self.clips.engine.last_error = Some(message);
                 }
-                self.clips.engine.last_error = Some(message);
             }
         }
         cx.notify();

@@ -248,6 +248,8 @@ thread_local! {
     static MAIN_HWND: Cell<usize> = const { Cell::new(0) };
     /// GPUI window id of the watched main window so occlusion pauses only the main window, never popouts.
     static MAIN_WINDOW_ID: Cell<u64> = const { Cell::new(0) };
+    /// GPUI window id of the in-game overlay's window (0 while there is none), see [`set_overlay_window`].
+    static OVERLAY_WINDOW_ID: Cell<u64> = const { Cell::new(0) };
     /// When the main window entered `WindowVisibility::Hidden`, cleared when shown again.
     static HIDDEN_AT: Cell<Option<Instant>> = const { Cell::new(None) };
     /// Latest `HIDES` generation for which `HiddenAgain` already executed, preventing duplicate purges.
@@ -515,6 +517,28 @@ fn apply_occlusion_transition(root: &Entity<Root>, occluded: bool, cx: &mut App)
     });
 }
 
+/// Capture runs only: the id of the main window `watch_window` registered.
+#[cfg(feature = "capture")]
+pub(crate) fn main_window_id() -> u64 {
+    MAIN_WINDOW_ID.get()
+}
+
+/// Capture runs only: the main window counts as completely covered by another application's window (or not), as the
+/// occlusion poll decides outside a harness run, which leaves a capture run's window alone.
+#[cfg(feature = "capture")]
+pub(crate) fn harness_occlude(occluded: bool, cx: &mut App) {
+    stop_occlusion_poll();
+    OCCLUDED.set(occluded);
+    super::motion::set_window_visible(effective_shown());
+    let main_id = MAIN_WINDOW_ID.get();
+    for handle in cx.windows() {
+        if handle.window_id().as_u64() == main_id {
+            let _ = handle.update(cx, |_, window, _| window.set_occluded(occluded));
+            break;
+        }
+    }
+}
+
 /// Clears occlusion state and cancels any background poll when the main window regains focus.
 /// Returns `true` if the window was previously occluded so the caller can trigger a resume redraw.
 pub(crate) fn on_window_focused(window: &Window) -> bool {
@@ -532,7 +556,7 @@ pub(crate) fn on_window_focused(window: &Window) -> bool {
 /// Returns `true` if occlusion cleared (`true -> false`) so the caller can schedule a redraw without
 /// re-entrantly updating `Root`.
 pub(crate) fn on_window_unfocused(weak: WeakEntity<Root>, window: &Window, cx: &mut App) -> bool {
-    if !SHOWN.get() || !client_unfocused(cx) {
+    if !SHOWN.get() || !main_in_background(cx) {
         stop_occlusion_poll();
         let was_occluded = OCCLUDED.replace(false);
         super::motion::set_window_visible(effective_shown());
@@ -564,9 +588,9 @@ pub(crate) fn on_window_unfocused(weak: WeakEntity<Root>, window: &Window, cx: &
                         poll_gen,
                         OCCLUSION_POLL_GEN.get(),
                         SHOWN.get(),
-                        client_unfocused(cx),
+                        main_in_background(cx),
                     ) {
-                        if !client_unfocused(cx) && OCCLUDED.replace(false) {
+                        if !main_in_background(cx) && OCCLUDED.replace(false) {
                             super::motion::set_window_visible(effective_shown());
                             sync_main_window_occluded(false, cx);
                             if let Some(root) = weak.upgrade() {
@@ -656,6 +680,26 @@ pub(crate) fn client_unfocused(cx: &gpui::App) -> bool {
     super::voice_video::client_unfocused(cx)
 }
 
+/// Records the in-game overlay's window (`None` once it is closed). The overlay sits over the game: it taking the
+/// keyboard when unlocked leaves the main window exactly as covered as it was.
+pub(crate) fn set_overlay_window(id: Option<u64>) {
+    OVERLAY_WINDOW_ID.set(id.unwrap_or(0));
+}
+
+/// Whether the main window's occlusion is watched: no window of the client is focused, or the focused one is the
+/// in-game overlay.
+fn main_in_background(cx: &gpui::App) -> bool {
+    main_in_background_for(
+        client_unfocused(cx),
+        cx.active_window().map(|handle| handle.window_id().as_u64()),
+        OVERLAY_WINDOW_ID.get(),
+    )
+}
+
+fn main_in_background_for(client_unfocused: bool, active: Option<u64>, overlay: u64) -> bool {
+    client_unfocused || (overlay != 0 && active == Some(overlay))
+}
+
 /// Whether the releases run (a perf run can measure without them: `GRAVECORD_PERF_LEGACY=release`).
 fn enabled() -> bool {
     #[cfg(feature = "capture")]
@@ -696,7 +740,7 @@ pub(crate) fn watch_window(root: &Entity<Root>, window: &mut Window) {
                     window.set_occluded(false);
                 }
                 false
-            } else if client_unfocused(cx) {
+            } else if main_in_background(cx) {
                 on_window_unfocused(root.downgrade(), window, cx)
             } else {
                 on_window_focused(window)
@@ -1219,5 +1263,52 @@ mod tests {
         assert!(!should_continue_occlusion_poll(2, 3, true, true));
         assert!(!should_continue_occlusion_poll(3, 3, false, true));
         assert!(!should_continue_occlusion_poll(3, 3, true, false));
+    }
+
+    #[test]
+    fn the_overlay_taking_focus_keeps_the_main_window_in_the_background() {
+        // No window of the client focused, or only the overlay over the game: the main window stays watched.
+        assert!(main_in_background_for(true, None, 7));
+        assert!(main_in_background_for(false, Some(7), 7));
+        // The main window or a popout focused: the user can see the client.
+        assert!(!main_in_background_for(false, Some(3), 7));
+        assert!(!main_in_background_for(false, Some(7), 0));
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod focus_tests {
+    use gpui::{IntoElement, Render, TestAppContext, Window, div};
+
+    struct Blank;
+
+    impl Render for Blank {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    /// Unlocking the overlay hands it the keyboard while the game still covers the main window: the occlusion poll
+    /// must go on (and keep the main window from drawing) instead of taking the overlay for the client in front.
+    #[gpui::test]
+    fn the_occlusion_poll_survives_the_overlay_taking_focus(cx: &mut TestAppContext) {
+        let main = cx.add_window(|_, _| Blank);
+        let overlay = cx.add_window(|_, _| Blank);
+        super::set_overlay_window(Some(overlay.window_id().as_u64()));
+        let watched = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                super::should_continue_occlusion_poll(1, 1, true, super::main_in_background(cx))
+            })
+        };
+        overlay
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert!(watched(cx), "the overlay in front of the game");
+        main.update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!watched(cx), "the main window in front");
+        super::set_overlay_window(None);
     }
 }

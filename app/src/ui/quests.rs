@@ -214,6 +214,8 @@ pub(super) struct State {
     pub video_modal_seq: u64,
     /// Active desktop Play Quest heartbeat timers keyed by quest ID (module 378187).
     pub(super) active_heartbeats: std::collections::HashMap<String, ActiveQuestHeartbeat>,
+    /// `PLAY_ACTIVITY` quests with `MANUAL_HEARTBEAT_INITIALIZATION` unlocked by `QUEST_START_TIMER`.
+    pub(super) manual_activity_heartbeats: std::collections::HashSet<String>,
     pub heartbeat_seq: u64,
     /// Pending quest REST requests saved for CAPTCHA challenge retries.
     pub(super) pending_claims: std::collections::HashMap<String, dc_state::quests::QuestRequest>,
@@ -251,6 +253,7 @@ impl Default for State {
             video_modal: None,
             video_modal_seq: 0,
             active_heartbeats: std::collections::HashMap::new(),
+            manual_activity_heartbeats: std::collections::HashSet::new(),
             heartbeat_seq: 0,
             pending_claims: std::collections::HashMap::new(),
             pending_bounty_claims: std::collections::HashMap::new(),
@@ -706,6 +709,7 @@ impl Root {
                         self.quests.pending_enrolls.remove(qid);
                         if self.apply_quest_rest_status(qid, &body).is_some() {
                             self.sync_quest_heartbeats(cx);
+                            self.push_activity_quest_enrollment(qid, cx);
                         }
                     } else if let Some((challenge, invalid_retry)) =
                         super::rest_captcha::parse_captcha_response(&body)
@@ -769,6 +773,13 @@ impl Root {
                         self.put_app_toast(msg, false, cx);
                     }
                 } else if let Some(qid) = key.strip_prefix("quests:heartbeat:") {
+                    if !failed && body["ok"].as_bool() == Some(true) {
+                        // `QUESTS_SEND_HEARTBEAT_SUCCESS` (module 859703) marks the quest before merging its status.
+                        self.quests
+                            .store
+                            .progressing_on_desktop
+                            .insert(qid.to_owned());
+                    }
                     if !failed
                         && let Some((resolved_id, completed)) =
                             self.apply_quest_rest_status(qid, &body)
@@ -1071,23 +1082,19 @@ impl Root {
         Some((qid, completed))
     }
 
+    /// `calculateHeartbeatDurationMs` of module 378187: a minute, or the time left plus a second once less than a
+    /// minute is left.
     fn heartbeat_delay_for(&self, quest_id: &str) -> std::time::Duration {
-        let remaining_ms = self
-            .quests
-            .store
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let store = &self.quests.store;
+        let delay = store
             .quests
             .iter()
-            .find(|q| q.id == quest_id)
-            .map(|q| {
-                let d = q.task_details();
-                ((d.target_seconds - d.progress_seconds).max(0.0) * 1000.0) as u64
-            })
-            .unwrap_or(60_000);
-        let delay = if remaining_ms <= 60_000 {
-            (remaining_ms + 1_000).clamp(5_000, 61_000)
-        } else {
-            60_000
-        };
+            .find(|q| q.id == quest_id && q.user_status.is_some())
+            .map_or(60_000, |q| {
+                let d = q.task_details_at(now_ms, store.is_progressing_on_desktop(quest_id));
+                heartbeat_delay_ms(d.target_seconds, d.progress_seconds)
+            });
         std::time::Duration::from_millis(delay)
     }
 
@@ -1158,6 +1165,11 @@ impl Root {
             .as_ref()
             .map(|(k, title)| (k.as_str(), title.as_str()));
         let linked = self.quest_linked_apps_map();
+        let running_activity = self
+            .activities
+            .running
+            .as_ref()
+            .map(|r| r.application_id.as_str());
         matching_quest_heartbeats(
             &self.quests.store.quests,
             self.detect.store.running_games(),
@@ -1165,6 +1177,8 @@ impl Root {
             &linked,
             &rpc_activities,
             active_stream,
+            running_activity,
+            &self.quests.manual_activity_heartbeats,
             now_ms,
         )
     }
@@ -1301,6 +1315,57 @@ impl Root {
                 false,
             );
             self.schedule_quest_heartbeat(qid, generation, cx);
+        }
+    }
+
+    /// Terminates active `PLAY_ACTIVITY` heartbeats when an embedded/frame activity stops
+    /// (`FRAME_STOP` of module 378187) and refreshes quest state if a quest matched `app_id`.
+    pub(super) fn terminate_activity_quest_heartbeats(&mut self, app_id: &str) {
+        self.quests.manual_activity_heartbeats.clear();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let to_stop: Vec<String> = self
+            .quests
+            .active_heartbeats
+            .iter()
+            .filter(|(qid, entry)| {
+                entry.stream_key.is_none()
+                    && (entry.application_id == app_id
+                        || entry.application_id == dc_state::quests::ANY_ACTIVITY_APP_ID)
+                    && self
+                        .quests
+                        .store
+                        .quests
+                        .iter()
+                        .find(|q| q.id == **qid)
+                        .is_some_and(|q| q.is_play_activity())
+            })
+            .map(|(qid, _)| qid.clone())
+            .collect();
+        for qid in to_stop {
+            if let Some(prev) = self.quests.active_heartbeats.remove(&qid)
+                && self
+                    .quests
+                    .store
+                    .quests
+                    .iter()
+                    .find(|q| q.id == qid)
+                    .is_some_and(|q| q.is_actively_enrolled(now_ms))
+            {
+                self.send_quest_heartbeat_now(
+                    &qid,
+                    None,
+                    Some(prev.application_id.as_str()),
+                    None,
+                    true,
+                );
+            }
+        }
+        let has_matching_quest = self.quests.store.quests.iter().any(|q| {
+            q.is_enrolled()
+                && (q.activity_application_id() == Some(app_id) || q.is_any_activity_quest())
+        });
+        if has_matching_quest {
+            self.quests_connection_open();
         }
     }
 
@@ -3703,6 +3768,17 @@ fn find_matching_app(
     None
 }
 
+/// The arithmetic of `calculateHeartbeatDurationMs` (module 378187): `MINUTE` is 60000 and `SECOND` 1000 ms
+/// (module 927813).
+pub(super) fn heartbeat_delay_ms(target_seconds: f64, progress_seconds: f64) -> u64 {
+    let remaining = ((target_seconds - progress_seconds) * 1000.).max(0.);
+    if remaining <= 60_000. {
+        remaining as u64 + 1_000
+    } else {
+        60_000
+    }
+}
+
 /// Matches running non-launcher games against actively enrolled desktop Play Quests (`378187`).
 #[allow(dead_code)]
 pub(super) fn matching_play_quest_heartbeats(
@@ -3711,15 +3787,28 @@ pub(super) fn matching_play_quest_heartbeats(
     now_ms: i64,
 ) -> std::collections::BTreeMap<String, (String, Option<String>)> {
     let empty_linked = std::collections::HashMap::new();
-    matching_quest_heartbeats(quests, running, &[], &empty_linked, &[], None, now_ms)
-        .into_iter()
-        .filter(|(_, target)| target.stream_key.is_none())
-        .map(|(qid, target)| (qid, (target.application_id, target.executable_path)))
-        .collect()
+    let empty_manual = std::collections::HashSet::new();
+    matching_quest_heartbeats(
+        quests,
+        running,
+        &[],
+        &empty_linked,
+        &[],
+        None,
+        None,
+        &empty_manual,
+        now_ms,
+    )
+    .into_iter()
+    .filter(|(_, target)| target.stream_key.is_none())
+    .map(|(qid, target)| (qid, (target.application_id, target.executable_path)))
+    .collect()
 }
 
-/// Matches actively enrolled Play-on-Desktop and Stream-on-Desktop Quests against detected games,
-/// non-game apps, local RPC activities, and an active Go Live stream (`378187`).
+/// Matches actively enrolled Play-on-Desktop, Stream-on-Desktop, and Play-Activity Quests against
+/// detected games, non-game apps, local RPC activities, an active Go Live stream, and the running
+/// embedded/frame activity (`378187`).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn matching_quest_heartbeats(
     quests: &[Quest],
     running: &[dc_state::running_games::Game],
@@ -3727,6 +3816,8 @@ pub(super) fn matching_quest_heartbeats(
     linked_apps: &std::collections::HashMap<String, Vec<String>>,
     rpc_activities: &[serde_json::Value],
     active_stream: Option<(&str, &str)>,
+    running_activity_app_id: Option<&str>,
+    manual_activity_heartbeats: &std::collections::HashSet<String>,
     now_ms: i64,
 ) -> std::collections::BTreeMap<String, QuestHeartbeatTarget> {
     let mut active = std::collections::BTreeMap::new();
@@ -3782,6 +3873,31 @@ pub(super) fn matching_quest_heartbeats(
                         application_id: app_ids[0].clone(),
                         executable_path: None,
                         stream_key: Some(stream_key.to_owned()),
+                    },
+                );
+            }
+        }
+        if quest.is_play_activity()
+            && let Some(running_app) = running_activity_app_id
+            && (!quest.requires_manual_heartbeat_init()
+                || manual_activity_heartbeats.contains(&quest.id))
+        {
+            if quest.play_activity_application_id() == Some(running_app) {
+                active.insert(
+                    quest.id.clone(),
+                    QuestHeartbeatTarget {
+                        application_id: running_app.to_owned(),
+                        executable_path: None,
+                        stream_key: None,
+                    },
+                );
+            } else if quest.is_any_activity_quest() {
+                active.insert(
+                    quest.id.clone(),
+                    QuestHeartbeatTarget {
+                        application_id: dc_state::quests::ANY_ACTIVITY_APP_ID.to_owned(),
+                        executable_path: None,
+                        stream_key: None,
                     },
                 );
             }
@@ -5631,6 +5747,7 @@ mod tests {
         }))
         .unwrap();
         let empty_linked = std::collections::HashMap::new();
+        let empty_manual = std::collections::HashSet::new();
         let broad = matching_quest_heartbeats(
             &[rpc_q, stream_q],
             &games,
@@ -5638,6 +5755,8 @@ mod tests {
             &empty_linked,
             &rpc,
             Some(("guild:10:20:30", "Starfall Client")),
+            None,
+            &empty_manual,
             now_ms,
         );
         assert_eq!(broad.get("q_rpc").map(|t| t.application_id.as_str()), Some("222"));
@@ -5776,6 +5895,7 @@ mod tests {
             ..Default::default()
         }];
         let linked = std::collections::HashMap::new();
+        let empty_manual = std::collections::HashSet::new();
         let matched = matching_quest_heartbeats(
             &[ng_quest],
             &[],
@@ -5783,6 +5903,8 @@ mod tests {
             &linked,
             &[],
             None,
+            None,
+            &empty_manual,
             1_767_312_000_000,
         );
         assert_eq!(
@@ -5793,5 +5915,106 @@ mod tests {
                 stream_key: None,
             })
         );
+    }
+
+    #[test]
+    fn play_activity_heartbeats_respect_manual_init_and_any_activity() {
+        let now_ms = 1_767_312_000_000_i64;
+        let auto_q = Quest::from_value(&serde_json::json!({
+            "id": "q_act_auto",
+            "config": {
+                "id": "q_act_auto",
+                "config_version": 2,
+                "starts_at": "2026-01-01T00:00:00Z",
+                "expires_at": "2099-01-01T00:00:00Z",
+                "application": {"id": "9001", "name": "Quest MiniGame"},
+                "messages": {"quest_name": "MiniGame Quest", "game_title": "Quest MiniGame", "game_publisher": "Pub"},
+                "task_config_v2": {
+                    "tasks": {
+                        "PLAY_ACTIVITY": {"type": "PLAY_ACTIVITY", "target": 180, "applications": [{"id": "9001"}]}
+                    }
+                },
+                "rewards_config": {"rewards": [], "platforms": [1]}
+            },
+            "user_status": {"quest_id": "q_act_auto", "enrolled_at": "2026-01-01T00:00:00Z"}
+        }))
+        .unwrap();
+        let manual_q = Quest::from_value(&serde_json::json!({
+            "id": "q_act_manual",
+            "config": {
+                "id": "q_act_manual",
+                "config_version": 2,
+                "starts_at": "2026-01-01T00:00:00Z",
+                "expires_at": "2099-01-01T00:00:00Z",
+                "features": [dc_state::quests::feature::MANUAL_HEARTBEAT_INITIALIZATION],
+                "application": {"id": "9001", "name": "Quest MiniGame"},
+                "messages": {"quest_name": "Manual Quest", "game_title": "Quest MiniGame", "game_publisher": "Pub"},
+                "task_config_v2": {
+                    "tasks": {
+                        "PLAY_ACTIVITY": {"type": "PLAY_ACTIVITY", "target": 180, "applications": [{"id": "9001"}]}
+                    }
+                },
+                "rewards_config": {"rewards": [], "platforms": [1]}
+            },
+            "user_status": {"quest_id": "q_act_manual", "enrolled_at": "2026-01-01T00:00:00Z"}
+        }))
+        .unwrap();
+        let any_q = Quest::from_value(&serde_json::json!({
+            "id": "q_act_any",
+            "config": {
+                "id": "q_act_any",
+                "config_version": 2,
+                "starts_at": "2026-01-01T00:00:00Z",
+                "expires_at": "2099-01-01T00:00:00Z",
+                "application": {"id": dc_state::quests::ANY_ACTIVITY_APP_ID, "name": "Any Activity"},
+                "messages": {"quest_name": "Any Activity Quest", "game_title": "Any Activity", "game_publisher": "Pub"},
+                "task_config_v2": {
+                    "tasks": {
+                        "PLAY_ACTIVITY": {"type": "PLAY_ACTIVITY", "target": 300, "applications": [{"id": dc_state::quests::ANY_ACTIVITY_APP_ID}]}
+                    }
+                },
+                "rewards_config": {"rewards": [], "platforms": [1]}
+            },
+            "user_status": {"quest_id": "q_act_any", "enrolled_at": "2026-01-01T00:00:00Z"}
+        }))
+        .unwrap();
+
+        let linked = std::collections::HashMap::new();
+        let mut manual = std::collections::HashSet::new();
+        let quests = [auto_q, manual_q, any_q];
+
+        // Before QUEST_START_TIMER: auto + any match, manual waits.
+        let before = matching_quest_heartbeats(
+            &quests,
+            &[],
+            &[],
+            &linked,
+            &[],
+            None,
+            Some("9001"),
+            &manual,
+            now_ms,
+        );
+        assert_eq!(before.get("q_act_auto").map(|t| t.application_id.as_str()), Some("9001"));
+        assert!(!before.contains_key("q_act_manual"));
+        assert_eq!(
+            before.get("q_act_any").map(|t| t.application_id.as_str()),
+            Some(dc_state::quests::ANY_ACTIVITY_APP_ID)
+        );
+
+        // After QUEST_START_TIMER: manual quest starts heartbeating too.
+        manual.insert("q_act_manual".to_owned());
+        let after = matching_quest_heartbeats(
+            &quests,
+            &[],
+            &[],
+            &linked,
+            &[],
+            None,
+            Some("9001"),
+            &manual,
+            now_ms,
+        );
+        assert_eq!(after.get("q_act_manual").map(|t| t.application_id.as_str()), Some("9001"));
     }
 }

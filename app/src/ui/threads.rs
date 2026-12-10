@@ -404,10 +404,12 @@ impl Root {
             .collect()
     }
 
-    /// `container_reDhww`: a joined, active thread under its channel: the 10x19 spine 24px in, the link 36px in, the row the sidebar's full 294px.
+    /// `container_reDhww`: a joined, active thread under its channel: the 10x19 spine 24px in, the link 36px in,
+    /// right edge aligned with sibling channel rows (`sidebar_row_width() + 8.0`, 294px at default 303px sidebar).
     pub(super) fn thread_rows(&self, parent: Id, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let threads = self.sidebar_threads(parent);
         let count = threads.len();
+        let row_width = self.sidebar_row_width() + 8.;
         let now = chrono::Utc::now();
         let parent_nsfw = self
             .current_guild()
@@ -437,7 +439,7 @@ impl Root {
                         }),
                     )
                     .relative()
-                    .w(px(294.))
+                    .w(px(row_width))
                     .h(px(34.))
                     .when(unread && !selected, |this| {
                         this.child(
@@ -497,7 +499,13 @@ impl Root {
                                 } else {
                                     color("--channels-default")
                                 })
-                                .child(div().flex_1().truncate().child(thread.name.clone()))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .truncate()
+                                        .child(thread.name.clone()),
+                                )
                                 .children(self.channel_badges_for_thread(&thread, parent_nsfw, cx))
                                 .children(
                                     super::unread_badges::animated_number(

@@ -7,12 +7,14 @@
 //! as the user's own; other participants' voices are not recorded here, because the permission that decides it (the
 //! RTC connection flag `ALLOW_VOICE_RECORDING` of each participant) is not read by this client yet.
 use crate::audio::TrackEncoder;
+use crate::autoclip::{AutoClipDetector, AutoClipTrigger};
 use crate::buffer::{
     AudioPacket, AudioRing, MAX_VIDEO_BYTES, PACKET_MS, VideoFrame, VideoRing, now_ms,
 };
 use crate::metadata::ClipMetadata;
 use crate::mp4::{self, AudioInput, VideoInput, VideoSample};
 use crate::sps;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::{self, BufWriter};
 use std::path::Path;
@@ -25,6 +27,18 @@ use tracing::{debug, warn};
 const AUDIO_SLACK_MS: u64 = 4_000;
 /// Gaps shorter than this between audio packets are capture jitter, not silence.
 const GAP_MS: i64 = 30;
+/// Maximum allowed PTS jump between two adjacent video frames (5 seconds at 90 kHz). Larger gaps indicate a
+/// codec/capture stall and are trimmed or clamped so one frame never stretches across a whole clip.
+const MAX_FRAME_GAP_TICKS: u64 = 5 * mp4::VIDEO_TIMESCALE as u64;
+/// Maximum retained speaking transitions in the rolling buffer.
+const MAX_SPEAKING_EVENTS: usize = 4_096;
+
+#[derive(Clone, Copy, Debug)]
+struct SpeakingEvent {
+    at_ms: u64,
+    user_id: u64,
+    speaking: bool,
+}
 
 /// `qtSJxb`: the application name of a clip that has no source name.
 pub const UNKNOWN_SOURCE: &str = "Unknown";
@@ -104,7 +118,14 @@ struct Inner {
     source: Option<SourceInfo>,
     video: VideoRing,
     application: TrackBuf,
-    voice: TrackBuf,
+    /// Per-user voice tracks (`0` for legacy untagged voice -> `"voice"`, `uid > 0` -> `"{uid}:voice"`).
+    voices: BTreeMap<u64, TrackBuf>,
+    /// Rolling speaking state transitions for the clip's `timeline` overlay.
+    speaking_events: VecDeque<SpeakingEvent>,
+    /// Users currently speaking in the active voice call (persists across capture restarts).
+    currently_speaking: BTreeSet<u64>,
+    /// Real-time Nitro auto-clipping audio excitement detector.
+    autoclip: AutoClipDetector,
     length_ms: u64,
     max_bytes: usize,
 }
@@ -116,7 +137,10 @@ impl Inner {
             source: None,
             video: VideoRing::default(),
             application: TrackBuf::new(2),
-            voice: TrackBuf::new(1),
+            voices: BTreeMap::new(),
+            speaking_events: VecDeque::new(),
+            currently_speaking: BTreeSet::new(),
+            autoclip: AutoClipDetector::default(),
             length_ms: 30_000,
             max_bytes: MAX_VIDEO_BYTES,
         }
@@ -126,13 +150,27 @@ impl Inner {
         self.source = None;
         self.video.clear();
         self.application.clear();
-        self.voice.clear();
+        self.voices.clear();
+        self.speaking_events.clear();
+        self.autoclip.reset();
     }
 
-    fn track(&mut self, track: Track) -> &mut TrackBuf {
-        match track {
-            Track::Application => &mut self.application,
-            Track::Voice => &mut self.voice,
+    fn evict_voices(&mut self, now: u64, keep: u64) {
+        self.voices.retain(|_, buf| {
+            buf.ring.evict(now, keep);
+            !buf.ring.is_empty()
+        });
+    }
+
+    fn evict_speaking(&mut self, now: u64) {
+        let cutoff = now.saturating_sub(self.length_ms.saturating_add(AUDIO_SLACK_MS * 2));
+        while self.speaking_events.len() > MAX_SPEAKING_EVENTS
+            || self
+                .speaking_events
+                .front()
+                .is_some_and(|ev| ev.at_ms < cutoff)
+        {
+            self.speaking_events.pop_front();
         }
     }
 }
@@ -140,8 +178,10 @@ impl Inner {
 /// The process-wide recorder.
 pub struct Recorder {
     enabled: AtomicBool,
-    /// The generation of the attached stream, 0 when none is.
+    /// The generation of the attached stream or game capture, 0 when none is.
     live: AtomicU64,
+    /// The generation attached by Go Live (`attach_stream`), 0 when the source is standalone game capture or none.
+    stream_generation: AtomicU64,
     next_generation: AtomicU64,
     inner: Mutex<Inner>,
 }
@@ -151,6 +191,7 @@ pub fn standalone() -> &'static Recorder {
     Box::leak(Box::new(Recorder {
         enabled: AtomicBool::new(false),
         live: AtomicU64::new(0),
+        stream_generation: AtomicU64::new(0),
         next_generation: AtomicU64::new(1),
         inner: Mutex::new(Inner::new()),
     }))
@@ -162,6 +203,7 @@ pub fn recorder() -> &'static Recorder {
     RECORDER.get_or_init(|| Recorder {
         enabled: AtomicBool::new(false),
         live: AtomicU64::new(0),
+        stream_generation: AtomicU64::new(0),
         next_generation: AtomicU64::new(1),
         inner: Mutex::new(Inner::new()),
     })
@@ -184,10 +226,33 @@ impl Recorder {
             inner.video.evict(now, length, keep);
             let slack = length + AUDIO_SLACK_MS;
             inner.application.ring.evict(now, slack);
-            inner.voice.ring.evict(now, slack);
+            inner.evict_voices(now, slack);
+            inner.evict_speaking(now);
         } else {
             inner.free_media();
         }
+    }
+
+    /// Enables or disables real-time Nitro auto-clipping signal detection.
+    pub fn set_autoclip_enabled(&self, enabled: bool) {
+        self.lock().autoclip.set_enabled(enabled);
+    }
+
+    /// Returns a due auto-clip trigger once its post-trigger delay has elapsed.
+    pub fn take_due_autoclip(&self) -> Option<AutoClipTrigger> {
+        self.take_due_autoclip_at(now_ms())
+    }
+
+    /// [`Recorder::take_due_autoclip`] with an explicit clock for tests.
+    pub fn take_due_autoclip_at(&self, now: u64) -> Option<AutoClipTrigger> {
+        if !self.is_enabled() || !self.has_source() {
+            return None;
+        }
+        let mut inner = self.lock();
+        if inner.video.is_empty() {
+            return None;
+        }
+        inner.autoclip.take_due(now)
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -199,9 +264,17 @@ impl Recorder {
         !self.lock().video.is_empty()
     }
 
-    /// Whether a stream is attached (the Go Live path has a source).
+    /// Whether a stream or game capture is attached.
     pub fn has_source(&self) -> bool {
         self.live.load(Ordering::Acquire) != 0
+    }
+
+    /// Whether a Go Live stream (via [`Recorder::attach_stream`]) is currently feeding the recorder.
+    /// Returns `false` when Go Live is using a codec Clips does not consume (e.g. H.265/AV1) so standalone
+    /// game capture can continue recording Clips unaffected.
+    pub fn is_stream_attached(&self) -> bool {
+        let live = self.live.load(Ordering::Acquire);
+        live != 0 && self.stream_generation.load(Ordering::Acquire) == live
     }
 
     /// The app says what the stream it is about to start shows (the name becomes the clip's application name). Taken by
@@ -222,15 +295,13 @@ impl Recorder {
         }
     }
 
-    /// A stream of ours went live: a tap its sender feeds. The buffer starts empty. The source is what the app
-    /// announced, or "Unknown" (the string `qtSJxb`, module 160330) when it did not.
-    pub fn attach(&'static self) -> Tap {
+    fn attach_inner(&'static self, is_stream: bool) -> Tap {
         let mut inner = self.lock();
         let source = inner.announced.take().unwrap_or_else(|| SourceInfo {
             name: UNKNOWN_SOURCE.to_owned(),
             application_id: None,
         });
-        self.attach_locked(&mut inner, source)
+        self.attach_locked(&mut inner, source, is_stream)
     }
 
     /// A game capture may take an empty recorder without consuming the next Go Live source.
@@ -240,19 +311,32 @@ impl Recorder {
         if !self.is_enabled() || self.has_source() {
             return None;
         }
-        Some(self.attach_locked(&mut inner, source))
+        Some(self.attach_locked(&mut inner, source, false))
     }
 
-    fn attach_locked(&'static self, inner: &mut Inner, source: SourceInfo) -> Tap {
+    fn attach_locked(&'static self, inner: &mut Inner, source: SourceInfo, is_stream: bool) -> Tap {
         let generation = self.next_generation.fetch_add(1, Ordering::AcqRel);
         inner.free();
         inner.source = Some(source);
         self.live.store(generation, Ordering::Release);
-        debug!("clip buffer attached");
+        self.stream_generation
+            .store(if is_stream { generation } else { 0 }, Ordering::Release);
+        debug!(is_stream, "clip buffer attached");
         Tap {
             recorder: self,
             generation,
         }
+    }
+
+    /// A standalone game capture went live: a tap its encoder feeds. The buffer starts empty. The source is what the app
+    /// announced, or "Unknown" (the string `qtSJxb`, module 160330) when it did not.
+    pub fn attach(&'static self) -> Tap {
+        self.attach_inner(false)
+    }
+
+    /// A Go Live H.264 stream of ours went live: takes over the clip buffer and marks [`Self::is_stream_attached`].
+    pub fn attach_stream(&'static self) -> Tap {
+        self.attach_inner(true)
     }
 
     /// The stream ended: nothing stays in memory.
@@ -263,6 +347,7 @@ impl Recorder {
             .compare_exchange(generation, 0, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
+            self.stream_generation.store(0, Ordering::Release);
             inner.free();
             debug!("clip buffer freed");
         }
@@ -273,27 +358,92 @@ impl Recorder {
         self.enabled.load(Ordering::Acquire) && self.live.load(Ordering::Acquire) == generation
     }
 
-    /// The user's own voice, as the call sends it (mono, 48 kHz, after processing). Recorded when a stream is live and
-    /// clipping is on; the official rule for the local user's audio (`setClipRecordUser(me, "audio", ...)`).
+    /// Legacy single-track voice push (recorded as `"voice"`). Prefer [`Self::push_user_voice`].
     pub fn push_voice(&'static self, samples: &[f32]) {
+        self.push_user_voice(0, samples);
+    }
+
+    /// One participant's voice (mono, 48 kHz). Recorded as `"{user_id}:voice"` when `user_id > 0` (or `"voice"`
+    /// for `0`), allowing per-person muting in the clip editor and feeding the auto-clip excitement detector.
+    pub fn push_user_voice(&'static self, user_id: u64, samples: &[f32]) {
+        self.push_user_voice_at(user_id, samples, now_ms());
+    }
+
+    /// [`Recorder::push_user_voice`] with an explicit timestamp for tests.
+    pub fn push_user_voice_at(&'static self, user_id: u64, samples: &[f32], now: u64) {
         let generation = self.live.load(Ordering::Acquire);
-        if generation == 0 {
+        if generation == 0 || !self.recording(generation) {
             return;
         }
-        Tap {
-            recorder: self,
-            generation,
+        let mut inner = self.lock();
+        if self.live.load(Ordering::Acquire) != generation {
+            return;
         }
-        .push_audio(Track::Voice, samples);
+        inner
+            .voices
+            .entry(user_id)
+            .or_insert_with(|| TrackBuf::new(1))
+            .push(samples, now);
+        inner.autoclip.on_voice_samples(user_id, samples, now);
+        let keep = inner.length_ms + AUDIO_SLACK_MS;
+        inner.evict_voices(now, keep);
+    }
+
+    /// Records a voice participant speaking transition (`true` = started speaking, `false` = stopped)
+    /// for the clip's `timeline` overlay and participant list.
+    pub fn push_speaking(&self, user_id: u64, speaking: bool) {
+        self.push_speaking_at(user_id, speaking, now_ms());
+    }
+
+    /// [`Recorder::push_speaking`] with an explicit timestamp for tests.
+    pub fn push_speaking_at(&self, user_id: u64, speaking: bool, now: u64) {
+        if user_id == 0 {
+            return;
+        }
+        let mut inner = self.lock();
+        let changed = if speaking {
+            inner.currently_speaking.insert(user_id)
+        } else {
+            inner.currently_speaking.remove(&user_id)
+        };
+        if changed && self.is_enabled() && self.has_source() {
+            inner.speaking_events.push_back(SpeakingEvent {
+                at_ms: now,
+                user_id,
+                speaking,
+            });
+            inner.evict_speaking(now);
+        }
+    }
+
+    /// Clears active voice call speakers (called when leaving or resetting a voice session).
+    pub fn clear_speaking(&self) {
+        let now = now_ms();
+        let mut inner = self.lock();
+        let recording = self.is_enabled() && self.has_source();
+        let active: Vec<u64> = std::mem::take(&mut inner.currently_speaking)
+            .into_iter()
+            .collect();
+        if recording {
+            for user_id in active {
+                inner.speaking_events.push_back(SpeakingEvent {
+                    at_ms: now,
+                    user_id,
+                    speaking: false,
+                });
+            }
+            inner.evict_speaking(now);
+        }
     }
 
     /// Bytes of video and the number of audio packets held, for the log.
     pub fn held(&self) -> (usize, usize, usize) {
         let inner = self.lock();
+        let voice_packets: usize = inner.voices.values().map(|buf| buf.ring.len()).sum();
         (
             inner.video.bytes(),
             inner.application.ring.len(),
-            inner.voice.ring.len(),
+            voice_packets,
         )
     }
 
@@ -329,7 +479,7 @@ impl Recorder {
             .ok_or(SnapshotError::NoParameterSets)?;
         let info = sps::parse(&params.0).ok_or(SnapshotError::NoParameterSets)?;
         // The window ends where the picture parameters change (a restarted encoder): one clip, one size.
-        let frames: Vec<&VideoFrame> = window
+        let mut frames: Vec<&VideoFrame> = window
             .iter()
             .enumerate()
             .take_while(|(index, frame)| {
@@ -337,13 +487,29 @@ impl Recorder {
             })
             .map(|(_, frame)| *frame)
             .collect();
+        // If there is a multi-second PTS stall in the middle of the window (e.g. a capture/codec glitch),
+        // prefer starting from the latest keyframe after the stall so a single frozen frame never dominates.
+        if let Some(gap_idx) = frames
+            .windows(2)
+            .enumerate()
+            .filter_map(|(idx, pair)| {
+                (pair[1].pts.saturating_sub(pair[0].pts) > MAX_FRAME_GAP_TICKS).then_some(idx + 1)
+            })
+            .next_back()
+            && let Some(rel_kf) = frames[gap_idx..].iter().position(|frame| frame.keyframe)
+        {
+            frames = frames[gap_idx + rel_kf..].to_vec();
+        }
         let first_arrival = frames[0].arrival_ms;
         let last_arrival = frames[frames.len() - 1].arrival_ms;
         let mut samples = Vec::with_capacity(frames.len());
         let mut fallback = 3_000u32;
         for (index, frame) in frames.iter().enumerate() {
             let duration = match frames.get(index + 1) {
-                Some(next) => (next.pts - frame.pts).min(u64::from(u32::MAX)) as u32,
+                Some(next) => next
+                    .pts
+                    .saturating_sub(frame.pts)
+                    .min(MAX_FRAME_GAP_TICKS) as u32,
                 None => fallback,
             };
             if duration > 0 {
@@ -369,27 +535,96 @@ impl Recorder {
             .sum::<u64>()
             * 1000
             / u64::from(mp4::VIDEO_TIMESCALE);
-        let end_of_clip = first_arrival + duration_ms.max(last_arrival - first_arrival);
+        let end_of_clip = first_arrival + duration_ms.max(last_arrival.saturating_sub(first_arrival));
         let mut audio = Vec::new();
-        for (name, buf, channels) in [
-            ("application", &mut inner.application, 2u8),
-            ("voice", &mut inner.voice, 1u8),
-        ] {
+        {
+            let packets = inner.application.ring.cut(first_arrival, end_of_clip);
+            if !packets.is_empty() {
+                let pre_skip = inner
+                    .application
+                    .encoder
+                    .as_mut()
+                    .map_or(312, TrackEncoder::pre_skip);
+                audio.push(AudioInput {
+                    name: "application".to_owned(),
+                    channels: 2,
+                    pre_skip,
+                    packets: continuous(&packets, first_arrival, &TrackEncoder::silence(2)),
+                });
+            }
+        }
+        let mut speaking_users_set: BTreeSet<u64> = BTreeSet::new();
+        for (&uid, buf) in &mut inner.voices {
             let packets = buf.ring.cut(first_arrival, end_of_clip);
             if packets.is_empty() {
                 continue;
             }
-            let pre_skip = match buf.encoder.as_mut() {
-                Some(encoder) => encoder.pre_skip(),
-                None => 312,
+            let pre_skip = buf.encoder.as_mut().map_or(312, TrackEncoder::pre_skip);
+            let name = if uid == 0 {
+                "voice".to_owned()
+            } else {
+                speaking_users_set.insert(uid);
+                format!("{uid}:voice")
             };
             audio.push(AudioInput {
-                name: name.to_owned(),
-                channels,
+                name,
+                channels: 1,
                 pre_skip,
-                packets: continuous(&packets, first_arrival, &TrackEncoder::silence(channels)),
+                packets: continuous(&packets, first_arrival, &TrackEncoder::silence(1)),
             });
         }
+
+        // Build speaking timeline for `[first_arrival, end_of_clip]`.
+        let mut active_at_start: BTreeSet<u64> = BTreeSet::new();
+        let mut saw_event_for: BTreeSet<u64> = BTreeSet::new();
+        for ev in &inner.speaking_events {
+            if ev.at_ms <= first_arrival {
+                saw_event_for.insert(ev.user_id);
+                if ev.speaking {
+                    active_at_start.insert(ev.user_id);
+                } else {
+                    active_at_start.remove(&ev.user_id);
+                }
+            }
+        }
+        // Anyone currently speaking who started before the ring retained events was active at clip start.
+        for &uid in &inner.currently_speaking {
+            let has_event_in_window = inner
+                .speaking_events
+                .iter()
+                .any(|ev| ev.user_id == uid && ev.at_ms > first_arrival && ev.at_ms <= end_of_clip);
+            if !saw_event_for.contains(&uid) && !has_event_in_window {
+                active_at_start.insert(uid);
+            }
+        }
+        let mut speaking_timeline = Vec::new();
+        for &uid in &active_at_start {
+            speaking_users_set.insert(uid);
+            speaking_timeline.push(serde_json::json!({
+                "timestamp": first_arrival,
+                "signal": {
+                    "type": "speaking",
+                    "userId": uid.to_string(),
+                    "speakingFlags": 1,
+                }
+            }));
+        }
+        for ev in &inner.speaking_events {
+            if ev.at_ms > first_arrival && ev.at_ms <= end_of_clip {
+                if ev.speaking {
+                    speaking_users_set.insert(ev.user_id);
+                }
+                speaking_timeline.push(serde_json::json!({
+                    "timestamp": ev.at_ms,
+                    "signal": {
+                        "type": "speaking",
+                        "userId": ev.user_id.to_string(),
+                        "speakingFlags": if ev.speaking { 1 } else { 0 },
+                    }
+                }));
+            }
+        }
+
         // The thumbnail's input: the parameter sets, then the first keyframe, so it decodes on its own.
         let mut first_keyframe = Vec::new();
         for nal in [&params.0, &params.1] {
@@ -405,6 +640,8 @@ impl Recorder {
             video,
             audio,
             first_keyframe,
+            speaking_timeline,
+            speaking_users: speaking_users_set.into_iter().collect(),
         })
     }
 }
@@ -414,7 +651,9 @@ impl Inner {
     fn free_media(&mut self) {
         self.video.clear();
         self.application.clear();
-        self.voice.clear();
+        self.voices.clear();
+        self.speaking_events.clear();
+        self.autoclip.reset();
     }
 }
 
@@ -489,9 +728,23 @@ impl Tap {
         if self.recorder.live.load(Ordering::Acquire) != self.generation {
             return;
         }
-        inner.track(track).push(samples, now);
         let keep = inner.length_ms + AUDIO_SLACK_MS;
-        inner.track(track).ring.evict(now, keep);
+        match track {
+            Track::Application => {
+                inner.application.push(samples, now);
+                inner.application.ring.evict(now, keep);
+                inner.autoclip.on_application_samples(samples, now);
+            }
+            Track::Voice => {
+                inner
+                    .voices
+                    .entry(0)
+                    .or_insert_with(|| TrackBuf::new(1))
+                    .push(samples, now);
+                inner.autoclip.on_voice_samples(0, samples, now);
+                inner.evict_voices(now, keep);
+            }
+        }
     }
 
     /// Whether clipping is on and this tap's stream is the live one: its pictures are kept.
@@ -531,6 +784,10 @@ pub struct Snapshot {
     pub audio: Vec<AudioInput>,
     /// The first picture (a keyframe, Annex B, with the parameter sets in front), for the thumbnail.
     pub first_keyframe: Vec<u8>,
+    /// Speaking transitions recorded during `[start_ms, end_ms]` for `ClipMetadata.timeline`.
+    pub speaking_timeline: Vec<serde_json::Value>,
+    /// User IDs who spoke or contributed a voice track during `[start_ms, end_ms]`.
+    pub speaking_users: Vec<u64>,
 }
 
 impl Snapshot {
@@ -615,6 +872,7 @@ mod tests {
             data: vec![0, 0, 0, 1, 0x41, 1],
             keyframe: false,
             timestamp: 0,
+            codec: dc_media::VideoCodec::H264,
         });
         assert_eq!(recorder.snapshot().err(), Some(SnapshotError::NotReady));
         tap.finish();
@@ -662,6 +920,7 @@ mod tests {
             data: vec![0, 0, 0, 1, 0x65, 1, 2, 3],
             keyframe: true,
             timestamp: 0,
+            codec: dc_media::VideoCodec::H264,
         });
         tap.push_audio(Track::Application, &vec![0.1; 1920 * 3]);
         let (video, application, _) = recorder.held();
@@ -673,6 +932,7 @@ mod tests {
             data: vec![0, 0, 0, 1, 0x65, 1],
             keyframe: true,
             timestamp: 9,
+            codec: dc_media::VideoCodec::H264,
         });
         assert_eq!(recorder.held(), (0, 0, 0));
     }
@@ -688,6 +948,7 @@ mod tests {
                     data: vec![0, 0, 0, 1, if i == 0 { 0x65 } else { 0x41 }, i as u8],
                     keyframe: i == 0,
                     timestamp: i * 3_000,
+                    codec: dc_media::VideoCodec::H264,
                 },
                 u64::from(i) * 33,
             );
@@ -698,9 +959,10 @@ mod tests {
             let inner = recorder.lock();
             assert!(inner.video.capacity() > 0);
             assert!(inner.application.ring.capacity() > 0);
-            assert!(inner.voice.ring.capacity() > 0);
+            let voice = inner.voices.get(&0).expect("legacy voice track");
+            assert!(voice.ring.capacity() > 0);
             assert!(inner.application.encoder.is_some());
-            assert!(inner.voice.encoder.is_some());
+            assert!(voice.encoder.is_some());
         }
 
         // Disabling clipping frees video + audio ring capacities and Opus encoders immediately.
@@ -709,9 +971,8 @@ mod tests {
             let inner = recorder.lock();
             assert_eq!(inner.video.capacity(), 0);
             assert_eq!(inner.application.ring.capacity(), 0);
-            assert_eq!(inner.voice.ring.capacity(), 0);
+            assert!(inner.voices.is_empty());
             assert!(inner.application.encoder.is_none());
-            assert!(inner.voice.encoder.is_none());
         }
 
         // Re-enabling, buffering again, and detaching (`tap.finish()`) also shrinks all capacities to 0.
@@ -721,6 +982,7 @@ mod tests {
                 data: vec![0, 0, 0, 1, 0x65, 1, 2, 3],
                 keyframe: true,
                 timestamp: 0,
+                codec: dc_media::VideoCodec::H264,
             },
             2_000,
         );
@@ -731,9 +993,99 @@ mod tests {
         let inner = recorder.lock();
         assert_eq!(inner.video.capacity(), 0);
         assert_eq!(inner.application.ring.capacity(), 0);
-        assert_eq!(inner.voice.ring.capacity(), 0);
+        assert!(inner.voices.is_empty());
         assert!(inner.application.encoder.is_none());
-        assert!(inner.voice.encoder.is_none());
+    }
+
+    #[test]
+    fn attach_stream_distinguishes_go_live_from_standalone_capture() {
+        let recorder = standalone();
+        recorder.configure(true, 30_000);
+        let game = recorder.attach();
+        assert!(recorder.has_source());
+        assert!(!recorder.is_stream_attached());
+
+        let stream = recorder.attach_stream();
+        assert!(recorder.has_source());
+        assert!(recorder.is_stream_attached());
+        assert!(!game.is_live());
+
+        stream.finish();
+        assert!(!recorder.has_source());
+        assert!(!recorder.is_stream_attached());
+    }
+
+    #[test]
+    fn per_user_voice_tracks_and_speaking_timeline_are_emitted() {
+        let mut generator = dc_media::synthetic::Generator::new(320, 180, 10, 400_000).unwrap();
+        let idr = generator.next(true).unwrap().unwrap().data;
+        let recorder = standalone();
+        recorder.configure(true, 30_000);
+        let tap = recorder.attach();
+        for i in 0..30u32 {
+            tap.push_video_at(
+                &dc_media::EncodedFrame {
+                    data: if i == 0 {
+                        idr.clone()
+                    } else {
+                        vec![0, 0, 0, 1, 0x41, i as u8]
+                    },
+                    keyframe: i == 0,
+                    timestamp: i * 3_000,
+                    codec: dc_media::VideoCodec::H264,
+                },
+                10_000 + u64::from(i) * 33,
+            );
+        }
+        recorder.push_user_voice_at(1001, &vec![0.1; 960 * 5], 10_200);
+        recorder.push_user_voice_at(2002, &vec![0.1; 960 * 5], 10_300);
+        recorder.push_speaking_at(1001, true, 10_100);
+        recorder.push_speaking_at(1001, false, 10_500);
+        recorder.push_speaking_at(2002, true, 10_400);
+
+        let snap = recorder.snapshot_at(11_000).expect("snapshot succeeds");
+        let names: Vec<&str> = snap.audio.iter().map(|t| t.name.as_str()).collect();
+        assert!(names.contains(&"1001:voice"));
+        assert!(names.contains(&"2002:voice"));
+        assert_eq!(snap.speaking_users, vec![1001, 2002]);
+        assert_eq!(snap.speaking_timeline.len(), 3);
+    }
+
+    #[test]
+    fn pts_stall_gap_trims_to_fresh_keyframe() {
+        let mut generator = dc_media::synthetic::Generator::new(320, 180, 10, 400_000).unwrap();
+        let idr = generator.next(true).unwrap().unwrap().data;
+        let recorder = standalone();
+        recorder.configure(true, 120_000);
+        let tap = recorder.attach();
+        // Old stale frame at t=0s, then a 30-second PTS stall, then fresh continuous keyframes/frames.
+        tap.push_video_at(
+            &dc_media::EncodedFrame {
+                data: idr.clone(),
+                keyframe: true,
+                timestamp: 0,
+                codec: dc_media::VideoCodec::H264,
+            },
+            10_000,
+        );
+        for i in 0..10u32 {
+            tap.push_video_at(
+                &dc_media::EncodedFrame {
+                    data: if i == 0 {
+                        idr.clone()
+                    } else {
+                        vec![0, 0, 0, 1, 0x41, i as u8]
+                    },
+                    keyframe: i == 0,
+                    timestamp: 30 * 90_000 + i * 3_000,
+                    codec: dc_media::VideoCodec::H264,
+                },
+                40_000 + u64::from(i) * 33,
+            );
+        }
+        let snap = recorder.snapshot_at(41_000).expect("snapshot succeeds");
+        assert_eq!(snap.video.samples.len(), 10);
+        assert!(snap.duration_ms < 2_000, "stale 30s frame must be trimmed out");
     }
 
     #[test]
@@ -750,6 +1102,7 @@ mod tests {
                 data: vec![0, 0, 0, 1, 0x65, 1, 2, 3],
                 keyframe: true,
                 timestamp: 0,
+                codec: dc_media::VideoCodec::H264,
             },
             1_000,
         );

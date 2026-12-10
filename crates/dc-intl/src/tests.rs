@@ -461,6 +461,35 @@ fn runs_keep_the_bold_names_apart() {
     );
 }
 
+/// "{emojiName} reacted by {a} and <$link>{n, plural, one {1 other} other {# others}}</$link>" (`dgtYDJ`): the link
+/// inside the plural keeps its run, and `#` prints the count.
+#[test]
+fn runs_keep_a_tag_inside_a_plural_option() {
+    let shown = |n: f64| -> Vec<(String, Option<String>)> {
+        format_runs(
+            "dgtYDJ",
+            &[
+                ("emojiName", Arg::from(":joy:")),
+                ("a", Arg::from("Ann")),
+                ("n", Arg::Num(n)),
+            ],
+        )
+        .into_iter()
+        .map(|(text, tag)| (text, tag.map(String::from)))
+        .collect()
+    };
+    let link = |text: &str| (text.to_owned(), Some("$link".to_owned()));
+    let plain = |text: &str| (text.to_owned(), None);
+    assert_eq!(
+        shown(1.),
+        [plain(":joy: reacted by Ann and "), link("1 other")]
+    );
+    assert_eq!(
+        shown(12.),
+        [plain(":joy: reacted by Ann and "), link("12 others")]
+    );
+}
+
 /// moment's `humanize()`: its rounding and thresholds, and the words of the moment locales (functions included).
 #[test]
 fn durations_humanize_in_the_moment_locales() {

@@ -20,6 +20,7 @@ const INGRESS_CONTROL_CAP: usize = 1024;
 const RETIRED_DECODER_CAP: usize = 512;
 const RENDER_TAP_RING: usize = 32;
 const CLIPS_TAP_RING: usize = 32;
+const USER_CLIPS_TAP_RING: usize = 128;
 const VOICE_AUDIBLE: f32 = 0.002;
 const STATS_PUBLISH_INTERVAL_BLOCKS: u64 = 20;
 
@@ -193,6 +194,7 @@ struct PlayoutCore {
     ref_frame: Frame,
     ref_half: usize,
     clips_tap: rtrb::Producer<Frame>,
+    user_clips_tap: rtrb::Producer<(u64, Frame)>,
     clips_frame: Frame,
     clips_half: usize,
     clips_half_active: bool,
@@ -436,8 +438,16 @@ impl PlayoutCore {
         let clip_dst =
             &mut self.clips_frame[self.clips_half * OUTPUT_SIZE..(self.clips_half + 1) * OUTPUT_SIZE];
         let (voice_active, clips_active) = if clips_enabled {
-            self.voice_mixer
-                .mix_10ms_with_clips(&mut voices_mono, Some(clip_dst))
+            let user_clips_tap = &mut self.user_clips_tap;
+            self.voice_mixer.mix_10ms_with_user_clips(
+                &mut voices_mono,
+                Some(clip_dst),
+                self.clips_half,
+                true,
+                |user, frame| {
+                    let _ = user_clips_tap.push((user, *frame));
+                },
+            )
         } else {
             clip_dst.fill(0.0);
             (self.voice_mixer.mix_10ms(&mut voices_mono), false)
@@ -537,6 +547,7 @@ pub(crate) struct CallPlayout {
     mix_shadow: Mutex<HashMap<u64, (f32, bool)>>,
     garbage_rx: Mutex<rtrb::Consumer<Box<NetEq>>>,
     clips_rx: Mutex<rtrb::Consumer<Frame>>,
+    user_clips_rx: Mutex<rtrb::Consumer<(u64, Frame)>>,
     speaking_mask: Arc<AtomicU64>,
     slot_occupied: Arc<AtomicU64>,
     slot_users: Arc<[AtomicU64; MAX_PARTICIPANTS]>,
@@ -549,6 +560,7 @@ impl CallPlayout {
         let ingress = Arc::new(Mutex::new(PlayoutIngress::new()));
         let (garbage_tx, garbage_rx) = rtrb::RingBuffer::new(RETIRED_DECODER_CAP);
         let (clips_tap, clips_rx) = rtrb::RingBuffer::new(CLIPS_TAP_RING);
+        let (user_clips_tap, user_clips_rx) = rtrb::RingBuffer::new(USER_CLIPS_TAP_RING);
         let speaking_mask = Arc::new(AtomicU64::new(0));
         let slot_occupied = Arc::new(AtomicU64::new(0));
         let slot_users = Arc::new(std::array::from_fn(|_| AtomicU64::new(0)));
@@ -574,6 +586,7 @@ impl CallPlayout {
             ref_frame: [0.0; 960],
             ref_half: 0,
             clips_tap,
+            user_clips_tap,
             clips_frame: [0.0; 960],
             clips_half: 0,
             clips_half_active: false,
@@ -595,6 +608,7 @@ impl CallPlayout {
             mix_shadow: Mutex::new(HashMap::new()),
             garbage_rx: Mutex::new(garbage_rx),
             clips_rx: Mutex::new(clips_rx),
+            user_clips_rx: Mutex::new(user_clips_rx),
             speaking_mask,
             slot_occupied,
             slot_users,
@@ -732,8 +746,17 @@ impl CallPlayout {
             .push_control(PlayoutControl::SetUserClips { user, allow });
     }
 
+    #[cfg(test)]
     pub(crate) fn pop_clips_20ms(&self) -> Option<Frame> {
         self.clips_rx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .ok()
+    }
+
+    pub(crate) fn pop_user_clips_20ms(&self) -> Option<(u64, Frame)> {
+        self.user_clips_rx
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .pop()
@@ -743,6 +766,8 @@ impl CallPlayout {
     pub(crate) fn clear_clips_tap(&self) {
         let mut rx = self.clips_rx.lock().unwrap_or_else(|e| e.into_inner());
         while rx.pop().is_ok() {}
+        let mut urx = self.user_clips_rx.lock().unwrap_or_else(|e| e.into_inner());
+        while urx.pop().is_ok() {}
     }
 
     pub(crate) fn push_packet(&self, ssrc: u32, sequence: u16, timestamp: u32, opus: &[u8]) {

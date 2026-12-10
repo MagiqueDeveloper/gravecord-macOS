@@ -381,7 +381,8 @@ impl Root {
         cx.notify();
     }
 
-    /// Home: the direct message last open, else the friends page (`getHomeLink`).
+    /// Home by `mod+1` and the previous-server toggle: the direct message last open, else Friends
+    /// (`SelectedChannelStore.getChannelId(ME)` through modules 345942 and 879982).
     fn go_home(&mut self, cx: &mut Context<Self>) {
         let dm = self.channel_history.iter().copied().find(|channel| {
             self.stores
@@ -415,7 +416,8 @@ impl Root {
             here,
             delta,
         ) {
-            ServerTarget::Home => self.go_home(cx),
+            // Module 194482: stepping past the server list's end opens `AppViewStore.getHomeLink()`.
+            ServerTarget::Home => self.open_last_home(cx),
             ServerTarget::Favorites => self.open_favorites(cx),
             ServerTarget::Guild(guild) => self.go_guild(guild, cx),
         }

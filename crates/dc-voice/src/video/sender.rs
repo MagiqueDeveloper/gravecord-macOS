@@ -5,7 +5,7 @@
 //! at most every 300 ms, NACK resends from the history, loss and REMB steer the bitrate). The pieces are adapted from
 //! Serein `video.rs` and `transport.rs` (`run_stream`), MIT OR Apache-2.0.
 use super::{
-    send::{CAMERA_PACING, History, Pacer, Rate, SCREEN_PACING, packetize, payload_bitrate},
+    send::{CAMERA_PACING, History, Pacer, Rate, SCREEN_PACING, packetize_codec, payload_bitrate},
     sps,
 };
 use crate::{
@@ -14,7 +14,8 @@ use crate::{
         Usage,
     },
     dave::Dave,
-    rtp::{Feedback, Transport},
+    rtp::{Feedback, H264_PAYLOAD_TYPE, H264_RTX_PAYLOAD_TYPE, Transport},
+    signal::VideoCodec,
 };
 use dc_media::EncodedFrame;
 use std::{collections::HashMap, time::Duration};
@@ -68,6 +69,9 @@ const GATE_INTERVALS: u32 = 2;
 pub(crate) struct VideoSender {
     video_ssrc: u32,
     rtx_ssrc: u32,
+    codec: VideoCodec,
+    payload_type: u8,
+    rtx_payload_type: u8,
     sequence: u16,
     rtx_sequence: u16,
     pacer: Pacer,
@@ -243,6 +247,9 @@ impl VideoSender {
         let mut sender = Self {
             video_ssrc,
             rtx_ssrc,
+            codec: VideoCodec::H264,
+            payload_type: H264_PAYLOAD_TYPE,
+            rtx_payload_type: H264_RTX_PAYLOAD_TYPE,
             sequence: rand::random(),
             rtx_sequence: rand::random(),
             pacer: Pacer::new(CAMERA_PACING),
@@ -347,6 +354,29 @@ impl VideoSender {
     /// The source's pictures a second, for the encoder's share of the target.
     pub fn set_framerate(&mut self, fps: u32) {
         self.fps = fps.max(1);
+    }
+
+    /// Switches the outbound video codec and its negotiated RTP / RTX payload types, clearing queued packets and
+    /// retransmission history from the previous codec.
+    pub fn set_codec(&mut self, codec: VideoCodec, payload_type: u8, rtx_payload_type: u8) {
+        if self.codec == codec
+            && self.payload_type == payload_type
+            && self.rtx_payload_type == rtx_payload_type
+        {
+            return;
+        }
+        self.codec = codec;
+        self.payload_type = payload_type;
+        self.rtx_payload_type = rtx_payload_type;
+        self.clear();
+    }
+
+    pub fn codec(&self) -> VideoCodec {
+        self.codec
+    }
+
+    pub fn payload_type(&self) -> u8 {
+        self.payload_type
     }
 
     /// Updates resolution/FPS rate bounds for an in-place source reconfigure without resetting the learned bandwidth
@@ -580,18 +610,26 @@ impl VideoSender {
         self.pacer.is_empty()
     }
 
-    /// Normalizes, encrypts and queues one access unit. `Ok(false)` only when the pacer's memory bound refused it;
-    /// the caller must then restart the chain with a keyframe.
+    /// Normalizes (H.264 only), encrypts and queues one access unit. `Ok(false)` only when the pacer's memory bound
+    /// refused it; the caller must then restart the chain with a keyframe.
     pub fn offer(
         &mut self,
         frame: &EncodedFrame,
         dave: &mut Dave,
         now: Instant,
     ) -> Result<bool, &'static str> {
-        let normalized = sps::normalize(&frame.data)?;
+        if VideoCodec::from_media(frame.codec) != Some(self.codec) {
+            // Stale frame emitted by the previous encoder while switching codecs: drop silently.
+            return Ok(true);
+        }
+        let normalized = if self.codec == VideoCodec::H264 {
+            sps::normalize(&frame.data)?
+        } else {
+            std::borrow::Cow::Borrowed(frame.data.as_slice())
+        };
         let encrypted = dave
-            .encrypt(davey::MediaType::VIDEO, davey::Codec::H264, &normalized)
-            .map_err(|_| "DAVE H264 encryption failed")?;
+            .encrypt(davey::MediaType::VIDEO, self.codec.to_davey(), &normalized)
+            .map_err(|_| "DAVE video encryption failed")?;
         self.queue(&encrypted, frame.timestamp, frame.keyframe, now)
     }
 
@@ -615,7 +653,15 @@ impl VideoSender {
         now: Instant,
     ) -> Result<bool, &'static str> {
         let mut sequence = self.sequence;
-        let packets = packetize(data, &mut sequence, timestamp, self.video_ssrc)?;
+        let packets = packetize_codec(
+            self.codec,
+            data,
+            self.payload_type,
+            keyframe,
+            &mut sequence,
+            timestamp,
+            self.video_ssrc,
+        )?;
         if !self.pacer.has_room(packets.len()) {
             self.dropped += 1;
             return Ok(false);
@@ -683,10 +729,12 @@ impl VideoSender {
             && self.history.has_pending()
             && self.pacer.allow_repair(now, self.rate.target)
         {
-            let Some(packet) = self
-                .history
-                .repair(self.rtx_ssrc, &mut self.rtx_sequence, now)
-            else {
+            let Some(packet) = self.history.repair(
+                self.rtx_ssrc,
+                self.rtx_payload_type,
+                &mut self.rtx_sequence,
+                now,
+            ) else {
                 break;
             };
             // The original DAVE ciphertext is reused; the transport nonce and the transport-wide number are fresh.
@@ -742,10 +790,12 @@ impl VideoSender {
         let mut sent = 0;
         // `GetPendingPacket`: a cluster starts with a small padding packet, for a cleaner start of its measurement.
         if self.prober.starting() {
-            for packet in self
-                .history
-                .padding(1, self.rtx_ssrc, &mut self.rtx_sequence)
-            {
+            for packet in self.history.padding(
+                1,
+                self.rtx_ssrc,
+                self.rtx_payload_type,
+                &mut self.rtx_sequence,
+            ) {
                 let wire = transport.seal(&packet.header, &packet.payload, now)?;
                 self.alr.sent(wire.len(), now);
                 send(&wire)?;
@@ -767,9 +817,12 @@ impl VideoSender {
         }
         // `PaddingToAdd`: what the burst still lacks once the queue is empty.
         if sent < recommended && self.pacer.is_empty() {
-            let padding =
-                self.history
-                    .padding(recommended - sent, self.rtx_ssrc, &mut self.rtx_sequence);
+            let padding = self.history.padding(
+                recommended - sent,
+                self.rtx_ssrc,
+                self.rtx_payload_type,
+                &mut self.rtx_sequence,
+            );
             for packet in padding {
                 let wire = transport.seal(&packet.header, &packet.payload, now)?;
                 self.alr.sent(wire.len(), now);

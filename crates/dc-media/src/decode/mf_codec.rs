@@ -12,8 +12,12 @@ use super::{MAX_PICTURE_PIXELS, VideoCodec, VodConfig};
 use crate::mfrt::Runtime;
 use crate::picture::pack_plane;
 use crate::{Backend, Error, Layout, Picture, Result};
+use std::sync::OnceLock;
 use windows::{
-    Win32::{Media::MediaFoundation::*, System::Com::CoTaskMemFree},
+    Win32::{
+        Media::MediaFoundation::*,
+        System::{Com::CoTaskMemFree, Variant::VARIANT},
+    },
     core::{GUID, Interface},
 };
 
@@ -119,6 +123,35 @@ pub(super) struct MfCodecDecoder {
     last_pts: i64,
 }
 
+/// Probes whether Windows has at least one synchronous Media Foundation decoder MFT registered for `codec`.
+pub(super) fn probe_decoder(codec: VideoCodec) -> bool {
+    let slot = match codec {
+        VideoCodec::Hevc => {
+            static HEVC: OnceLock<bool> = OnceLock::new();
+            &HEVC
+        }
+        VideoCodec::Av1 => {
+            static AV1: OnceLock<bool> = OnceLock::new();
+            &AV1
+        }
+        _ => return false,
+    };
+    *slot.get_or_init(|| {
+        let Some(subtype) = codec_subtype(codec) else {
+            return false;
+        };
+        let Ok(_runtime) = Runtime::open() else {
+            return false;
+        };
+        // SAFETY: enumerates registered MFT metadata without activating MFT DLLs.
+        let found = unsafe { enum_decoders(subtype) }
+            .map(|list| !list.is_empty())
+            .unwrap_or(false);
+        tracing::debug!(codec = codec.label(), found, "probed MF video decoder");
+        found
+    })
+}
+
 impl MfCodecDecoder {
     pub(super) fn open(config: &VodConfig) -> Result<Self> {
         Self::open_with_hardware(config, true)
@@ -133,12 +166,41 @@ impl MfCodecDecoder {
         Self::open_with_options(config, false, false, None, false)
     }
 
+    /// Opens a live low-latency decoder (HEVC / AV1) with `MF_LOW_LATENCY = 1` and `CODECAPI_AVLowLatencyMode = true`.
+    pub(super) fn open_live(
+        codec: VideoCodec,
+        prefer_d3d11: bool,
+        gpu_output: bool,
+        adapter_luid: Option<u64>,
+    ) -> Result<Self> {
+        let config = VodConfig::new(codec);
+        Self::open_inner(&config, prefer_d3d11, gpu_output, adapter_luid, true, true)
+    }
+
     pub(super) fn open_with_options(
         config: &VodConfig,
         prefer_d3d11: bool,
         gpu_output: bool,
         adapter_luid: Option<u64>,
         allow_d3d11_fallback: bool,
+    ) -> Result<Self> {
+        Self::open_inner(
+            config,
+            prefer_d3d11,
+            gpu_output,
+            adapter_luid,
+            allow_d3d11_fallback,
+            false,
+        )
+    }
+
+    fn open_inner(
+        config: &VodConfig,
+        prefer_d3d11: bool,
+        gpu_output: bool,
+        adapter_luid: Option<u64>,
+        allow_d3d11_fallback: bool,
+        low_latency: bool,
     ) -> Result<Self> {
         let subtype = codec_subtype(config.codec)
             .ok_or(Error::Unsupported("unsupported Media Foundation codec"))?;
@@ -164,8 +226,11 @@ impl MfCodecDecoder {
                     true,
                     gpu_output,
                     adapter_luid,
+                    low_latency,
                 )
-                .or_else(|_| Self::open_candidate(config, subtype, activate, false, false, None));
+                .or_else(|_| {
+                    Self::open_candidate(config, subtype, activate, false, false, None, low_latency)
+                });
                 match attempt {
                     Ok(decoder) => {
                         tracing::debug!(
@@ -174,7 +239,8 @@ impl MfCodecDecoder {
                             backend = decoder.backend_name,
                             adapter_luid = ?decoder.d3d11.as_ref().map(D3d11Readback::adapter_luid),
                             gpu_output = decoder.gpu_output,
-                            "Media Foundation VOD decoder opened"
+                            low_latency,
+                            "Media Foundation decoder opened"
                         );
                         drop(runtime);
                         return Ok(decoder);
@@ -183,7 +249,7 @@ impl MfCodecDecoder {
                         tracing::debug!(
                             codec = config.codec.label(),
                             mft = friendly.as_deref().unwrap_or("unknown"),
-                            "Media Foundation VOD decoder candidate failed: {error}"
+                            "Media Foundation decoder candidate failed: {error}"
                         );
                         last_err = error;
                     }
@@ -218,6 +284,7 @@ impl MfCodecDecoder {
                     use_d3d11,
                     candidate_gpu,
                     candidate_luid,
+                    low_latency,
                 ) {
                     Ok(decoder) => {
                         tracing::debug!(
@@ -226,7 +293,8 @@ impl MfCodecDecoder {
                             backend = decoder.backend_name,
                             adapter_luid = ?decoder.d3d11.as_ref().map(D3d11Readback::adapter_luid),
                             gpu_output = decoder.gpu_output,
-                            "Media Foundation VOD decoder opened"
+                            low_latency,
+                            "Media Foundation decoder opened"
                         );
                         drop(runtime);
                         return Ok(decoder);
@@ -236,7 +304,7 @@ impl MfCodecDecoder {
                             codec = config.codec.label(),
                             mft = friendly.as_deref().unwrap_or("unknown"),
                             use_d3d11,
-                            "Media Foundation VOD decoder candidate failed: {error}"
+                            "Media Foundation decoder candidate failed: {error}"
                         );
                         last_err = error;
                     }
@@ -253,6 +321,7 @@ impl MfCodecDecoder {
         use_d3d11: bool,
         gpu_output: bool,
         adapter_luid: Option<u64>,
+        low_latency: bool,
     ) -> Result<Self> {
         let runtime = Runtime::open()?;
         // SAFETY: standard COM/MF calls on this thread; objects are dropped in declaration order.
@@ -266,10 +335,16 @@ impl MfCodecDecoder {
                 .map_err(|e| Error::unavailable(format!("MF activate: {e}")))?;
 
             // Skip asynchronous MFTs (Microsoft's AV1/VP9/HEVC extensions are synchronous D3D11-aware MFTs).
-            if let Ok(attrs) = transform.GetAttributes()
-                && attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0
-            {
-                return Err(Error::unavailable("asynchronous MF decoder MFT skipped"));
+            if let Ok(attrs) = transform.GetAttributes() {
+                if attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0 {
+                    return Err(Error::unavailable("asynchronous MF decoder MFT skipped"));
+                }
+                if low_latency {
+                    let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+                }
+            }
+            if low_latency && let Ok(codec_api) = transform.cast::<ICodecAPI>() {
+                let _ = codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
             }
 
             // Enable hardware D3D11 DXVA decoding whenever requested and the MFT supports `MF_SA_D3D11_AWARE`.
@@ -361,6 +436,25 @@ impl MfCodecDecoder {
 
     pub(super) fn output_dimensions(&self) -> Option<(u32, u32)> {
         self.output.map(|o| (o.crop.2, o.crop.3))
+    }
+
+    /// Feeds one live access unit and returns the newest decoded picture (if ready).
+    ///
+    /// For AV1, ensures any trailing unsized OBU (from RTP/DAVE) carries an explicit LEB128 size field before
+    /// submitting to Windows Media Foundation.
+    pub(super) fn decode_live(
+        &mut self,
+        access_unit: &[u8],
+        is_keyframe: bool,
+    ) -> Result<Option<Picture>> {
+        let next_pts = self.last_pts.saturating_add(TICKS_PER_PICTURE);
+        let payload = if self.codec == VideoCodec::Av1 {
+            crate::av1_obu::ensure_sized_obus(access_unit)
+        } else {
+            std::borrow::Cow::Borrowed(access_unit)
+        };
+        let frames = self.decode_vod(&payload, next_pts, is_keyframe)?;
+        Ok(frames.into_iter().last().map(|(_, pic)| pic))
     }
 
     pub(super) fn decode_vod(

@@ -66,6 +66,32 @@ pub(super) struct Leave {
     silent: bool,
 }
 
+/// Transfer Group Ownership confirm (module 183245 `make-dm-owner` -> `setDMOwner` in module 308528).
+pub(super) struct TransferOwner {
+    channel: Id,
+    user: Id,
+}
+
+/// `removeRecipient` (module 308528): `DELETE /channels/{channel}/recipients/{user}`.
+pub(super) fn remove_recipient_request(channel: Id, user: Id) -> Request {
+    Request::Rest {
+        key: None,
+        method: reqwest::Method::DELETE,
+        route: format!("/channels/{channel}/recipients/{user}"),
+        body: None,
+    }
+}
+
+/// `setDMOwner` (module 308528): `PATCH /channels/{channel}` with `{"owner": user_id}`.
+pub(super) fn set_owner_request(channel: Id, user: Id) -> Request {
+    Request::Rest {
+        key: None,
+        method: reqwest::Method::PATCH,
+        route: format!("/channels/{channel}"),
+        body: Some(json!({ "owner": user.to_string() })),
+    }
+}
+
 /// `{n} Members`: the group's people with this account.
 fn member_count_text(channel: &PrivateChannel) -> String {
     let count = channel.recipients.len() + 1;
@@ -1426,6 +1452,125 @@ impl Root {
         ))
     }
 
+    /// `removeRecipient` (module 183245 `remove` -> module 308528): kick a recipient from a Group DM.
+    pub(super) fn remove_group_dm_recipient(
+        &mut self,
+        channel: Id,
+        user: Id,
+        cx: &mut Context<Self>,
+    ) {
+        let me = self.stores.current_user.as_ref().map(|cur| cur.id);
+        let allowed = self.stores.private_channels.iter().any(|known| {
+            known.id == channel
+                && known.kind == 3
+                && known.application_id.is_none()
+                && known.owner_id.is_some()
+                && known.owner_id == me
+                && known.recipients.contains(&user)
+                && me != Some(user)
+        });
+        if !allowed {
+            return;
+        }
+        let _ = self.requests.send(remove_recipient_request(channel, user));
+        cx.notify();
+    }
+
+    /// Open the "Transfer Group Ownership" confirmation modal (module 183245 `make-dm-owner`).
+    pub(super) fn open_group_transfer_owner(
+        &mut self,
+        channel: Id,
+        user: Id,
+        cx: &mut Context<Self>,
+    ) {
+        let me = self.stores.current_user.as_ref().map(|cur| cur.id);
+        let allowed = self.stores.private_channels.iter().any(|known| {
+            known.id == channel
+                && known.kind == 3
+                && known.owner_id.is_some()
+                && known.owner_id == me
+                && known.recipients.contains(&user)
+                && me != Some(user)
+        });
+        if allowed {
+            self.group_transfer_owner = Some(TransferOwner { channel, user });
+            cx.notify();
+        }
+    }
+
+    /// Confirm transferring Group DM ownership (`PATCH /channels/{channel}` `{"owner": user_id}`).
+    pub(super) fn transfer_group_dm_owner(
+        &mut self,
+        channel: Id,
+        user: Id,
+        cx: &mut Context<Self>,
+    ) {
+        self.group_transfer_owner = None;
+        let _ = self.requests.send(set_owner_request(channel, user));
+        cx.notify();
+    }
+
+    /// The "Transfer Group Ownership" modal (module 183245 `WZoUsm` / `gsBb3F` / `cY+Oob` / `ETE/oC`).
+    pub(super) fn group_transfer_owner_layer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let open = self.group_transfer_owner.as_ref()?;
+        let channel = open.channel;
+        let user_id = open.user;
+        let display_name = self
+            .stores
+            .users
+            .get(&user_id)
+            .map(|known| known.display_name().to_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| user_id.to_string());
+        let runs = dc_intl::format_runs("gsBb3F", &[("usernameHook", display_name.into())]);
+        let mut full = String::new();
+        let mut highlights = Vec::new();
+        for (chunk, tag) in runs {
+            let start = full.len();
+            full.push_str(&chunk);
+            if tag.as_deref() == Some("usernameHook") && start < full.len() {
+                highlights.push((
+                    start..full.len(),
+                    gpui::HighlightStyle {
+                        font_weight: Some(FontWeight(600.)),
+                        ..Default::default()
+                    },
+                ));
+            }
+        }
+        let body = div()
+            .text_size(px(16.))
+            .line_height(px(20.))
+            .text_color(color("--text-default"))
+            .child(gpui::StyledText::new(full).with_highlights(highlights));
+        Some(modal::render_small(
+            modal::Spec {
+                id: "group-transfer-owner-modal",
+                title: dc_intl::t!("WZoUsm").into(),
+                subtitle: None,
+                body: Some(body.into_any_element()),
+                buttons: vec![
+                    modal::button(
+                        "group-transfer-owner-cancel",
+                        dc_intl::t!("ETE/oC"),
+                        modal::Tone::Secondary,
+                        |this, _, _| this.group_transfer_owner = None,
+                    ),
+                    modal::button(
+                        "group-transfer-owner-confirm",
+                        dc_intl::t!("cY+Oob"),
+                        modal::Tone::Critical,
+                        move |this, _, cx| {
+                            this.transfer_group_dm_owner(channel, user_id, cx);
+                        },
+                    ),
+                ],
+                close: Box::new(|this, _, _| this.group_transfer_owner = None),
+            },
+            cx,
+        ))
+    }
+
     /// Harness: `group-manage edit|leave|state` open or report the dialogs of the local group (`dmcall group`).
     #[cfg(feature = "capture")]
     pub(crate) fn script_group_manage(&mut self, args: &[&str], cx: &mut Context<Self>) -> String {
@@ -1682,5 +1827,35 @@ mod tests {
         let alert = rate_limit_alert(45.2);
         assert_eq!(alert.title, "You are being rate limited.");
         assert!(!dc_intl::t("VIJkAy").is_empty());
+    }
+
+    #[test]
+    fn group_dm_moderation_requests_match_308528() {
+        match remove_recipient_request(1234, 5678) {
+            Request::Rest {
+                method,
+                route,
+                body,
+                ..
+            } => {
+                assert_eq!(method, reqwest::Method::DELETE);
+                assert_eq!(route, "/channels/1234/recipients/5678");
+                assert_eq!(body, None);
+            }
+            _ => panic!("expected Rest request"),
+        }
+        match set_owner_request(1234, 5678) {
+            Request::Rest {
+                method,
+                route,
+                body,
+                ..
+            } => {
+                assert_eq!(method, reqwest::Method::PATCH);
+                assert_eq!(route, "/channels/1234");
+                assert_eq!(body, Some(json!({ "owner": "5678" })));
+            }
+            _ => panic!("expected Rest request"),
+        }
     }
 }

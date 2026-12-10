@@ -149,6 +149,7 @@ fn windows(refresh: &HashMap<u64, u32>) -> Result<Vec<WindowInfo>> {
                 &mut cloaked as *mut _ as *mut _,
                 size_of::<u32>() as u32,
             );
+            let minimized = IsIconic(hwnd).as_bool();
             let (width, height) = shared_size(hwnd).unwrap_or((0, 0));
             let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
             out.push(WindowInfo {
@@ -159,7 +160,7 @@ fn windows(refresh: &HashMap<u64, u32>) -> Result<Vec<WindowInfo>> {
                 width,
                 height,
                 visible,
-                minimized: IsIconic(hwnd).as_bool(),
+                minimized,
                 cloaked: cloaked != 0,
                 tool_window,
                 refresh_hz: refresh.get(&handle_value(monitor)).copied().unwrap_or(0),
@@ -317,9 +318,53 @@ pub(super) fn window_dimensions(hwnd: u64) -> Option<(u32, u32)> {
     shared_size(window)
 }
 
-/// The client area a share of `window` sends (see [`super::capture::client_crop`]), or its whole frame when it has
-/// no client area (minimized).
+/// The restored (normal) size of a window from `GetWindowPlacement`, used when a window is minimized (`IsIconic`)
+/// and its current window/client rectangle collapses to a taskbar stub or zero.
+pub(super) fn normal_placement_size(window: HWND) -> Option<(u32, u32)> {
+    let mut placement = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: read-only placement query on a window handle into an initialized `WINDOWPLACEMENT`.
+    unsafe {
+        GetWindowPlacement(window, &mut placement).ok()?;
+    }
+    let rect = placement.rcNormalPosition;
+    let width = (rect.right - rect.left).max(0) as u32;
+    let height = (rect.bottom - rect.top).max(0) as u32;
+    (width >= 2 && height >= 2).then_some((width, height))
+}
+
+/// Whether `hwnd` is currently minimized or DWM-cloaked (so WGC cannot produce a live thumbnail right now).
+pub(super) fn is_window_minimized_or_cloaked(hwnd: u64) -> bool {
+    let window = HWND(hwnd as usize as _);
+    // SAFETY: read-only queries on a window handle that may have closed; failures return false/0.
+    unsafe {
+        if IsIconic(window).as_bool() {
+            return true;
+        }
+        let mut cloaked = 0u32;
+        DwmGetWindowAttribute(
+            window,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast(),
+            size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+    }
+}
+
+/// The client area a share of `window` sends (see [`super::capture::client_crop`]), or its whole frame / restored
+/// placement when it has no live client area (for example, an Alt-Tabbed fullscreen game that Windows minimized).
 fn shared_size(window: HWND) -> Option<(u32, u32)> {
+    // SAFETY: read-only check; invalid handles return false.
+    let minimized = unsafe { IsIconic(window).as_bool() };
+    if minimized
+        && let Some(size) = normal_placement_size(window)
+    {
+        return Some(size);
+    }
     let Geometry {
         frame,
         client_origin: origin,
@@ -331,7 +376,9 @@ fn shared_size(window: HWND) -> Option<(u32, u32)> {
     );
     match super::capture::client_crop(frame, origin, size, frame_size) {
         Some(crop) => Some((crop.width, crop.height)),
-        None => (frame_size.0 >= 2 && frame_size.1 >= 2).then_some(frame_size),
+        None => (frame_size.0 >= 2 && frame_size.1 >= 2)
+            .then_some(frame_size)
+            .or_else(|| normal_placement_size(window)),
     }
 }
 
@@ -344,7 +391,8 @@ pub(super) struct Geometry {
 }
 
 /// A window's capture rectangle on screen (its extended frame bounds, which Windows Graphics Capture covers; the
-/// window rectangle when DWM has none), its client area's origin on screen and the client area's size.
+/// window rectangle when DWM has none or reports an empty rect), its client area's origin on screen and the client
+/// area's size.
 pub(super) fn client_geometry(window: HWND) -> Option<Geometry> {
     // SAFETY: read-only window geometry queries into initialized locals; closed handles return Err.
     unsafe {
@@ -355,7 +403,9 @@ pub(super) fn client_geometry(window: HWND) -> Option<Geometry> {
             (&mut bounds as *mut RECT).cast(),
             size_of::<RECT>() as u32,
         )
-        .is_ok();
+        .is_ok()
+            && bounds.right > bounds.left
+            && bounds.bottom > bounds.top;
         if !framed && GetWindowRect(window, &mut bounds).is_err() {
             return None;
         }

@@ -140,6 +140,10 @@ pub(super) struct Open {
     stashed: std::collections::HashMap<Option<Id>, Pending>,
     banner_image: Option<std::sync::Arc<gpui::Image>>,
     pub(super) _events: Vec<Subscription>,
+    /// The bio's in-place edit (927071): what it was when the field took the focus, for Escape.
+    bio_edit: BioEdit,
+    /// Focus, blur, Enter and Escape on the bio field, watched once the editor is drawn in a window.
+    bio_watch: Vec<Subscription>,
 }
 
 impl Open {
@@ -188,7 +192,182 @@ pub(super) fn profile_field_style(
     }
 }
 
+/// The name, pronouns and bio fields: one line, and Enter leaves the text where it is (the field commits it, as
+/// 927071's in-place editors do, rather than sending and clearing it like a message box).
+pub(super) fn configure_profile_field(editor: &mut Editor) {
+    editor.set_single_line(true);
+    editor.set_keeps_text(true);
+}
+
+/// The bio field is the multi-line Slate editor of module 786826, not a one-line input: a bio keeps its line breaks
+/// when it is loaded, Shift+Enter starts a new line, and Enter alone never does (927071 `onInputKeyDown`: Enter
+/// without Shift commits the edit, any other key goes to the editor). A newline, a paste or a deletion each change
+/// the bio, and committing keeps the text in the field.
+pub(super) fn configure_bio_editor(editor: &mut Editor) {
+    editor.set_single_line(false);
+    editor.set_enter_inserts_newline(false);
+    editor.set_keeps_text(true);
+    editor.set_reports_all_edits(true);
+}
+
+/// The bio as committed (927071 `tC` `onCommit`: `bio: e.trim()`), with `String.prototype.trim`'s white space:
+/// line terminators, tab, vertical tab, form feed, the BOM and the space separators.
+pub(super) fn committed_bio(text: &str) -> &str {
+    const SPACE: [char; 14] = [
+        '\t', '\n', '\u{b}', '\u{c}', '\r', ' ', '\u{a0}', '\u{1680}', '\u{2028}', '\u{2029}', '\u{202f}',
+        '\u{205f}', '\u{3000}', '\u{feff}',
+    ];
+    text.trim_matches(|character: char| {
+        SPACE.contains(&character) || ('\u{2000}'..='\u{200a}').contains(&character)
+    })
+}
+
+/// The bio to keep pending for what the field holds: the committed text, or nothing when it is the saved bio.
+pub(super) fn pending_bio(text: &str, saved: &str) -> Option<String> {
+    let bio = committed_bio(text);
+    (bio != saved).then(|| bio.to_owned())
+}
+
+/// The bio field's edit (927071 `tC`'s in-place editor): it begins when the field takes the focus, Enter or the
+/// focus leaving commits it (`handleCommit`), and Escape cancels it (`handleCancel`), the bio going back to what it
+/// was when the edit began.
+#[derive(Debug, Default)]
+pub(super) struct BioEdit {
+    started: Option<String>,
+}
+
+impl BioEdit {
+    /// The field took the focus, holding the committed bio (`handleStartEditing`: `setEditedValue(value)`).
+    pub(super) fn start(&mut self, committed: &str) {
+        if self.started.is_none() {
+            self.started = Some(committed.to_owned());
+        }
+    }
+
+    /// Enter or a blur: the edit ends and what was typed stays. `false` when no edit was open.
+    pub(super) fn commit(&mut self) -> bool {
+        self.started.take().is_some()
+    }
+
+    /// Escape: the edit ends; the bio it began with, to put back.
+    pub(super) fn cancel(&mut self) -> Option<String> {
+        self.started.take()
+    }
+
+    pub(super) fn editing(&self) -> bool {
+        self.started.is_some()
+    }
+}
+
 impl Root {
+    /// Whether the bio field has the keyboard: its Escape cancels the edit (927071 `onInputKeyDown` stops the
+    /// key there) instead of closing the editor.
+    pub(super) fn profile_editor_bio_focused(&self, window: &Window, cx: &gpui::App) -> bool {
+        use gpui::Focusable as _;
+        self.profile_editor
+            .as_ref()
+            .is_some_and(|open| open.bio.read(cx).focus_handle(cx).is_focused(window))
+    }
+}
+
+/// The bio's length cap (290386): 190 characters, 300 in variation 1 of the account's experiment.
+const BIO_MAX_LENGTH_EXPERIMENT: &str = "2026-08-user-bio-max-length";
+
+pub(super) fn bio_max_length(variant: Option<i64>) -> usize {
+    if variant == Some(1) { 300 } else { 190 }
+}
+
+/// Whether a bio is over the cap, counted as JavaScript counts `length` (UTF-16 code units).
+pub(super) fn bio_too_long(bio: &str, max_length: usize) -> bool {
+    bio.encode_utf16().count() > max_length
+}
+
+/// 836602 `canSubmit`: the pending bio of the profile open and of the main profile (kept aside while a server
+/// profile is open) are within the cap.
+pub(super) fn bios_fit(
+    pending: &Pending,
+    stashed: &std::collections::HashMap<Option<Id>, Pending>,
+    max_length: usize,
+) -> bool {
+    std::iter::once(pending)
+        .chain(stashed.get(&None))
+        .filter_map(|pending| pending.bio.as_deref())
+        .all(|bio| !bio_too_long(bio, max_length))
+}
+
+/// The bio field's error (927071 `tb`): "Must be {maxLength} characters or fewer in length." over the typed text
+/// while editing, else over the committed bio. The text is never cut.
+pub(super) fn bio_length_error(bio: &str, max_length: usize) -> Option<String> {
+    bio_too_long(bio, max_length).then(|| {
+        dc_intl::format(
+            "ICT5S6",
+            &[("maxLength", dc_intl::Arg::Num(max_length as f64))],
+        )
+    })
+}
+
+impl Root {
+    /// Watches the bio field's focus and keys once a window draws the editor: focus begins an edit, Enter commits
+    /// it and leaves the field, Escape puts the bio back and leaves the field, and any blur ends it (927071
+    /// `onInputKeyDown`, `onBlur`).
+    pub(super) fn profile_editor_watch_bio(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = self.profile_editor.as_ref() else {
+            return;
+        };
+        if !open.bio_watch.is_empty() {
+            return;
+        }
+        use gpui::Focusable as _;
+        let bio = open.bio.clone();
+        let handle = bio.read(cx).focus_handle(cx);
+        let watch = vec![
+            cx.on_focus(&handle, window, |this, _, cx| {
+                if let Some(open) = this.profile_editor.as_mut() {
+                    let committed = open
+                        .pending
+                        .bio
+                        .clone()
+                        .unwrap_or_else(|| open.saved.bio.clone());
+                    open.bio_edit.start(&committed);
+                }
+                cx.notify();
+            }),
+            cx.on_blur(&handle, window, |this, _, cx| {
+                if let Some(open) = this.profile_editor.as_mut() {
+                    open.bio_edit.commit();
+                }
+                cx.notify();
+            }),
+            cx.subscribe_in(
+                &bio,
+                window,
+                |this, editor, event: &EditorEvent, window, cx| {
+                    let Some(open) = this.profile_editor.as_mut() else {
+                        return;
+                    };
+                    match event {
+                        EditorEvent::Submit(_) => {
+                            open.bio_edit.commit();
+                            window.blur(cx);
+                        }
+                        EditorEvent::Cancel => {
+                            if let Some(before) = open.bio_edit.cancel() {
+                                open.pending.bio = pending_bio(&before, &open.saved.bio);
+                                editor.update(cx, |editor, _| editor.set_text(&before));
+                            }
+                            window.blur(cx);
+                        }
+                        EditorEvent::Edited => {}
+                    }
+                    cx.notify();
+                },
+            ),
+        ];
+        if let Some(open) = self.profile_editor.as_mut() {
+            open.bio_watch = watch;
+        }
+    }
+
     /// The editor on one profile (the main one or a server's) and, when given, one tab: Edit Per-server Profile and
     /// Edit Main Profile (module 822775), and your own full profile in editing mode (module 927071 `e_ = "edit"`).
     pub(super) fn open_profile_editor_for(
@@ -222,7 +401,7 @@ impl Root {
                     color("--text-muted").into(),
                 );
                 let mut editor = Editor::new(style, cx);
-                editor.set_single_line(true);
+                configure_profile_field(&mut editor);
                 editor.set_placeholder(placeholder.to_owned());
                 editor
             })
@@ -236,6 +415,7 @@ impl Root {
             dc_intl::tr("Share a fun fact about yourself"),
             cx,
         );
+        bio.update(cx, |editor, _| configure_bio_editor(editor));
         let tag_search = cx.new(|cx| {
             let style = profile_field_style(
                 14.,
@@ -268,11 +448,10 @@ impl Root {
                 cx.notify();
             }),
             cx.subscribe(&bio, |this, editor, event: &EditorEvent, cx| {
-                if matches!(event, EditorEvent::Edited) {
-                    let text = editor.read(cx).text().to_owned();
-                    if let Some(open) = this.profile_editor.as_mut() {
-                        open.pending.bio = (text != open.saved.bio).then_some(text);
-                    }
+                if matches!(event, EditorEvent::Edited)
+                    && let Some(open) = this.profile_editor.as_mut()
+                {
+                    open.pending.bio = pending_bio(editor.read(cx).text(), &open.saved.bio);
                 }
                 cx.notify();
             }),
@@ -324,6 +503,8 @@ impl Root {
             stashed: std::collections::HashMap::new(),
             banner_image: None,
             _events: events,
+            bio_edit: BioEdit::default(),
+            bio_watch: Vec::new(),
         });
         if let Some(cached) = self.fetched.get(&format!("profile:{user_id}")).cloned() {
             self.profile_editor_apply_profile(&cached, true, cx);
@@ -461,6 +642,7 @@ impl Root {
             };
             let guild_key = open.guild.map(|id| id.to_string()).unwrap_or_default();
             open.pending.bio = (preset.bio != open.saved.bio).then(|| preset.bio.clone());
+            open.bio_edit = BioEdit::default();
             open.pending.pronouns =
                 (preset.pronouns != open.saved.pronouns).then(|| preset.pronouns.clone());
             open.pending.accent_color =
@@ -873,6 +1055,12 @@ impl Root {
         if open.saving || open.pending.is_empty() {
             return;
         }
+        if !self.profile_editor_can_submit() {
+            return;
+        }
+        let Some(open) = self.profile_editor.as_mut() else {
+            return;
+        };
         if open.pending.needs_premium() && !premium {
             self.open_nitro(cx);
             return;
@@ -890,6 +1078,38 @@ impl Root {
             });
         }
         cx.notify();
+    }
+
+    pub(super) fn profile_editor_bio_max_length(&self) -> usize {
+        bio_max_length(self.stores.experiments.variant(BIO_MAX_LENGTH_EXPERIMENT))
+    }
+
+    /// 836602 `canSubmit`: no pending bio, of the main profile or of the server profile open, is over the cap. The
+    /// save bar's Save is disabled and the save does nothing while one is.
+    pub(super) fn profile_editor_can_submit(&self) -> bool {
+        let Some(open) = self.profile_editor.as_ref() else {
+            return false;
+        };
+        bios_fit(
+            &open.pending,
+            &open.stashed,
+            self.profile_editor_bio_max_length(),
+        )
+    }
+
+    /// The bio field's error row, if the bio is over the cap: the typed text while the field is being edited, the
+    /// committed bio otherwise.
+    pub(super) fn profile_editor_bio_error(&self, cx: &gpui::App) -> Option<String> {
+        let open = self.profile_editor.as_ref()?;
+        let bio = if open.bio_edit.editing() {
+            open.bio.read(cx).text().to_owned()
+        } else {
+            open.pending
+                .bio
+                .clone()
+                .unwrap_or_else(|| open.saved.bio.clone())
+        };
+        bio_length_error(&bio, self.profile_editor_bio_max_length())
     }
 
     /// The account's user with the pending choices applied: what the preview, the message row and the member row
@@ -963,6 +1183,7 @@ impl Root {
             panel_collapsed,
         );
         self.profile_editor.as_mut()?.geometry = geometry;
+        self.profile_editor_watch_bio(window, cx);
         let user = self.profile_editor_user();
         self.profile_editor_request_art(&user);
         // `modalHeaderButtons_ZhNJfE`: 8px from the top (below the title bar under 785px) and the right.
@@ -1857,7 +2078,7 @@ pub(super) fn text(
 
 #[cfg(feature = "capture")]
 impl Root {
-    /// Harness step `profile-editor <command>`: drives the editor without a pointer. `open`, `close`, `nitro`,
+    /// Harness step `profile-editor <command>`: drives the editor without a pointer. `open`, `close`, `bio <text>`, `nitro`,
     /// `main`, `inject <file>`, `suggestions <n>`, `preset <name>`, `pick <nameplate|decoration|effect|frame> [sku]`, `banner-color`, `styles`,
     /// `font <id>`, `effect <id>`, `colors <hex>...`, `custom-color <hex>`. Nothing is sent to the network.
     pub(crate) fn script_profile_editor(
@@ -1868,6 +2089,16 @@ impl Root {
         match rest {
             ["open"] => self.open_profile_editor(cx),
             ["close"] => self.close_profile_editor(cx),
+            // `bio <text>`: the bio field holds that text as if typed, `<br>` standing for a line break.
+            ["bio", text @ ..] => {
+                if let Some(bio) = self.profile_editor.as_ref().map(|open| open.bio.clone()) {
+                    let text = text.join(" ").replace(" <br> ", "\n").replace("<br>", "\n");
+                    bio.update(cx, |editor, cx| {
+                        editor.set_text(&text);
+                        cx.emit(EditorEvent::Edited);
+                    });
+                }
+            }
             ["nitro"] | ["main"] => {
                 if let Some(open) = self.profile_editor.as_mut() {
                     if rest[0] == "nitro" {
@@ -2188,7 +2419,89 @@ fn banner_popout_origin(
 
 #[cfg(test)]
 mod tests {
-    use super::{banner_popout_origin, profile_route, profile_save_error_message};
+    use super::{
+        BioEdit, Pending, banner_popout_origin, bio_length_error, bio_max_length, bio_too_long,
+        bios_fit, committed_bio, pending_bio, profile_route, profile_save_error_message,
+    };
+
+    /// 290386 caps the bio at 190 (300 in variation 1), counted in UTF-16 units as JavaScript's `length`, and
+    /// 927071 `tb` reports it with ICT5S6 rather than cutting the text.
+    #[test]
+    fn a_bio_over_the_cap_is_an_error_not_a_cut() {
+        assert_eq!(bio_max_length(None), 190);
+        assert_eq!(bio_max_length(Some(0)), 190);
+        assert_eq!(bio_max_length(Some(1)), 300);
+        assert!(!bio_too_long(&"a".repeat(190), 190));
+        assert!(bio_too_long(&"a".repeat(191), 190));
+        // An emoji outside the BMP is two units: 95 of them fill the cap, 96 go over.
+        assert!(!bio_too_long(&"\u{1f600}".repeat(95), 190));
+        assert!(bio_too_long(&"\u{1f600}".repeat(96), 190));
+        // Two-byte UTF-8 characters are one unit each.
+        assert!(!bio_too_long(&"\u{e9}".repeat(190), 190));
+        assert_eq!(bio_length_error(&"a".repeat(190), 190), None);
+        assert_eq!(
+            bio_length_error(&"a".repeat(301), 300).as_deref(),
+            Some("Must be 300 characters or fewer in length.")
+        );
+    }
+
+    /// 836602 `canSubmit` looks at the open profile's pending bio and the main profile's, stashed while a server
+    /// profile is open; another server's stashed bio does not block the save.
+    #[test]
+    fn save_is_blocked_while_the_open_or_main_bio_is_over_the_cap() {
+        let guild: u64 = 7;
+        let with_bio = |guild, bio: Option<String>| {
+            let mut pending = Pending::new(guild);
+            pending.bio = bio;
+            pending
+        };
+        let long = Some("a".repeat(191));
+        let mut stashed = std::collections::HashMap::new();
+        assert!(bios_fit(&with_bio(None, None), &stashed, 190));
+        let full = Some("a".repeat(190));
+        assert!(bios_fit(&with_bio(None, full), &stashed, 190));
+        assert!(!bios_fit(&with_bio(None, long.clone()), &stashed, 190));
+        assert!(bios_fit(&with_bio(None, long.clone()), &stashed, 300));
+        stashed.insert(Some(8), with_bio(Some(8), long.clone()));
+        assert!(bios_fit(&with_bio(Some(guild), None), &stashed, 190));
+        stashed.insert(None, with_bio(None, long));
+        assert!(!bios_fit(&with_bio(Some(guild), None), &stashed, 190));
+    }
+
+    /// 927071's in-place edit: Escape puts back the bio the edit began with, Enter or a blur keeps what was typed,
+    /// and the field taking the focus again while an edit is open does not move its starting point.
+    #[test]
+    fn escape_puts_the_bio_back_and_enter_keeps_it() {
+        let mut edit = BioEdit::default();
+        assert!(!edit.started.is_some());
+        assert_eq!(edit.cancel(), None);
+        edit.start("before");
+        edit.start("typed meanwhile");
+        assert!(edit.started.is_some());
+        assert_eq!(edit.cancel().as_deref(), Some("before"));
+        assert!(!edit.started.is_some());
+        edit.start("before");
+        assert!(edit.commit());
+        assert!(!edit.commit());
+        assert_eq!(edit.cancel(), None);
+        // What the field holds becomes the pending bio, trimmed; the saved bio is no change.
+        assert_eq!(pending_bio(" a\nb \n", "old").as_deref(), Some("a\nb"));
+        assert_eq!(pending_bio("old\n", "old"), None);
+    }
+
+    /// 927071 `onCommit` trims the bio as `String.prototype.trim` does; the line breaks inside it stay.
+    #[test]
+    fn a_bio_is_trimmed_at_its_ends_and_keeps_its_lines() {
+        assert_eq!(
+            committed_bio("- item\n- item\n- item"),
+            "- item\n- item\n- item"
+        );
+        assert_eq!(committed_bio("\n  one\n\ntwo \n\n"), "one\n\ntwo");
+        assert_eq!(committed_bio("\u{feff}\u{a0}\u{3000}hi\u{2028}\t"), "hi");
+        assert_eq!(committed_bio(" \n "), "");
+        // Not JavaScript white space: U+0085 and a zero-width space stay.
+        assert_eq!(committed_bio("\u{85}hi\u{200b}"), "\u{85}hi\u{200b}");
+    }
 
     #[test]
     fn banner_popout_sits_beside_its_tile() {
@@ -2224,5 +2537,101 @@ mod tests {
             "/users/7/profile?type=modal&with_mutual_guilds=true&with_mutual_friends=false&with_mutual_friends_count=true"
         );
         assert!(profile_route(7, Some(9)).ends_with("&guild_id=9"));
+    }
+}
+
+// gpui's test context comes with the capture feature's `test-support`.
+#[cfg(all(test, feature = "capture"))]
+mod bio_editor_tests {
+    use super::{EditorEvent, committed_bio, configure_bio_editor, configure_profile_field};
+    use crate::editor::{Editor, EditorStyle};
+    use gpui::{AppContext as _, Focusable as _};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    fn style() -> EditorStyle {
+        EditorStyle {
+            font: gpui::font("Arial"),
+            size: 14.,
+            line_height: 18.,
+            text: gpui::white().into(),
+            placeholder: gpui::white().into(),
+            placeholder_italic: false,
+            selection: gpui::black().into(),
+            caret: gpui::white().into(),
+        }
+    }
+
+    /// Enter in the name or pronouns field keeps what was typed there.
+    #[gpui::test]
+    fn enter_keeps_the_name_and_pronouns(cx: &mut gpui::TestAppContext) {
+        let (editor, cx) = cx.add_window_view(|_, cx| {
+            let mut editor = Editor::new(style(), cx);
+            configure_profile_field(&mut editor);
+            editor.set_text("Display Name");
+            editor
+        });
+        cx.update(|window, cx| window.focus(&editor.focus_handle(cx), cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        editor.update(cx, |editor, _| assert_eq!(editor.text(), "Display Name"));
+    }
+
+    /// A bio with line breaks loads as it is (a one-line field turns them into spaces), Shift+Enter adds a line and
+    /// reports the edit, and Enter alone adds nothing.
+    #[gpui::test]
+    fn the_bio_field_keeps_and_takes_line_breaks(cx: &mut gpui::TestAppContext) {
+        let (editor, cx) = cx.add_window_view(|_, cx| {
+            let mut editor = Editor::new(style(), cx);
+            configure_bio_editor(&mut editor);
+            editor.set_text("- item\n- item");
+            editor
+        });
+        let seen: Rc<RefCell<Vec<String>>> = Rc::default();
+        let submits = Rc::new(RefCell::new(0));
+        let (recorded, submitted) = (seen.clone(), submits.clone());
+        let _subscription = cx.update(|window, cx| {
+            window.focus(&editor.focus_handle(cx), cx);
+            cx.subscribe(
+                &editor,
+                move |editor, event: &EditorEvent, cx| match event {
+                    EditorEvent::Edited => recorded
+                        .borrow_mut()
+                        .push(committed_bio(editor.read(cx).text()).to_owned()),
+                    EditorEvent::Submit(_) => *submitted.borrow_mut() += 1,
+                    EditorEvent::Cancel => {}
+                },
+            )
+        });
+        cx.run_until_parked();
+        editor.update(cx, |editor, _| assert_eq!(editor.text(), "- item\n- item"));
+
+        cx.simulate_keystrokes("shift-enter");
+        cx.simulate_input("- item");
+        editor.update(cx, |editor, _| {
+            assert_eq!(editor.text(), "- item\n- item\n- item");
+        });
+        assert_eq!(
+            seen.borrow().first().map(String::as_str),
+            Some("- item\n- item")
+        );
+        assert_eq!(
+            seen.borrow().last().map(String::as_str),
+            Some("- item\n- item\n- item")
+        );
+
+        cx.simulate_keystrokes("enter");
+        editor.update(cx, |editor, _| {
+            assert_eq!(editor.text(), "- item\n- item\n- item");
+        });
+        assert_eq!(*submits.borrow(), 1);
+
+        let flat = cx.new(|cx| {
+            let mut editor = Editor::new(style(), cx);
+            editor.set_single_line(true);
+            editor.set_text("- item\n- item");
+            editor
+        });
+        flat.update(cx, |editor, _| assert_eq!(editor.text(), "- item - item"));
     }
 }

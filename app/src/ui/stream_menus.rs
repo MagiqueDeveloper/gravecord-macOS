@@ -122,6 +122,9 @@ impl Root {
     fn close_share_menu(&mut self, cx: &mut Context<Self>) {
         self.vv.menu = None;
         self.vv.quality_open = false;
+        if self.panel.popout == Some(super::voice_panel::Popout::ManageStreams) {
+            self.close_panel_popout(cx);
+        }
         cx.notify();
     }
 
@@ -297,6 +300,194 @@ impl Root {
                 .map(|panel| (f32::from(panel.left()) - left, f32::from(panel.top()) - top))
                 .unwrap_or_else(|| self.call_origin());
             out.push(self.quality_submenu(row, origin, cx));
+        }
+        out
+    }
+
+    /// Official `ManageStreamsMenu` (`navId: "manage-streams"`, `minimal: true`) anchored above the bottom-left
+    /// voice panel `"voice-screen"` button (`web.72656029554c0370.js @ 3318400` / `10438349`).
+    /// Works in both text channels and the call view since `voice_panel_layer` renders at window root.
+    pub(super) fn manage_streams_panel_menu(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(anchor) = self.tip_anchors.borrow().get("voice-screen").copied() else {
+            return Vec::new();
+        };
+        let prefs = Prefs::load();
+        let tint: Tint = mid;
+        let own_streaming = self.own_stream().is_some();
+        let watched = self.watched_streams();
+        if !own_streaming && watched.is_empty() {
+            return Vec::new();
+        }
+        fn leave_submenu(
+            cx: &mut Context<Root>,
+        ) -> impl Fn(&bool, &mut gpui::Window, &mut gpui::App) + 'static {
+            cx.listener(|this, inside: &bool, _, cx| {
+                if *inside && this.vv.quality_open {
+                    this.vv.quality_open = false;
+                    cx.notify();
+                }
+            })
+        }
+        let mut rows: Vec<AnyElement> = Vec::new();
+        let mut height = 18.0_f32;
+        if !watched.is_empty() {
+            for (owner, name) in watched {
+                let label = dc_intl::format("7rkg+/", &[("username", name.into())]);
+                rows.push(
+                    go_live::icon_row(
+                        SharedString::from(format!("panel-stop-watching-{owner}")),
+                        "menu_stop_stream",
+                        &label,
+                        false,
+                        tint,
+                        cx,
+                        move |this, cx| {
+                            this.close_share_menu(cx);
+                            this.unwatch_stream_of(owner, cx);
+                        },
+                    )
+                    .on_hover(leave_submenu(cx))
+                    .into_any_element(),
+                );
+                height += 36.;
+            }
+            rows.push(go_live::separator(tint));
+            height += 17.;
+        }
+        if own_streaming {
+            rows.push(
+                go_live::icon_row(
+                    "panel-vmenu-stop-stream",
+                    "menu_stop_stream",
+                    dc_intl::tr("Stop Streaming"),
+                    true,
+                    tint,
+                    cx,
+                    |this, cx| {
+                        this.close_share_menu(cx);
+                        this.stream_stop(cx);
+                    },
+                )
+                .on_hover(leave_submenu(cx))
+                .into_any_element(),
+            );
+            rows.push(
+                go_live::icon_row(
+                    "panel-vmenu-change-stream",
+                    "menu_change_stream",
+                    dc_intl::tr("Change Stream"),
+                    false,
+                    tint,
+                    cx,
+                    |this, cx| {
+                        this.close_share_menu(cx);
+                        this.open_go_live(cx);
+                    },
+                )
+                .on_hover(leave_submenu(cx))
+                .into_any_element(),
+            );
+            rows.push(
+                go_live::caret_row(
+                    QUALITY_ROW,
+                    dc_intl::tr("Stream Quality"),
+                    self.vv.quality_open,
+                    tint,
+                    cx,
+                    |this, open, cx| {
+                        this.vv.quality_open = open;
+                        cx.notify();
+                    },
+                )
+                .child(self.anchor_probe(QUALITY_ROW))
+                .into_any_element(),
+            );
+            rows.push(
+                go_live::check_row(
+                    "panel-vmenu-stream-audio",
+                    dc_intl::tr("Share Stream Audio"),
+                    prefs.sound,
+                    tint,
+                    cx,
+                    |this, cx| this.toggle_stream_audio(cx),
+                )
+                .on_hover(leave_submenu(cx))
+                .into_any_element(),
+            );
+            height += 36. * 4.;
+            if let Some(me) = self.stores.current_user.as_ref().map(|user| user.id) {
+                rows.push(go_live::separator(tint));
+                rows.push(
+                    go_live::icon_row(
+                        "panel-vmenu-report-stream",
+                        "shop_circle_error",
+                        dc_intl::tr("Report Problem"),
+                        true,
+                        tint,
+                        cx,
+                        move |this, cx| {
+                            this.close_share_menu(cx);
+                            this.open_stream_report(me, cx);
+                        },
+                    )
+                    .on_hover(leave_submenu(cx))
+                    .into_any_element(),
+                );
+                height += 17. + 36.;
+            }
+        } else {
+            rows.push(
+                go_live::icon_row(
+                    "panel-vmenu-share-screen",
+                    "menu_change_stream",
+                    dc_intl::tr("Share Your Screen"),
+                    false,
+                    tint,
+                    cx,
+                    |this, cx| {
+                        this.close_share_menu(cx);
+                        this.open_go_live(cx);
+                    },
+                )
+                .into_any_element(),
+            );
+            height += 36.;
+        }
+        let (viewport_width, viewport_height) = self.viewport;
+        let top = super::audio_menu::popout_top(
+            f32::from(anchor.top()),
+            f32::from(anchor.bottom()),
+            height,
+            8.,
+            viewport_height,
+        );
+        let centre = (f32::from(anchor.left()) + f32::from(anchor.right())) / 2.;
+        let left = (centre - WIDTH / 2.).clamp(8., (viewport_width - WIDTH - 8.).max(8.));
+        let mut out = vec![
+            deferred(
+                div().absolute().left(px(left)).top(px(top)).child(
+                    go_live::menu_frame(SHARE_PANEL, tint)
+                        .min_w(px(WIDTH))
+                        .max_w(px(320.))
+                        .child(self.anchor_probe(SHARE_PANEL))
+                        .popout(SHARE_PANEL, PopKind::Fade, PopSide::Top)
+                        .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            if !this.inside_share_menus(event.position) {
+                                this.vv.quality_open = false;
+                                this.close_panel_popout(cx);
+                            }
+                        }))
+                        .children(rows),
+                ),
+            )
+            .with_priority(3)
+            .into_any_element(),
+        ];
+        if own_streaming
+            && self.vv.quality_open
+            && let Some(row) = self.tip_anchors.borrow().get(QUALITY_ROW).copied()
+        {
+            out.push(self.quality_submenu(row, (0., 0.), cx));
         }
         out
     }
@@ -480,13 +671,19 @@ impl Root {
                         .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
                             if !this.inside_share_menus(event.position) {
                                 this.vv.quality_open = false;
-                                this.close_call_popup(event, cx);
+                                if this.panel.popout
+                                    == Some(super::voice_panel::Popout::ManageStreams)
+                                {
+                                    this.close_panel_popout(cx);
+                                } else {
+                                    this.close_call_popup(event, cx);
+                                }
                             }
                         }))
                         .children(rows.into_iter().map(|(row, _)| row)),
                 ),
         )
-        .with_priority(3)
+        .with_priority(4)
         .into_any_element()
     }
 

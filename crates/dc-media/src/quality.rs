@@ -373,6 +373,7 @@ fn run(desktop: &Desktop, case: &Case, hardware: bool) -> Option<Run> {
         bitrate
     };
     let config = Config {
+        codec: crate::VideoCodec::H264,
         width,
         height,
         fps: case.fps,

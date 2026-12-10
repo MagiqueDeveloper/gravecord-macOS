@@ -146,7 +146,6 @@ impl Root {
         self.better_backreading_save_current();
         // `CHANNEL_SELECT` of module 578818: opening the system DM clears the urgent message flag.
         self.urgent_message_channel_selected(channel);
-        super::last_channel::remember_home();
         self.keep_current_channel_record_home(channel);
         self.recent_dm_record(channel);
         let from = self.route();
@@ -243,6 +242,43 @@ impl Root {
         self.request_images();
     }
 
+    /// Opens a Home page by the same paths its own rows and links take.
+    pub(super) fn open_home_page(
+        &mut self,
+        page: super::last_channel::HomePage,
+        cx: &mut Context<Self>,
+    ) {
+        use super::last_channel::HomePage;
+        match page {
+            HomePage::Friends => self.select_home(None),
+            HomePage::Dm(channel) => self.select_home(Some(channel)),
+            HomePage::Nitro => self.open_nitro(cx),
+            HomePage::Shop => self.open_shop(cx),
+            HomePage::Quests => self.open_quests(cx),
+            HomePage::MessageRequests => self.open_message_requests(cx),
+            HomePage::Library => self.open_library(self.library.tab, cx),
+        }
+    }
+
+    /// The Direct Messages button and the server step past the list's end: `AppViewStore.getHomeLink()` (module
+    /// 619921), the Home page last shown, or Friends when that was a DM that has since been closed.
+    pub(super) fn open_last_home(&mut self, cx: &mut Context<Self>) {
+        let page = super::last_channel::home_target(|channel| {
+            self.stores
+                .private_channels
+                .iter()
+                .any(|dm| dm.id == channel)
+        });
+        self.open_home_page(page, cx);
+        self.request_images();
+        cx.notify();
+    }
+
+    /// Every frame: the Home page on screen becomes the home link, however it was reached.
+    pub(super) fn home_link_frame(&self) {
+        super::last_channel::record_route(&self.route());
+    }
+
     pub(super) fn home_tile(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self.guild.is_none()
             && !self.discover.open
@@ -316,8 +352,7 @@ impl Root {
                         if offers > 0 && other == 0 {
                             this.open_nitro(cx);
                         } else {
-                            this.select_home(None);
-                            cx.notify();
+                            this.open_last_home(cx);
                         }
                     }))
                     .child(glyph),
@@ -871,6 +906,7 @@ impl Root {
         self.stores
             .private_channels
             .retain(|known| known.id != channel);
+        super::last_channel::forget_dm(channel);
         if self.channel == Some(channel) && self.guild.is_none() {
             self.select_home(None);
         }

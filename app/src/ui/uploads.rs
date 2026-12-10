@@ -280,6 +280,8 @@ impl Pending {
             path: self.path,
             name,
             description: self.description,
+            is_clip: false,
+            clip: None,
         }
     }
 }

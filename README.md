@@ -9,6 +9,7 @@ No Electron and no browser engine behind the interface. It looks and behaves lik
 
 <a href="https://github.com/MagiqueDeveloper/gravecord-macOS/releases/latest"><img src="https://img.shields.io/badge/Download%20for%20macOS-5865F2?style=for-the-badge&logo=apple&logoColor=white" alt="Download gravecord for macOS"></a>
 <a href="https://www.patreon.com/loreanxavier"><img src="https://img.shields.io/badge/Support%20gravecord%20on%20Patreon-F96854?style=for-the-badge&logo=patreon&logoColor=white" alt="Support gravecord on Patreon"></a>
+<a href="https://discord.gg/8UV9SQTtAB"><img src="https://img.shields.io/badge/Join%20the%20Discord%20server-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join the official gravecord Discord server"></a>
 
 ![Release](https://img.shields.io/github/v/release/MagiqueDeveloper/gravecord-macOS?style=flat-square&label=release&color=5865F2)
 ![Downloads](https://img.shields.io/github/downloads/MagiqueDeveloper/gravecord-macOS/total?style=flat-square&color=2b2b2b)
@@ -18,7 +19,7 @@ No Electron and no browser engine behind the interface. It looks and behaves lik
 
 <img src="docs/media/demo.gif" alt="gravecord running: switching servers, opening a chat, a profile and the plugin list" width="100%">
 
-**[Why](#why-gravecord) · [Screenshots](#screenshots) · [Install](#install) · [Features](#features) · [Plugins](#built-in-plugins) · [Your data](#your-account-and-your-data) · [Status](#status) · [Building](#building-from-source) · [Support](#support)**
+**[Why](#why-gravecord) · [Screenshots](#screenshots) · [Install](#install) · [Features](#features) · [Plugins](#built-in-plugins) · [Your data](#your-account-and-your-data) · [Status](#status) · [Building](#building-from-source) · [Community](#community) · [Support](#support)**
 
 </div>
 
@@ -128,6 +129,9 @@ analytics service, so there is nothing of yours that we receive, keep or could s
     - content Discord shows from other sites, loaded as the official app loads it: Spotify players and cover art,
       Twitch and YouTube previews, GIF previews, and hCaptcha when Discord asks for a captcha
   - YouTube, Twitch and TikTok players load only when you press Play.
+  - If your system's DNS cannot reach Discord, gravecord-macOS looks up Discord's host names through Cloudflare and
+    Google DNS-over-HTTPS for the rest of that session.
+  - BetterDiscord's theme store is contacted only when you open the Store tab in Themes settings.
   - **Other sites get nothing of your Discord identity.** Requests gravecord-macOS makes to any host that is not Discord's
     use a separate, plain connection: a generic browser user agent and none of the Discord client's headers (no
     client information, no system language or time zone, no Discord referer), no cookies and no token. Such a site
@@ -160,6 +164,8 @@ analytics service, so there is nothing of yours that we receive, keep or could s
 | - | - | - |
 | Discord (API, gateway, CDN, media proxy, voice) | Everything the client does | Yes |
 | GitHub API and downloads | Update checks and update downloads (installed copies only) | Yes |
+| Cloudflare and Google DNS-over-HTTPS | Looking up Discord's hosts when the system DNS fails to reach them | Yes, only after that failure |
+| BetterDiscord theme store | The Store tab in Themes settings | Only when you open it |
 | Spotify (images, embedded player; API only if your Discord account has Spotify connected) | Activities, Spotify link players, Listen Along | Yes, as in the official app |
 | Twitch and YouTube image servers, the GIF provider's image host | Activity pictures and GIF previews | Yes, as in the official app |
 | hCaptcha, Activities (`*.discordsays.com`) | Captcha when Discord asks for one; an Activity you launch | When needed |
@@ -915,6 +921,15 @@ More about the project:
 
 - [PLUGINS.md](PLUGINS.md): the built-in plugins.
 - [PRIVACY.md](PRIVACY.md): what is sent where, and what stays on your PC.
+
+## Community
+
+The official gravecord Discord server is the place to ask for help, talk about plugins, try nightly builds and follow
+releases: **[discord.gg/8UV9SQTtAB](https://discord.gg/8UV9SQTtAB)**.
+
+Bug reports and feature requests for the macOS build still go to [GitHub issues](https://github.com/MagiqueDeveloper/gravecord-macOS/issues), so
+they are tracked in one place. Maintainers will never ask you to run a command or download a file from a chat message or an
+issue comment: the only downloads are on the [releases page](https://github.com/MagiqueDeveloper/gravecord-macOS/releases).
 
 ## Contributing
 

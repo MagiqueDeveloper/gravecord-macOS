@@ -488,6 +488,8 @@ impl Root {
                         path,
                         name: filename,
                         description: None,
+                        is_clip: false,
+                        clip: None,
                     }],
                     reply,
                     Vec::new(),

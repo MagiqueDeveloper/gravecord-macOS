@@ -14,8 +14,7 @@ use crate::inline::BoxStyle;
 use dc_state::message_kinds::MessageSound;
 use dc_state::{Id, Message, MessageState};
 use gpui::{
-    AnyElement, Context, FontWeight, Hsla, IntoElement, SharedString, deferred, div, prelude::*,
-    px, rgba,
+    AnyElement, Context, FontWeight, Hsla, IntoElement, deferred, div, prelude::*, px, rgba,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -213,6 +212,10 @@ pub(crate) struct SoundmojiContext {
     pub volume_pct: u8,
     pub show_volume: bool,
 }
+
+/// The volume slider's width in the popout: the 340px card less its 1px border, its 16px padding and the slider
+/// container's 12px padding, each side.
+const VOLUME_SLIDER_WIDTH: f32 = 340. - 2. * (1. + 16. + 12.);
 
 /// Official `buttonType` & exhaustive `description` matrix (`B` of module 456086).
 pub(crate) fn soundmoji_info(ctx: &SoundmojiContext) -> (SoundmojiButton, &'static str) {
@@ -537,71 +540,32 @@ impl Root {
             SoundmojiButton::None => None,
         };
 
-        let vol = ctx.volume_pct.min(100);
+        // 456086 `J`: `sliderContainer_xSUNKU` (`--background-surface-high`, `--radius-sm` corners, 12px inside,
+        // at least 188px wide) holding "Soundmoji Volume" in `body-sm/normal` over the 310592 slider, whose
+        // `slider_xSUNKU` box ends 8px into the padding.
         let volume_panel = ctx.show_volume.then(|| {
             div()
+                .id("soundmoji-volume")
                 .p(px(12.))
                 .rounded(px(8.))
-                .border_1()
-                .border_color(color("--border-subtle"))
-                .bg(color("--background-base-lower"))
+                .bg(color("--background-surface-high"))
+                .min_w(px(188.))
                 .flex()
                 .flex_col()
-                .gap(px(8.))
+                .on_click(|_, _, cx| cx.stop_propagation())
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .font_weight(FontWeight(500.))
-                                .text_color(color("--text-strong"))
-                                .child(dc_intl::t("2JbvKw")),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(color("--text-muted"))
-                                .child(format!("{vol}%")),
-                        ),
+                        .text_size(px(14.))
+                        .line_height(px(18.))
+                        .font_weight(FontWeight(400.))
+                        .text_color(color("--text-default"))
+                        .child(dc_intl::t("2JbvKw")),
                 )
-                .child(div().flex().items_center().gap(px(6.)).children(
-                    [0u8, 25, 50, 75, 100].into_iter().map(|step| {
-                        let active = vol == step;
-                        div()
-                            .id(SharedString::from(format!("soundmoji-vol-{step}")))
-                            .flex_1()
-                            .h(px(24.))
-                            .rounded(px(6.))
-                            .bg(if active {
-                                color("--control-primary-background-default")
-                            } else {
-                                color("--control-secondary-background-default")
-                            })
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(11.))
-                            .text_color(if active {
-                                color("--white")
-                            } else {
-                                color("--text-default")
-                            })
-                            .child(format!("{step}%"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(s) = this.soundmoji_popout.as_mut() {
-                                    s.volume_pct = step;
-                                }
-                                let volume = super::audio_menu::slider_to_volume(f32::from(step));
-                                super::settings::set_soundmoji_volume(volume);
-                                this.soundmoji_volume_moved();
-                                cx.notify();
-                            }))
-                    }),
-                ))
+                .child(
+                    div()
+                        .mb(px(-8.))
+                        .child(self.soundmoji_volume_slider(VOLUME_SLIDER_WIDTH, cx)),
+                )
         });
 
         let card = div()
@@ -827,6 +791,19 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The popout's Soundmoji Volume is the 310592 slider across the card's content (340px less its border, its
+    /// padding and the slider container's), over the same `M`/`w` curve as the setting: every whole percent is a
+    /// position of its own.
+    #[test]
+    fn the_soundmoji_volume_slider_spans_the_card_on_the_volume_curve() {
+        assert_eq!(VOLUME_SLIDER_WIDTH, 282.);
+        for position in 0..=100u32 {
+            let volume = super::super::audio_menu::slider_to_volume(position as f32);
+            let back = super::super::audio_menu::volume_to_slider(volume);
+            assert_eq!(back.round() as u32, position);
+        }
+    }
 
     fn carried(id: &str, name: &str) -> MessageSound {
         MessageSound {

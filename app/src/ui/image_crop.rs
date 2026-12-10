@@ -1039,6 +1039,7 @@ impl Root {
         if self.image_crop.select.is_none() {
             return;
         }
+        self.sync_gif_provider_cache(cx);
         let picker = self.new_gifs_state(super::gifs::GifPickerTarget::PickForCrop, window, cx);
         let handle = gpui::Focusable::focus_handle(picker.search.read(cx), cx);
         if let Some(select) = self.image_crop.select.as_mut() {

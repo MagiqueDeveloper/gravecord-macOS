@@ -14,8 +14,9 @@ use gpui::{
     prelude::*, px, relative, size, svg,
 };
 
-/// What the one card of an upload shows (`I` in module 905394): the bytes gone up over all files so far, and the
-/// share of the total they make. File `current` has sent `sent`; earlier files are whole, later ones have not begun.
+/// What the one card of an upload shows (`I` in module 905394, `433777` `UploaderBase`, `972711` `YL`):
+/// the bytes gone up over all files so far, the static total size (`currentSize`), and the integer percentage (`0..=100`).
+#[cfg(test)]
 pub(super) fn overall(sizes: &[u64], current: usize, sent: u64) -> (u64, f32) {
     let total: u64 = sizes.iter().sum();
     let done: u64 = sizes.iter().take(current).sum::<u64>()
@@ -23,7 +24,46 @@ pub(super) fn overall(sizes: &[u64], current: usize, sent: u64) -> (u64, f32) {
     if total == 0 {
         return (done, 0.);
     }
-    (done, (done as f32 / total as f32).clamp(0., 1.))
+    let pct = percent_of(done, total);
+    (done, pct as f32 / 100.)
+}
+
+/// Official `972711.YL`: `Math.min(Math.floor(loaded / total * 100), 100)`.
+pub(super) fn percent_of(loaded: u64, total: u64) -> u32 {
+    if total == 0 {
+        return 0;
+    }
+    ((loaded as u128 * 100) / total as u128).min(100) as u32
+}
+
+/// Resolves `(display_total_bytes, percent)` for an active upload batch. Supports both aggregate
+/// progress ticks from parallel `upload_flow` (`current == 0 && reported_total == batch_total`)
+/// and sequential per-file progress ticks.
+pub(super) fn batch_progress(
+    sizes: &[u64],
+    progress: Option<(usize, u64, u64)>,
+) -> (u64, u32) {
+    let batch_total: u64 = sizes.iter().sum();
+    let Some((current, sent, reported_total)) = progress else {
+        // Before the first progress tick (`UPLOAD_START`: `currentSize: 0, progress: 0`),
+        // official Discord hides the size note and shows a 0% bar.
+        return (0, 0);
+    };
+    let total = if batch_total > 0 {
+        batch_total
+    } else {
+        reported_total
+    };
+    if total == 0 {
+        return (0, 0);
+    }
+    let done = if current == 0 && reported_total == total {
+        sent.min(total)
+    } else {
+        sizes.iter().take(current).sum::<u64>()
+            + sent.min(sizes.get(current).copied().unwrap_or(sent))
+    };
+    (total, percent_of(done, total))
 }
 
 /// The card's label: the file's name for one file, "Uploading N Files" for more.
@@ -75,16 +115,18 @@ impl Root {
             return None;
         }
         let sending = send.state == super::send_state::SendState::Sending;
-        let (current, sent, _) = self.send_ui_progress(message.id).unwrap_or((0, 0, 0));
-        let sizes: Vec<u64> = send
-            .files
-            .iter()
-            .map(|file| std::fs::metadata(&file.path).map_or(0, |meta| meta.len()))
-            .collect();
         let names: Vec<String> = send.files.iter().map(Upload::filename).collect();
-        let (done, fraction) = overall(&sizes, current, sent);
-        let card =
-            self.sending_upload_card(message.id, &names, sending.then_some((done, fraction)), cx);
+        let progress = if !sending {
+            None
+        } else if send.preparing {
+            // Clip export/trimming runs before GCS upload starts: show official "Processing..." card immediately.
+            Some((0, 1.0))
+        } else {
+            let (display_total, pct) =
+                batch_progress(&send.file_sizes, self.send_ui_progress(message.id));
+            Some((display_total, pct as f32 / 100.))
+        };
+        let card = self.sending_upload_card(message.id, &names, progress, cx);
         Some(
             div()
                 .when(!sending, |this| this.mt(px(8.)))
@@ -104,18 +146,31 @@ impl Root {
         let name = label(names);
         let kind = file_kind(&name, None);
         let art = self.images.get(&kind_icon_key(kind)).cloned();
-        let fill = progress.map(|(_, fraction)| fraction.min(1.));
-        // "— 12 KB" after the name while bytes go up; "Processing..." in place of the bar at 100%.
-        let size_note = progress
-            .filter(|(done, fraction)| *done > 0 && *fraction < 1.)
-            .map(|(done, _)| format!("\u{2014} {}", super::components::humanize_filesize(done)));
+        let fill = progress.map(|(_, fraction)| fraction.clamp(0., 1.));
+        let custom_theme = super::settings::client_theme::active().is_some();
+        // Official `905394.js` (`I`) + `433777.js` (`currentSize: total`):
+        // "— 25.20 MB" (static total size) once progress ticks start until 100%; "Processing..." at 100%.
         let processing = progress.is_some_and(|(_, fraction)| fraction >= 1.);
+        let size_note = progress
+            .filter(|(total, _)| *total > 0 && !processing)
+            .map(|(total, _)| format!("\u{2014} {}", super::components::humanize_filesize(total)));
         let shown = fill.filter(|_| !processing).map(|fraction| {
-            motion::value(
+            motion::value_from(
                 motion::key(&("upload-progress", message)),
+                0.,
                 fraction,
                 css(200., Ease::EaseOut),
             )
+        });
+        let indicator_color = color(if custom_theme {
+            "--text-strong"
+        } else {
+            "--progressbar-indicator-background"
+        });
+        let card_bg = color(if custom_theme {
+            "--background-mod-subtle"
+        } else {
+            "--background-surface-high"
         });
         let body = div()
             .parity("upload-file-inner")
@@ -205,8 +260,10 @@ impl Root {
                                                     point(bounds.origin.x + bounds.size.width - width, bounds.origin.y),
                                                     size(width, bounds.size.height),
                                                 );
-                                                window.paint_quad(gpui::fill(visible, color("--progressbar-indicator-background"))
-                                                    .corner_radii(px(4.)));
+                                                window.paint_quad(
+                                                    gpui::fill(visible, indicator_color)
+                                                        .corner_radii(px(4.)),
+                                                );
                                             }
                                         },
                                     ).size_full()),
@@ -224,7 +281,7 @@ impl Root {
             .rounded(px(8.))
             .border_1()
             .border_color(color("--border-subtle"))
-            .bg(color("--background-surface-high"))
+            .bg(card_bg)
             .shadow(vec![super::hover_bar::popover_shadow(0.)])
             .child(
                 div()
@@ -282,7 +339,7 @@ impl Root {
             }
             self.capture_file_card = None;
             self.capture_upload_card = Some((
-                (75_497_472. * f64::from(percent) / 100.) as u64,
+                if percent > 0. { 75_497_472 } else { 0 },
                 percent / 100.,
                 caption,
             ));
@@ -333,7 +390,7 @@ impl Root {
 
 #[cfg(test)]
 mod tests {
-    use super::{label, overall};
+    use super::{batch_progress, label, overall, percent_of};
 
     #[test]
     fn the_bar_follows_the_whole_upload() {
@@ -341,6 +398,18 @@ mod tests {
         assert_eq!(overall(&[10, 10], 1, 5), (15, 0.75));
         assert_eq!(overall(&[10], 0, 20), (10, 1.));
         assert_eq!(overall(&[0], 0, 0), (0, 0.));
+    }
+
+    #[test]
+    fn batch_progress_reports_static_total_and_integer_floor_percent() {
+        assert_eq!(percent_of(999, 1000), 99);
+        assert_eq!(percent_of(1000, 1000), 100);
+        // Before first tick (`UPLOAD_START`): size note hidden (0) and 0%.
+        assert_eq!(batch_progress(&[4_000, 6_000], None), (0, 0));
+        // Parallel aggregate progress reports static total (10_000) and floored %.
+        assert_eq!(batch_progress(&[4_000, 6_000], Some((0, 2_550, 10_000))), (10_000, 25));
+        assert_eq!(batch_progress(&[4_000, 6_000], Some((0, 9_999, 10_000))), (10_000, 99));
+        assert_eq!(batch_progress(&[4_000, 6_000], Some((0, 10_000, 10_000))), (10_000, 100));
     }
 
     #[test]

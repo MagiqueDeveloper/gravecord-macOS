@@ -900,8 +900,9 @@ pub fn expand_var_expr(
     let bytes = expr.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if expr[i..].len() >= 4
-            && expr[i..i + 4].eq_ignore_ascii_case("var(")
+        if expr
+            .get(i..i + 4)
+            .is_some_and(|head| head.eq_ignore_ascii_case("var("))
             && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'-')
             && let Some(close_rel) = find_matching_paren(&expr[i + 3..])
         {
@@ -1303,8 +1304,19 @@ pub fn parse_linear_gradient(input: &str) -> Option<GradientSpec> {
 
 #[cfg(test)]
 mod tests {
-    use super::{compile_stylesheets, extract_imports, parse_linear_gradient};
+    use super::{compile_stylesheets, expand_var_expr, extract_imports, parse_linear_gradient};
     use dc_tokens::Theme;
+    use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn a_value_with_multibyte_text_next_to_a_var_expands_without_splitting_a_character() {
+        let raw = HashMap::from([("--x".to_owned(), "#123456".to_owned())]);
+        for expr in ["aé€ var(--x)", "€", "aé€", "ğüş var(--x) çö", "→var(--x)"] {
+            let out =
+                expand_var_expr(expr, &raw, &mut HashMap::new(), &mut HashSet::new(), Theme::Darker);
+            assert_eq!(out.contains("#123456"), expr.contains("var("), "{expr} -> {out}");
+        }
+    }
 
     #[test]
     fn resolves_midnight_container_style_and_oklch_and_var_chains() {

@@ -204,11 +204,13 @@ mod tests {
             data: data.clone(),
             keyframe: true,
             timestamp: 0,
+            codec: dc_media::VideoCodec::H264,
         });
         collector.push_video(EncodedFrame {
             data,
             keyframe: false,
             timestamp: 1500,
+            codec: dc_media::VideoCodec::H264,
         });
         // Push 40ms stereo PCM (1920 * 2 = 3840 f32 samples).
         collector.push_audio(&vec![0.05f32; 3840]);

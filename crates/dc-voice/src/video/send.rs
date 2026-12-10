@@ -1,5 +1,7 @@
-//! H.264 RTP sending: packetizer, pacer, retransmission history and the loss-based rate control, shared by the camera
-//! and Go Live. Adapted from Serein `crates/discord-voice/src/video.rs` (MIT OR Apache-2.0).
+//! Video RTP sending (H.264 RFC 6184, H.265 RFC 7798, AV1 AOM RTP): packetizer, pacer, retransmission history and
+//! loss-based rate control, shared by the camera and Go Live. Adapted from Serein `crates/discord-voice/src/video.rs`
+//! (MIT OR Apache-2.0).
+use crate::signal::VideoCodec;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     time::Duration,
@@ -576,7 +578,13 @@ impl History {
     /// `sequence`: RTX copies of the padding packet first (`AppendPayloadPadding`), then padding-only packets of
     /// `MAX_PADDING_LENGTH` (`BuildPaddingPacket`), which carry no payload, only RTP padding. The session negotiates RTX
     /// (`rtx_payload_type` in ops 1 and 14, `rtx_ssrc` in op 12), so both are RTX packets of this connection.
-    pub fn padding(&self, target: usize, ssrc: u32, sequence: &mut u16) -> Vec<Packet> {
+    pub fn padding(
+        &self,
+        target: usize,
+        ssrc: u32,
+        rtx_payload_type: u8,
+        sequence: &mut u16,
+    ) -> Vec<Packet> {
         let mut out = Vec::new();
         if ssrc == 0 {
             return out;
@@ -588,7 +596,7 @@ impl History {
                 if large.payload.len() + RTX_HEADER > max_overshoot + left {
                     break;
                 }
-                let packet = rtx(large, ssrc, sequence);
+                let packet = rtx(large, ssrc, rtx_payload_type, sequence);
                 left -= left.min(packet.payload.len());
                 out.push(packet);
             }
@@ -598,13 +606,8 @@ impl History {
             return out;
         };
         while left > 0 {
-            let mut header = crate::rtp::video_header(
-                crate::rtp::H264_RTX_PAYLOAD_TYPE,
-                false,
-                *sequence,
-                timestamp,
-                ssrc,
-            );
+            let mut header =
+                crate::rtp::video_header(rtx_payload_type, false, *sequence, timestamp, ssrc);
             header[0] |= 0x20;
             *sequence = sequence.wrapping_add(1);
             // RFC 3550: the last padding byte counts the padding, itself included.
@@ -697,7 +700,13 @@ impl History {
     pub fn has_pending(&self) -> bool {
         !self.pending.is_empty()
     }
-    pub fn repair(&mut self, ssrc: u32, sequence: &mut u16, now: Instant) -> Option<Packet> {
+    pub fn repair(
+        &mut self,
+        ssrc: u32,
+        rtx_payload_type: u8,
+        sequence: &mut u16,
+        now: Instant,
+    ) -> Option<Packet> {
         self.expire(now);
         if ssrc == 0 {
             return None;
@@ -714,16 +723,16 @@ impl History {
             }
             sent.retries += 1;
             sent.last_retry = Some(now);
-            return Some(rtx(&sent.packet, ssrc, sequence));
+            return Some(rtx(&sent.packet, ssrc, rtx_payload_type, sequence));
         }
         None
     }
 }
 
 /// RFC 4588: `packet` again on the RTX stream, its sequence number leading the payload.
-fn rtx(packet: &Packet, ssrc: u32, sequence: &mut u16) -> Packet {
+fn rtx(packet: &Packet, ssrc: u32, rtx_payload_type: u8, sequence: &mut u16) -> Packet {
     let mut header = packet.header;
-    header[1] = (header[1] & 0x80) | crate::rtp::H264_RTX_PAYLOAD_TYPE;
+    header[1] = (header[1] & 0x80) | rtx_payload_type;
     header[2..4].copy_from_slice(&sequence.to_be_bytes());
     header[8..12].copy_from_slice(&ssrc.to_be_bytes());
     *sequence = sequence.wrapping_add(1);
@@ -733,16 +742,52 @@ fn rtx(packet: &Packet, ssrc: u32, sequence: &mut u16) -> Packet {
     Packet { header, payload }
 }
 
+/// Packetize an already DAVE-encrypted video frame for `codec` using the negotiated RTP `payload_type`.
+pub(crate) fn packetize_codec(
+    codec: VideoCodec,
+    frame: &[u8],
+    payload_type: u8,
+    keyframe: bool,
+    sequence: &mut u16,
+    timestamp: u32,
+    ssrc: u32,
+) -> Result<Vec<Packet>, &'static str> {
+    if frame.len() > MAX_DAVE_FRAME {
+        return Err("DAVE video frame exceeds the sharing limit");
+    }
+    match codec {
+        VideoCodec::H264 => packetize_h264(frame, payload_type, sequence, timestamp, ssrc),
+        VideoCodec::H265 => packetize_h265(frame, payload_type, sequence, timestamp, ssrc),
+        VideoCodec::Av1 => packetize_av1(frame, payload_type, keyframe, sequence, timestamp, ssrc),
+    }
+}
+
 /// Packetize an already DAVE-encrypted Annex-B H.264 frame as RFC 6184 NAL/FU-A RTP.
+#[cfg(test)]
 pub(crate) fn packetize(
     frame: &[u8],
     sequence: &mut u16,
     timestamp: u32,
     ssrc: u32,
 ) -> Result<Vec<Packet>, &'static str> {
-    if frame.len() > MAX_DAVE_FRAME {
-        return Err("DAVE H264 frame exceeds the sharing limit");
-    }
+    packetize_codec(
+        VideoCodec::H264,
+        frame,
+        crate::rtp::H264_PAYLOAD_TYPE,
+        false,
+        sequence,
+        timestamp,
+        ssrc,
+    )
+}
+
+fn packetize_h264(
+    frame: &[u8],
+    payload_type: u8,
+    sequence: &mut u16,
+    timestamp: u32,
+    ssrc: u32,
+) -> Result<Vec<Packet>, &'static str> {
     let nalus = nalus(frame)?;
     let mut packets = Vec::new();
     for (index, nalu) in nalus.iter().enumerate() {
@@ -753,6 +798,7 @@ pub(crate) fn packetize(
         if nalu.len() <= MAX_PAYLOAD {
             push(
                 &mut packets,
+                payload_type,
                 sequence,
                 timestamp,
                 ssrc,
@@ -777,7 +823,15 @@ pub(crate) fn packetize(
             );
             payload.extend_from_slice(&nalu[offset..offset + take]);
             let last = last_nalu && offset + take == nalu.len();
-            push(&mut packets, sequence, timestamp, ssrc, payload, last)?;
+            push(
+                &mut packets,
+                payload_type,
+                sequence,
+                timestamp,
+                ssrc,
+                payload,
+                last,
+            )?;
             offset += take;
         }
     }
@@ -787,8 +841,194 @@ pub(crate) fn packetize(
     Ok(packets)
 }
 
+/// Packetizes an Annex-B H.265 / HEVC frame as RFC 7798 Single NAL / FU (type 49) RTP packets.
+fn packetize_h265(
+    frame: &[u8],
+    payload_type: u8,
+    sequence: &mut u16,
+    timestamp: u32,
+    ssrc: u32,
+) -> Result<Vec<Packet>, &'static str> {
+    let nalus = nalus(frame)?;
+    let mut packets = Vec::new();
+    for (index, nalu) in nalus.iter().enumerate() {
+        if nalu.is_empty() {
+            continue;
+        }
+        if nalu.len() < 2 {
+            return Err("Invalid H265 NAL unit");
+        }
+        let last_nalu = index + 1 == nalus.len();
+        if nalu.len() <= MAX_PAYLOAD {
+            push(
+                &mut packets,
+                payload_type,
+                sequence,
+                timestamp,
+                ssrc,
+                nalu.to_vec(),
+                last_nalu,
+            )?;
+            continue;
+        }
+        if nalu.len() < 3 {
+            return Err("Invalid H265 NAL unit");
+        }
+        let nal_type = (nalu[0] >> 1) & 0x3f;
+        // RFC 7798 §4.4.3: PayloadHdr keeps F + LayerId + TID and sets Type = 49 (FU).
+        let fu_hdr0 = (nalu[0] & 0x81) | (49 << 1);
+        let fu_hdr1 = nalu[1];
+        let mut offset = 2;
+        while offset < nalu.len() {
+            let take = (nalu.len() - offset).min(MAX_PAYLOAD - 3);
+            let mut payload = Vec::with_capacity(take + 3);
+            payload.push(fu_hdr0);
+            payload.push(fu_hdr1);
+            payload.push(
+                nal_type
+                    | if offset == 2 { 0x80 } else { 0 }
+                    | if offset + take == nalu.len() { 0x40 } else { 0 },
+            );
+            payload.extend_from_slice(&nalu[offset..offset + take]);
+            let last = last_nalu && offset + take == nalu.len();
+            push(
+                &mut packets,
+                payload_type,
+                sequence,
+                timestamp,
+                ssrc,
+                payload,
+                last,
+            )?;
+            offset += take;
+        }
+    }
+    if packets.is_empty() {
+        return Err("H265 frame has no NAL units");
+    }
+    Ok(packets)
+}
+
+/// Packetizes an AV1 OBU temporal unit (already DAVE-encrypted when E2EE is active) per the AOM RTP Payload Format
+/// for AV1 (`Z | Y | W(2) | N | 000` 1-byte Aggregation Header).
+fn packetize_av1(
+    frame: &[u8],
+    payload_type: u8,
+    keyframe: bool,
+    sequence: &mut u16,
+    timestamp: u32,
+    ssrc: u32,
+) -> Result<Vec<Packet>, &'static str> {
+    use dc_media::av1_obu;
+    // Strip OBUs forbidden in AV1 RTP streams (TD, TILE_LIST, PADDING); clear `obu_has_size_field` on each RTP OBU
+    // element per AOM RTP spec §5.
+    let elements: Vec<Vec<u8>> = av1_obu::obus(frame)
+        .into_iter()
+        .filter(|obu| {
+            !matches!(
+                obu.obu_type,
+                av1_obu::OBU_TEMPORAL_DELIMITER | av1_obu::OBU_TILE_LIST | av1_obu::OBU_PADDING
+            )
+        })
+        .map(|obu| {
+            let mut header = (obu.obu_type << 3) & !0x02;
+            if obu.extension.is_some() {
+                header |= 0x04;
+            }
+            let mut elem = Vec::with_capacity(1 + usize::from(obu.extension.is_some()) + obu.payload.len());
+            elem.push(header);
+            if let Some(ext) = obu.extension {
+                elem.push(ext);
+            }
+            elem.extend_from_slice(obu.payload);
+            elem
+        })
+        .collect();
+    if elements.is_empty() {
+        return Err("AV1 frame has no OBUs");
+    }
+
+    let mut packets = Vec::new();
+    let mut elem_idx = 0usize;
+    let mut elem_off = 0usize;
+    let mut first_packet = true;
+
+    while elem_idx < elements.len() {
+        let z = elem_off > 0;
+        let n = keyframe && first_packet && !z;
+        first_packet = false;
+
+        let mut body = Vec::with_capacity(MAX_PAYLOAD);
+        body.push(0u8); // placeholder for AV1 Aggregation Header
+        let mut count_in_pkt = 0u8;
+        let mut y = false;
+
+        // Pack up to 3 complete/partial OBU elements per packet so `W` is 1..=3 (last element needs no LEB128 size).
+        while elem_idx < elements.len() && count_in_pkt < 3 {
+            let elem = &elements[elem_idx];
+            let remaining_elem = &elem[elem_off..];
+            let space = MAX_PAYLOAD.saturating_sub(body.len());
+            if space == 0 {
+                break;
+            }
+            let is_last_overall = elem_idx + 1 == elements.len();
+
+            if remaining_elem.len() <= space {
+                // Element fits completely in this packet. Check if another element can follow it in the same packet.
+                let mut leb = Vec::new();
+                av1_obu::write_leb128(remaining_elem.len() as u64, &mut leb);
+                let can_pack_more = !is_last_overall
+                    && count_in_pkt < 2
+                    && body.len() + leb.len() + remaining_elem.len() < MAX_PAYLOAD;
+                if can_pack_more {
+                    body.extend_from_slice(&leb);
+                    body.extend_from_slice(remaining_elem);
+                    count_in_pkt += 1;
+                    elem_idx += 1;
+                    elem_off = 0;
+                    continue;
+                }
+                // Make this the final element of the current packet (no trailing LEB128 length field needed!).
+                body.extend_from_slice(remaining_elem);
+                count_in_pkt += 1;
+                elem_idx += 1;
+                elem_off = 0;
+                break;
+            }
+            // Element does not fit completely in the remaining space: fragment it as the final element of this packet.
+            body.extend_from_slice(&remaining_elem[..space]);
+            elem_off += space;
+            count_in_pkt += 1;
+            y = true;
+            break;
+        }
+
+        let aggr = (u8::from(z) << 7)
+            | (u8::from(y) << 6)
+            | ((count_in_pkt & 0x03) << 4)
+            | (u8::from(n) << 3);
+        body[0] = aggr;
+        let marker = elem_idx >= elements.len() && !y;
+        push(
+            &mut packets,
+            payload_type,
+            sequence,
+            timestamp,
+            ssrc,
+            body,
+            marker,
+        )?;
+    }
+
+    if packets.is_empty() {
+        return Err("AV1 frame produced no packets");
+    }
+    Ok(packets)
+}
+
 fn push(
     packets: &mut Vec<Packet>,
+    payload_type: u8,
     sequence: &mut u16,
     timestamp: u32,
     ssrc: u32,
@@ -796,15 +1036,9 @@ fn push(
     marker: bool,
 ) -> Result<(), &'static str> {
     if packets.len() == MAX_FRAGMENTS {
-        return Err("H264 frame exceeds fragment limit");
+        return Err("Video frame exceeds fragment limit");
     }
-    let header = crate::rtp::video_header(
-        crate::rtp::H264_PAYLOAD_TYPE,
-        marker,
-        *sequence,
-        timestamp,
-        ssrc,
-    );
+    let header = crate::rtp::video_header(payload_type, marker, *sequence, timestamp, ssrc);
     *sequence = sequence.wrapping_add(1);
     packets.push(Packet { header, payload });
     Ok(())
@@ -914,20 +1148,31 @@ mod tests {
             start,
         );
         assert!(!history.request(&[42], start));
-        assert!(history.repair(11, &mut repair_sequence, start).is_some());
+        assert!(
+            history
+                .repair(11, crate::rtp::H264_RTX_PAYLOAD_TYPE, &mut repair_sequence, start)
+                .is_some()
+        );
 
         let before_rtt = start + Duration::from_millis(30);
         assert!(!history.request(&[42], before_rtt));
         assert!(
             history
-                .repair(11, &mut repair_sequence, before_rtt)
+                .repair(
+                    11,
+                    crate::rtp::H264_RTX_PAYLOAD_TYPE,
+                    &mut repair_sequence,
+                    before_rtt
+                )
                 .is_none()
         );
 
         let at_rtt = start + rtt;
         assert!(!history.request(&[42], at_rtt));
         assert!(
-            history.repair(11, &mut repair_sequence, at_rtt).is_none(),
+            history
+                .repair(11, crate::rtp::H264_RTX_PAYLOAD_TYPE, &mut repair_sequence, at_rtt)
+                .is_none(),
             "cooldown is base + rtt so a retry at rtt alone is still suppressed"
         );
 
@@ -935,7 +1180,12 @@ mod tests {
         assert!(!history.request(&[42], at_cooldown));
         assert!(
             history
-                .repair(11, &mut repair_sequence, at_cooldown)
+                .repair(
+                    11,
+                    crate::rtp::H264_RTX_PAYLOAD_TYPE,
+                    &mut repair_sequence,
+                    at_cooldown
+                )
                 .is_some()
         );
     }
@@ -975,7 +1225,9 @@ mod tests {
         let oldest_kept = base.wrapping_add(5);
         assert!(!history.request(&[oldest_kept, oldest_kept], start));
         assert_eq!(history.pending.len(), 1);
-        let repaired = history.repair(11, &mut rtx_seq, start).unwrap();
+        let repaired = history
+            .repair(11, crate::rtp::H264_RTX_PAYLOAD_TYPE, &mut rtx_seq, start)
+            .unwrap();
         assert_eq!(&repaired.payload[..2], &oldest_kept.to_be_bytes());
         assert!(history.pending_set.is_empty());
 
@@ -986,7 +1238,14 @@ mod tests {
         dup.expire(start + HISTORY_AGE);
         assert_eq!(dup.packets.len(), 1);
         assert!(!dup.request(&[7], start + HISTORY_AGE));
-        let repaired = dup.repair(11, &mut rtx_seq, start + HISTORY_AGE).unwrap();
+        let repaired = dup
+            .repair(
+                11,
+                crate::rtp::H264_RTX_PAYLOAD_TYPE,
+                &mut rtx_seq,
+                start + HISTORY_AGE,
+            )
+            .unwrap();
         assert_eq!(&repaired.payload[2..], &[0xbb; 4]);
     }
 
@@ -995,8 +1254,9 @@ mod tests {
         let start = Instant::now();
         let mut history = History::default();
         let mut sequence = 7u16;
+        let rtx_pt = crate::rtp::H264_RTX_PAYLOAD_TYPE;
         assert!(
-            history.padding(2000, 99, &mut sequence).is_empty(),
+            history.padding(2000, 99, rtx_pt, &mut sequence).is_empty(),
             "no media yet"
         );
         let header = crate::rtp::video_header(crate::rtp::H264_PAYLOAD_TYPE, false, 500, 9000, 5);
@@ -1008,10 +1268,10 @@ mod tests {
             start,
         );
         // 2250 bytes: two copies of the 1100-byte packet on RTX, then one padding-only packet for the last 46.
-        let padding = history.padding(2250, 99, &mut sequence);
+        let padding = history.padding(2250, 99, rtx_pt, &mut sequence);
         assert_eq!(padding.len(), 3);
         for (n, packet) in padding[..2].iter().enumerate() {
-            assert_eq!(packet.header[1], crate::rtp::H264_RTX_PAYLOAD_TYPE);
+            assert_eq!(packet.header[1], rtx_pt);
             assert_eq!(&packet.header[8..12], &99u32.to_be_bytes());
             assert_eq!(
                 u16::from_be_bytes([packet.header[2], packet.header[3]]),
@@ -1027,7 +1287,7 @@ mod tests {
         assert_eq!(pad.payload[254], 255);
         assert_eq!(sequence, 10);
         // A burst smaller than the packet allows no copy (it would overshoot three times): padding only.
-        let small = history.padding(250, 99, &mut sequence);
+        let small = history.padding(250, 99, rtx_pt, &mut sequence);
         assert_eq!(small.len(), 1);
         assert_eq!(small[0].payload.len(), 255);
         // A newer packet much smaller than the padding packet does not replace it; the old one stays after expiry.
@@ -1039,13 +1299,13 @@ mod tests {
             },
             start + Duration::from_secs(2),
         );
-        let later = history.padding(1200, 99, &mut sequence);
+        let later = history.padding(1200, 99, rtx_pt, &mut sequence);
         assert_eq!(&later[0].payload[..3], &[1, 244, 1]);
         // After an encryption transition there is nothing to resend.
         history.clear();
         assert!(
             history
-                .padding(1200, 99, &mut sequence)
+                .padding(1200, 99, rtx_pt, &mut sequence)
                 .iter()
                 .all(|packet| packet.payload.len() == 255)
         );

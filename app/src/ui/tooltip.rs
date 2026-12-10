@@ -85,7 +85,8 @@ pub(super) enum Body {
     /// from the text (`stickerIcon_y33UtT`, `stickerName_y33UtT`).
     Sticker(SharedString),
     /// The popout over a reaction pill (module 30492 `eT`): the emoji, then who reacted, from the reactors fetched
-    /// under `fetch_key`. It has no caret and nothing to show until a name is known.
+    /// under `fetch_key`. It has no caret and nothing to show until a name is known. Pressing the emoji and the
+    /// sentence opens the Reactions modal on this reaction (`T`: module 191226 `$`).
     Reaction {
         emoji: String,
         fetch_key: String,
@@ -93,6 +94,12 @@ pub(super) enum Body {
         count: usize,
         /// A super reaction's pill: its sentences, and the line under them.
         burst: Option<super::reaction_tip::BurstPrompt>,
+        channel: Id,
+        message: Id,
+        /// The reaction as its route names it (`name:id`, or the character).
+        route: String,
+        /// The message's reactions when the popout opened, for the modal if the message is let go meanwhile.
+        reactions: std::sync::Arc<Vec<dc_state::Reaction>>,
     },
     /// Green confirmation tooltip (`tooltipGreen_3_v8qp`, modules 664343 & 206845): `--green-360` background and white text.
     Green(SharedString),
@@ -101,7 +108,10 @@ pub(super) enum Body {
 /// The line under a super reaction's popout (`burstReactionTooltipPrompt` and `burstReactionTooltipSpacer` of
 /// module 912842: 12px above, a `--border-subtle` rule and 8px; the Nitro mark is 24px with 5px after it, and the
 /// text keeps `reactionTooltipText`'s 12px start). The upsell's "Unlock with Nitro" button is not drawn.
-fn burst_prompt(prompt: super::reaction_tip::BurstPrompt) -> AnyElement {
+fn burst_prompt(
+    prompt: super::reaction_tip::BurstPrompt,
+    add: impl Fn(&mut App) + 'static,
+) -> AnyElement {
     use super::reaction_tip::BurstPrompt;
     let (mark, text, indented) = match prompt {
         BurstPrompt::Sent { premium } => (premium, dc_intl::t!("ZbNJXn"), true),
@@ -128,9 +138,14 @@ fn burst_prompt(prompt: super::reaction_tip::BurstPrompt) -> AnyElement {
         })
         .child(
             div()
+                .id("burst-reaction-tooltip-prompt")
                 .flex_1()
                 .min_w(px(0.))
                 .when(indented, |text| text.ml(px(12.)))
+                // `burstReactionTooltipPromptClickable`: "Add Super Reaction" adds one (`onReactionClick`).
+                .when(prompt == BurstPrompt::Add, |text| {
+                    text.cursor_pointer().on_click(move |_, _, cx| add(cx))
+                })
                 .child(text),
         )
         .into_any_element()
@@ -145,6 +160,9 @@ pub(super) struct Tip {
     pub delay: u64,
     /// Optional shake offset in px (`Shaker`, module 568602, used by module 206845 at tiers 10-11).
     pub shake: (f32, f32),
+    /// A tooltip the pointer can reach: leaving the target or the box closes it after `close` unless the pointer
+    /// enters the other first.
+    pub hold: Option<super::hover_popout::Timing>,
 }
 
 impl Tip {
@@ -155,6 +173,7 @@ impl Tip {
             spacing: SPACING,
             delay: 0,
             shake: (0., 0.),
+            hold: None,
         }
     }
 
@@ -165,6 +184,7 @@ impl Tip {
             spacing: SPACING,
             delay: 0,
             shake: (0., 0.),
+            hold: None,
         }
     }
 
@@ -175,6 +195,14 @@ impl Tip {
     /// The same tip, opening after the pointer has rested for `milliseconds`.
     pub fn after(mut self, milliseconds: u64) -> Self {
         self.delay = milliseconds;
+        self
+    }
+
+    /// The same tip, opening after `timing.open` and held open by its target and its box until the pointer has been
+    /// away from both for `timing.close`.
+    pub fn held(mut self, timing: super::hover_popout::Timing) -> Self {
+        self.delay = timing.open;
+        self.hold = Some(timing);
         self
     }
 
@@ -198,6 +226,7 @@ impl Tip {
             spacing: 12.,
             delay: 0,
             shake: (0., 0.),
+            hold: None,
         }
     }
 }
@@ -662,6 +691,9 @@ impl Root {
         let key: SharedString = key.into();
         let anchors = self.tip_anchors.clone();
         let (stored, hovered) = (key.clone(), key.clone());
+        // A reachable tooltip outlives a press on its target: a reaction pill's popout stays while the reaction is
+        // toggled (module 30492 `eS` leaves it open) and reads the new reactors.
+        let held = tip.hold.is_some();
         div()
             .id(ElementId::Name(format!("tip-{key}").into()))
             .relative()
@@ -692,9 +724,12 @@ impl Root {
                     return;
                 }
                 let window = window.window_handle().window_id();
-                let menu_open = this.menu.is_some()
-                    || this.context.open.is_some()
-                    || this.rail_folders.menu.is_some();
+                if let Some(timing) = tip.hold {
+                    this.hover_held_tip(hovered.clone(), &tip, timing, *inside, window, cx);
+                    cx.notify();
+                    return;
+                }
+                let menu_open = this.menu_open_for_tips();
                 if *inside && !menu_open && tip.delay > 0 {
                     // The tooltip opens once the pointer has stayed; leaving or pressing first cancels it.
                     this.tip_pending = Some(hovered.clone());
@@ -736,11 +771,137 @@ impl Root {
                 }
                 cx.notify();
             }))
-            .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+            .capture_any_mouse_down(cx.listener(move |this, _, _, cx| {
+                if held {
+                    return;
+                }
                 this.tip = None;
                 this.tip_pending = None;
+                this.tip_hover.dismiss();
+                this.tip_inner_hover = false;
                 cx.notify();
             }))
+    }
+
+    /// Whether a menu is open, which keeps tooltips from opening.
+    fn menu_open_for_tips(&self) -> bool {
+        self.menu.is_some() || self.context.open.is_some() || self.rail_folders.menu.is_some()
+    }
+
+    /// The pointer entered or left the target `key` of a tooltip it can reach (`Tip::held`; module 30492 `eM` and
+    /// `eU`): it opens after `timing.open`, and leaving closes it `timing.close` later unless the pointer reaches the
+    /// box or comes back first.
+    fn hover_held_tip(
+        &mut self,
+        key: SharedString,
+        tip: &Tip,
+        timing: super::hover_popout::Timing,
+        inside: bool,
+        window: WindowId,
+        cx: &mut Context<Self>,
+    ) {
+        // A press or another tooltip took this one down: its hold starts over.
+        if self.tip_hover.shown(&key) && self.tip.as_ref().is_none_or(|active| active.key != key) {
+            self.tip_hover.dismiss();
+        }
+        let wait = if inside {
+            if self.menu_open_for_tips() {
+                return;
+            }
+            self.close_other_held_tip(&key, cx);
+            let on_screen = self.tip.as_ref().is_some_and(|active| active.key == key);
+            self.tip_hover
+                .enter_trigger_on_screen(key.clone(), timing, on_screen)
+        } else {
+            self.tip_hover.leave_trigger(&key)
+        };
+        let open = Some((tip.clone(), window));
+        self.sync_held_tip(&key, open.clone());
+        self.schedule_held_tip(wait, key, open, cx);
+    }
+
+    /// A reachable tooltip of another target is on screen while the pointer enters `key`: it closes after its own
+    /// close delay, as it would once the pointer had left it.
+    fn close_other_held_tip(&mut self, key: &SharedString, cx: &mut Context<Self>) {
+        let Some(active) = self.tip.as_ref().filter(|active| active.key != *key) else {
+            return;
+        };
+        let Some(timing) = active.tip.hold else {
+            return;
+        };
+        let other = active.key.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(timing.close))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.tip.as_ref().is_some_and(|active| active.key == other)
+                    && !this.tip_hover.shown(&other)
+                {
+                    this.tip = None;
+                    this.tip_inner_hover = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Puts the reachable tooltip of `key` on screen or takes it down, as `tip_hover` has it. `open` is the tooltip
+    /// to show; without it only a close applies.
+    fn sync_held_tip(&mut self, key: &SharedString, open: Option<(Tip, WindowId)>) {
+        if self.tip_hover.shown(key) {
+            if self.tip.as_ref().is_none_or(|active| active.key != *key)
+                && let Some((tip, window)) = open
+            {
+                let anchor = self.tip_anchors.borrow().get(key).copied();
+                self.tip =
+                    anchor.map(|anchor| Active::new(key.clone(), tip, anchor).in_window(window));
+            }
+        } else if self.tip.as_ref().is_some_and(|active| active.key == *key) {
+            self.tip = None;
+            self.tip_inner_hover = false;
+        }
+    }
+
+    /// Runs a wait of `tip_hover`, then applies it.
+    fn schedule_held_tip(
+        &mut self,
+        wait: Option<super::hover_popout::Wait>,
+        key: SharedString,
+        open: Option<(Tip, WindowId)>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(wait) = wait else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(wait.millis))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.tip_hover.fire(wait.generation) {
+                    return;
+                }
+                if this.tip_hover.shown(&key) && this.menu_open_for_tips() {
+                    this.tip_hover.dismiss();
+                }
+                this.sync_held_tip(&key, open);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The pointer entered or left the box of the reachable tooltip `key` (`onMouseEnter: eP`, `onMouseLeave: eU`).
+    fn hover_held_tip_box(&mut self, key: SharedString, inside: bool, cx: &mut Context<Self>) {
+        use super::hover_popout::Region;
+        if inside {
+            self.tip_hover.enter_popout(&key, Region::Body);
+        } else {
+            let wait = self.tip_hover.leave_popout(&key, Region::Body);
+            self.schedule_held_tip(wait, key, None, cx);
+        }
     }
 
     pub(super) fn hovered_rail_guild(&self) -> Option<Id> {
@@ -1052,15 +1213,69 @@ impl Root {
                 label,
                 count,
                 burst,
+                channel,
+                message,
+                route,
+                reactions,
             } => {
-                let names = super::reaction_tip::names_with(self.fetched.get(fetch_key)?, |user| {
-                    self.smyn_first_name(
-                        user,
-                        self.guild,
-                        super::plugin_hooks::show_me_your_name::Place::Reactions,
-                    )
-                });
-                let text = super::reaction_tip::text(label, &names, *count, burst.is_some())?;
+                let guild = self.reaction_guild(*channel);
+                let names = super::reaction_tip::names_with(
+                    self.fetched.get(fetch_key)?,
+                    |user| self.reactor_hidden(user.id),
+                    |user| {
+                        // Not in the pinned client: ShowMeYourName's names (`plugin_hooks/show_me_your_name.rs`).
+                        self.smyn_first_name(
+                            user,
+                            guild,
+                            super::plugin_hooks::show_me_your_name::Place::Reactions,
+                        )
+                        .unwrap_or_else(|| self.reactor_display_name(*channel, user))
+                    },
+                );
+                // The pill's count as it is now (`r?.count`, `r?.burst_count` of the message), so a reaction
+                // toggled while the popout is open reads at once.
+                let count = self
+                    .stores
+                    .messages
+                    .get(channel)
+                    .and_then(|list| list.iter().find(|known| known.id == *message))
+                    .and_then(|known| {
+                        known
+                            .reactions
+                            .iter()
+                            .find(|reaction| super::reaction_route_name(reaction) == *route)
+                    })
+                    .map_or(*count, |reaction| {
+                        let live = if burst.is_some() {
+                            reaction.burst_count
+                        } else {
+                            reaction.count
+                        };
+                        live as usize
+                    });
+                let runs = super::reaction_tip::runs(label, &names, count, burst.is_some())?;
+                // `reactionTooltipInner:hover a`: the link is underlined while the pointer is on the emoji and text.
+                let hovered = self.tip_inner_hover;
+                let mut text = String::new();
+                let mut highlights = Vec::new();
+                for (run, link) in runs {
+                    let start = text.len();
+                    text.push_str(&run);
+                    if link {
+                        highlights.push((
+                            start..text.len(),
+                            gpui::HighlightStyle {
+                                color: Some(color("--text-link").into()),
+                                underline: hovered.then(|| gpui::UnderlineStyle {
+                                    thickness: px(1.),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            },
+                        ));
+                    }
+                }
+                let text = gpui::StyledText::new(text).with_highlights(highlights);
                 let animate = self.pref_on("animate_emojis", true) && !super::motion::reduced();
                 let image = self
                     .images
@@ -1076,10 +1291,47 @@ impl Root {
                     .cloned();
                 let scale = self.ui_scale.get().max(1.);
                 let pixels = (32. * scale).round().max(1.) as u32;
-                // `reactionTooltipInner_5l5ajC` (or `burstReactionTooltipMessage_5l5ajC`): the emoji and the sentence.
+                // `reactionTooltipInner_5l5ajC` (or `burstReactionTooltipMessage_5l5ajC` in
+                // `burstReactionTooltipInner_5l5ajC`): the emoji and the sentence, which open the Reactions modal.
+                let root = self.weak.clone();
+                let (channel, message_id, burst_kind) = (*channel, *message, burst.is_some());
+                let click_route = route.clone();
+                let opened_with = reactions.clone();
+                let hover_root = self.weak.clone();
                 let message = div()
+                    .id("reaction-tooltip-inner")
                     .flex()
                     .items_center()
+                    .cursor_pointer()
+                    .on_hover(move |inside: &bool, _, cx| {
+                        let inside = *inside;
+                        let _ = hover_root.update(cx, |this, cx| {
+                            if this.tip_inner_hover != inside {
+                                this.tip_inner_hover = inside;
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .on_click(move |_, _, cx| {
+                        let _ = root.update(cx, |this, cx| {
+                            this.open_reactions_from_tip(
+                                channel,
+                                message_id,
+                                &click_route,
+                                burst_kind,
+                                if opened_with.is_empty() {
+                                    vec![super::reaction_tip::pill_reaction(
+                                        &click_route,
+                                        burst_kind,
+                                        count,
+                                    )]
+                                } else {
+                                    opened_with.to_vec()
+                                },
+                                cx,
+                            );
+                        });
+                    })
                     .child(
                         div()
                             .relative()
@@ -1130,7 +1382,15 @@ impl Root {
                     .font_features(kerning())
                     .text_color(color("--text-default"))
                     .child(message)
-                    .children(burst.map(burst_prompt))
+                    .children(burst.map(|prompt| {
+                        let root = self.weak.clone();
+                        let route = route.clone();
+                        burst_prompt(prompt, move |cx| {
+                            let _ = root.update(cx, |this, cx| {
+                                this.add_burst_from_tip(channel, message_id, &route, cx);
+                            });
+                        })
+                    }))
                     .into_any_element()
             }
             Body::Guild(id) => {
@@ -1260,7 +1520,25 @@ impl Root {
             .filter_map(|(active, progress)| {
                 let body = self.tip_body(&active.tip.body)?;
                 let opacity = progress.clamp(0., 1.);
-                let body = div().child(body).opacity(opacity).into_any_element();
+                let body = div().child(body).opacity(opacity);
+                // A reachable tooltip takes the pointer, and holds itself open while the pointer is on it.
+                let body = if active.tip.hold.is_some() {
+                    let root = self.weak.clone();
+                    let key = active.key.clone();
+                    div()
+                        .id(ElementId::Name(format!("held-tip-{key}").into()))
+                        .occlude()
+                        .on_hover(move |inside: &bool, _, cx| {
+                            let (inside, key) = (*inside, key.clone());
+                            let _ = root.update(cx, |this, cx| {
+                                this.hover_held_tip_box(key, inside, cx);
+                            });
+                        })
+                        .child(body)
+                        .into_any_element()
+                } else {
+                    body.into_any_element()
+                };
                 let has_caret = !matches!(active.tip.body, Body::Reaction { .. });
                 let is_green = matches!(active.tip.body, Body::Green(_));
                 let caret = div()

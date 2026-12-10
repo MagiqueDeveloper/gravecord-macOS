@@ -37,10 +37,11 @@ pub(in crate::ui) const STORED: &str = "ClipsStore";
 const KEYBIND_STORED: &str = "KeybindsStore.SAVE_CLIP";
 
 pub(super) const ENABLE: &str = "clips_enable";
+pub(super) const AUTOCLIP: &str = "clips_enable_autoclipping";
 pub(super) const REMINDERS: &str = "clips_enable_reminders";
 
 pub(super) fn is_clips_setting(key: &str) -> bool {
-    key == ENABLE || key == REMINDERS
+    key == ENABLE || key == AUTOCLIP || key == REMINDERS
 }
 const GENERAL_CATEGORY: &str = "clips_general_category";
 const CAPTURE_CATEGORY: &str = "clips_capture_settings_category";
@@ -847,6 +848,10 @@ const REMINDERS_DESCRIPTION: Runs = &[(
     "After a clip is captured, show a reminder for new clips",
     false,
 )];
+const AUTOCLIP_DESCRIPTION: Runs = &[(
+    "Automatically save highlights when voice reactions or exciting moments happen (Requires Discord Nitro).",
+    false,
+)];
 const STORAGE_DESCRIPTION: Runs = &[("Choose where to store your clips.", false)];
 /// `Z+MfqT`, in `CLIPS_QUALITY_INFOBOX`.
 const QUALITY_NOTE: &str = "Please note that clips are currently captured at the same quality as your stream when streaming.";
@@ -975,6 +980,8 @@ impl Root {
             .anchor_probe(format!("settings-marker:{GENERAL_CATEGORY}"))
             .into_any_element();
         // The card: a header holding Enable Clipping and a body holding the keybind, in a 12px rounded frame.
+        let has_nitro = self.stores.account.premium_type == Some(2);
+        let autoclip_on = has_nitro && self.clips.store.settings.enable_autoclipping.unwrap_or(false);
         let card = div()
             .parity_with_border("clips-card", 1.)
             .flex()
@@ -1009,7 +1016,22 @@ impl Root {
                     .p(px(20.))
                     .rounded_b(px(11.))
                     .bg(color("--background-mod-subtle"))
-                    .child(self.clips_keybind_row(enabled, PANEL - 42., window, cx)),
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(self.clips_keybind_row(enabled, PANEL - 42., window, cx))
+                    .child(div().h(px(1.)).bg(color("--border-subtle")))
+                    .child(self.switch_row(
+                        AUTOCLIP,
+                        "Auto Clipping",
+                        true,
+                        AUTOCLIP_DESCRIPTION,
+                        autoclip_on,
+                        !enabled || !has_nitro,
+                        PANEL - 42.,
+                        window,
+                        cx,
+                    )),
             );
         div()
             .flex()
@@ -1839,7 +1861,7 @@ impl Root {
     /// The Enable Clipping and Enable Reminders switches (`yO`, `Mt`): a click on the generated switch row wrote
     /// its new value into `setting_choices`; it moves into the store. True when `key` is one of these.
     pub(in crate::ui) fn clips_setting_changed(&mut self, key: &'static str) -> bool {
-        if key != ENABLE && key != REMINDERS {
+        if key != ENABLE && key != AUTOCLIP && key != REMINDERS {
             return false;
         }
         let on = matches!(self.setting_choices.remove(key), Some(Choice::On(true)));
@@ -1849,6 +1871,10 @@ impl Root {
                 self.clips.recording = false;
                 self.clips.recording_held.clear();
                 self.clips.open = None;
+            }
+        } else if key == AUTOCLIP {
+            if self.stores.account.premium_type == Some(2) {
+                self.clips.store.settings.enable_autoclipping = Some(on);
             }
         } else {
             self.clips.store.settings.reminders_enabled = on;

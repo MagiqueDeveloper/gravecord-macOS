@@ -2793,8 +2793,8 @@ impl Root {
                     palette: super::menu_slider::ThemePalette::Default,
                     format: super::menu_slider::percent_format(),
                     on_change: std::rc::Rc::new(|this, pct, cx| {
+                        // 507773: `iy(w(position))`, the volume unrounded.
                         let volume = (super::menu_slider::perceptual_to_amplitude(pct, 100) * 100.)
-                            .round()
                             .clamp(0., 100.);
                         super::settings::set_soundboard_volume(volume);
                         this.soundboard_volume_moved();
@@ -4244,14 +4244,14 @@ mod tests {
         assert_eq!(engine_factor(0.5, 0.), 0.);
     }
 
+    /// The picker's slider stores `w(position)` unrounded (507773), so every whole percent comes back as itself.
     #[test]
     fn the_slider_position_round_trips_through_the_stored_volume() {
-        for position in [0., 50., 90., 100.] {
-            let stored = super::super::audio_menu::slider_to_volume(position).round();
-            assert!(
-                (volume_to_slider(stored) - position).abs() < 1.5,
-                "{position}"
-            );
+        for position in 0..=100u32 {
+            let stored = super::super::menu_slider::perceptual_to_amplitude(position, 100) * 100.;
+            let back = super::super::menu_slider::amplitude_to_perceptual(stored / 100., 100);
+            assert_eq!(back, position, "{position} stored as {stored}");
+            assert_eq!(volume_to_slider(stored).round() as u32, position);
         }
     }
 

@@ -230,6 +230,7 @@ impl Shell {
     ) {
         #[cfg(target_os = "macos")]
         self.credential_load.take();
+        crate::ui::leave_login_theme();
         // A start with a stored login began its session before the window (`main.rs`); a sign in starts it here.
         let net::Session {
             updates: hook_tx,
@@ -359,7 +360,7 @@ impl Shell {
     fn show_login(&mut self, offline: bool, window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(target_os = "macos")]
         self.credential_load.take();
-        crate::ui::set_theme(dc_tokens::Theme::Darker);
+        crate::ui::enter_login_theme();
         let login = self.new_login(offline, cx);
         login.update(cx, |login, cx| login.focus_first(window, cx));
         self._subscriptions =

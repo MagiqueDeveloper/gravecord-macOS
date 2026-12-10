@@ -1131,7 +1131,7 @@ impl Root {
                         }
                         #[cfg(not(windows))]
                         {
-                            let _ = handle;
+                            let _ = (handle, &frame);
                             false
                         }
                     });
@@ -1576,17 +1576,19 @@ impl Root {
         gpui::canvas(
             |_, _, _| {},
             move |bounds, (), window, _| {
-                let fitted = gpui::ObjectFit::Contain.get_bounds(
-                    bounds,
-                    gpui::size(
-                        gpui::DevicePixels(frame.width as i32),
-                        gpui::DevicePixels(frame.height as i32),
-                    ),
-                );
                 #[cfg(windows)]
-                window.paint_nv12_rounded(fitted, corner_radius, frame);
+                {
+                    let fitted = gpui::ObjectFit::Contain.get_bounds(
+                        bounds,
+                        gpui::size(
+                            gpui::DevicePixels(frame.width as i32),
+                            gpui::DevicePixels(frame.height as i32),
+                        ),
+                    );
+                    window.paint_nv12_rounded(fitted, corner_radius, frame);
+                }
                 #[cfg(not(windows))]
-                let _ = (fitted, corner_radius, frame, window);
+                let _ = (bounds, corner_radius, frame, window);
             },
         )
     }

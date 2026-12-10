@@ -11,11 +11,13 @@
 // have no caller where those paths are not built.
 #![cfg_attr(not(windows), allow(dead_code, unused_imports))]
 
+pub mod av1_obu;
 pub mod background;
 pub mod camera;
 pub mod decode;
 pub mod gpu;
 pub mod h264;
+pub mod hevc;
 pub mod screen;
 #[cfg(feature = "sim")]
 pub mod sim;
@@ -36,20 +38,59 @@ mod quality;
 pub use convert::fit_size;
 #[cfg(windows)]
 pub use decode::SharedNv12Handle;
+pub use decode::VideoCodec;
 pub use encode::Backend;
 pub use picture::{Colour, Layout, Picture, PictureData, shrink_packed, shrink_packed_into};
 
 #[cfg(target_os = "macos")]
 mod apple;
 
-/// One encoded H.264 access unit in Annex B form, as the encoders hand it over.
+/// Encode and decode availability for a single live video codec.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CodecSupport {
+    pub encode: bool,
+    pub decode: bool,
+}
+
+/// Live video codec capabilities supported by this machine (H.264, H.265/HEVC, AV1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VideoCapabilities {
+    pub h264: CodecSupport,
+    pub hevc: CodecSupport,
+    pub av1: CodecSupport,
+}
+
+/// Probes hardware and software codec support for Go Live / call video streaming.
+///
+/// Underlying hardware probes are cached for the process lifetime; software H.264 reflects [`openh264_enabled`].
+pub fn video_capabilities() -> VideoCapabilities {
+    let dec = decode::probe_decode_capabilities();
+    VideoCapabilities {
+        h264: CodecSupport {
+            encode: encode::probe_hardware_encode(VideoCodec::H264) || openh264_enabled(),
+            decode: dec.h264,
+        },
+        hevc: CodecSupport {
+            encode: encode::probe_hardware_encode(VideoCodec::Hevc),
+            decode: dec.hevc,
+        },
+        av1: CodecSupport {
+            encode: encode::probe_hardware_encode(VideoCodec::Av1),
+            decode: dec.av1,
+        },
+    }
+}
+
+/// One encoded video access unit (Annex B for H.264/HEVC, raw OBU temporal unit for AV1), as the encoders hand it over.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EncodedFrame {
     pub data: Vec<u8>,
-    /// An IDR picture: a viewer can start decoding here.
+    /// An IDR / IRAP / KEY_FRAME picture: a viewer can start decoding here.
     pub keyframe: bool,
     /// 90 kHz ticks since the capture started, wrapping like an RTP timestamp.
     pub timestamp: u32,
+    /// Which video codec produced `data`.
+    pub codec: VideoCodec,
 }
 
 /// Why a device or codec could not be used.

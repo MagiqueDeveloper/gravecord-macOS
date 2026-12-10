@@ -48,6 +48,9 @@ gravecord-macOS is a fork of [gravecord](https://github.com/LoreanXavier/graveco
 | The GIF provider's picture host | When the GIF picker shows previews. The search itself goes through Discord. | Picture requests |
 | hCaptcha (`js.hcaptcha.com`) | Only when Discord asks for a captcha | The captcha widget loads in a web view |
 | Activities (`*.discordsays.com`) | Only when you launch an Activity | The Activity loads in a web view |
+| Cloudflare (`1.1.1.1`) and Google (`8.8.8.8`) DNS-over-HTTPS | Only after your system's DNS fails to reach Discord, for the rest of that session | The names of Discord's hosts to look up, without any Discord identity. They also see your IP address. |
+| BetterDiscord's theme store (`api.betterdiscord.app`) | Only when you open the Store tab in Themes settings or press Load BetterDiscord Store | A plain request for the theme list |
+| Hosts named by your themes | Only for themes you install or add as online links | Plain requests for the CSS, fonts and pictures the theme points to |
 
 **How these requests reach other sites:**
 

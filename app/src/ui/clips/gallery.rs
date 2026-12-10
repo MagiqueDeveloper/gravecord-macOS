@@ -12,6 +12,8 @@ pub(in crate::ui) enum Facet {
     All,
     /// `Favorites`.
     Favorites,
+    /// `Auto Clips` (Nitro automatic highlight captures).
+    AutoClips,
     /// A game, by application id.
     Game(String),
 }
@@ -51,6 +53,7 @@ pub(super) fn visible<'a>(clips: &'a BTreeMap<String, Clip>, facet: &Facet) -> V
         .filter(|clip| match facet {
             Facet::All => true,
             Facet::Favorites => clip.meta.is_favorite == Some(true),
+            Facet::AutoClips => clip.meta.clip_method == "auto",
             Facet::Game(id) => clip.meta.application_id.as_deref() == Some(id),
         })
         .collect();

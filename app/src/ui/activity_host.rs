@@ -103,6 +103,55 @@ fn bot_membership(
     }
 }
 
+/// `{quest_id, is_enrolled, enrolled_at}` (`Ra` of module 596339).
+fn quest_enrollment_payload(quest: &dc_state::quests::Quest) -> Value {
+    let enrolled_at = quest
+        .user_status
+        .as_ref()
+        .and_then(|u| u.enrolled_at.as_deref());
+    json!({
+        "quest_id": quest.id,
+        "is_enrolled": enrolled_at.is_some(),
+        "enrolled_at": enrolled_at,
+    })
+}
+
+/// The answer to `GET_QUEST` (module 596339): every quest of `jm(quests, applicationId, true)`, sorted by enrollment
+/// with unenrolled ones last, and the first one told. Completed quests stay eligible.
+pub(super) fn get_quest_reply(
+    store: &dc_state::quests::QuestStore,
+    application_id: &str,
+    now_ms: i64,
+) -> Option<Value> {
+    let enrolled_ms = |quest: &dc_state::quests::Quest| {
+        quest
+            .user_status
+            .as_ref()
+            .and_then(|u| u.enrolled_at.as_deref())
+            .map(|at| {
+                chrono::DateTime::parse_from_rfc3339(at)
+                    .map(|t| t.timestamp_millis())
+                    .unwrap_or_default()
+            })
+    };
+    let mut quests = store.activity_quests_for(application_id, now_ms, true);
+    // `Array.prototype.sort` is stable, as is `sort_by`.
+    quests.sort_by(|a, b| match (enrolled_ms(a), enrolled_ms(b)) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (Some(a), Some(b)) => a.cmp(&b),
+    });
+    let quest = quests.first()?;
+    let status = quest.user_status.as_ref();
+    Some(json!({
+        "quest_id": quest.id,
+        "enrolled_at": status.and_then(|u| u.enrolled_at.as_deref()),
+        "completed_at": status.and_then(|u| u.completed_at.as_deref()),
+        "external_cta_url": quest.config.cta_link,
+    }))
+}
+
 fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -1505,10 +1554,116 @@ impl Root {
                     self.activity_actions(vec![action], cx);
                 }
             }
+            Ask::GetQuestEnrollmentStatus { nonce, quest_id } => {
+                // Module 596339 `LX[GET_QUEST_ENROLLMENT_STATUS]`.
+                let result = self.activity_quest_enrollment(&quest_id).ok_or_else(|| {
+                    (
+                        sdk::code::INVALID_COMMAND,
+                        format!("Quest not found: {quest_id}"),
+                    )
+                });
+                self.activity_reply("GET_QUEST_ENROLLMENT_STATUS", &nonce, result, cx);
+            }
+            Ask::QuestStartTimer { nonce, quest_id } => {
+                // Module 596339 `LX[QUEST_START_TIMER]` + module 378187 `QUEST_APPLICATION_START_TIMER`.
+                let app_id = self
+                    .activities
+                    .running
+                    .as_ref()
+                    .map(|r| r.application_id.as_str());
+                let result = match self.quests.store.get_quest(&quest_id) {
+                    Some(q)
+                        if app_id.is_some() && q.play_activity_task_application_id() == app_id =>
+                    {
+                        if q.is_enrolled() {
+                            Ok(())
+                        } else {
+                            Err((
+                                sdk::code::INVALID_COMMAND,
+                                "User is not enrolled in quest".to_owned(),
+                            ))
+                        }
+                    }
+                    _ => Err((
+                        sdk::code::INVALID_COMMAND,
+                        format!("Quest not found: {quest_id}"),
+                    )),
+                };
+                let result = result.map(|()| {
+                    self.quests.manual_activity_heartbeats.insert(quest_id);
+                    self.sync_quest_heartbeats(cx);
+                    json!({ "success": true })
+                });
+                self.activity_reply("QUEST_START_TIMER", &nonce, result, cx);
+            }
+            Ask::GetQuest { nonce } => {
+                // Module 596339 `LX[GET_QUEST]`: `jm(quests, applicationId, true)`, the earliest enrollment first and
+                // unenrolled quests last.
+                let app_id = self
+                    .activities
+                    .running
+                    .as_ref()
+                    .map(|r| r.application_id.clone())
+                    .unwrap_or_default();
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                let result =
+                    get_quest_reply(&self.quests.store, &app_id, now_ms).ok_or_else(|| {
+                        (
+                            sdk::code::INVALID_COMMAND,
+                            "No eligible quests found".to_owned(),
+                        )
+                    });
+                self.activity_reply("GET_QUEST", &nonce, result, cx);
+            }
+            Ask::QuestEnrollmentSubscribe { nonce, quest_id } => {
+                // Module 596339 `yk[QUEST_ENROLLMENT_STATUS_UPDATE]` refuses a quest of another application; otherwise
+                // the subscription is answered and the current status follows.
+                let enrollment = self.activity_quest_enrollment(&quest_id);
+                let Some(host) = self.activities.host.as_mut() else {
+                    return;
+                };
+                let actions = match enrollment {
+                    Some(payload) => host.bridge.quest_subscribed(&nonce, &quest_id, payload),
+                    None => vec![host.bridge.answer(
+                        "SUBSCRIBE",
+                        &nonce,
+                        Err((
+                            sdk::code::INVALID_COMMAND,
+                            format!("Quest not found: {quest_id}"),
+                        )),
+                    )],
+                };
+                self.activity_actions(actions, cx);
+            }
         }
     }
 
     /// Answers a command of the page that waited for the user or the network.
+    /// The `QUEST_ENROLLMENT_STATUS_UPDATE` payload of a quest the running activity may ask about (module 596339:
+    /// `TP(quest)` must be the activity's application), `None` otherwise.
+    fn activity_quest_enrollment(&self, quest_id: &str) -> Option<Value> {
+        let app_id = self.activities.running.as_ref()?.application_id.as_str();
+        let quest = self.quests.store.get_quest(quest_id)?;
+        (quest.activity_task_application_id() == Some(app_id))
+            .then(|| quest_enrollment_payload(quest))
+    }
+
+    /// `handleQuestEnrollSuccess` of module 596339: an enrollment is pushed to the activity subscribed to that quest.
+    pub(super) fn push_activity_quest_enrollment(
+        &mut self,
+        quest_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(payload) = self.activity_quest_enrollment(quest_id) else {
+            return;
+        };
+        let Some(host) = self.activities.host.as_ref() else {
+            return;
+        };
+        let actions = host.bridge.quest_enrollment_status(quest_id, payload);
+        self.activity_actions(actions, cx);
+    }
+
     pub(super) fn activity_reply(
         &mut self,
         cmd: &str,
@@ -1788,6 +1943,24 @@ impl Root {
         in_voice_stage || in_text_stage || in_frame_stage
     }
 
+    /// The `setInterval` of `ew` (module 61387): while the shown quest progresses, its header reads the progress again
+    /// a second later. Armed from the render, so it stops with the stage or once the quest stops progressing.
+    fn schedule_quest_header_refresh(&self, cx: &mut Context<Self>) {
+        if self.activities.quest_refresh_armed.replace(true) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(1000))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.activities.quest_refresh_armed.set(false);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Renders the focused overlay stage for a contextless Main Frame activity (`channel == 0`,
     /// e.g. Quest activities launched from Quest Home / Quest Bar via `launch_frame_activity`).
     pub(super) fn frame_activity_stage_layer(
@@ -1801,15 +1974,30 @@ impl Root {
         {
             return None;
         }
+        let app_id = running.application_id.clone();
         let app_name = if running.name.is_empty() {
             self.activities
                 .names
-                .get(&running.application_id)
+                .get(&app_id)
                 .cloned()
                 .unwrap_or_else(|| "Activity".to_owned())
         } else {
             running.name.clone()
         };
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        // Module 131862: the header follows `jm(quests, applicationId, true)[0]` and reads `O9(quest, true)`.
+        let store = &self.quests.store;
+        let header = store.activity_header_quest(&app_id, now_ms).map(|q| {
+            let progressing = store.is_progressing_on_desktop(&q.id);
+            (
+                q.activity_header_progress(now_ms, progressing),
+                q.progress_refreshes(now_ms, progressing),
+            )
+        });
+        if header.as_ref().is_some_and(|(_, refreshes)| *refreshes) {
+            self.schedule_quest_header_refresh(cx);
+        }
+        let quest_progress = header.map(|(progress, _)| progress);
         self.activities.stage_seen = true;
         let stage_inner: AnyElement = if running.url.is_some() {
             div()
@@ -1879,6 +2067,53 @@ impl Root {
                                                 .child(app_name),
                                         ),
                                 )
+                                .children(quest_progress.map(|progress| {
+                                    let fill_w = (120. * (progress.percent_complete as f32 / 100.))
+                                        .clamp(0., 120.);
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .px(px(10.))
+                                        .h(px(26.))
+                                        .rounded(px(6.))
+                                        .bg(color("--background-base-lowest"))
+                                        .border_1()
+                                        .border_color(color("--border-subtle"))
+                                        .child(icon("home_quests", 14., "--icon-subtle"))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight(600.))
+                                                .text_color(color("--text-strong"))
+                                                .child(progress.label),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(120.))
+                                                .h(px(5.))
+                                                .rounded_full()
+                                                .bg(gpui::rgba(0xffffff1f))
+                                                .overflow_hidden()
+                                                .child(
+                                                    div()
+                                                        .h_full()
+                                                        .w(px(fill_w))
+                                                        .rounded_full()
+                                                        .bg(gpui::linear_gradient(
+                                                            90.,
+                                                            gpui::linear_color_stop(
+                                                                gpui::rgba(0x5865f2ff),
+                                                                0.,
+                                                            ),
+                                                            gpui::linear_color_stop(
+                                                                gpui::rgba(0x44fc7eff),
+                                                                1.,
+                                                            ),
+                                                        )),
+                                                ),
+                                        )
+                                }))
                                 .child(
                                     div()
                                         .flex()
@@ -2353,5 +2588,105 @@ mod tests {
         assert_eq!(pip_expand_aria_label(false), dc_intl::t("oN8bqe"));
         assert_eq!(pip_activity_title(Some("Chess"), Some("General")), "Chess");
         assert_eq!(pip_activity_title(None, Some("General")), "General");
+    }
+
+    /// Launching the activity of a quest the user already completed (modules 787389, 273626, 456006, 921575, 596339,
+    /// 378187): the frame opens the same way, the activity hears the quest is completed, and no heartbeat is sent.
+    #[test]
+    fn a_completed_quests_activity_launches_as_a_plain_main_frame() {
+        use super::super::activity_launch::{main_frame_url, ticket_body};
+        use super::super::quests::matching_quest_heartbeats;
+        let app = "1300000000000000001";
+        let quest = dc_state::quests::Quest::from_value(&serde_json::json!({
+            "id": "q_dune",
+            "config": {
+                "id": "q_dune",
+                "config_version": 2,
+                "starts_at": "2026-12-01T00:00:00Z",
+                "expires_at": "2099-01-01T00:00:00Z",
+                "features": [dc_state::quests::feature::MANUAL_HEARTBEAT_INITIALIZATION],
+                "application": {"id": app, "name": "Quest Activity"},
+                "messages": {"quest_name": "Dune Quest", "game_title": "Quest Activity", "game_publisher": "Pub"},
+                "cta_config": {"link": "https://example.com/quest"},
+                "task_config_v2": {
+                    "tasks": {
+                        "PLAY_ACTIVITY": {"type": "PLAY_ACTIVITY", "target": 900, "applications": [{"id": app}]}
+                    }
+                },
+                "rewards_config": {"rewards": [], "platforms": [0]}
+            },
+            "user_status": {
+                "quest_id": "q_dune",
+                "enrolled_at": "2026-12-08T10:00:00Z",
+                "completed_at": "2026-12-08T10:15:00Z",
+                "progress": {"PLAY_ACTIVITY": {"event_name": "PLAY_ACTIVITY", "value": 900, "heartbeat": null}}
+            }
+        }))
+        .unwrap();
+        let mut store = dc_state::quests::QuestStore::default();
+        store.quests.push(quest);
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-09T12:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let quest = &store.quests[0];
+
+        // The launch target is the quest's activity; completion changes nothing about it.
+        assert_eq!(quest.activity_application_id(), Some(app));
+        assert_eq!(
+            ticket_body(0),
+            serde_json::json!({"use_stateless_ticket": true, "surface": 0})
+        );
+        let url = main_frame_url(app, Some("tk"), "fr");
+        assert_eq!(
+            url,
+            format!(
+                "https://{app}.discordsays.com/?{}",
+                concat!(
+                    "instance_id=example-cl-instance&platform=desktop&discord_proxy_ticket=tk",
+                    "&theme=darker&ui_density=cozy&message_display_compact=false&font_scale=100",
+                    "&reduced_motion=false&high_contrast=false&forced_colors=false",
+                    "&underline_links=false",
+                    "&surface=0&frame_id=fr&discord_shim=1",
+                )
+            )
+        );
+        assert!(!url.contains("launch_id") && !url.contains("location_id"));
+
+        // `GET_QUEST` still names the quest, with its completion.
+        let reply = super::get_quest_reply(&store, app, now).unwrap();
+        assert_eq!(reply["quest_id"], "q_dune");
+        assert_eq!(reply["completed_at"], "2026-12-08T10:15:00Z");
+        assert_eq!(reply["external_cta_url"], "https://example.com/quest");
+        assert!(super::get_quest_reply(&store, "1300000000000000002", now).is_none());
+
+        // Even after `QUEST_START_TIMER` unlocks it, a completed quest gets no heartbeat (`M` of module 378187).
+        let manual: std::collections::HashSet<String> = ["q_dune".to_owned()].into();
+        let beats = matching_quest_heartbeats(
+            &store.quests,
+            &[],
+            &[],
+            &std::collections::HashMap::new(),
+            &[],
+            None,
+            Some(app),
+            &manual,
+            now,
+        );
+        assert!(beats.is_empty());
+
+        // The header shows the finished quest at 100% and does not tick.
+        let header = store.activity_header_quest(app, now).unwrap();
+        assert_eq!(header.activity_header_progress(now, false).label, "100%");
+        assert!(!header.progress_refreshes(now, false));
+    }
+
+    #[test]
+    fn heartbeat_delay_is_a_minute_or_the_time_left_plus_a_second() {
+        use super::super::quests::heartbeat_delay_ms;
+        assert_eq!(heartbeat_delay_ms(900., 0.), 60_000);
+        assert_eq!(heartbeat_delay_ms(900., 840.), 61_000);
+        assert_eq!(heartbeat_delay_ms(900., 870.5), 30_500);
+        assert_eq!(heartbeat_delay_ms(900., 900.), 1_000);
+        assert_eq!(heartbeat_delay_ms(900., 950.), 1_000);
     }
 }

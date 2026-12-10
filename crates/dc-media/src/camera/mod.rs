@@ -352,6 +352,7 @@ impl Drop for Camera {
 
 fn camera_config(target: Target) -> Config {
     Config {
+        codec: crate::VideoCodec::H264,
         width: target.width as u32,
         height: target.height as u32,
         fps: target.fps,
@@ -426,6 +427,7 @@ impl Pipeline {
             timestamp: rtp_ticks(self.origin.elapsed()),
             keyframe: output.keyframe,
             data: output.data,
+            codec: crate::VideoCodec::H264,
         });
         // A requested keyframe that did not come out as one is asked for again.
         if force && !encoded.as_ref().is_some_and(|frame| frame.keyframe) {

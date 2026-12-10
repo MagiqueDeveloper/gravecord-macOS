@@ -5,7 +5,7 @@ use dc_http::{
     Client,
     spotify::{Dealer, Error, LinkedAccount, Spotify, SpotifyReason},
 };
-use dc_state::spotify::{Play, Resource, SeekPlan};
+use dc_state::spotify::{Play, Resource};
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::{
@@ -33,10 +33,9 @@ pub enum Command {
 
 pub enum Operation {
     Play(Play),
-    /// Preemptive Listen Along play with live position calculation, watch confirmation, and latency EWMA.
+    /// A listen-along play (`ZH` from `ea` of module 655116): one play request at the given position, then the
+    /// repeat request when one is set. Latest wins: it replaces the account's in-flight sync command.
     SyncPlay(Play),
-    /// Preemptive Listen Along seek with live position calculation and latency EWMA.
-    SyncSeek(SeekPlan),
     /// Aborts any in-flight sync task and pauses the active track.
     SyncPause {
         account: String,
@@ -45,11 +44,6 @@ pub enum Operation {
     /// Aborts any in-flight sync task without altering playback.
     SyncStop {
         account: String,
-    },
-    /// Transfers Spotify Connect playback to `device`.
-    Transfer {
-        account: String,
-        device: String,
     },
     /// Polls `GET /me/player/devices` and dispatches `SPOTIFY_SET_DEVICES`.
     RefreshDevices(String),
@@ -96,12 +90,10 @@ impl Operation {
     fn account(&self) -> &str {
         match self {
             Self::Play(plan) | Self::SyncPlay(plan) => &plan.account_id,
-            Self::SyncSeek(plan) => &plan.account_id,
             Self::Premium(account)
             | Self::RefreshDevices(account)
             | Self::SyncPause { account, .. }
             | Self::SyncStop { account }
-            | Self::Transfer { account, .. }
             | Self::Pause { account, .. }
             | Self::Resume { account, .. }
             | Self::Next { account, .. }
@@ -185,19 +177,6 @@ fn reply_from_failure(reason: FailureReason) -> Reply {
 
 fn reply(updates: &mpsc::UnboundedSender<Update>, request: u64, reply: Reply) {
     let _ = updates.send(Update::SpotifyReply { request, reply });
-}
-
-fn sync_confirmed(
-    updates: &mpsc::UnboundedSender<Update>,
-    generation: u64,
-    drift_ms: Option<i64>,
-) {
-    if generation != 0 {
-        let _ = updates.send(Update::SpotifySyncConfirmed {
-            generation,
-            drift_ms,
-        });
-    }
 }
 
 struct OwnedTask(JoinHandle<()>);
@@ -1191,7 +1170,6 @@ where
         "SPOTIFY_PLAYER_PLAY",
         json!({"id": working.track_id, "position": confirmed_pos}),
     );
-    sync_confirmed(updates, working.generation, drift_ms);
 
     // Correct startup drift when >400ms and >8s remain on the track. If Spotify ignored `position_ms`
     // and started far from the host (>2s, e.g. from 0:00), seek immediately with zero settle sleep.
@@ -1219,47 +1197,10 @@ where
             let settled_drift = compute_drift_ms(host_start, working.host_ahead_bias_ms, &after);
             record_seek_latency(latencies, &device_id, api.rtt_ms(), seek_lead, settled_drift);
             drift_ms = Some(settled_drift);
-            sync_confirmed(updates, working.generation, drift_ms);
         }
     }
 
     Ok((drift_ms, confirmed_pos))
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn sync_seek_verified(
-    api: &Spotify,
-    updates: &mpsc::UnboundedSender<Update>,
-    plan: &SeekPlan,
-    watch_rx: &mut watch::Receiver<Option<ObservedPlayer>>,
-    latencies: &LatencyMap,
-    timing: SyncTiming,
-) -> Result<Option<i64>, FailureReason> {
-    let (_, seek_lead) = device_leads(latencies, &plan.device_id, api.rtt_ms());
-    let mut retried_rate_limit = false;
-    let sent_mono = loop {
-        let pos = plan.live_position_ms(api.server_now_ms(), seek_lead);
-        let mono = Instant::now();
-        match api.seek(pos, Some(&plan.device_id)).await {
-            Ok(_) => break mono,
-            Err(Error::RateLimited(wait))
-                if !retried_rate_limit && wait <= timing.rate_limit_inline_max =>
-            {
-                retried_rate_limit = true;
-                tokio::time::sleep(wait).await;
-            }
-            Err(err) => return Err(FailureReason::from(&err)),
-        }
-    };
-    let drift = wait_watch_for_track(watch_rx, &plan.track_id, sent_mono, timing.watch_wait)
-        .await
-        .map(|obs| {
-            let d = compute_drift_ms(plan.host_start_ms, plan.host_ahead_bias_ms, &obs);
-            record_seek_latency(latencies, &plan.device_id, api.rtt_ms(), seek_lead, d);
-            d
-        });
-    sync_confirmed(updates, plan.generation, drift);
-    Ok(drift)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1287,7 +1228,36 @@ async fn perform(
                     return;
                 };
                 match operation {
-                    Operation::SyncPlay(plan) | Operation::Play(plan) => {
+                    Operation::SyncPlay(plan) => {
+                        drop(active_sync_task.take());
+                        let api = api.clone();
+                        let updates = updates.clone();
+                        let account = account.clone();
+                        let _ = active_sync_task.insert(OwnedTask(tokio::spawn(async move {
+                            match api.play(&plan.device_id, &plan.body(), plan.repeat).await {
+                                Ok(_) => {
+                                    dispatch(
+                                        &updates,
+                                        "SPOTIFY_PLAYER_PLAY",
+                                        json!({"id": plan.track_id, "position": plan.position_ms}),
+                                    );
+                                    reply(&updates, request, Reply::Played);
+                                }
+                                Err(err) => {
+                                    let revoked = err == Error::Revoked;
+                                    reply(&updates, request, reply_from_error(&err));
+                                    if revoked {
+                                        dispatch(
+                                            &updates,
+                                            "SPOTIFY_ACCOUNT_ACCESS_TOKEN_REVOKE",
+                                            json!({"accountId": account}),
+                                        );
+                                    }
+                                }
+                            }
+                        })));
+                    }
+                    Operation::Play(plan) => {
                         // Latest-wins preemption: abort any stale in-flight verification immediately.
                         drop(active_sync_task.take());
                         let api = api.clone();
@@ -1313,37 +1283,6 @@ async fn perform(
                             .await
                             {
                                 Ok(_) => reply(&updates, request, Reply::Played),
-                                Err(FailureReason::Revoked) => {
-                                    reply(&updates, request, Reply::Failed(FailureReason::Revoked));
-                                    dispatch(
-                                        &updates,
-                                        "SPOTIFY_ACCOUNT_ACCESS_TOKEN_REVOKE",
-                                        json!({"accountId": account}),
-                                    );
-                                }
-                                Err(reason) => reply(&updates, request, reply_from_failure(reason)),
-                            }
-                        })));
-                    }
-                    Operation::SyncSeek(plan) => {
-                        drop(active_sync_task.take());
-                        let api = api.clone();
-                        let updates = updates.clone();
-                        let account = account.clone();
-                        let mut watch_rx = obs_rx.clone();
-                        let latencies = latencies.clone();
-                        let _ = active_sync_task.insert(OwnedTask(tokio::spawn(async move {
-                            match sync_seek_verified(
-                                &api,
-                                &updates,
-                                &plan,
-                                &mut watch_rx,
-                                &latencies,
-                                SyncTiming::LIVE,
-                            )
-                            .await
-                            {
-                                Ok(_) => reply(&updates, request, Reply::Controlled),
                                 Err(FailureReason::Revoked) => {
                                     reply(&updates, request, Reply::Failed(FailureReason::Revoked));
                                     dispatch(
@@ -1391,17 +1330,6 @@ async fn perform(
                         let account = account.clone();
                         control_tasks.spawn(async move {
                             let result: Result<Reply, Error> = match other {
-                                Operation::Transfer { device, .. } => api
-                                    .transfer(&device)
-                                    .await
-                                    .map(|_| {
-                                        dispatch(
-                                            &updates,
-                                            "SPOTIFY_SET_ACTIVE_DEVICE",
-                                            json!({"accountId": account, "deviceId": device}),
-                                        );
-                                        Reply::Controlled
-                                    }),
                                 Operation::RefreshDevices(_) => api.devices().await.map(|body| {
                                     dispatch_devices(&updates, &account, &body);
                                     Reply::Controlled
@@ -1459,7 +1387,6 @@ async fn perform(
                                     .map(|_| Reply::Controlled),
                                 Operation::Play(_)
                                 | Operation::SyncPlay(_)
-                                | Operation::SyncSeek(_)
                                 | Operation::SyncPause { .. }
                                 | Operation::SyncStop { .. } => unreachable!(),
                             };
@@ -2174,17 +2101,18 @@ mod tests {
         .await;
         assert!(res.is_ok());
         assert_eq!(api_task.await.unwrap().len(), 1);
-        let mut saw_confirmed = false;
+        let mut saw_played = false;
         while let Ok(update) = rx.try_recv() {
-            if matches!(update, Update::SpotifySyncConfirmed { generation: 1, .. }) {
-                saw_confirmed = true;
+            if matches!(update, Update::Dispatch { ref name, .. } if name == "SPOTIFY_PLAYER_PLAY")
+            {
+                saw_played = true;
             }
         }
-        assert!(saw_confirmed);
+        assert!(saw_played);
     }
 
     #[tokio::test]
-    async fn preemptive_sync_play_aborts_in_flight_verification() {
+    async fn preemptive_play_aborts_in_flight_verification() {
         let (discord_base, _broker) =
             http_stub(vec![(200, r#"{"access_token":"tok"}"#.into())]).await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2227,10 +2155,10 @@ mod tests {
         p1.generation = 1;
         let mut p2 = sample_plan("trackB", Resource::Track);
         p2.generation = 2;
-        cmd_tx.send((1, Operation::SyncPlay(p1))).unwrap();
+        cmd_tx.send((1, Operation::Play(p1))).unwrap();
         first_seen_rx.await.unwrap();
         // Before trackA confirms (1200ms watch), preempt with trackB!
-        cmd_tx.send((2, Operation::SyncPlay(p2))).unwrap();
+        cmd_tx.send((2, Operation::Play(p2))).unwrap();
         second_seen_rx.await.unwrap();
         let _ = obs_tx.send(Some(ObservedPlayer {
             captured_mono: Instant::now(),
@@ -2263,6 +2191,73 @@ mod tests {
         let _ = worker.await;
         let (r1, r2) = server.await.unwrap();
         assert!(r1.contains("trackA") && r2.contains("trackB"));
+    }
+
+    async fn next_update(rx: &mut mpsc::UnboundedReceiver<Update>) -> Option<Update> {
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// `ZH` of module 107750: a listen-along play is one request; a refusal is only answered (no retry, no other
+    /// request), and leaving (`SyncStop`) drops a play that has not gone out yet.
+    #[tokio::test]
+    async fn a_listen_along_play_is_one_request_and_leaving_drops_it() {
+        let (discord_base, _broker) =
+            http_stub(vec![(200, r#"{"access_token":"tok"}"#.into())]).await;
+        let (api_base, api) = http_stub(vec![(502, String::new())]).await;
+        let api_client = loopback_spotify(discord_base, api_base, "ws://127.0.0.1:1/".into());
+        let (updates, mut rx) = mpsc::unbounded_channel();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (obs_tx, obs_rx) = watch::channel(None);
+        let worker = tokio::spawn(perform(
+            api_client,
+            updates,
+            "spot".into(),
+            cmd_rx,
+            LastContext::default(),
+            obs_tx,
+            obs_rx,
+            LatencyMap::default(),
+        ));
+        let mut plan = sample_plan("first", Resource::Track);
+        plan.position_ms = 61_000;
+        cmd_tx.send((0, Operation::SyncPlay(plan))).unwrap();
+        assert!(matches!(
+            next_update(&mut rx).await,
+            Some(Update::SpotifyReply {
+                request: 0,
+                reply: Reply::Failed(FailureReason::Status(502))
+            })
+        ));
+        cmd_tx
+            .send((
+                0,
+                Operation::SyncPlay(sample_plan("second", Resource::Track)),
+            ))
+            .unwrap();
+        cmd_tx
+            .send((
+                0,
+                Operation::SyncStop {
+                    account: "spot".into(),
+                },
+            ))
+            .unwrap();
+        assert!(matches!(
+            next_update(&mut rx).await,
+            Some(Update::SpotifyReply {
+                request: 0,
+                reply: Reply::Controlled
+            })
+        ));
+        drop(cmd_tx);
+        let _ = worker.await;
+        let requests = api.await.unwrap();
+        assert!(requests[0].contains("PUT /me/player/play?device_id=pc"));
+        assert!(requests[0].contains("\"position_ms\":61000"));
+        assert_eq!(requests.len(), 1);
     }
 
     #[tokio::test]

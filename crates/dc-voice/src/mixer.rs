@@ -4,7 +4,6 @@
 //!
 //! Adapted from Serein `crates/discord-voice/src/mixer.rs`, MIT OR Apache-2.0. Changes: a table sets each user's gain
 //! and local mute, see `set_table`; Serein's fixed 40 ms window (`jitter.rs`) is replaced by the NetEq port.
-#[cfg(test)]
 use crate::Frame;
 use crate::dave::MAX_PARTICIPANTS;
 use crate::neteq::{NetEq, OUTPUT_SIZE, Stats};
@@ -20,6 +19,8 @@ struct Speaker {
     half_energy: f32,
     half_ready: bool,
     audio_level: f32,
+    clips_buf: Frame,
+    clips_active_half: bool,
 }
 
 // Discord's `audio_context_settings` stores up to 300 entries (plus local overrides); keep headroom above that.
@@ -295,6 +296,8 @@ impl Mixer {
             half_energy: 0.0,
             half_ready: false,
             audio_level: 0.0,
+            clips_buf: [0.0; 960],
+            clips_active_half: false,
         });
         Ok(())
     }
@@ -362,6 +365,8 @@ impl Mixer {
             speaker.half_energy = 0.0;
             speaker.half_ready = false;
             speaker.audio_level = 0.0;
+            speaker.clips_buf.fill(0.0);
+            speaker.clips_active_half = false;
         }
     }
     pub fn clear_user(&mut self, user: u64) {
@@ -372,6 +377,8 @@ impl Mixer {
                 speaker.half_energy = 0.0;
                 speaker.half_ready = false;
                 speaker.audio_level = 0.0;
+                speaker.clips_buf.fill(0.0);
+                speaker.clips_active_half = false;
             }
         }
     }
@@ -459,7 +466,19 @@ impl Mixer {
     pub fn mix_10ms_with_clips(
         &mut self,
         output: &mut [f32],
+        clips_out: Option<&mut [f32]>,
+    ) -> (bool, bool) {
+        self.mix_10ms_with_user_clips(output, clips_out, 0, false, |_, _| {})
+    }
+    /// Mixes one 10 ms block into `output` with zero RT allocations, optionally collecting a combined
+    /// `clips_out` mix AND per-user 20 ms mono clip frames (`on_user_clip`) on `clips_half == 1`.
+    pub fn mix_10ms_with_user_clips(
+        &mut self,
+        output: &mut [f32],
         mut clips_out: Option<&mut [f32]>,
+        clips_half: usize,
+        collect_user_clips: bool,
+        mut on_user_clip: impl FnMut(u64, &Frame),
     ) -> (bool, bool) {
         let channels = self.channels();
         debug_assert_eq!(output.len(), OUTPUT_SIZE * channels);
@@ -473,9 +492,17 @@ impl Mixer {
         let mut block = [0.0f32; OUTPUT_SIZE * 2];
         let block = &mut block[..OUTPUT_SIZE * channels];
         let samples_per_20ms = (OUTPUT_SIZE * 2 * channels) as f32;
+        let half_start = (clips_half & 1) * OUTPUT_SIZE;
         for speaker in &mut self.speakers {
             speaker.neteq.get_audio(block);
             let mut energy = 0.0f32;
+            let user_record =
+                collect_user_clips && !self.stereo && speaker.allow_clips && speaker.gain > 0.0;
+            if user_record {
+                speaker.clips_buf[half_start..half_start + OUTPUT_SIZE].fill(0.0);
+            } else {
+                speaker.clips_active_half = false;
+            }
             if !speaker.neteq.is_muted() {
                 active = true;
                 let gain = speaker.gain;
@@ -483,6 +510,9 @@ impl Mixer {
                 let mut clip_slot = clips_out.as_deref_mut().filter(|_| record_clips);
                 if clip_slot.is_some() {
                     clips_active = true;
+                }
+                if user_record {
+                    speaker.clips_active_half = true;
                 }
                 for (i, (mixed, sample)) in output.iter_mut().zip(block.iter()).enumerate() {
                     if sample.is_finite() {
@@ -493,10 +523,19 @@ impl Mixer {
                         {
                             *clip += weighted;
                         }
+                        if user_record && i < OUTPUT_SIZE {
+                            speaker.clips_buf[half_start + i] = weighted.clamp(-1.0, 1.0);
+                        }
                         // Speaking indicators follow the voice itself, not the local volume.
                         energy += *sample * *sample;
                     }
                 }
+            }
+            if user_record && (clips_half & 1) == 1 {
+                if speaker.clips_active_half {
+                    on_user_clip(speaker.user, &speaker.clips_buf);
+                }
+                speaker.clips_active_half = false;
             }
             if speaker.half_ready {
                 let energy_20ms = speaker.half_energy + energy;

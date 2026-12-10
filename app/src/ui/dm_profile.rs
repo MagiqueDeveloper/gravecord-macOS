@@ -12,6 +12,7 @@ use super::{Root, avatar_source, color, icon};
 use crate::net::Request;
 use crate::parity::Parity;
 use crate::ui::tooltip::{Side, Tip};
+use dc_markdown::Block;
 use dc_state::{Id, User};
 use gpui::{
     AnyElement, Context, FontWeight, Hsla, IntoElement, Rgba, ScrollHandle, SharedString, Window,
@@ -26,6 +27,74 @@ thread_local! {
 
 /// `lineClamp` of module 501925 (6 unless given), as the classic sidebar draws the bio.
 const CLASSIC_BIO_LINES: usize = 6;
+
+/// The space above and below each block of a bio: 4px on each side of a list item, whether it meets text or
+/// another item (`ul`/`ol` `margin-block: 4px 0`, `li` `margin-bottom: 4px`; the margins between two items or a
+/// nested list collapse to 4px), and none between lines of text, which are one `break-spaces` text.
+pub(super) fn bio_list_gaps(blocks: &[Block]) -> Vec<(f32, f32)> {
+    let listed = |block: Option<&Block>| matches!(block, Some(Block::ListItem { .. }));
+    (0..blocks.len())
+        .map(|at| {
+            let here = listed(blocks.get(at));
+            let before = at.checked_sub(1).and_then(|at| blocks.get(at));
+            let top = if here || listed(before) { 4. } else { 0. };
+            let bottom = if here && at + 1 == blocks.len() {
+                4.
+            } else {
+                0.
+            };
+            (top, bottom)
+        })
+        .collect()
+}
+
+/// How far each block of a bio is indented: a list item sits inside its `ul` (`margin-inline: 16px 0`) or `ol`
+/// (`margin-inline-start: calc(.4em + var(--totalCharacters) * .6em)` at 14px, `--totalCharacters` being the digits of
+/// the list's last number), and a nested list adds its own 16px.
+pub(super) fn bio_list_indents(blocks: &[Block]) -> Vec<f32> {
+    let mut indents = vec![0.; blocks.len()];
+    let mut at = 0;
+    while at < blocks.len() {
+        if !matches!(blocks[at], Block::ListItem { .. }) {
+            at += 1;
+            continue;
+        }
+        let end = (at..blocks.len())
+            .find(|&index| !matches!(blocks[index], Block::ListItem { .. }))
+            .unwrap_or(blocks.len());
+        let last_number = blocks[at..end]
+            .iter()
+            .filter_map(|block| match block {
+                Block::ListItem { number, .. } => *number,
+                _ => None,
+            })
+            .max();
+        let outer = match last_number {
+            // Laid out in 1/64px units, cut down: 22.4px lands at 22.390625px.
+            Some(number) => {
+                let digits = number.to_string().len() as f32;
+                ((0.4 * 14. + 0.6 * 14. * digits) * 64. + 1e-3).floor() / 64.
+            }
+            None => 16.,
+        };
+        for index in at..end {
+            if let Block::ListItem { depth, .. } = blocks[index] {
+                indents[index] = outer + 16. * f32::from(depth);
+            }
+        }
+        at = end;
+    }
+    indents
+}
+
+/// A bullet as the client draws it for `list-style-position: outside` at 14px gg sans, measured on its renderer
+/// against the `li`'s content box: the `disc` a filled 5px circle from x -16 and y 7, the `circle` of a nested list a
+/// 6px ring of 1px from x -16.5 and y 6.5.
+const DISC: (f32, f32, f32) = (-16., 7., 5.);
+const CIRCLE: (f32, f32, f32) = (-16.5, 6.5, 6.);
+/// The advance of the space ending a number marker ("1. "), 14px gg sans: the marker's text ends that far before
+/// the `li`'s content box.
+const MARKER_SPACE: f32 = 3.09375;
 
 /// The bio a profile shows (`R` of module 501925): the changelog account's is the client's own text, "The latest
 /// announcements ..." then "Catch up on past Changelogs here" with "here" linking the product blog, whatever its
@@ -496,9 +565,96 @@ impl Root {
         }
     }
 
-    /// The bio as markdown in `body-sm/normal`: 14px on 18px lines, links in `--text-link` and clickable.
+    /// The bio as markdown in `body-sm/normal`: 14px on 18px lines, links in `--text-link` and clickable, list
+    /// items behind their markers (`PROFILE_BIO_RULES` keep `list`, module 605275 `ef`).
     pub(super) fn bio(&self, bio: &str, text: Hsla, cx: &mut Context<Self>) -> impl IntoElement {
-        let blocks = dc_markdown::parse(bio);
+        self.bio_blocks(&dc_markdown::parse(bio), text, cx)
+    }
+
+    /// A bio's blocks one under another. A list item sits behind a disc (a circle when nested) or its number, 16px in
+    /// per level, with 4px between it and what is around it (`.markup_ku1OHH ul`: `margin-block: 4px 0`,
+    /// `margin-inline: 16px 0`; `li`: `margin-bottom: 4px`). The marker is drawn as for the 14px text of an embed.
+    fn bio_blocks(&self, blocks: &[Block], text: Hsla, cx: &mut Context<Self>) -> gpui::Div {
+        let gaps = bio_list_gaps(blocks);
+        let indents = bio_list_indents(blocks);
+        div()
+            .flex()
+            .flex_col()
+            .children(blocks.iter().zip(gaps).zip(indents).map(
+                |((block, (top, bottom)), indent)| {
+                    let spans = super::block_spans(block).to_vec();
+                    let pieces = spans
+                        .iter()
+                        .map(|span| self.piece(span, text, 14., 400., 18.))
+                        .collect();
+                    let links = super::link_runs(&spans);
+                    let root = cx.weak_entity();
+                    let line = crate::inline::inline(pieces, px(18.))
+                        .direction(crate::inline::Direction::AutoStart)
+                        .on_piece_click(move |piece, _, cx| {
+                            if let Some(Some((url, _))) = links.get(piece).cloned() {
+                                let _ = root
+                                    .update(cx, |this, cx| this.follow_untrusted_link(&url, cx));
+                            }
+                        });
+                    let Block::ListItem { depth, number, .. } = block else {
+                        return div()
+                            .mt(px(top))
+                            .mb(px(bottom))
+                            .child(line)
+                            .into_any_element();
+                    };
+                    // `::marker`: "{n}. " in tabular figures ending at the content box, or the bullet.
+                    let marker = match number {
+                        Some(number) => div()
+                            .absolute()
+                            .top(px(0.))
+                            .right(gpui::relative(1.))
+                            .pr(px(MARKER_SPACE))
+                            .whitespace_nowrap()
+                            .text_size(px(14.))
+                            .line_height(px(18.))
+                            .font_weight(FontWeight(400.))
+                            .font_features(super::voice_message::tnum())
+                            .text_color(text)
+                            .child(format!("{number}."))
+                            .into_any_element(),
+                        None => {
+                            let (left, top, size) = if *depth == 0 { DISC } else { CIRCLE };
+                            let bullet = div()
+                                .absolute()
+                                .left(px(left))
+                                .top(px(top))
+                                .size(px(size))
+                                .rounded_full();
+                            if *depth == 0 {
+                                bullet.bg(text).into_any_element()
+                            } else {
+                                bullet.border_1().border_color(text).into_any_element()
+                            }
+                        }
+                    };
+                    div()
+                        .relative()
+                        .mt(px(top))
+                        .mb(px(bottom))
+                        .ml(px(indent))
+                        .min_h(px(18.))
+                        .child(marker)
+                        .child(line)
+                        .into_any_element()
+                },
+            ))
+    }
+
+    /// A forum's guidelines: markdown lines one under another, list markers left as they are parsed.
+    pub(super) fn markup_lines(
+        &self,
+        markup: &str,
+        text: Hsla,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let blocks = dc_markdown::parse(markup);
         div().flex().flex_col().children(blocks.iter().map(|block| {
             let spans = super::block_spans(block).to_vec();
             let pieces = spans
@@ -530,6 +686,14 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let blocks = dc_markdown::parse(bio);
+        // A list is a block of its own in the bio's markup: the bio is drawn block by block, and the 55px cap of
+        // `maxBioHeight_BcddaK` (with View Full Bio) cuts it.
+        if blocks
+            .iter()
+            .any(|block| matches!(block, Block::ListItem { .. }))
+        {
+            return self.bio_blocks(&blocks, text, cx).into_any_element();
+        }
         let mut pieces: Vec<crate::inline::Piece> = Vec::new();
         let mut links = Vec::new();
         for (at, block) in blocks.iter().enumerate() {
@@ -3112,6 +3276,91 @@ mod tests {
                 ("2".to_owned(), true),
                 ("3".to_owned(), false)
             ]
+        );
+    }
+
+    /// A list in a bio is its own block: 4px around each item and none between plain lines (`.markup_ku1OHH`).
+    #[test]
+    fn bio_list_items_take_their_list_margins() {
+        let blocks = dc_markdown::parse("about me\n- one\n  - nested\n- two\nbye\nend");
+        assert!(matches!(
+            blocks[1],
+            Block::ListItem {
+                depth: 0,
+                number: None,
+                ..
+            }
+        ));
+        assert!(matches!(blocks[2], Block::ListItem { depth: 1, .. }));
+        assert_eq!(
+            bio_list_gaps(&blocks),
+            [(0., 0.), (4., 0.), (4., 0.), (4., 0.), (4., 0.), (0., 0.)]
+        );
+        let list = dc_markdown::parse("- a\n- b");
+        assert_eq!(bio_list_gaps(&list), [(4., 0.), (4., 4.)]);
+        let numbered = dc_markdown::parse("1. a\n2. b");
+        assert!(matches!(
+            numbered[1],
+            Block::ListItem {
+                number: Some(2),
+                ..
+            }
+        ));
+    }
+
+    /// Measured on the official renderer with the bio's markup (`bio_qjJ3Wv markup_ku1OHH`, `body-sm/normal`, 14px gg
+    /// sans): `ul` content at 16px and a nested `ul` at 32px, an `ol` of one-digit numbers at 14px and of two-digit
+    /// numbers at 22.390625px (22.4px computed, laid out in 1/64px); the disc's ink at x -16..-11 and y 7..12 of the item, the nested circle's at x -16.5..-10.5
+    /// and y 6.5..12.5, and "1. " 14.875px wide in tabular figures, its space 3.09375px.
+    #[test]
+    fn bio_list_markers_sit_where_the_client_draws_them() {
+        let indents = |markup| bio_list_indents(&dc_markdown::parse(markup));
+        let bulleted = "about me\n- one\n  - nested\n- two\nbye";
+        assert_eq!(indents(bulleted), [0., 16., 32., 16., 0.]);
+        assert_eq!(indents("1. a\n2. b"), [14., 14.]);
+        assert_eq!(indents("9. nine\n- ten"), [22.390625, 22.390625]);
+        assert_eq!(indents("1. a\n  - b"), [14., 30.]);
+        assert_eq!(DISC, (-16., 7., 5.));
+        assert_eq!(CIRCLE, (-16.5, 6.5, 6.));
+        assert_eq!(MARKER_SPACE, 3.09375);
+    }
+
+    /// A bio's line breaks are lines on the profile (`.markup_ku1OHH`: `white-space: break-spaces`; the bio rules of
+    /// module 605275 have no `newline` or `paragraph`): `bio` and `bio_clamped` draw one line per source line, a blank
+    /// line too, and a link on each line stays a link.
+    #[test]
+    fn a_bio_with_line_breaks_renders_one_line_each() {
+        let bio = "https://stellic.cc/x\nhttps://frozi.lol/aching\n\nhttps://www.frail.lol/v.j";
+        let blocks = dc_markdown::parse(bio);
+        let lines: Vec<String> = blocks
+            .iter()
+            .map(|block| {
+                super::super::block_spans(block)
+                    .iter()
+                    .map(|span| span.text.as_str())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "https://stellic.cc/x",
+                "https://frozi.lol/aching",
+                "",
+                "https://www.frail.lol/v.j"
+            ]
+        );
+        for at in [0, 1, 3] {
+            let spans = super::super::block_spans(&blocks[at]);
+            let links = super::super::link_runs(spans);
+            assert!(links.iter().all(Option::is_some), "line {at} is one link");
+        }
+        // A list keeps one item per line.
+        let list = dc_markdown::parse("- item\n- item\n- item");
+        assert_eq!(list.len(), 3);
+        assert!(
+            list.iter()
+                .all(|block| matches!(block, dc_markdown::Block::ListItem { depth: 0, .. }))
         );
     }
 

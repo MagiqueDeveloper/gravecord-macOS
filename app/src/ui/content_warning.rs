@@ -11,8 +11,8 @@
 use super::{Root, color, icon};
 use dc_intl::Arg;
 use gpui::{
-    AnyElement, Context, FontWeight, HighlightStyle, IntoElement, StyledText, deferred, div,
-    prelude::*, px, rgba,
+    AnyElement, Context, Focusable as _, FontWeight, HighlightStyle, IntoElement, StyledText,
+    Window, deferred, div, prelude::*, px, rgba,
 };
 use std::borrow::Cow;
 
@@ -172,9 +172,26 @@ impl Root {
         false
     }
 
-    /// Confirms and sends the held message from module `926262` ("Send Now").
+    /// Cancels module `926262` ("Edit Message" / `Escape` / backdrop click), keeping the draft
+    /// intact in the composer and refocusing it.
+    pub(super) fn cancel_content_warning(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(popout) = self.content_warning.take() {
+            let composer = self.composer.clone();
+            let pending = popout.pending_content;
+            composer.update(cx, |editor, _| {
+                if editor.text().is_empty() && !pending.is_empty() {
+                    editor.set_text(&pending);
+                }
+            });
+            window.focus(&composer.read(cx).focus_handle(cx), cx);
+            cx.notify();
+        }
+    }
+
+    /// Confirms and sends the held message from module `926262` ("Send Now" / `Enter`).
     pub(super) fn confirm_content_warning(&mut self, cx: &mut Context<Self>) {
         if let Some(popout) = self.content_warning.take() {
+            self.composer.update(cx, |editor, _| editor.set_text(""));
             self.send_bypass_warning(popout.pending_content);
             cx.notify();
         }
@@ -230,6 +247,7 @@ impl Root {
             .overflow_hidden()
             .flex()
             .flex_col()
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(|_, _, cx| cx.stop_propagation())
             .child(
                 div()
@@ -290,9 +308,9 @@ impl Root {
                                             .font_weight(FontWeight(500.))
                                             .text_color(color("--text-strong"))
                                             .child(dc_intl::t("fsBWmS"))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.content_warning = None;
-                                                cx.notify();
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.cancel_content_warning(window, cx);
                                             })),
                                     )
                                     .child(
@@ -328,6 +346,7 @@ impl Root {
                                             .text_color(color("--white"))
                                             .child(dc_intl::t("KJnHq3"))
                                             .on_click(cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
                                                 this.confirm_content_warning(cx);
                                             })),
                                     )
@@ -376,9 +395,8 @@ impl Root {
                     .items_end()
                     .justify_center()
                     .pb(px(84.))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.content_warning = None;
-                        cx.notify();
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.cancel_content_warning(window, cx);
                     }))
                     .child(card),
             )

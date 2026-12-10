@@ -82,18 +82,16 @@ pub fn soundboard_volume() -> f32 {
 }
 
 /// `USER_SOUNDBOARD_SET_VOLUME`: keeps a volume (0 to 100) as the setting; the picker's own slider writes it too.
+/// The volume stays fractional, as `SoundboardStore` hands it to `updateSetting({volume})` (module 209932): a low
+/// slider position is a volume well under 1.
 pub fn set_soundboard_volume(volume: f32) {
-    storage::set(
-        SOUNDBOARD_VOLUME_STORED,
-        json!(volume.clamp(0., 100.).round()),
-    );
+    storage::set(SOUNDBOARD_VOLUME_STORED, json!(volume.clamp(0., 100.)));
 }
 
-/// What the slider writes (`w` of 792251 over its 0 to 100 position): whole-percent steps on the volume curve.
+/// What the slider writes: its whole-percent position (the 310592 slider's default `step` of 1) through `w` of
+/// module 792251, unrounded (158935 `aU`/`ak` `setValue`).
 fn soundboard_volume_at(fraction: f32) -> f32 {
-    slider_to_volume((fraction * 100.).round())
-        .round()
-        .clamp(0., 100.)
+    slider_to_volume((fraction * 100.).round()).clamp(0., 100.)
 }
 
 fn store_soundboard_volume(fraction: f32) {
@@ -108,12 +106,9 @@ pub fn soundmoji_volume() -> f32 {
     soundboard_volume_from(storage::get(SOUNDMOJI_VOLUME_STORED).as_ref())
 }
 
-/// Stores the soundmoji volume (0 to 100, whole-percent rounded) locally.
+/// Stores the soundmoji volume (0 to 100, fractional like `soundmojiVolume`'s `FloatValue`) locally.
 pub fn set_soundmoji_volume(volume: f32) {
-    storage::set(
-        SOUNDMOJI_VOLUME_STORED,
-        json!(volume.clamp(0., 100.).round()),
-    );
+    storage::set(SOUNDMOJI_VOLUME_STORED, json!(volume.clamp(0., 100.)));
 }
 
 fn store_soundmoji_volume(fraction: f32) {
@@ -2143,9 +2138,7 @@ impl Root {
             INPUT_VOLUME => format!("{}%", to_fixed(fraction * 100., 0)),
             OUTPUT_VOLUME => format!("{}%", to_fixed((fraction * 200.).round(), 0)),
             RELEASE_DELAY => delay_bubble((fraction * 2000.).round()),
-            SOUNDBOARD_VOLUME | SOUNDMOJI_VOLUME => {
-                format!("{}%", to_fixed((fraction * 100.).round(), 0))
-            }
+            SOUNDBOARD_VOLUME | SOUNDMOJI_VOLUME => volume_bubble(fraction),
             SENSITIVITY => sensitivity_bubble(fraction * 100.),
             // The default `formatValue`: the position as a percentage.
             extra::ATTENUATION => format!("{}%", to_fixed(fraction * 100., 0)),
@@ -2154,6 +2147,25 @@ impl Root {
                 .map(|spec| (spec.format)(spec.value_at(fraction)))
                 .unwrap_or_default(),
         }
+    }
+
+    /// The soundmoji popout's Soundmoji Volume (456086 `J`): the same 310592 slider as the setting, from 0 to 100,
+    /// showing `M(volume)` and writing `w(position)` when let go (`onChangeEnd`).
+    pub(in crate::ui) fn soundmoji_volume_slider(
+        &self,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.slider(
+            SOUNDMOJI_VOLUME,
+            self.slider_fraction(SOUNDMOJI_VOLUME),
+            width,
+            color("--slider-track-background"),
+            color("--background-brand"),
+            None,
+            false,
+            cx,
+        )
     }
 
     /// A slider: the bar with its fill to the grabber, the grabber, and (for sensitivity) the live level darkening
@@ -2386,12 +2398,8 @@ impl Root {
             self.setting_choices
                 .insert(key, Choice::Number(spec.value_at(fraction)));
         }
-        // `asValueChanges`: the volumes follow the drag.
-        store_slider_volume(key, fraction);
-        if key == SOUNDBOARD_VOLUME {
-            self.soundboard_volume_moved();
-        } else if key == SOUNDMOJI_VOLUME {
-            self.soundmoji_volume_moved();
+        if follows_drag(key) {
+            store_slider_volume(key, fraction);
         }
         self.show_slider_bubble(key);
         cx.notify();
@@ -2414,11 +2422,8 @@ impl Root {
         let steps = slider_steps(key);
         let current = (self.slider_fraction(key) * steps).round();
         let fraction = ((current + direction as f32).clamp(0., steps)) / steps;
-        store_slider_volume(key, fraction);
-        if key == SOUNDBOARD_VOLUME {
-            self.soundboard_volume_moved();
-        } else if key == SOUNDMOJI_VOLUME {
-            self.soundmoji_volume_moved();
+        if follows_drag(key) {
+            store_slider_volume(key, fraction);
         }
         self.commit_slider(key, fraction);
         cx.notify();
@@ -2447,6 +2452,15 @@ impl Root {
                 self.commit_stream_attenuation(fraction);
                 self.apply_stream_attenuation();
             }
+            // 158935 `aU`/`ak` have no `asValueChanges`: `setValue` runs on `onChangeEnd`.
+            SOUNDBOARD_VOLUME => {
+                store_slider_volume(key, fraction);
+                self.soundboard_volume_moved();
+            }
+            SOUNDMOJI_VOLUME => {
+                store_slider_volume(key, fraction);
+                self.soundmoji_volume_moved();
+            }
             _ => {
                 if let Some(spec) = super::controls::spec(key) {
                     self.slider_committed(key, spec.value_at(fraction));
@@ -2456,7 +2470,8 @@ impl Root {
         }
     }
 
-    /// `onChangeEnd` / `onValueChange`: the delay and the sensitivity are written once, on release.
+    /// `onChangeEnd` / `onValueChange`: the delay, the sensitivity and the soundboard and soundmoji volumes are
+    /// written once, on release.
     fn end_slider_drag(&mut self, cx: &mut Context<Self>) {
         let Some(drag) = self.voice.drag.take() else {
             return;
@@ -3109,7 +3124,18 @@ fn slider_steps(key: &str) -> f32 {
     }
 }
 
-/// The volume sliders write as they move; the others on release.
+/// Soundboard and Soundmoji Volume's bubble: the whole-percent position (158935 `onValueRender`, `${e.toFixed(0)}%`).
+fn volume_bubble(fraction: f32) -> String {
+    format!("{}%", to_fixed((fraction * 100.).round(), 0))
+}
+
+/// Whether a slider writes while it is dragged (`asValueChanges` in 158935: the input and output volumes); the
+/// others write once, when the drag ends.
+fn follows_drag(key: &str) -> bool {
+    matches!(key, INPUT_VOLUME | OUTPUT_VOLUME)
+}
+
+/// What a volume slider writes at a position.
 fn store_slider_volume(key: &str, fraction: f32) {
     match key {
         INPUT_VOLUME => {
@@ -3160,15 +3186,62 @@ mod tests {
         // The slider's ends and the curve: position 50 is a volume of 2.8-th power of one half.
         assert_eq!(soundboard_volume_at(0.), 0.);
         assert_eq!(soundboard_volume_at(1.), 100.);
-        assert_eq!(soundboard_volume_at(0.5), (0.5f32.powf(2.8) * 100.).round());
-        // Position and volume round trip within a step.
-        for position in [40., 75., 100.] {
-            let volume = soundboard_volume_at(position / 100.);
-            assert!(
-                (volume_to_slider(volume) - position).abs() < 2.5,
-                "{position}"
-            );
+        assert!((soundboard_volume_at(0.5) - 0.5f32.powf(2.8) * 100.).abs() < 1e-4);
+    }
+
+    /// Only the input and output volumes follow the drag (158935 `on`/`oi` `asValueChanges`); Soundboard and
+    /// Soundmoji Volume write once the grabber is let go (`aU`/`ak`: `setValue` on `onChangeEnd`).
+    #[test]
+    fn soundboard_and_soundmoji_volume_write_when_the_drag_ends() {
+        assert!(follows_drag(INPUT_VOLUME));
+        assert!(follows_drag(OUTPUT_VOLUME));
+        for key in [
+            SOUNDBOARD_VOLUME,
+            SOUNDMOJI_VOLUME,
+            RELEASE_DELAY,
+            SENSITIVITY,
+        ] {
+            assert!(!follows_drag(key), "{key}");
         }
+    }
+
+    /// 792251 `w` as the bundle runs it, in doubles: what 158935 `aU`/`ak` persist for a slider position.
+    fn official_volume_at(position: u32) -> f64 {
+        if position == 0 {
+            return 0.;
+        }
+        (f64::from(position) / 100.).powf(2.8) * 100.
+    }
+
+    /// Every whole percent from 0 to 100 can be set: the stored volume is the bundle's (the account keeps a float32
+    /// either way), and it reads back as the same position and bubble. Rounding the volume to a whole number once
+    /// sent positions 1 to 15 to 0 and 16 to 22 to 19.
+    #[test]
+    fn every_soundboard_and_soundmoji_percent_is_reachable() {
+        for position in 0..=100u32 {
+            let fraction = position as f32 / 100.;
+            let stored = soundboard_volume_at(fraction);
+            let official = official_volume_at(position) as f32;
+            assert!(
+                (stored - official).abs() <= official * 1e-5,
+                "{position}: stored {stored}, official {official}"
+            );
+            let back = volume_to_slider(stored);
+            assert_eq!(
+                back.round() as u32,
+                position,
+                "{position} came back as {back}"
+            );
+            // The stored value survives storage.json (JSON doubles) and the settings proto (a float32).
+            let file: serde_json::Value = serde_json::from_str(&json!(stored).to_string()).unwrap();
+            assert_eq!(soundboard_volume_from(Some(&file)), stored);
+            let shown =
+                (volume_to_slider(soundboard_volume_from(Some(&file))) / 100.).clamp(0., 1.);
+            assert_eq!(volume_bubble(shown), format!("{position}%"));
+        }
+        // A volume set to 10% in the official client (`w(10)`, about 0.158) stays 10% here.
+        let synced = official_volume_at(10) as f32;
+        assert_eq!(volume_to_slider(synced).round(), 10.);
     }
 
     /// What the slider stores reads back as the same volume (the file is JSON; the test leaves the user's storage alone).

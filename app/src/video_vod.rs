@@ -535,6 +535,7 @@ impl VodPlayer {
         }
         let mut retired = Vec::new();
         let mut retired_surfaces = Vec::new();
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut preserved = match self.sync.shared.lock() {
             Ok(mut shared) => {
                 shared.shutdown = true;

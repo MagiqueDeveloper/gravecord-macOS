@@ -557,6 +557,80 @@ fn the_gate_keeps_sentences_whole_with_the_default_chain() {
     assert!(outcome.noise_open < 0.05, "{outcome:?}");
 }
 
+/// How far before its end the gate closed on each phrase of `clean` longer than 300 ms, in 10 ms blocks (0 when it
+/// stayed open to the end). A phrase is a run of 10 ms blocks within 35 dB of the loudest, gaps under 150 ms merged;
+/// `open` is one verdict per 20 ms frame, `lag` the processing delay in samples.
+pub(crate) fn phrase_ends_cut(clean: &[f32], open: &[bool], lag: usize) -> Vec<usize> {
+    let levels: Vec<f64> = clean
+        .chunks(480)
+        .map(|b| 10.0 * power(b).max(1e-20).log10())
+        .collect();
+    let peak = levels.iter().copied().fold(f64::MIN, f64::max);
+    let mut phrases: Vec<(usize, usize)> = Vec::new();
+    for (n, level) in levels.iter().enumerate() {
+        if peak - level < 35.0 {
+            match phrases.last_mut() {
+                Some((_, end)) if n - *end <= 15 => *end = n + 1,
+                _ => phrases.push((n, n + 1)),
+            }
+        }
+    }
+    let open_at = |block: usize| {
+        open.get((block * 480 + lag) / FRAME)
+            .copied()
+            .unwrap_or(false)
+    };
+    phrases
+        .into_iter()
+        .filter(|(start, end)| end - start >= 30)
+        .map(
+            |(start, end)| match (start..end).rev().find(|n| open_at(*n)) {
+                Some(last) => end - 1 - last,
+                None => end - start,
+            },
+        )
+        .collect()
+}
+
+/// A quiet microphone (speech between -42 and -60 dBFS, every sentence trailing off by 15 dB) through the default
+/// chain and automatic sensitivity: the gate stays open to the end of every phrase. It used to close on the quiet end
+/// of more than a quarter of them, cutting their last syllables for listeners and darkening the speaking ring before
+/// the phrase was over: the speech detector forgot the voice every 1.5 s, and the RNN alone let go of quiet
+/// syllables that WebRTC's detector, the official engine's, kept.
+#[test]
+fn a_quiet_microphone_keeps_the_ends_of_its_phrases() {
+    let scene = quiet_call_scene(40.0);
+    let prefs = Chain::DEFAULTS.prefs();
+    let mut processor = ready_processor(&prefs);
+    processor.reset();
+    let mut gate = Gate::new();
+    let mut output = Vec::with_capacity(scene.mic.len());
+    let mut open = Vec::new();
+    for chunk in scene.mic.as_chunks::<FRAME>().0 {
+        let mut frame: Frame = *chunk;
+        open.push(crate::audio::process_frame(
+            &mut frame,
+            &mut processor,
+            &mut gate,
+            &prefs,
+        ));
+        output.extend_from_slice(&frame);
+    }
+    let delay = lag(&scene.clean, &output);
+    let cut = phrase_ends_cut(&scene.clean, &open, delay);
+    let lost: Vec<usize> = cut.iter().copied().filter(|blocks| *blocks > 5).collect();
+    println!(
+        "phrases {} delay {delay} cut by more than 50 ms {lost:?}",
+        cut.len()
+    );
+    assert!(cut.len() >= 20, "{cut:?}");
+    assert!(
+        lost.is_empty(),
+        "phrase ends cut, in 10 ms blocks: {lost:?} of {}",
+        cut.len()
+    );
+}
+
 /// The full matrix: every suppression choice, gain control and echo cancellation on and off, three microphone
 /// levels, quiet and noisy rooms.
 #[test]
@@ -674,11 +748,10 @@ fn sweep_deepfilternet() {
 fn sweep_gate() {
     let seconds = 30.0;
     let mut tunings = Vec::new();
-    for activation in [0.8f32, 0.5] {
-        for (history, trailing) in [(10usize, 10usize), (1, 25)] {
+    for activation in [0.8f32, 0.5, 0.2] {
+        for trailing in [10u32, 25] {
             tunings.push(Tuning {
                 activation,
-                history,
                 trailing,
             });
         }
@@ -692,10 +765,7 @@ fn sweep_gate() {
             for tuning in &tunings {
                 let outcome = run(&scene, Chain::DEFAULTS, Far::Nobody, *tuning);
                 show(
-                    &format!(
-                        "act {} hist {} trail {}",
-                        tuning.activation, tuning.history, tuning.trailing
-                    ),
+                    &format!("act {} trail {}", tuning.activation, tuning.trailing),
                     &outcome,
                 );
             }
@@ -870,7 +940,9 @@ fn a_talker_getting_louder_is_handed_to_the_model_once() {
     // The hand-over itself is a step of the level.
     assert!(deep.spread_db() <= standard.spread_db() + 2.5, "{against}");
     assert!(deep.surges <= standard.surges + 25, "{against}");
-    assert!(deep.dip_share <= standard.dip_share + 0.08, "{against}");
+    // The gate lets out the quiet sentences to their ends, where the model takes trailing syllables further down
+    // than standard suppression does: about one frame sent in ten.
+    assert!(deep.dip_share <= standard.dip_share + 0.10, "{against}");
 }
 
 /// At ordinary and loud microphone levels the model carries the voice, at about the level standard suppression sends.

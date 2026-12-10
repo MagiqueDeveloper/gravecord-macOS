@@ -21,7 +21,8 @@ pub mod spotify;
 mod upload;
 mod webhook;
 
-pub use upload::Progress;
+pub use bytes::Bytes;
+pub use upload::{Progress, UploadPosition, upload_failure_is_retried, upload_failure_status};
 /// The connection a WebSocket of [`chromium::websocket`] runs on.
 pub use wreq::Upgraded;
 
@@ -54,6 +55,10 @@ pub struct PublicFetch {
     pub headers_after: Duration,
     /// From the request to the end of the body.
     pub total: Duration,
+    /// The protocol announced where the body ends (a `Content-Length`, a chunked transfer, an HTTP/2 or later
+    /// stream), and it arrived to that end: a body cut short would have been an error. `false` for an HTTP/1 body
+    /// that ran until the connection closed, which may have closed early.
+    pub framed: bool,
 }
 
 /// The address an answer came from, in one spelling for both clients, to tell a followed redirect.
@@ -748,6 +753,7 @@ macro_rules! finish_public_response {
         let redirected = response.answered_from() != normalized_url($target);
         let status = response.status();
         let content_type = content_type(response.headers());
+        let framed = body_is_framed(&version, response.headers());
         let response = match response.error_for_status() {
             Ok(response) => response,
             Err(error) => {
@@ -778,6 +784,7 @@ macro_rules! finish_public_response {
             redirected,
             headers_after,
             total: $asked.elapsed(),
+            framed,
         })
     }};
 }
@@ -2594,6 +2601,23 @@ pub fn context_properties(context: &Value) -> String {
 }
 
 /// The answer's `content-type`, for the replay recorder.
+/// Whether an answer of `version` (as `PublicFetch::version` spells it) with `headers` says where its body ends. A
+/// decompressed answer has lost its `Content-Length`, so it counts as not framed unless it was chunked.
+fn body_is_framed(version: &str, headers: &HeaderMap) -> bool {
+    if !version.starts_with("HTTP/1") && !version.starts_with("HTTP/0") {
+        return true;
+    }
+    headers.contains_key(reqwest::header::CONTENT_LENGTH)
+        || headers
+            .get_all(reqwest::header::TRANSFER_ENCODING)
+            .iter()
+            .any(|value| {
+                value
+                    .to_str()
+                    .is_ok_and(|value| value.to_ascii_lowercase().contains("chunked"))
+            })
+}
+
 fn content_type(headers: &HeaderMap) -> Option<String> {
     headers
         .get(reqwest::header::CONTENT_TYPE)

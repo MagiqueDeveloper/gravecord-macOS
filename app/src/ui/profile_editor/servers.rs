@@ -98,6 +98,7 @@ impl Root {
             open.pending = back;
         }
         open.guild = guild;
+        open.bio_edit = super::BioEdit::default();
         let kept_widgets = std::mem::take(&mut open.saved.widgets);
         open.saved = super::Saved::default();
         open.saved.widgets = kept_widgets;

@@ -896,9 +896,54 @@ impl Root {
                 )
         });
         let bio_section = if !nitro {
+            // 927071 `tA`/`tx`: over the cap the field takes `hasError_IEutSJ` (the error background and a 2px
+            // inset outline, `--radius-sm` corners) and `previewError_IEutSJ` sits under it: the 16px error
+            // icon in `--icon-feedback-critical` and the message in `body-xs/normal`, 4px apart, 4px below.
+            let bio_error = self.profile_editor_bio_error(cx);
+            let field = div()
+                .relative()
+                .ml(px(-7.))
+                .px(px(7.))
+                .rounded(px(8.))
+                .when(bio_error.is_some(), |field| {
+                    field
+                        .bg(palette.token("--input-background-error-default"))
+                        .child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .rounded(px(8.))
+                                .border_2()
+                                .border_color(palette.token("--input-border-error-default")),
+                        )
+                })
+                .child(bio);
+            let error_row = bio_error.map(|message| {
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(4.))
+                    .pt(px(4.))
+                    .child(tinted_icon(
+                        "shop_circle_error",
+                        16.,
+                        palette.token("--icon-feedback-critical"),
+                    ))
+                    .child(
+                        tinted_text(
+                            message,
+                            12.,
+                            16.,
+                            400.,
+                            palette.token("--text-feedback-critical"),
+                        )
+                        .flex_1(),
+                    )
+            });
             Some(
                 section(dc_intl::tr("Bio"), &palette)
-                    .child(div().ml(px(-7.)).px(px(7.)).child(bio))
+                    .child(field)
+                    .children(error_row)
                     .into_any_element(),
             )
         } else {
@@ -1485,6 +1530,8 @@ impl Root {
             return None;
         }
         let saving = open.saving;
+        // 974504: Save is `disabled: !canSubmit`.
+        let can_submit = self.profile_editor_can_submit();
         let save_error = (!nitro).then(|| open.error.clone()).flatten();
         let message: SharedString = if nitro {
             SharedString::from(dc_intl::tr(
@@ -1568,10 +1615,16 @@ impl Root {
                         .px(px(12.))
                         .rounded(px(8.))
                         .bg(color("--control-primary-background-default"))
-                        .opacity(if saving { 0.5 } else { 1. })
+                        .opacity(if saving || !can_submit { 0.5 } else { 1. })
                         .flex()
                         .items_center()
-                        .cursor_pointer()
+                        .map(|button| {
+                            if can_submit {
+                                button.cursor_pointer()
+                            } else {
+                                button.cursor_not_allowed()
+                            }
+                        })
                         .child(text(
                             dc_intl::tr("Save Changes"),
                             14.,
@@ -1636,6 +1689,7 @@ impl Root {
             open.widget_confirm_remove = None;
             open.board_widgets = open.saved.widgets.clone();
             open.error = None;
+            open.bio_edit = super::BioEdit::default();
             let (name, pronouns, bio) =
                 (open.name.clone(), open.pronouns.clone(), open.bio.clone());
             let (saved_pronouns, saved_bio) = (open.saved.pronouns.clone(), open.saved.bio.clone());

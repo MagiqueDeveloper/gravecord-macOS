@@ -42,6 +42,10 @@ pub(super) struct LocalSend {
     pub state: SendState,
     pub content: String,
     pub files: Vec<Upload>,
+    /// Cached byte sizes of `files`, computed once when queued so UI frames never stat disk.
+    pub file_sizes: Vec<u64>,
+    /// True while a clip is being trimmed/exported before the upload starts (shows "Processing...").
+    pub preparing: bool,
     pub reply: Option<(Option<Id>, Id, bool)>,
     pub sticker_ids: Vec<Id>,
     /// A forward: the guild (if any), channel and id of the message it points at (`message_reference` type 1).
@@ -57,6 +61,7 @@ pub(super) struct LocalSend {
 struct Parts {
     content: String,
     files: Vec<Upload>,
+    preparing: bool,
     reply: Option<(Option<Id>, Id, bool)>,
     sticker_ids: Vec<Id>,
     forward: Option<(Option<Id>, Id, Id)>,
@@ -98,9 +103,12 @@ impl State {
     }
 
     fn begin(&mut self, id: Id, send: LocalSend) {
+        let preparing = send.preparing;
         self.nonce_ids.insert(send.nonce.clone(), id);
         self.sends.insert(id, send);
-        self.queue.push_back(id);
+        if !preparing {
+            self.queue.push_back(id);
+        }
     }
 
     /// The next message to post, when none is on its way.
@@ -174,6 +182,24 @@ impl State {
             .collect();
         self.queue.retain(|id| !waiting.contains(id));
         waiting
+    }
+
+    fn id_of_nonce_in_channel(&self, channel: Id, nonce: &str) -> Option<Id> {
+        if let Some((id, flying_nonce)) = &self.in_flight
+            && flying_nonce == nonce
+            && self.sends.get(id).is_some_and(|s| s.channel == channel)
+        {
+            return Some(*id);
+        }
+        if let Some(&id) = self.nonce_ids.get(nonce)
+            && self.sends.get(&id).is_some_and(|s| s.channel == channel)
+        {
+            return Some(id);
+        }
+        self.sends
+            .iter()
+            .find(|(_, send)| send.channel == channel && send.nonce == nonce)
+            .map(|(id, _)| *id)
     }
 
     fn id_of_nonce(&self, nonce: &str) -> Option<Id> {
@@ -370,12 +396,72 @@ impl Root {
         let parts = Parts {
             content,
             files,
+            preparing: false,
             reply,
             sticker_ids,
             forward: None,
             context: None,
         };
-        self.send_with_nonce(channel, nonce, parts);
+        let _ = self.send_with_nonce(channel, nonce, parts);
+    }
+
+    /// Inserts an optimistic upload row immediately while a clip is being exported in the background
+    /// (shows `"Processing..."` until [`Self::finish_prepared_send`] hands over the exported files).
+    pub(super) fn start_prepared_send(
+        &mut self,
+        channel: Id,
+        content: String,
+        placeholder_files: Vec<Upload>,
+        reply: Option<(Option<Id>, Id, bool)>,
+    ) -> Option<Id> {
+        let nonce = crate::net::nonce();
+        let parts = Parts {
+            content,
+            files: placeholder_files,
+            preparing: true,
+            reply,
+            sticker_ids: Vec::new(),
+            forward: None,
+            context: None,
+        };
+        self.send_with_nonce(channel, nonce, parts)
+    }
+
+    /// Transitions a preparing clip send into the real upload queue once export finishes.
+    pub(super) fn finish_prepared_send(
+        &mut self,
+        id: Id,
+        files: Vec<Upload>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(send) = self.send_ui.sends.get_mut(&id) else {
+            // Cancelled by the user while export was still running.
+            return;
+        };
+        if !send.preparing {
+            return;
+        }
+        send.file_sizes = files
+            .iter()
+            .map(|file| std::fs::metadata(&file.path).map_or(0, |meta| meta.len()))
+            .collect();
+        send.files = files;
+        send.preparing = false;
+        self.send_ui.queue.push_back(id);
+        self.send_pump();
+        self.rebuild_rows();
+        cx.notify();
+    }
+
+    /// Removes a preparing clip send when background export fails.
+    pub(super) fn abort_prepared_send(&mut self, id: Id, cx: &mut Context<Self>) {
+        let Some(channel) = self.send_ui.sends.get(&id).map(|send| send.channel) else {
+            return;
+        };
+        self.send_ui.ended(id);
+        self.drop_local(channel, id);
+        self.rebuild_rows();
+        cx.notify();
     }
 
     /// A message of text alone that goes through the queue: a GIF's link, a profile or invite link.
@@ -448,18 +534,17 @@ impl Root {
         nonce
     }
 
-    fn send_with_nonce(&mut self, channel: Id, nonce: String, parts: Parts) {
+    fn send_with_nonce(&mut self, channel: Id, nonce: String, parts: Parts) -> Option<Id> {
         let Parts {
             content,
             files,
+            preparing,
             reply,
             sticker_ids,
             forward,
             context,
         } = parts;
-        let Some(nonce_id) = id_of(&nonce) else {
-            return;
-        };
+        let nonce_id = id_of(&nonce)?;
         // `_sendMessage` (module 138399) takes a leading `@silent` off (677413) before the row is made; with nothing
         // else left to send, nothing is sent. The kept `content` goes out whole: `net::send_body` splits it again.
         let (silent, shown_text) = dc_state::split_silent_prefix(&content);
@@ -469,7 +554,7 @@ impl Root {
             && sticker_ids.is_empty()
             && forward.is_none()
         {
-            return;
+            return None;
         }
         let (msg_latest, max_ts) = self
             .stores
@@ -559,6 +644,14 @@ impl Root {
         if arrives {
             motion::arrival::begin(id);
         }
+        let file_sizes: Vec<u64> = if preparing {
+            Vec::new()
+        } else {
+            files
+                .iter()
+                .map(|file| std::fs::metadata(&file.path).map_or(0, |meta| meta.len()))
+                .collect()
+        };
         self.send_ui.begin(
             id,
             LocalSend {
@@ -567,6 +660,8 @@ impl Root {
                 state: SendState::Sending,
                 content,
                 files,
+                file_sizes,
+                preparing,
                 reply,
                 sticker_ids,
                 forward,
@@ -579,6 +674,7 @@ impl Root {
         if self.channel == Some(channel) {
             self.list.scroll_to_end();
         }
+        Some(id)
     }
 
     /// Posts the next message the queue holds.
@@ -610,7 +706,11 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         self.forward_send_ended(nonce, matches!(outcome, Outcome::Sent(_)), cx);
-        let resolved = self.send_ui.id_of_nonce(nonce).or_else(|| id_of(nonce));
+        let resolved = self
+            .send_ui
+            .id_of_nonce_in_channel(channel, nonce)
+            .or_else(|| self.send_ui.id_of_nonce(nonce))
+            .or_else(|| id_of(nonce));
         self.send_ui.ended_for(resolved, nonce);
         let Some(id) = resolved else {
             self.send_pump();
@@ -671,11 +771,37 @@ impl Root {
     }
 
     /// The cancel button of a placeholder row: the upload stops if it runs, or the message leaves the queue.
+    /// Restores the cancelled upload's caption back into the channel's composer draft when empty (`905394.js:C.cancel`).
     pub(super) fn cancel_upload(&mut self, id: Id, cx: &mut Context<Self>) {
         let Some(send) = self.send_ui.sends.get(&id) else {
             return;
         };
-        let (channel, nonce) = (send.channel, send.nonce.clone());
+        let (channel, nonce, caption) = (send.channel, send.nonce.clone(), send.content.clone());
+        if !caption.trim().is_empty() {
+            if self.channel == Some(channel) {
+                let empty = self.composer.read(cx).text().trim().is_empty();
+                if empty {
+                    self.composer.update(cx, |editor, _| editor.set_text(&caption));
+                    self.draft_edited(cx);
+                }
+            } else if self
+                .stores
+                .drafts
+                .get_draft(channel, dc_state::draft::DraftType::ChannelMessage)
+                .trim()
+                .is_empty()
+            {
+                let now = chrono::Utc::now().timestamp_millis();
+                self.stores.drafts.save(
+                    channel,
+                    &caption,
+                    dc_state::draft::DraftType::ChannelMessage,
+                    None,
+                    now,
+                );
+                self.persist_drafts();
+            }
+        }
         if self.send_ui.in_flight_id() == Some(id) {
             // The task answers with `Outcome::Dropped`.
             crate::upload_flow::cancel(&nonce);
@@ -895,10 +1021,10 @@ impl Root {
         let Some(nonce) = json_str(&data["nonce"]) else {
             return false;
         };
-        let (Some(id), Some(channel)) = (
-            self.send_ui.id_of_nonce(nonce.as_ref()),
-            json_id(&data["channel_id"]),
-        ) else {
+        let Some(channel) = json_id(&data["channel_id"]) else {
+            return false;
+        };
+        let Some(id) = self.send_ui.id_of_nonce_in_channel(channel, nonce.as_ref()) else {
             return false;
         };
         let mine = self
@@ -1027,6 +1153,7 @@ impl Root {
             sticker_ids: send.sticker_ids,
             forward: send.forward,
             context: send.context,
+            preparing: false,
         };
         self.send_with_nonce(send.channel, send.nonce, parts);
         cx.notify();
@@ -1336,6 +1463,8 @@ mod tests {
             state: SendState::Sending,
             content: "hello".to_owned(),
             files: Vec::new(),
+            file_sizes: Vec::new(),
+            preparing: false,
             reply: None,
             sticker_ids: Vec::new(),
             forward: None,

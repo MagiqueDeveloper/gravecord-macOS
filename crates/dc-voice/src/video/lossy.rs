@@ -259,7 +259,12 @@ pub(crate) fn run_seeded(
                 next_key_allowed = now_ms + KEYFRAME_INTERVAL.as_millis() as u64;
                 force_key = true;
             }
-            while let Some(repair) = history.repair(RTX, &mut rtx_sequence, at(now_ms)) {
+            while let Some(repair) = history.repair(
+                RTX,
+                crate::rtp::H264_RTX_PAYLOAD_TYPE,
+                &mut rtx_sequence,
+                at(now_ms),
+            ) {
                 outcome.repairs += 1;
                 send(
                     &mut air,

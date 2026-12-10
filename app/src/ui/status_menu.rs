@@ -755,9 +755,12 @@ impl Root {
                                     .size(px(80.))
                                     .rounded_full()
                                     .cursor_pointer()
-                                    .child(self.profile_avatar_in(&user, None, &status, cx))
-                                    .child(super::profile::popout_avatar_hover_overlay(
+                                    .child(self.profile_avatar_hoverable(
+                                        &user,
+                                        None,
+                                        &status,
                                         "status-popout-avatar",
+                                        cx,
                                     ))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.status_popout = None;

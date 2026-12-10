@@ -1445,29 +1445,37 @@ impl Root {
             .on_click(cx.listener(|this, _, _, cx| this.voice_camera_clicked(cx))),
             cx,
         );
-        let screen = self.with_tip(
-            "voice-screen-tip",
-            Tip::text(dc_intl::tr("Share Your Screen"), Side::Top),
-            if own_stream.is_some() {
-                wide_active(
-                    "voice-screen",
-                    &screen_id,
-                    Anim::ScreenShare,
-                    Some("disable"),
-                )
-            } else {
-                wide(
-                    "voice-screen",
-                    &screen_id,
-                    Anim::ScreenShare,
-                    Some("enable"),
-                )
-            }
-            .on_hover(lottie_hover(screen_id.clone(), cx))
-            .cursor_pointer()
-            .on_click(cx.listener(|this, _, _, cx| this.voice_screen_clicked(cx))),
-            cx,
-        );
+        let screen_menu_open = self.panel.popout == Some(Popout::ManageStreams);
+        let screen_button = if own_stream.is_some() {
+            wide_active(
+                "voice-screen",
+                &screen_id,
+                Anim::ScreenShare,
+                Some("disable"),
+            )
+        } else {
+            wide(
+                "voice-screen",
+                &screen_id,
+                Anim::ScreenShare,
+                Some("enable"),
+            )
+        }
+        .child(self.anchor_probe("voice-screen"))
+        .on_hover(lottie_hover(screen_id.clone(), cx))
+        .cursor_pointer()
+        .on_click(cx.listener(|this, _, _, cx| this.voice_panel_screen_clicked(cx)));
+        let screen: AnyElement = if screen_menu_open {
+            screen_button.into_any_element()
+        } else {
+            self.with_tip(
+                "voice-screen-tip",
+                Tip::text(dc_intl::tr("Share Your Screen"), Side::Top),
+                screen_button,
+                cx,
+            )
+            .into_any_element()
+        };
         let activity = self.with_tip(
             "voice-activity-tip",
             Tip::text(dc_intl::tr("Start An Activity"), Side::Top),

@@ -2932,12 +2932,37 @@ impl Root {
                             .rounded(px(8.))
                             .overflow_hidden()
                             .bg(rgba(0x000000ff))
-                            .children(thumb.map(|image| {
-                                gpui::img(image)
-                                    .size_full()
-                                    .rounded(px(8.))
-                                    .object_fit(gpui::ObjectFit::Contain)
-                            }))
+                            .children(match thumb {
+                                Some(image) => Some(
+                                    gpui::img(image)
+                                        .size_full()
+                                        .rounded(px(8.))
+                                        .object_fit(gpui::ObjectFit::Contain)
+                                        .into_any_element(),
+                                ),
+                                None => Some(
+                                    div()
+                                        .size_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(match icon_image.clone() {
+                                            Some(image) => gpui::img(image)
+                                                .size(px(48.))
+                                                .rounded(px(8.))
+                                                .opacity(0.85)
+                                                .into_any_element(),
+                                            None => icon(
+                                                fallback_icon,
+                                                36.,
+                                                "--interactive-icon-default",
+                                            )
+                                            .opacity(0.45)
+                                            .into_any_element(),
+                                        })
+                                        .into_any_element(),
+                                ),
+                            })
                             .when(hovered, |this| {
                                 this.child(
                                     div()

@@ -59,10 +59,8 @@ pub(in crate::ui) struct Loaded {
     pub duration_ms: u64,
     pub width: u32,
     pub height: u32,
-    /// The audio track names (`application`, `voice`) with their packet counts.
+    /// The audio track names (`application`, `voice`, `{userId}:voice`) with their packet counts.
     pub tracks: Vec<(String, u32)>,
-    /// Decoded mono 48 kHz samples per track name, in track order.
-    pub audio_tracks: Vec<(String, Vec<f32>)>,
 }
 
 pub(super) enum Command {
@@ -94,6 +92,8 @@ pub(super) enum Command {
 #[derive(Default)]
 pub(in crate::ui) struct Shared {
     pub loaded: OnceLock<Loaded>,
+    /// Decoded mono 48 kHz samples per track name, populated asynchronously off the video-open path.
+    pub audio_tracks: OnceLock<Vec<(String, Vec<f32>)>>,
     pub failed: Mutex<Option<String>>,
     pub frame: Mutex<Option<Frame>>,
     pub thumbs: Mutex<Vec<Thumb>>,
@@ -111,8 +111,9 @@ pub(in crate::ui) struct Player {
 }
 
 impl Player {
-    /// Starts reading `path`. Nothing is drawn until [`Shared::loaded`] is set.
-    pub(super) fn open(path: &Path, size: (u32, u32)) -> Self {
+    /// Starts reading `path` and optionally decodes `initial_seek_ms` right away (with serial `1`)
+    /// before waiting for UI commands, so the first video frame appears immediately on open.
+    pub(super) fn open_at(path: &Path, size: (u32, u32), initial_seek_ms: Option<u64>) -> Self {
         let (commands, receiver) = mpsc::channel();
         let shared = Arc::new(Shared::default());
         let thread = {
@@ -120,7 +121,7 @@ impl Player {
             let path = path.to_path_buf();
             std::thread::Builder::new()
                 .name("clip-player".into())
-                .spawn(move || run(&path, &receiver, &shared, size))
+                .spawn(move || run(&path, &receiver, &shared, size, initial_seek_ms))
                 .ok()
         };
         Self {
@@ -143,8 +144,8 @@ impl Drop for Player {
     }
 }
 
-/// Reads the file into units and decoded mono audio tracks.
-fn load(path: &Path) -> Result<Loaded, String> {
+/// Reads the file into video units and raw encoded audio tracks (Opus decoding happens asynchronously).
+fn load(path: &Path) -> Result<(Loaded, Vec<mp4::AudioInput>), String> {
     let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
     let mut reader = std::io::BufReader::with_capacity(1 << 20, file);
     let clip = mp4::read_clip(&mut reader).map_err(|error| error.to_string())?;
@@ -152,7 +153,7 @@ fn load(path: &Path) -> Result<Loaded, String> {
     if units.is_empty() {
         return Err("the clip has no video".to_owned());
     }
-    Ok(Loaded {
+    let loaded = Loaded {
         duration_ms,
         width: clip.video.info.width,
         height: clip.video.info.height,
@@ -161,22 +162,9 @@ fn load(path: &Path) -> Result<Loaded, String> {
             .iter()
             .map(|track| (track.name.clone(), track.packets.len() as u32))
             .collect(),
-        audio_tracks: clip
-            .audio
-            .iter()
-            .map(|track| {
-                (
-                    track.name.clone(),
-                    dc_clips::audio::decode_track_mono(
-                        track.channels,
-                        track.pre_skip,
-                        &track.packets,
-                    ),
-                )
-            })
-            .collect(),
         units: Arc::new(units),
-    })
+    };
+    Ok((loaded, clip.audio))
 }
 
 #[inline]
@@ -700,11 +688,12 @@ fn wait_until_due(
 fn run(
     path: &std::path::Path,
     receiver: &Receiver<Command>,
-    shared: &Shared,
+    shared: &Arc<Shared>,
     mut size: (u32, u32),
+    initial_seek_ms: Option<u64>,
 ) {
-    let loaded = match load(path) {
-        Ok(loaded) => loaded,
+    let (loaded, raw_audio) = match load(path) {
+        Ok(res) => res,
         Err(error) => {
             *shared.failed.lock().unwrap() = Some(error);
             return;
@@ -712,10 +701,44 @@ fn run(
     };
     let units = loaded.units.clone();
     let _ = shared.loaded.set(loaded);
+
+    // Decode Opus audio tracks asynchronously off the critical path so video frame 0 appears immediately.
+    if raw_audio.is_empty() {
+        let _ = shared.audio_tracks.set(Vec::new());
+    } else {
+        let audio_shared = shared.clone();
+        let _ = std::thread::Builder::new()
+            .name("clip-audio-decode".into())
+            .spawn(move || {
+                let decoded: Vec<(String, Vec<f32>)> = raw_audio
+                    .into_iter()
+                    .map(|track| {
+                        let pcm = dc_clips::audio::decode_track_mono(
+                            track.channels,
+                            track.pre_skip,
+                            &track.packets,
+                        );
+                        (track.name, pcm)
+                    })
+                    .collect();
+                let _ = audio_shared.audio_tracks.set(decoded);
+            });
+    }
+
     let Some(mut main) = Feeder::new() else {
         *shared.failed.lock().unwrap() = Some("no H.264 decoder".to_owned());
         return;
     };
+
+    if let Some(seek_ms) = initial_seek_ms {
+        let index = preview::unit_at(&units, seek_ms);
+        if let Some(picture) = main.picture_at(&units, index) {
+            shared.decoded.fetch_add(1, Ordering::Relaxed);
+            if let Some(frame) = to_frame_crisp(&picture, size, units[index].start_ms, 1) {
+                *shared.frame.lock().unwrap() = Some(frame);
+            }
+        }
+    }
     let mut strip = StripState::default();
     let mut queued: Option<Command> = None;
     loop {

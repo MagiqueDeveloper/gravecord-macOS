@@ -53,6 +53,7 @@ pub mod feature {
     pub const PACKAGE_NEW_YEARS: u64 = 34;
     pub const CLOUD_GAMING_PROVIDER_NVIDIA: u64 = 43;
     pub const DO_NOT_DISPLAY: u64 = 21;
+    pub const MANUAL_HEARTBEAT_INITIALIZATION: u64 = 24;
     pub const NITRO_2_POINT_0_CTA: u64 = 39;
     pub const ORBS_MULTIPLIER_QUEST: u64 = 40;
     pub const XBOX_GAME_PASS_QUEST: u64 = 44;
@@ -87,6 +88,12 @@ pub mod reward_mode {
 
 /// The special "any Activity" application id (`ej` of module 221596) and badge-intro video quest (`Fw`).
 pub const ANY_ACTIVITY_APP_ID: &str = "545364944258990091";
+/// `DESKTOP` of module 412703: the task types a desktop heartbeat advances.
+const DESKTOP_TASKS: [&str; 3] = [
+    task::PLAY_ACTIVITY,
+    task::PLAY_ON_DESKTOP,
+    task::STREAM_ON_DESKTOP,
+];
 pub const ORBS_INTRO_QUEST_ID: &str = "1333839522189938740";
 
 /// `QuestCtaState` (`UA` of module 79545).
@@ -425,6 +432,25 @@ pub struct TaskDetails {
     pub percent_complete: f64,
     pub task_type: String,
     pub applications: Vec<String>,
+}
+
+/// The progress the running activity's header shows (`O9` of module 61387 with its second argument set).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActivityHeaderProgress {
+    /// `completedRatio`: 0 to 1.
+    pub completed_ratio: f64,
+    /// `percentComplete`: the bar's fill width in percent.
+    pub percent_complete: f64,
+    /// `completedRatioDisplay`: `l9(locale, ratio, {roundingMode: "floor"})` of module 118751.
+    pub label: String,
+}
+
+/// `l9` of module 118751 with `roundingMode: "floor"` for the English locale: a whole percent, rounded down. The
+/// ratio is already floored to four decimals, and Intl formats its shortest decimal text, so the whole percent is
+/// the first two of those four decimals.
+pub fn percent_label_floor(ratio: f64) -> String {
+    let basis_points = (ratio * 10_000.).round() as i64;
+    format!("{}%", basis_points.div_euclid(100))
 }
 
 /// Decoded third-party / achievement task (`JC` of module 792620).
@@ -890,6 +916,85 @@ impl Quest {
         self.task_application_ids(task::STREAM_ON_DESKTOP)
     }
 
+    /// `vS` of module 792620 / 378187: activity application ID for `PLAY_ACTIVITY`, falling back
+    /// to `config.application_id` when the task omits an explicit `applications` array.
+    pub fn play_activity_application_id(&self) -> Option<&str> {
+        if !self.is_play_activity() {
+            return None;
+        }
+        self.config
+            .task_details
+            .get(task::PLAY_ACTIVITY)
+            .and_then(|t| t.applications.first())
+            .map(String::as_str)
+            .filter(|id| !id.is_empty())
+            .or_else(|| {
+                self.config
+                    .application_id
+                    .as_deref()
+                    .filter(|id| !id.is_empty())
+            })
+    }
+
+    /// `d(quest, task_types)[0]` of module 792620: the first application listed by those tasks. Unlike
+    /// [`Self::activity_application_id`] there is no fallback to `config.application_id`.
+    fn first_task_application(&self, task_types: &[&str]) -> Option<&str> {
+        task_types
+            .iter()
+            .filter_map(|kind| self.config.task_details.get(*kind))
+            .flat_map(|t| t.applications.iter())
+            .map(String::as_str)
+            .next()
+    }
+
+    /// `TP` of module 792620, exactly: the first application of the `PLAY_ACTIVITY` or `ACHIEVEMENT_IN_ACTIVITY` task.
+    pub fn activity_task_application_id(&self) -> Option<&str> {
+        self.first_task_application(&[task::PLAY_ACTIVITY, task::ACHIEVEMENT_IN_ACTIVITY])
+    }
+
+    /// `vS` of module 792620, exactly: the first application of the `PLAY_ACTIVITY` task.
+    pub fn play_activity_task_application_id(&self) -> Option<&str> {
+        self.first_task_application(&[task::PLAY_ACTIVITY])
+    }
+
+    /// `O9(quest, true)` of module 61387, as the running activity's header (module 131862) shows it: the completed
+    /// ratio (`JC` for an achievement task, `Yh` otherwise), the bar width in percent, and the label.
+    pub fn activity_header_progress(
+        &self,
+        now_ms: i64,
+        progressing_on_desktop: bool,
+    ) -> ActivityHeaderProgress {
+        let ratio = self.third_party_task_details().map_or_else(
+            || {
+                self.task_details_at(now_ms, progressing_on_desktop)
+                    .percent_complete
+            },
+            |details| details.percent_complete,
+        );
+        ActivityHeaderProgress {
+            completed_ratio: ratio,
+            percent_complete: ratio * 100.,
+            label: percent_label_floor(ratio),
+        }
+    }
+
+    /// The effect of `ew` in module 61387: the progress is read again every second (`Millis.SECOND` of module 927813)
+    /// while the quest is enrolled, not completed, not claimed and progressing (`eM`: on desktop or on a console; the
+    /// third term only holds for a video quest whose player is open).
+    pub fn progress_refreshes(&self, now_ms: i64, progressing_on_desktop: bool) -> bool {
+        self.is_enrolled()
+            && !self.is_completed()
+            && !self.is_claimed()
+            && (progressing_on_desktop || self.is_progressing_on_console(now_ms))
+    }
+
+    /// `w` of module 378187: whether this quest waits for the activity's `QUEST_START_TIMER` RPC
+    /// before starting `PLAY_ACTIVITY` heartbeats.
+    pub fn requires_manual_heartbeat_init(&self) -> bool {
+        self.config
+            .has_feature(feature::MANUAL_HEARTBEAT_INITIALIZATION)
+    }
+
     /// `TP` of module 792620: activity application ID for `PLAY_ACTIVITY` or
     /// `ACHIEVEMENT_IN_ACTIVITY`, falling back to `config.application_id` when the task omits
     /// an explicit `applications` array.
@@ -1059,7 +1164,7 @@ impl Quest {
             .and_then(|s| s.progress.get(&entry.kind))
             .map_or(0., |p| p.value);
         let pct = if entry.target > 0. {
-            ((progress / entry.target).min(1.) * 10_000.).floor() / 10_000.
+            lodash_floor((progress / entry.target).min(1.), 4)
         } else {
             0.
         };
@@ -1072,8 +1177,19 @@ impl Quest {
         })
     }
 
-    /// `Yh` / `R` of module 792620: resolved task progress details.
+    /// `Yh` / `R` of module 792620: resolved task progress details, as stored (no time since the last beat).
     pub fn task_details(&self) -> TaskDetails {
+        self.task_details_live(None)
+    }
+
+    /// `Yh` / `R` of module 792620 at `now_ms`: a desktop or console task that is progressing also counts the seconds
+    /// since its last heartbeat (`lastBeatAt`), capped at 99% of the target until the server marks it completed.
+    /// `progressing_on_desktop` is `isProgressingOnDesktop` of module 859703 ([`QuestStore::is_progressing_on_desktop`]).
+    pub fn task_details_at(&self, now_ms: i64, progressing_on_desktop: bool) -> TaskDetails {
+        self.task_details_live(Some((now_ms, progressing_on_desktop)))
+    }
+
+    fn task_details_live(&self, live: Option<(i64, bool)>) -> TaskDetails {
         let chosen_key: Option<&str> = if self.is_achievement_quest() {
             return TaskDetails {
                 progress_seconds: 0.,
@@ -1132,19 +1248,28 @@ impl Quest {
         let raw_progress = if self.is_completed() {
             target
         } else {
-            let v = self
-                .user_status
-                .as_ref()
+            let status = self.user_status.as_ref();
+            let task_progress = status.and_then(|s| s.progress.get(&entry.kind));
+            let v = status
                 .and_then(|s| {
-                    s.progress
-                        .get(&entry.kind)
+                    task_progress
                         .map(|p| p.value)
                         .or(Some(s.stream_progress_seconds))
                 })
                 .unwrap_or(0.);
-            v.min(target * 0.99).max(0.)
+            // Video quests read optimistic progress instead and never add beat time.
+            let since_beat = match (live, task_progress) {
+                (Some((now_ms, progressing)), Some(p)) if !self.is_watch_video() => p
+                    .heartbeat_last_beat_at
+                    .as_deref()
+                    .and_then(parse_ms)
+                    .filter(|_| progressing || self.is_progressing_on_console(now_ms))
+                    .map_or(0., |last| lodash_floor((now_ms - last) as f64 / 1000., 2)),
+                _ => 0.,
+            };
+            lodash_floor((v + since_beat).min(target * 0.99), 2).max(0.)
         };
-        let percent = ((raw_progress / target).min(1.) * 10_000.).floor() / 10_000.;
+        let percent = lodash_floor((raw_progress / target).min(1.), 4);
         let applications = self
             .config
             .task_details
@@ -1317,6 +1442,21 @@ impl ClaimedQuest {
     }
 }
 
+/// lodash `floor(number, precision)` as module 792620 uses it: the shift goes through the shortest decimal text, so
+/// `0.29` stays `0.29` where `(0.29 * 10000).floor() / 10000` could not promise it.
+pub fn lodash_floor(value: f64, precision: i32) -> f64 {
+    fn shift(value: f64, by: i32) -> f64 {
+        let text = format!("{value:e}");
+        let (mantissa, exp) = text.split_once('e').unwrap_or((text.as_str(), "0"));
+        let exp: i32 = exp.parse().unwrap_or(0);
+        format!("{mantissa}e{}", exp + by).parse().unwrap_or(value)
+    }
+    if precision == 0 || !value.is_finite() {
+        return value.floor();
+    }
+    shift(shift(value, precision).floor(), -precision)
+}
+
 fn parse_ms(text: &str) -> Option<i64> {
     DateTime::parse_from_rfc3339(text)
         .ok()
@@ -1474,6 +1614,8 @@ pub struct QuestStore {
     pub selected_task_platform: BTreeMap<String, QuestPlatform>,
     /// Console launch/connection error hints per quest id (module 178540).
     pub console_error_hints: BTreeMap<String, Vec<String>>,
+    /// `I` of module 859703 (`isProgressingOnDesktop`): quests whose desktop task is beating.
+    pub progressing_on_desktop: BTreeSet<String>,
 }
 
 impl QuestStore {
@@ -1603,14 +1745,68 @@ impl QuestStore {
     }
 
     /// `QUESTS_USER_STATUS_UPDATE` (the gateway's `quests_user_status_update`): the status of a known quest changes.
+    /// This is `$(questId, {userStatus})` of module 859703, which also keeps `isProgressingOnDesktop` in step: a
+    /// desktop task (`DESKTOP` of module 412703) with a `lastBeatAt` is progressing, one without is not.
     pub fn apply_user_status(&mut self, status: UserStatus) {
-        if let Some(quest) = self
+        let Some(quest) = self
             .quests
             .iter_mut()
             .find(|quest| quest.id == status.quest_id)
-        {
-            quest.user_status = Some(status);
+        else {
+            return;
+        };
+        for progress in status.progress.values() {
+            if !DESKTOP_TASKS.contains(&progress.event_name.as_str()) {
+                continue;
+            }
+            if progress.heartbeat_last_beat_at.is_some() {
+                self.progressing_on_desktop.insert(status.quest_id.clone());
+            } else {
+                self.progressing_on_desktop.remove(&status.quest_id);
+            }
         }
+        quest.user_status = Some(status);
+    }
+
+    /// `QUESTS_SEND_HEARTBEAT_SUCCESS` (module 859703): the quest counts as progressing on desktop, then the answered
+    /// status is merged.
+    pub fn apply_heartbeat_status(&mut self, status: UserStatus) {
+        self.progressing_on_desktop.insert(status.quest_id.clone());
+        self.apply_user_status(status);
+    }
+
+    /// `isProgressingOnDesktop` of module 859703.
+    pub fn is_progressing_on_desktop(&self, quest_id: &str) -> bool {
+        self.progressing_on_desktop.contains(quest_id)
+    }
+
+    /// `jm` of module 639214: the activity quests of `application_id` in store order (activity or achievement-in-activity
+    /// task, `TP` equal to the application, not the "any activity" application, not expired). `include_done` also keeps
+    /// completed and unenrolled quests, as `GET_QUEST` and the activity header ask for.
+    pub fn activity_quests_for(
+        &self,
+        application_id: &str,
+        now_ms: i64,
+        include_done: bool,
+    ) -> Vec<&Quest> {
+        self.quests
+            .iter()
+            .filter(|quest| {
+                let app = quest.activity_task_application_id();
+                quest.is_activity_quest()
+                    && !quest.is_expired(now_ms)
+                    && app == Some(application_id)
+                    && app != Some(ANY_ACTIVITY_APP_ID)
+                    && (include_done || (!quest.is_completed() && !quest.is_enrolled()))
+            })
+            .collect()
+    }
+
+    /// The quest the running activity's header shows (`$` of module 131862: `jm(quests, applicationId, true)[0]`).
+    pub fn activity_header_quest(&self, application_id: &str, now_ms: i64) -> Option<&Quest> {
+        self.activity_quests_for(application_id, now_ms, true)
+            .into_iter()
+            .next()
     }
 
     /// `QUESTS_USER_STATUS_UPDATE {user_status}` as it arrives on the gateway (module 859703: `$(quest_id, {userStatus})`,
@@ -2810,6 +3006,220 @@ mod tests {
         assert_eq!(
             fallback.activity_application_id(),
             Some("987654321098765432")
+        );
+    }
+
+    fn activity_quest(id: &str, app: &str, target: f64, user_status: Value) -> Quest {
+        Quest::from_value(&activity_quest_value(id, app, target, user_status)).unwrap()
+    }
+
+    fn activity_quest_value(id: &str, app: &str, target: f64, user_status: Value) -> Value {
+        json!({
+            "id": id,
+            "config": {
+                "id": id,
+                "config_version": 2,
+                "starts_at": "2026-01-01T00:00:00Z",
+                "expires_at": "2099-01-01T00:00:00Z",
+                "application": {"id": app, "name": "Quest Activity"},
+                "messages": {"quest_name": id, "game_title": "Quest Activity", "game_publisher": "Pub"},
+                "task_config_v2": {
+                    "tasks": {
+                        "PLAY_ACTIVITY": {"type": "PLAY_ACTIVITY", "target": target, "applications": [{"id": app}]}
+                    }
+                },
+                "rewards_config": {"rewards": [], "platforms": [0]}
+            },
+            "user_status": user_status
+        })
+    }
+
+    fn play_activity_status(
+        id: &str,
+        value: f64,
+        last_beat_at: Option<&str>,
+        completed_at: Option<&str>,
+    ) -> UserStatus {
+        UserStatus::from_value(&json!({
+            "quest_id": id,
+            "enrolled_at": "2026-12-09T10:00:00Z",
+            "completed_at": completed_at,
+            "progress": {
+                "PLAY_ACTIVITY": {
+                    "event_name": "PLAY_ACTIVITY",
+                    "value": value,
+                    "updated_at": "2026-12-09T10:00:00Z",
+                    "heartbeat": last_beat_at.map(|at| json!({"last_beat_at": at, "expires_at": null}))
+                }
+            }
+        }))
+    }
+
+    fn at(text: &str) -> i64 {
+        parse_ms(text).unwrap()
+    }
+
+    #[test]
+    fn lodash_floor_shifts_through_the_decimal_text() {
+        assert_eq!(lodash_floor(0.29, 4), 0.29);
+        assert_eq!(lodash_floor(0.123_456, 4), 0.1234);
+        assert_eq!(lodash_floor(12.345_678, 2), 12.34);
+        assert_eq!(lodash_floor(1e-7, 2), 0.);
+        assert_eq!(lodash_floor(2.5, 0), 2.);
+        assert_eq!(percent_label_floor(0.29), "29%");
+        assert_eq!(percent_label_floor(0.2899), "28%");
+        assert_eq!(percent_label_floor(1.), "100%");
+        assert_eq!(percent_label_floor(0.), "0%");
+    }
+
+    /// The activity header's value over a run of heartbeats (modules 859703, 792620, 61387, 378187).
+    #[test]
+    fn activity_header_progress_follows_beats_and_counts_time_since_the_last_one() {
+        let mut store = QuestStore {
+            quests: vec![activity_quest(
+                "q_dune",
+                "1300000000000000001",
+                900.,
+                json!({"quest_id": "q_dune", "enrolled_at": "2026-12-09T10:00:00Z"}),
+            )],
+            ..Default::default()
+        };
+        let header = |store: &QuestStore, now: &str| {
+            let quest = store
+                .activity_header_quest("1300000000000000001", at(now))
+                .unwrap();
+            let progressing = store.is_progressing_on_desktop(&quest.id);
+            (
+                quest.activity_header_progress(at(now), progressing),
+                quest.progress_refreshes(at(now), progressing),
+            )
+        };
+        // Enrolled, nothing sent yet: 0% and no ticking.
+        let (progress, ticks) = header(&store, "2026-12-09T10:00:00Z");
+        assert_eq!(progress.label, "0%");
+        assert!(!ticks);
+
+        // The first heartbeat answers 0 s with a beat: progressing, so the header counts on from the beat.
+        store.apply_heartbeat_status(play_activity_status(
+            "q_dune",
+            0.,
+            Some("2026-12-09T10:00:00Z"),
+            None,
+        ));
+        assert!(store.is_progressing_on_desktop("q_dune"));
+        let (progress, ticks) = header(&store, "2026-12-09T10:00:30Z");
+        assert!(ticks);
+        assert_eq!(progress.completed_ratio, 0.0333);
+        assert_eq!(progress.label, "3%");
+        let (progress, _) = header(&store, "2026-12-09T10:00:45.500Z");
+        // 45.5 / 900 = 0.050555 -> 0.0505.
+        assert_eq!(progress.completed_ratio, 0.0505);
+        assert_eq!(progress.label, "5%");
+        assert!((progress.percent_complete - 5.05).abs() < 1e-9);
+
+        // The next heartbeat a minute later reports 60 s: the server value takes over and time counts from that beat.
+        store.apply_heartbeat_status(play_activity_status(
+            "q_dune",
+            60.,
+            Some("2026-12-09T10:01:00Z"),
+            None,
+        ));
+        let (progress, _) = header(&store, "2026-12-09T10:01:00Z");
+        assert_eq!(progress.label, "6%");
+        let (progress, _) = header(&store, "2026-12-09T10:04:00Z");
+        // 240 / 900 = 0.2666.
+        assert_eq!(progress.label, "26%");
+
+        // A gateway status without a beat stops the count: the stored value alone shows and the ticking stops.
+        store.apply_gateway_status(&json!({"user_status": {
+            "quest_id": "q_dune",
+            "enrolled_at": "2026-12-09T10:00:00Z",
+            "progress": {"PLAY_ACTIVITY": {"event_name": "PLAY_ACTIVITY", "value": 120, "heartbeat": null}}
+        }}));
+        assert!(!store.is_progressing_on_desktop("q_dune"));
+        let (progress, ticks) = header(&store, "2026-12-09T10:30:00Z");
+        assert_eq!(progress.label, "13%");
+        assert!(!ticks);
+
+        // Beating again far past the target: capped at 99% until the server completes the quest.
+        store.apply_heartbeat_status(play_activity_status(
+            "q_dune",
+            880.,
+            Some("2026-12-09T10:20:00Z"),
+            None,
+        ));
+        let (progress, ticks) = header(&store, "2026-12-09T10:40:00Z");
+        assert_eq!(progress.label, "99%");
+        assert!(ticks);
+
+        // Completed: the full target, "100%", and no more ticking.
+        store.apply_heartbeat_status(play_activity_status(
+            "q_dune",
+            900.,
+            Some("2026-12-09T10:21:00Z"),
+            Some("2026-12-09T10:21:00Z"),
+        ));
+        let (progress, ticks) = header(&store, "2026-12-09T10:41:00Z");
+        assert_eq!(progress.completed_ratio, 1.);
+        assert_eq!(progress.label, "100%");
+        assert_eq!(progress.percent_complete, 100.);
+        assert!(!ticks);
+    }
+
+    /// `jm(quests, applicationId, true)[0]` of module 639214: the header shows the running activity's own quest, never
+    /// an "any activity" quest listed before it, and keeps showing it once completed.
+    #[test]
+    fn activity_header_quest_is_the_running_applications_quest() {
+        let app = "1300000000000000001";
+        let any = activity_quest(
+            "q_any",
+            ANY_ACTIVITY_APP_ID,
+            300.,
+            json!({"quest_id": "q_any", "enrolled_at": "2026-12-01T00:00:00Z"}),
+        );
+        let other = activity_quest(
+            "q_other",
+            "1300000000000000002",
+            300.,
+            json!({"quest_id": "q_other", "enrolled_at": "2026-12-01T00:00:00Z"}),
+        );
+        let mut fallback_only =
+            activity_quest("q_fallback", app, 300., json!({"quest_id": "q_fallback"}));
+        // A task without `applications` has no `TP`, even though `config.application_id` names the app.
+        fallback_only
+            .config
+            .task_details
+            .get_mut(task::PLAY_ACTIVITY)
+            .unwrap()
+            .applications
+            .clear();
+        let expired = Quest::from_value(&{
+            let mut value = activity_quest_value("q_old", app, 300., json!({"quest_id": "q_old"}));
+            value["config"]["expires_at"] = json!("2026-01-02T00:00:00Z");
+            value
+        })
+        .unwrap();
+        let mut done = activity_quest(
+            "q_done",
+            app,
+            300.,
+            json!({"quest_id": "q_done", "enrolled_at": "2026-12-01T00:00:00Z", "completed_at": "2026-12-02T00:00:00Z"}),
+        );
+        done.user_status.as_mut().unwrap().progress.clear();
+        let store = QuestStore {
+            quests: vec![any, other, fallback_only, expired, done],
+            ..Default::default()
+        };
+        let now = at("2026-12-09T00:00:00Z");
+        let quest = store.activity_header_quest(app, now).unwrap();
+        assert_eq!(quest.id, "q_done");
+        assert_eq!(quest.activity_header_progress(now, false).label, "100%");
+        // Without completed and enrolled quests (the auto-enroll list of module 378187) nothing is left.
+        assert!(store.activity_quests_for(app, now, false).is_empty());
+        assert!(
+            store
+                .activity_header_quest(ANY_ACTIVITY_APP_ID, now)
+                .is_none()
         );
     }
 }

@@ -9,7 +9,7 @@
 //! Adapted from Serein's `crates/discord-voice/src/video_receive.rs` (`Backend`, `decode_timed`) and
 //! `crates/platform/src/video/live_windows.rs` (MIT OR Apache-2.0).
 
-use crate::{Error, Layout, Picture, Result, h264, picture::pack_plane};
+use crate::{Error, Layout, Picture, Result, av1_obu, h264, hevc, picture::pack_plane};
 use openh264::{
     OpenH264API,
     decoder::{DecodeOptions, DecoderConfig, Flush},
@@ -456,7 +456,7 @@ impl Decoder {
         }
     }
 
-    fn backend_label(&self) -> &'static str {
+    pub fn backend_label(&self) -> &'static str {
         match self.backend {
             Backend::Software => "openh264",
             #[cfg(windows)]
@@ -1798,6 +1798,449 @@ impl VodDecoder {
     }
 }
 
+/// Live decode support probed for the current machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DecodeCapabilities {
+    pub h264: bool,
+    pub hevc: bool,
+    pub av1: bool,
+}
+
+/// Probes live decode support for H.264, H.265/HEVC, and AV1.
+pub(crate) fn probe_decode_capabilities() -> DecodeCapabilities {
+    #[cfg(windows)]
+    let hevc = mf_codec::probe_decoder(VideoCodec::Hevc);
+    #[cfg(not(windows))]
+    let hevc = false;
+
+    DecodeCapabilities {
+        // H.264 has MF H.264 on Windows and openh264 everywhere.
+        h264: cfg!(windows) || crate::openh264_enabled(),
+        hevc,
+        // AV1 has MF AV1/D3D11 when installed plus built-in `rav1d` software decoding everywhere.
+        av1: true,
+    }
+}
+
+enum LiveInner {
+    H264(Decoder),
+    #[cfg(windows)]
+    MfCodec(mf_codec::MfCodecDecoder),
+    Av1Software(av1::Av1SoftwareDecoder),
+}
+
+/// Multi-codec live video decoder for Go Live streams and voice calls (`H264`, `Hevc`, `Av1`).
+///
+/// For `H264`, delegates directly to [`Decoder`] so existing live H.264 behavior is unchanged.
+/// For `Hevc`, uses Windows Media Foundation (`HEVCVideoExtension`) with shared D3D11VA zero-copy NV12 output when
+/// available. For `Av1`, prefers Windows Media Foundation (`AV1VideoExtension`) and falls back transparently to
+/// `rav1d` software decoding when unavailable or on pre-first-frame failure.
+// Field order: `inner` MUST drop before `hw_slot` so D3D11VA transforms release before the slot returns.
+pub struct LiveDecoder {
+    inner: Option<LiveInner>,
+    codec: VideoCodec,
+    backend: Backend,
+    backend_name: &'static str,
+    #[cfg(windows)]
+    prefer_d3d11: bool,
+    #[cfg(windows)]
+    gpu_output: bool,
+    #[cfg(windows)]
+    adapter_luid: Option<u64>,
+    #[cfg(windows)]
+    hw_slot: Option<slots::SlotGuard>,
+    produced_frame: bool,
+    needs_keyframe: bool,
+    dirty: bool,
+    _thread: PhantomData<*const ()>,
+}
+
+impl LiveDecoder {
+    /// Opens a CPU-output live decoder for `codec`.
+    pub fn new(codec: VideoCodec) -> Result<Self> {
+        Self::open(codec, false, None)
+    }
+
+    /// Opens a live decoder with zero-copy shared D3D11 NV12 output targeting `adapter_luid` when supported.
+    pub fn new_live_gpu(codec: VideoCodec, adapter_luid: Option<u64>) -> Result<Self> {
+        Self::open(codec, true, adapter_luid)
+    }
+
+    fn open(codec: VideoCodec, gpu_output: bool, adapter_luid: Option<u64>) -> Result<Self> {
+        #[cfg(not(windows))]
+        let _ = (gpu_output, adapter_luid);
+        match codec {
+            VideoCodec::H264 => {
+                let dec = if gpu_output {
+                    Decoder::new_live_gpu(adapter_luid)?
+                } else {
+                    Decoder::new()?
+                };
+                let backend = dec.backend();
+                let backend_name = dec.backend_label();
+                Ok(Self {
+                    inner: Some(LiveInner::H264(dec)),
+                    codec,
+                    backend,
+                    backend_name,
+                    #[cfg(windows)]
+                    prefer_d3d11: gpu_output,
+                    #[cfg(windows)]
+                    gpu_output,
+                    #[cfg(windows)]
+                    adapter_luid,
+                    #[cfg(windows)]
+                    hw_slot: None,
+                    produced_frame: false,
+                    needs_keyframe: true,
+                    dirty: false,
+                    _thread: PhantomData,
+                })
+            }
+            VideoCodec::Hevc => {
+                #[cfg(windows)]
+                {
+                    let mut slot = slots::global()
+                        .register(d3d11::resolve_adapter_luid(adapter_luid), 0);
+                    let allow_hw = slot.try_acquire_hw();
+                    let dec = mf_codec::MfCodecDecoder::open_live(
+                        VideoCodec::Hevc,
+                        allow_hw,
+                        gpu_output && allow_hw,
+                        adapter_luid,
+                    )?;
+                    let uses_hw = dec.uses_d3d11();
+                    if allow_hw && !uses_hw {
+                        slot.disable_hw();
+                    }
+                    let backend = dec.backend();
+                    let backend_name = if uses_hw { "MF HEVC/D3D11" } else { "MF HEVC" };
+                    Ok(Self {
+                        inner: Some(LiveInner::MfCodec(dec)),
+                        codec,
+                        backend,
+                        backend_name,
+                        prefer_d3d11: !allow_hw || uses_hw,
+                        gpu_output,
+                        adapter_luid,
+                        hw_slot: Some(slot),
+                        produced_frame: false,
+                        needs_keyframe: true,
+                        dirty: false,
+                        _thread: PhantomData,
+                    })
+                }
+                #[cfg(not(windows))]
+                Err(Error::Unsupported("live HEVC decoder"))
+            }
+            VideoCodec::Av1 => {
+                #[cfg(windows)]
+                {
+                    let mut slot = slots::global()
+                        .register(d3d11::resolve_adapter_luid(adapter_luid), 0);
+                    let allow_hw = slot.try_acquire_hw();
+                    if allow_hw {
+                        match mf_codec::MfCodecDecoder::open_live(
+                            VideoCodec::Av1,
+                            true,
+                            gpu_output,
+                            adapter_luid,
+                        ) {
+                            Ok(dec) => {
+                                let uses_hw = dec.uses_d3d11();
+                                if !uses_hw {
+                                    slot.disable_hw();
+                                }
+                                let backend = dec.backend();
+                                let backend_name =
+                                    if uses_hw { "MF AV1/D3D11" } else { "MF AV1" };
+                                return Ok(Self {
+                                    inner: Some(LiveInner::MfCodec(dec)),
+                                    codec,
+                                    backend,
+                                    backend_name,
+                                    prefer_d3d11: uses_hw,
+                                    gpu_output,
+                                    adapter_luid,
+                                    hw_slot: Some(slot),
+                                    produced_frame: false,
+                                    needs_keyframe: true,
+                                    dirty: false,
+                                    _thread: PhantomData,
+                                });
+                            }
+                            Err(error) => {
+                                slot.disable_hw();
+                                tracing::debug!(
+                                    "live hardware AV1 decoder unavailable, using rav1d: {error}"
+                                );
+                            }
+                        }
+                    }
+                    let sw = av1::Av1SoftwareDecoder::new()?;
+                    Ok(Self {
+                        inner: Some(LiveInner::Av1Software(sw)),
+                        codec,
+                        backend: Backend::Software,
+                        backend_name: "rav1d",
+                        prefer_d3d11: false,
+                        gpu_output,
+                        adapter_luid,
+                        hw_slot: Some(slot),
+                        produced_frame: false,
+                        needs_keyframe: true,
+                        dirty: false,
+                        _thread: PhantomData,
+                    })
+                }
+                #[cfg(not(windows))]
+                {
+                    let sw = av1::Av1SoftwareDecoder::new()?;
+                    Ok(Self {
+                        inner: Some(LiveInner::Av1Software(sw)),
+                        codec,
+                        backend: Backend::Software,
+                        backend_name: "rav1d",
+                        produced_frame: false,
+                        needs_keyframe: true,
+                        dirty: false,
+                        _thread: PhantomData,
+                    })
+                }
+            }
+            VideoCodec::Vp8 | VideoCodec::Vp9 => Err(Error::Unsupported("live VP8/VP9 decoder")),
+        }
+    }
+
+    pub fn codec(&self) -> VideoCodec {
+        self.codec
+    }
+
+    pub fn backend(&self) -> Backend {
+        match self.inner.as_ref() {
+            Some(LiveInner::H264(dec)) => dec.backend(),
+            _ => self.backend,
+        }
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        match self.inner.as_ref() {
+            Some(LiveInner::H264(dec)) => dec.backend_label(),
+            _ => self.backend_name,
+        }
+    }
+
+    pub fn uses_d3d11(&self) -> bool {
+        match self.inner.as_ref() {
+            Some(LiveInner::H264(dec)) => dec.uses_d3d11(),
+            #[cfg(windows)]
+            Some(LiveInner::MfCodec(dec)) => dec.uses_d3d11(),
+            _ => false,
+        }
+    }
+
+    pub fn eviction_pending(&self) -> bool {
+        match self.inner.as_ref() {
+            Some(LiveInner::H264(dec)) => dec.eviction_pending(),
+            _ => {
+                #[cfg(windows)]
+                {
+                    self.hw_slot
+                        .as_ref()
+                        .is_some_and(slots::SlotGuard::eviction_pending)
+                }
+                #[cfg(not(windows))]
+                false
+            }
+        }
+    }
+
+    pub fn needs_keyframe(&self) -> bool {
+        match self.inner.as_ref() {
+            Some(LiveInner::H264(dec)) => dec.needs_keyframe(),
+            _ => self.needs_keyframe,
+        }
+    }
+
+    pub fn decode(
+        &mut self,
+        access_unit: &[u8],
+    ) -> std::result::Result<Option<Picture>, DecodeError> {
+        if let Some(LiveInner::H264(dec)) = self.inner.as_mut() {
+            let res = dec.decode(access_unit);
+            self.backend = dec.backend();
+            self.backend_name = dec.backend_label();
+            return res;
+        }
+        if access_unit.is_empty() || access_unit.len() > h264::MAX_ACCESS_UNIT {
+            return Err(DecodeError::Invalid);
+        }
+        let keyframe = match self.codec {
+            VideoCodec::Hevc => hevc::is_keyframe(access_unit),
+            VideoCodec::Av1 => av1_obu::is_keyframe(access_unit),
+            _ => false,
+        };
+        if self.needs_keyframe && !keyframe {
+            return Err(DecodeError::NeedKeyframe);
+        }
+        #[cfg(windows)]
+        if keyframe {
+            let dims = match self.codec {
+                VideoCodec::Hevc => h264::nals(access_unit)
+                    .find(|nal| hevc::nal_type(nal) == Some(hevc::NAL_SPS))
+                    .and_then(hevc::sps_dimensions),
+                VideoCodec::Av1 => av1_obu::frame_dimensions(access_unit),
+                _ => None,
+            };
+            if let Some((w, h)) = dims
+                && let Some(slot) = self.hw_slot.as_mut()
+            {
+                slot.update_pixels(w, h);
+            }
+        }
+        if self.dirty {
+            match self.rebuild_non_h264() {
+                Ok(()) => self.dirty = false,
+                Err(_) => return Err(DecodeError::Failed),
+            }
+        }
+        match self.inner.as_mut() {
+            #[cfg(windows)]
+            Some(LiveInner::MfCodec(dec)) => match dec.decode_live(access_unit, keyframe) {
+                Ok(pic) => {
+                    if let Some(slot) = self.hw_slot.as_mut() {
+                        if let Some((w, h)) = dec.output_dimensions() {
+                            slot.update_pixels(w, h);
+                        }
+                        if slot.holds_hw() && !dec.uses_d3d11() {
+                            slot.disable_hw();
+                            self.prefer_d3d11 = false;
+                        }
+                    }
+                    if pic.is_some() {
+                        self.produced_frame = true;
+                    }
+                    if keyframe {
+                        self.needs_keyframe = false;
+                    }
+                    Ok(pic)
+                }
+                Err(error) => {
+                    if self.codec == VideoCodec::Av1 && !self.produced_frame {
+                        tracing::debug!(
+                            "live MF AV1 decode failed before first frame, falling back to rav1d: {error}"
+                        );
+                        self.inner = None;
+                        if let Some(slot) = self.hw_slot.as_mut() {
+                            slot.disable_hw();
+                        }
+                        self.prefer_d3d11 = false;
+                        if let Ok(sw) = av1::Av1SoftwareDecoder::new() {
+                            self.inner = Some(LiveInner::Av1Software(sw));
+                            self.backend = Backend::Software;
+                            self.backend_name = "rav1d";
+                            return self.decode(access_unit);
+                        }
+                    }
+                    tracing::debug!("live MF {} decode failed: {error}", self.codec.label());
+                    self.needs_keyframe = true;
+                    self.dirty = true;
+                    Err(DecodeError::Failed)
+                }
+            },
+            Some(LiveInner::Av1Software(dec)) => match dec.decode(access_unit, 0) {
+                Ok(frames) => {
+                    let pic = frames.into_iter().last().map(|(_, p)| p);
+                    if pic.is_some() {
+                        self.produced_frame = true;
+                    }
+                    if keyframe {
+                        self.needs_keyframe = false;
+                    }
+                    Ok(pic)
+                }
+                Err(error) => {
+                    tracing::debug!("live rav1d AV1 decode failed: {error}");
+                    self.needs_keyframe = true;
+                    self.dirty = true;
+                    Err(DecodeError::Failed)
+                }
+            },
+            _ => Err(DecodeError::Failed),
+        }
+    }
+
+    fn rebuild_non_h264(&mut self) -> Result<()> {
+        self.inner = None;
+        #[cfg(windows)]
+        if let Some(slot) = self.hw_slot.as_mut()
+            && slot.holds_hw()
+        {
+            slot.release_hw();
+        }
+        match self.codec {
+            #[cfg(windows)]
+            VideoCodec::Hevc => {
+                let allow_hw = self.prefer_d3d11
+                    && self
+                        .hw_slot
+                        .as_mut()
+                        .is_none_or(slots::SlotGuard::try_acquire_hw);
+                let dec = mf_codec::MfCodecDecoder::open_live(
+                    VideoCodec::Hevc,
+                    allow_hw,
+                    self.gpu_output && allow_hw,
+                    self.adapter_luid,
+                )?;
+                let uses_hw = dec.uses_d3d11();
+                if allow_hw && !uses_hw {
+                    if let Some(slot) = self.hw_slot.as_mut() {
+                        slot.disable_hw();
+                    }
+                    self.prefer_d3d11 = false;
+                }
+                self.backend = dec.backend();
+                self.backend_name = if uses_hw { "MF HEVC/D3D11" } else { "MF HEVC" };
+                self.inner = Some(LiveInner::MfCodec(dec));
+                Ok(())
+            }
+            VideoCodec::Av1 => {
+                #[cfg(windows)]
+                if self.prefer_d3d11
+                    && self
+                        .hw_slot
+                        .as_mut()
+                        .is_none_or(slots::SlotGuard::try_acquire_hw)
+                    && let Ok(dec) = mf_codec::MfCodecDecoder::open_live(
+                        VideoCodec::Av1,
+                        true,
+                        self.gpu_output,
+                        self.adapter_luid,
+                    )
+                {
+                    let uses_hw = dec.uses_d3d11();
+                    if !uses_hw {
+                        if let Some(slot) = self.hw_slot.as_mut() {
+                            slot.disable_hw();
+                        }
+                        self.prefer_d3d11 = false;
+                    }
+                    self.backend = dec.backend();
+                    self.backend_name = if uses_hw { "MF AV1/D3D11" } else { "MF AV1" };
+                    self.inner = Some(LiveInner::MfCodec(dec));
+                    return Ok(());
+                }
+                let sw = av1::Av1SoftwareDecoder::new()?;
+                self.backend = Backend::Software;
+                self.backend_name = "rav1d";
+                self.inner = Some(LiveInner::Av1Software(sw));
+                Ok(())
+            }
+            _ => Err(Error::Unsupported("live video decoder rebuild")),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1820,6 +2263,7 @@ mod tests {
 
     pub(crate) fn encoder(width: u32, height: u32) -> Encoder {
         Encoder::software(Config {
+            codec: VideoCodec::H264,
             width,
             height,
             fps: 30,

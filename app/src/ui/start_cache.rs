@@ -1076,7 +1076,7 @@ impl Root {
         self.hydrated_from_cache = true;
         self.reset_theme_sync();
         let opening = std::time::Instant::now();
-        self.after_ready();
+        self.after_ready(cx);
         crate::start_trace::took("dur_cache_after_ready", opening);
         if self.guild.is_none() {
             self.request_group_images();

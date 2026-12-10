@@ -320,6 +320,75 @@ impl Root {
             .channel_muted(guild, channel, chrono::Utc::now());
         let inherited = self.stores.guild_settings.inherited(guild, category);
         let level = own.message_notifications;
+        let is_forum_like = self
+            .stores
+            .guild(guild)
+            .and_then(|g| g.channels.iter().find(|c| c.id == channel))
+            .is_some_and(|c| c.kind.is_forum_like());
+        let forum_posts_section: Vec<AnyElement> = if is_forum_like {
+            let enabled = self
+                .stores
+                .guild_settings
+                .new_forum_threads_created(guild, channel, category);
+            let checkbox = div()
+                .size(px(20.))
+                .rounded(px(4.))
+                .border_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .border_color(if enabled {
+                    color("--checkbox-border-selected-default")
+                } else {
+                    color("--checkbox-border-default")
+                })
+                .bg(if enabled {
+                    color("--checkbox-background-selected-default")
+                } else {
+                    color("--checkbox-background-default")
+                })
+                .when(enabled, |d| {
+                    d.child(super::icon("checkbox_check", 16., "--white"))
+                })
+                .into_any_element();
+            vec![
+                self.notify_row(
+                    "notify-new-forum-threads",
+                    Self::label(dc_intl::t("Rkgjph")),
+                    None,
+                    Some(checkbox),
+                )
+                .on_hover(cx.listener(|this, inside: &bool, _, cx| {
+                    if *inside && this.notify_submenu.is_some() {
+                        this.notify_submenu = None;
+                        cx.notify();
+                    }
+                }))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let current = this
+                        .stores
+                        .guild_settings
+                        .new_forum_threads_created(guild, channel, category);
+                    let flags =
+                        dc_state::guild_settings::GuildSettingsStore::set_new_forum_threads_flags(
+                            this.stores.guild_settings.channel(guild, channel).flags,
+                            !current,
+                        );
+                    this.patch_channel_override(guild, channel, json!({"flags": flags}));
+                    this.notify_open = false;
+                    this.notify_submenu = None;
+                    cx.notify();
+                }))
+                .into_any_element(),
+                div()
+                    .my(px(8.))
+                    .h(px(1.))
+                    .bg(color("--border-subtle"))
+                    .into_any_element(),
+            ]
+        } else {
+            Vec::new()
+        };
         let radio = |selected: bool| super::settings::radio_dot(selected).into_any_element();
         let mute_row = if muted {
             self.notify_row(
@@ -450,6 +519,7 @@ impl Root {
                     .flex_col()
                     .child(mute_row)
                     .child(div().my(px(8.)).h(px(1.)).bg(color("--border-subtle")))
+                    .children(forum_posts_section)
                     .children(level_rows),
             )
             .with_priority(1)

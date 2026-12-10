@@ -21,7 +21,7 @@ use crate::{
         rebind_udp, refuse, sanitized_ws_error, send_or_resume, text, text_or_resume,
         transient_receive, ws_resume_backoff,
     },
-    signal::{self, CLOSE_DISCONNECTED, Context, DaveAt, Limits},
+    signal::{self, CLOSE_DISCONNECTED, CodecTable, Context, DaveAt, Limits, VideoCodec},
     streams::{Role, StreamJoin},
     video::{
         RemoteFrame, VideoHub, VideoSource,
@@ -297,6 +297,21 @@ impl Capture {
             share.source.hold(held);
         }
     }
+    fn set_codec(&self, codec: VideoCodec) {
+        if let Self::Screen(worker) = self {
+            worker.set_codec(codec.to_media());
+        }
+    }
+    fn take_codec_failure(&self) -> Option<VideoCodec> {
+        match self {
+            Self::Screen(worker) => worker
+                .take_codec_failure()
+                .and_then(VideoCodec::from_media),
+            Self::Synthetic(..) => None,
+            #[cfg(feature = "sim")]
+            Self::Sim(_) => None,
+        }
+    }
     fn encoder_name(&self) -> &'static str {
         match self {
             Self::Screen(worker) => {
@@ -451,29 +466,37 @@ fn stream_start_bitrate(max_bitrate: u32) -> u32 {
 
 fn start_capture(
     source: StreamSource,
+    active_codec: VideoCodec,
     initial_bitrate: Option<u32>,
     frames: mpsc::Sender<CapturedFrame>,
     audio: mpsc::Sender<AudioChunk>,
-    clips: dc_clips::Tap,
+    clips: Option<dc_clips::Tap>,
     dropped: Arc<AtomicBool>,
     #[cfg(target_os = "macos")] events: &mpsc::UnboundedSender<StreamEvent>,
 ) -> Result<Capture, &'static str> {
-    // The clip buffer sees every picture and every chunk of audio the capture makes, before the loop does: it is a
-    // second consumer of the stream's own encode (plan section 1.2). It does nothing while clipping is off.
+    // Only H.264 streams attach to `dc_clips::recorder()`. HEVC/AV1 streams leave the clip buffer
+    // untouched so standalone H.264 game clip capture keeps recording without interruption.
     let video_tap = clips.clone();
     let video = move |epoch, frame: EncodedFrame| {
-        video_tap.push_video(&frame);
+        if frame.codec == dc_media::VideoCodec::H264
+            && let Some(tap) = video_tap.as_ref()
+        {
+            tap.push_video(&frame);
+        }
         if frames.try_send(CapturedFrame { epoch, frame }).is_err() {
             dropped.store(true, Ordering::Release);
         }
     };
     let audio_tap = clips.clone();
     let sound = move |chunk: AudioChunk| {
-        audio_tap.push_audio(dc_clips::Track::Application, &chunk.samples);
+        if let Some(tap) = audio_tap.as_ref() {
+            tap.push_audio(dc_clips::Track::Application, &chunk.samples);
+        }
         let _ = audio.try_send(chunk);
     };
     match source {
-        StreamSource::Screen(settings) => {
+        StreamSource::Screen(mut settings) => {
+            settings.codec = active_codec.to_media();
             let start = initial_bitrate
                 .map(|bps| {
                     bps.clamp(
@@ -517,7 +540,9 @@ fn start_capture(
             fps,
             bitrate,
         } => {
-            test_tone(clips);
+            if let Some(tap) = clips {
+                test_tone(tap);
+            }
             Synthetic::start(width, height, fps, bitrate, move |frame| video(0, frame))
                 .map(|source| Capture::Synthetic(source, width, height))
                 .map_err(|_| "Test source could not start")
@@ -808,8 +833,16 @@ pub(crate) async fn run(
     let mut shown_locally = false;
     let mut last_local_preview = controls.borrow().local_preview;
 
+    let allow_hw_codecs = !matches!(source, Some(StreamSource::Synthetic { .. }));
+    let mut codecs = CodecTable::build(
+        dc_media::video_capabilities(),
+        signal::disabled_encode_codecs(),
+        allow_hw_codecs,
+    );
+    let mut active_outbound_codec = codecs.preferred_encode_codec();
+
     // Watcher state.
-    let mut receivers = Receivers::default();
+    let mut receivers = Receivers::with_codecs(codecs.clone());
     let mut decoders = Decoders::new(hub.clone(), VideoSource::Stream);
     // The owner's soundshare is stereo; fallback headless mixer used when no CallPlayout is attached.
     let mut mixer = Mixer::stereo();
@@ -1143,6 +1176,7 @@ pub(crate) async fn run(
                         if started.soundshare_failed() {
                             let _ = events.send(StreamEvent::ScreenAudioUnavailable);
                         }
+                        started.set_codec(active_outbound_codec);
                         shown_locally = started.show_locally(hub.clone(), owner);
                         last_local_preview = controls.borrow().local_preview;
                         started.set_local_preview_enabled(last_local_preview);
@@ -1213,8 +1247,10 @@ pub(crate) async fn run(
                     if (enabled || waiting) && capture.is_none() && capture_task.is_none() && let Some(source) = source {
                         let (frames, audio, dropped) = (frame_send.clone(), audio_send.clone(), dropped.clone());
                         let initial_bitrate = pending_capture_bitrate.take();
-                        let tap = dc_clips::recorder().attach();
-                        _clip_guard = Some(dc_clips::TapGuard(tap.clone()));
+                        let initial_codec = active_outbound_codec;
+                        let tap = (initial_codec == VideoCodec::H264)
+                            .then(|| dc_clips::recorder().attach_stream());
+                        _clip_guard = tap.clone().map(dc_clips::TapGuard);
                         #[cfg(feature = "sim")]
                         let simulated = crate::sim::active().then(|| crate::sim::plan(&join.session_id));
                         #[cfg(target_os = "macos")]
@@ -1226,6 +1262,7 @@ pub(crate) async fn run(
                             }
                             start_capture(
                                 source,
+                                initial_codec,
                                 initial_bitrate,
                                 frames,
                                 audio,
@@ -1241,6 +1278,35 @@ pub(crate) async fn run(
                         if want_local != last_local_preview {
                             last_local_preview = want_local;
                             capture.set_local_preview_enabled(want_local);
+                        }
+                        if let Some(failed) = capture.take_codec_failure() {
+                            warn!(
+                                codec = failed.wire_name(),
+                                "hardware encoder failed at runtime; falling back to H264"
+                            );
+                            codecs.disable_encode(failed);
+                            active_outbound_codec = VideoCodec::H264;
+                            if let Some(h264) = codecs.entry_for(VideoCodec::H264)
+                                && let Some(sender) = sender.as_mut()
+                            {
+                                sender.set_codec(
+                                    VideoCodec::H264,
+                                    h264.payload_type,
+                                    h264.rtx_payload_type,
+                                );
+                            }
+                            while frames.try_recv().is_ok() {}
+                            awaiting_keyframe = true;
+                            sent_keyframe = false;
+                            if ws.is_some() && transport.is_some() && !resuming {
+                                text_or_resume(
+                                    &mut ws,
+                                    &mut reconnect,
+                                    true,
+                                    signal::session_update(&codecs),
+                                )
+                                .await?;
+                            }
                         }
                     }
                     if let Some(capture) = &capture && let Some(reason) = capture.finished() {
@@ -1263,6 +1329,16 @@ pub(crate) async fn run(
                             |s| s.clamp(min_bitrate, bitrate),
                         );
                         let mut video = VideoSender::new(video_ssrc, rtx_ssrc, min_bitrate, start, bitrate);
+                        if let Some(entry) = codecs
+                            .entry_for(active_outbound_codec)
+                            .or_else(|| codecs.entry_for(VideoCodec::H264))
+                        {
+                            video.set_codec(
+                                entry.codec,
+                                entry.payload_type,
+                                entry.rtx_payload_type,
+                            );
+                        }
                         video.set_keyframe_interval(keyframe_interval);
                         video.set_screen_share(true);
                         video.set_congestion_window(true);
@@ -1510,6 +1586,24 @@ pub(crate) async fn run(
                         }
                         // Repairs that expired since the last packet; arrivals are handed over as they come.
                         tally[3] += receive::hand_over(&mut receivers, &mut decoders, &mut dave, now);
+                        let unsupported = decoders.take_unsupported();
+                        if !unsupported.is_empty() {
+                            let mut changed = false;
+                            for failed in unsupported {
+                                if codecs.disable_decode(failed) {
+                                    changed = true;
+                                }
+                            }
+                            if changed && ws.is_some() && transport.is_some() && !resuming {
+                                text_or_resume(
+                                    &mut ws,
+                                    &mut reconnect,
+                                    true,
+                                    signal::session_update(&codecs),
+                                )
+                                .await?;
+                            }
+                        }
                         if let (Some(crypto), Some(socket)) = (transport.as_mut(), udp.as_ref()) {
                             for (header, body) in receivers.feedback(ssrc, now) {
                                 // Feedback is best effort: a transient UDP error is only a lost RTCP packet.
@@ -1712,8 +1806,8 @@ pub(crate) async fn run(
                             owner_stats.video = Some(InboundVideoStats {
                                 ssrc: src.ssrc,
                                 rtx_ssrc: src.rtx_ssrc,
-                                codec: "H264",
-                                payload_type: rtp::H264_PAYLOAD_TYPE,
+                                codec: src.codec.wire_name(),
+                                payload_type: src.payload_type,
                                 width: dec.as_ref().map_or(0, |d| d.width),
                                 height: dec.as_ref().map_or(0, |d| d.height),
                                 bytes_received: src.bytes_received,
@@ -1780,8 +1874,13 @@ pub(crate) async fn run(
                             video: video_snap.as_ref().map(|vs| OutboundVideoStats {
                                 ssrc: vs.video_ssrc,
                                 rtx_ssrc: vs.rtx_ssrc,
-                                codec: "H264",
-                                payload_type: rtp::H264_PAYLOAD_TYPE,
+                                codec: sender
+                                    .as_ref()
+                                    .map_or(active_outbound_codec, VideoSender::codec)
+                                    .wire_name(),
+                                payload_type: sender
+                                    .as_ref()
+                                    .map_or(rtp::H264_PAYLOAD_TYPE, VideoSender::payload_type),
                                 bitrate_target: avail_bitrate,
                                 bitrate_actual: est.as_ref().map_or(0, |e| e.encoder_rate),
                                 bytes_sent: vs.bytes_sent,
@@ -1872,7 +1971,7 @@ pub(crate) async fn run(
                     routing_time_ms = Some(elapsed_ms);
                     log_ws_stage_ok("stream", "udp_discovery", &diag_host, diag_port, elapsed_ms, None);
                     let mode = mode.ok_or("Missing voice encryption mode")?;
-                    text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::select_protocol(address, port, mode, &rtc_connection_id)).await?;
+                    text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::select_protocol(address, port, mode, &rtc_connection_id, &codecs)).await?;
                     discovering = false;
                     continue;
                 }
@@ -1995,7 +2094,7 @@ pub(crate) async fn run(
                             mixer.push(rtp.ssrc, rtp.sequence, rtp.timestamp, &opus);
                         }
                     }
-                    rtp::H264_PAYLOAD_TYPE | rtp::H264_RTX_PAYLOAD_TYPE => {
+                    pt if codecs.accepts_payload_type(pt) => {
                         tally[2] += 1;
                         let now = arrived;
                         receivers.push(rtp, now);
@@ -2171,7 +2270,48 @@ pub(crate) async fn run(
                                     return Ok(refuse(&mut ws, close::DAVE_DOWNGRADE_REFUSED, DaveAt::Init.as_str()).await);
                                 }
                                 let key = signal::session_description(data, mode)?;
-                                transport = Some(Transport::new(mode, &key));
+                                transport = Some(Transport::with_codecs(
+                                    mode,
+                                    &key,
+                                    codecs.payload_types(),
+                                ));
+                                if sending && let Some(selected) = signal::video_codec(data) {
+                                    if let Some(entry) =
+                                        codecs.entry_for(selected).filter(|e| e.encode)
+                                    {
+                                        if active_outbound_codec != selected {
+                                            info!(
+                                                from = active_outbound_codec.wire_name(),
+                                                to = selected.wire_name(),
+                                                payload_type = entry.payload_type,
+                                                "stream outbound video codec selected by server"
+                                            );
+                                            active_outbound_codec = selected;
+                                            if selected != VideoCodec::H264 {
+                                                _clip_guard = None;
+                                            }
+                                            if let Some(sender) = sender.as_mut() {
+                                                sender.set_codec(
+                                                    selected,
+                                                    entry.payload_type,
+                                                    entry.rtx_payload_type,
+                                                );
+                                            }
+                                            if let Some(capture) = &capture {
+                                                capture.set_codec(selected);
+                                            }
+                                            while frames.try_recv().is_ok() {}
+                                            awaiting_keyframe = true;
+                                            sent_keyframe = false;
+                                        }
+                                    } else {
+                                        debug!(
+                                            requested = selected.wire_name(),
+                                            active = active_outbound_codec.wire_name(),
+                                            "ignoring unsupported outbound video codec selection"
+                                        );
+                                    }
+                                }
                                 secured_at = Some(Instant::now());
                                 last_healthy_at = Instant::now();
                                 log_ws_stage_ok(
@@ -2203,6 +2343,43 @@ pub(crate) async fn run(
                                         sender.set_keyframe_interval(interval);
                                     }
                                     debug!(interval, "stream keyframe interval");
+                                }
+                                if sending && let Some(selected) = signal::video_codec(data) {
+                                    if let Some(entry) =
+                                        codecs.entry_for(selected).filter(|e| e.encode)
+                                    {
+                                        if active_outbound_codec != selected {
+                                            info!(
+                                                from = active_outbound_codec.wire_name(),
+                                                to = selected.wire_name(),
+                                                payload_type = entry.payload_type,
+                                                "stream outbound video codec updated by server"
+                                            );
+                                            active_outbound_codec = selected;
+                                            if selected != VideoCodec::H264 {
+                                                _clip_guard = None;
+                                            }
+                                            if let Some(sender) = sender.as_mut() {
+                                                sender.set_codec(
+                                                    selected,
+                                                    entry.payload_type,
+                                                    entry.rtx_payload_type,
+                                                );
+                                            }
+                                            if let Some(capture) = &capture {
+                                                capture.set_codec(selected);
+                                            }
+                                            while frames.try_recv().is_ok() {}
+                                            awaiting_keyframe = true;
+                                            sent_keyframe = false;
+                                        }
+                                    } else {
+                                        debug!(
+                                            requested = selected.wire_name(),
+                                            active = active_outbound_codec.wire_name(),
+                                            "ignoring unsupported outbound video codec update"
+                                        );
+                                    }
                                 }
                             }
                             Some(VoiceOp::Speaking) => {

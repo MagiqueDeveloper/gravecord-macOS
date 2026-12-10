@@ -456,6 +456,7 @@ impl Root {
                 self.member_action.is_some(),
                 self.group_edit.is_some(),
                 self.group_leave.is_some(),
+                self.group_transfer_owner.is_some(),
                 self.security_actions.is_some(),
                 self.sent_edit.is_some(),
                 self.upload_error.is_some(),

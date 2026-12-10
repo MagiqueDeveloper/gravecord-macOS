@@ -146,6 +146,38 @@ pub(crate) struct Gifs {
     /// The pictures the panel drew in its last render (the view open now): kept in memory while the GIF tab is open
     /// (`memory_trim`).
     pub shown: std::cell::RefCell<std::collections::HashSet<String>>,
+    /// Whether the GifProviderSwitcher dropdown beside the search bar is open.
+    pub provider_menu_open: bool,
+}
+
+/// Prefix used on network fetch keys so out-of-order responses from a previous GIF provider are dropped cleanly.
+const PROVIDER_FETCH_PREFIX: &str = "gifs-p:";
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ProviderFetchKey {
+    Current(String),
+    Stale,
+    Other,
+}
+
+/// Unwraps a provider-tagged GIF fetch key (`"gifs-p:<provider>:<canonical>"`), dropping stale responses from
+/// an earlier provider selection while keeping canonical `"gifs:*"` cache keys intact.
+pub(super) fn unwrap_provider_fetch_key(key: &str) -> ProviderFetchKey {
+    unwrap_provider_fetch_key_for(key, super::plugin_hooks::gif_provider_key())
+}
+
+fn unwrap_provider_fetch_key_for(key: &str, active_provider: &str) -> ProviderFetchKey {
+    let Some(rest) = key.strip_prefix(PROVIDER_FETCH_PREFIX) else {
+        return ProviderFetchKey::Other;
+    };
+    let Some((provider, canonical)) = rest.split_once(':') else {
+        return ProviderFetchKey::Stale;
+    };
+    if provider == active_provider {
+        ProviderFetchKey::Current(canonical.to_owned())
+    } else {
+        ProviderFetchKey::Stale
+    }
 }
 
 /// The filter of module 649529 for the Favorites view: the query lower-cased without `-`, `_` and spaces, found in
@@ -498,6 +530,73 @@ impl Root {
             search_edits: 0,
             shown_search: None,
             shown: Default::default(),
+            provider_menu_open: false,
+        }
+    }
+
+    /// Invalidates cached GIF categories, trending lists, searches, and cover images when the active
+    /// GifProviderSwitcher provider changes (either from the in-picker dropdown or Settings).
+    pub(super) fn sync_gif_provider_cache(&mut self, cx: &mut Context<Self>) -> bool {
+        let active = super::plugin_hooks::gif_provider_key();
+        if self.gif_cache_provider == Some(active) {
+            return false;
+        }
+        let had_previous = self.gif_cache_provider.is_some();
+        self.gif_cache_provider = Some(active);
+        if !had_previous {
+            return false;
+        }
+        self.fetched.retain(|key, _| !key.starts_with("gifs:"));
+        self.fetch_failures
+            .retain(|key, _| !key.starts_with("gifs:"));
+        self.images
+            .retain(|key, _| key != "gif:trending-preview" && !key.starts_with("gif-category:"));
+        self.requested
+            .retain(|key| key != "gif:trending-preview" && !key.starts_with("gif-category:"));
+        let placeholder = gif_search_placeholder();
+        for target in [GifPickerTarget::SendToChat, GifPickerTarget::PickForCrop] {
+            if let Some(gifs) = self.gifs_slot_mut(target) {
+                gifs.provider_menu_open = false;
+                gifs.shown_search = None;
+                gifs.search_edits += 1;
+                gifs.categories_scroll.set_offset(gpui::point(px(0.), px(0.)));
+                gifs.results_scroll.set_offset(gpui::point(px(0.), px(0.)));
+                let search = gifs.search.clone();
+                let placeholder = placeholder.clone();
+                search.update(cx, |editor, _| editor.set_placeholder(placeholder));
+            }
+        }
+        true
+    }
+
+    /// Switches the active GifProviderSwitcher provider directly from the GIF picker dropdown and
+    /// immediately reloads categories and the currently open view (Trending or Search).
+    pub(super) fn switch_gif_provider(
+        &mut self,
+        target: GifPickerTarget,
+        provider_key: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(gifs) = self.gifs_slot_mut(target) {
+            gifs.provider_menu_open = false;
+        }
+        if super::plugin_hooks::gif_provider_key() == provider_key {
+            cx.notify();
+            return;
+        }
+        super::plugin_hooks::set_gif_provider(provider_key);
+        self.sync_gif_provider_cache(cx);
+        self.ensure_gif_categories_fetched();
+        if let Some(view) = self.gifs_slot(target).map(|gifs| gifs.view.clone()) {
+            match view {
+                GifView::Trending => self.show_gif_view_for(target, GifView::Trending, cx),
+                GifView::Search(query) => {
+                    self.show_gif_view_for(target, GifView::Search(query), cx);
+                }
+                _ => cx.notify(),
+            }
+        } else {
+            cx.notify();
         }
     }
 
@@ -519,6 +618,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let search = if let Some(gifs) = self.gifs_slot_mut(target) {
+            gifs.provider_menu_open = false;
             gifs.search_edits += 1;
             gifs.shown_search = None;
             gifs.results_scroll.set_offset(gpui::point(px(0.), px(0.)));
@@ -533,8 +633,10 @@ impl Root {
     }
 
     pub(super) fn ensure_gifs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_gif_provider_cache(cx);
         if let Some(gifs) = self.gifs.as_mut() {
             gifs.view = GifView::Categories;
+            gifs.provider_menu_open = false;
             gifs.search_edits += 1;
             gifs.shown_search = None;
             gifs.categories_scroll = gpui::ScrollHandle::new();
@@ -1137,17 +1239,23 @@ impl Root {
     /// A GIF answer asked of Discord, or of GifProviderSwitcher's provider while it is on
     /// (`plugin_hooks/gif_provider_switcher.rs`).
     fn gif_fetch(&mut self, key: String, route: String, ask: crate::plugins::gif_provider::Ask) {
+        let active = super::plugin_hooks::gif_provider_key();
+        self.gif_cache_provider = Some(active);
+        let tagged_key = format!("{PROVIDER_FETCH_PREFIX}{active}:{key}");
         match super::plugin_hooks::gif_provider() {
             Some(provider) => {
                 let _ = self.requests.send(Request::GifProvider {
-                    key,
+                    key: tagged_key,
                     provider,
                     ask,
                     limit: SEARCH_LIMIT,
                 });
             }
             None => {
-                let _ = self.requests.send(Request::Fetch { key, route });
+                let _ = self.requests.send(Request::Fetch {
+                    key: tagged_key,
+                    route,
+                });
             }
         }
     }
@@ -1905,7 +2013,159 @@ impl Root {
         let view = gifs.view.clone();
         let search = gifs.search.clone();
         let favorites_search = gifs.favorites_search.clone();
+        let provider_menu_open = gifs.provider_menu_open;
+        let show_provider_switcher = super::plugin_hooks::gif_provider_switcher_on();
         let header_bg = super::settings::client_theme::solid("--background-surface-high");
+        let provider_dropdown = |height: f32, cx: &mut Context<Self>| -> AnyElement {
+            let active_key = super::plugin_hooks::gif_provider_key();
+            let active_label = super::plugin_hooks::gif_provider_label();
+            let menu_surface =
+                super::settings::client_theme::solid("--background-surface-higher");
+            div()
+                .relative()
+                .flex_none()
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{prefix}-provider-trigger")))
+                        .h(px(height))
+                        .px(px(12.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(color(if provider_menu_open {
+                            "--input-border-active"
+                        } else {
+                            "--input-border-default"
+                        }))
+                        .hover(|style| style.border_color(color("--input-border-hover")))
+                        .bg(color("--input-background-default"))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(gifs) = this.gifs_slot_mut(target) {
+                                gifs.provider_menu_open = !gifs.provider_menu_open;
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .line_height(px(20.))
+                                .font_weight(FontWeight(500.))
+                                .text_color(color("--text-default"))
+                                .child(active_label),
+                        )
+                        .child(icon(
+                            if provider_menu_open {
+                                "discover_select_chevron_up"
+                            } else {
+                                "discover_select_chevron"
+                            },
+                            14.,
+                            "--icon-subtle",
+                        )),
+                )
+                .when(provider_menu_open, |wrap| {
+                    wrap.child(
+                        gpui::deferred(
+                            div()
+                                .id(SharedString::from(format!("{prefix}-provider-menu")))
+                                .occlude()
+                                .absolute()
+                                .top(px(height + 4.))
+                                .right(px(0.))
+                                .w(px(136.))
+                                .p(px(4.))
+                                .rounded(px(8.))
+                                .border_1()
+                                .border_color(color("--border-subtle"))
+                                .bg(menu_surface)
+                                .shadow(vec![super::shadow_high()])
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(gifs) = this.gifs_slot_mut(target) {
+                                        gifs.provider_menu_open = false;
+                                    }
+                                    cx.notify();
+                                }))
+                                .children(super::plugin_hooks::GIF_PROVIDER_OPTIONS.iter().map(
+                                    |&(opt_key, opt_label)| {
+                                        let selected = opt_key == active_key;
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "{prefix}-provider-opt-{opt_key}"
+                                            )))
+                                            .h(px(34.))
+                                            .px(px(10.))
+                                            .rounded(px(6.))
+                                            .when(selected, |row| {
+                                                row.bg(color("--background-mod-subtle"))
+                                            })
+                                            .hover(|row| {
+                                                row.bg(color("--background-mod-normal"))
+                                            })
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.switch_gif_provider(target, opt_key, cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_size(px(14.))
+                                                    .line_height(px(20.))
+                                                    .font_weight(FontWeight(if selected {
+                                                        600.
+                                                    } else {
+                                                        500.
+                                                    }))
+                                                    .text_color(color(if selected {
+                                                        "--text-strong"
+                                                    } else {
+                                                        "--text-muted"
+                                                    }))
+                                                    .child(opt_label),
+                                            )
+                                            .when(selected, |row| {
+                                                row.child(
+                                                    div()
+                                                        .size(px(18.))
+                                                        .rounded_full()
+                                                        .bg(color("--control-primary-background-default"))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .child(icon(
+                                                            "select_check",
+                                                            12.,
+                                                            "--white",
+                                                        )),
+                                                )
+                                            })
+                                    },
+                                )),
+                        )
+                        .with_priority(5),
+                    )
+                })
+                .into_any_element()
+        };
         let back_button = |this: &Self, cx: &mut Context<Self>| {
             let back_id = SharedString::from(format!("{prefix}-back"));
             let button = div()
@@ -2019,6 +2279,7 @@ impl Root {
             GifView::Trending | GifView::Favorites | GifView::Collection(_) => {
                 let is_col = matches!(view, GifView::Collection(_));
                 let with_search = (view == GifView::Favorites && has_favorites) || is_col;
+                let with_provider = view == GifView::Trending && show_provider_switcher;
                 let title = match &view {
                     GifView::Favorites => dc_intl::t("y3LQCG").to_owned(),
                     GifView::Collection(col_name) => crate::plugins::gif_collections::strip_prefix(
@@ -2028,7 +2289,7 @@ impl Root {
                     _ => dc_intl::t("H6zNFz").to_owned(),
                 };
                 div()
-                    .when(!with_search, |this| this.h(px(41.)))
+                    .when(!with_search && !with_provider, |this| this.h(px(41.)))
                     .px(px(16.))
                     .pb(px(12.))
                     .border_b_1()
@@ -2046,7 +2307,8 @@ impl Root {
                             .min_w(px(0.))
                             .flex()
                             .items_center()
-                            .gap(px(24.))
+                            .when(with_provider, |this| this.justify_between())
+                            .when(!with_provider, |this| this.gap(px(24.)))
                             .child(
                                 div()
                                     .ml(px(8.))
@@ -2069,6 +2331,9 @@ impl Root {
                                     .flex_1()
                                     .min_w(px(0.)),
                                 )
+                            })
+                            .when(with_provider, |this| {
+                                this.child(provider_dropdown(32., cx))
                             })
                             .when(
                                 view == GifView::Favorites
@@ -2114,6 +2379,9 @@ impl Root {
                     .flex_1()
                     .min_w(px(0.)),
                 )
+                .when(show_provider_switcher, |this| {
+                    this.child(div().ml(px(8.)).child(provider_dropdown(40., cx)))
+                })
                 .into_any_element(),
             GifView::Categories => div()
                 .px(px(16.))
@@ -2121,13 +2389,22 @@ impl Root {
                 .border_b_1()
                 .border_color(color("--border-subtle"))
                 .bg(header_bg)
-                .child(search_bar(
-                    search,
-                    is_chat.then_some("gif-search"),
-                    format!("{prefix}-search-clear"),
-                    ClearAction::BackToCategories(target),
-                    cx,
-                ))
+                .when(show_provider_switcher, |this| {
+                    this.flex().items_center().gap(px(8.))
+                })
+                .child(
+                    search_bar(
+                        search,
+                        is_chat.then_some("gif-search"),
+                        format!("{prefix}-search-clear"),
+                        ClearAction::BackToCategories(target),
+                        cx,
+                    )
+                    .when(show_provider_switcher, |bar| bar.flex_1().min_w(px(0.))),
+                )
+                .when(show_provider_switcher, |this| {
+                    this.child(provider_dropdown(40., cx))
+                })
                 .into_any_element(),
         };
         let content = match view {
@@ -2474,5 +2751,25 @@ mod tests {
         assert_eq!(placed.len(), RESULT_SKELETON_HEIGHTS.len());
         assert_eq!(placed[0].0, 0);
         assert_eq!(placed[1].0, 1);
+    }
+
+    #[test]
+    fn provider_fetch_keys_drop_stale_responses_and_unwrap_current_ones() {
+        assert_eq!(
+            unwrap_provider_fetch_key_for("gifs-p:tenor:gifs:search:cats", "tenor"),
+            ProviderFetchKey::Current("gifs:search:cats".to_owned())
+        );
+        assert_eq!(
+            unwrap_provider_fetch_key_for("gifs-p:tenor:gifs:trending", "giphy"),
+            ProviderFetchKey::Stale
+        );
+        assert_eq!(
+            unwrap_provider_fetch_key_for("gifs-p:klipy:gifs:trending-gifs", "klipy"),
+            ProviderFetchKey::Current("gifs:trending-gifs".to_owned())
+        );
+        assert_eq!(
+            unwrap_provider_fetch_key_for("profile:123", "tenor"),
+            ProviderFetchKey::Other
+        );
     }
 }

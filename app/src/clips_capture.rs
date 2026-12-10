@@ -173,6 +173,7 @@ pub fn settings_for(
         cursor: false,
         audio: cfg!(target_os = "macos"),
         max_resolution: Some((out_width, out_height)),
+        codec: dc_media::VideoCodec::H264,
         overrides: dc_media::screen::Overrides {
             max_bitrate: Some(target_bps.max(screen::BITRATE_HIGH)),
             clips_preset: true,
@@ -201,6 +202,24 @@ pub fn exclusive_fullscreen(window: u64) -> bool {
 /// macOS has no Direct3D exclusive fullscreen: its window capture keeps running.
 #[cfg(not(windows))]
 pub fn exclusive_fullscreen(_window: u64) -> bool {
+    false
+}
+
+/// Whether `window` is currently minimized (iconic), in which case WGC naturally pauses delivering frames
+/// until the user restores it.
+#[cfg(windows)]
+fn is_window_minimized(window: u64) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+    if window == TEST_WINDOW {
+        return false;
+    }
+    // SAFETY: `IsIconic` safely returns FALSE for invalid or closed handles.
+    unsafe { IsIconic(HWND(window as usize as _)).as_bool() }
+}
+
+#[cfg(not(windows))]
+fn is_window_minimized(_window: u64) -> bool {
     false
 }
 
@@ -572,8 +591,8 @@ impl GameCapture {
         false
     }
 
-    /// Why the capture has ended, when it has: the game's window went away, or a stream took the buffer over (its
-    /// sender feeds the same clips, so this capture steps aside).
+    /// Why the capture has ended, when it has: the game's window went away, stalled on a frozen frame,
+    /// or a stream took the buffer over (its sender feeds the same clips, so this capture steps aside).
     pub fn ended(&self) -> Option<String> {
         #[cfg(windows)]
         let recording = self.tap.is_live();
@@ -588,6 +607,13 @@ impl GameCapture {
                     .error()
                     .unwrap_or_else(|| "the capture ended".to_owned()),
             ),
+            Source::Window(worker)
+                if worker.captured() > 0
+                    && worker.stale_for() >= Duration::from_secs(20)
+                    && !is_window_minimized(self.game.window) =>
+            {
+                Some("the game capture stalled on a still frame; restarting".to_owned())
+            }
             Source::Test(test) if test.finished() => Some("the test source ended".to_owned()),
             _ => None,
         }

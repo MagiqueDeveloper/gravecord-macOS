@@ -178,6 +178,16 @@ pub(in crate::ui) fn show_preset(id: Option<u64>) {
     );
 }
 
+/// Clears active Nitro/custom client themes, preview/editor flags, and high-contrast overrides
+/// when returning to the standalone login screen so session themes cannot bleed into login.
+pub(in crate::ui) fn reset_for_login() {
+    ACTIVE.store(0, Ordering::Relaxed);
+    PREVIEW.store(false, Ordering::Relaxed);
+    EDITING.store(false, Ordering::Relaxed);
+    HIGH_CONTRAST.store(false, Ordering::Relaxed);
+    CUSTOM.with(|slot| *slot.borrow_mut() = None);
+}
+
 pub(in crate::ui) fn previewing() -> bool {
     PREVIEW.load(Ordering::Relaxed)
 }
@@ -1809,5 +1819,34 @@ mod tests {
                 "{coverage}: {painted} vs {wanted}"
             );
         }
+    }
+
+    #[test]
+    fn enter_login_theme_clears_client_theme_and_suspends_overrides() {
+        let token = "--background-base-lower";
+        let default_darker = rgba(Theme::Darker.color(token));
+
+        // Activate a light client theme preset (Mint Apple = preset 0) and light palette.
+        crate::ui::leave_login_theme();
+        set_theme(Theme::Light);
+        show_preset(Some(0));
+        assert!(active().is_some());
+        assert_ne!(color(token), default_darker);
+
+        // Entering login resets theme to Darker, clears the active client theme, and suppresses overlays.
+        crate::ui::enter_login_theme();
+        assert_eq!(theme(), Theme::Darker);
+        assert!(active().is_none());
+        assert_eq!(color(token), default_darker);
+
+        // Even if an overlay is set while suspended, login stays on the default Darker palette.
+        show_preset(Some(0));
+        assert_eq!(color(token), default_darker);
+
+        // Leaving login re-enables overlays cleanly, then restore default state for other tests.
+        crate::ui::leave_login_theme();
+        assert_ne!(color(token), default_darker);
+        reset_for_login();
+        set_theme(Theme::Darker);
     }
 }

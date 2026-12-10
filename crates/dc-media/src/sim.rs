@@ -331,6 +331,7 @@ impl Source {
             .name("dc-media-sim-share".into())
             .spawn(move || {
                 let config = Config {
+                    codec: crate::VideoCodec::H264,
                     width,
                     height,
                     fps,
@@ -377,6 +378,7 @@ impl Source {
                                     data: output.data,
                                     keyframe: output.keyframe,
                                     timestamp: rtp_ticks(origin.elapsed()),
+                                    codec: crate::VideoCodec::H264,
                                 });
                             }
                             Ok(None) => {}

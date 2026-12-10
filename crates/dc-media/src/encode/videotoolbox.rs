@@ -73,6 +73,12 @@ pub(super) struct Encoder {
 
 impl Encoder {
     pub(super) fn new_with_gop(config: Config, gop: Option<u32>) -> Result<Self> {
+        if config.codec != crate::VideoCodec::H264 {
+            return Err(Error::unavailable(format!(
+                "VideoToolbox {} encoding is not implemented",
+                config.codec.label()
+            )));
+        }
         let (sender, outputs) = mpsc::sync_channel(8);
         let queue = Box::new(OutputQueue {
             sender,

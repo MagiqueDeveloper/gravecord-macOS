@@ -888,23 +888,13 @@ pub(crate) const IDLE_SETTINGS: &[(&str, &str, &str)] = &[
     ),
     (
         "StreamingCodecDisabler",
-        "disableAv1Codec",
-        "this client offers H264 only in a voice connection's codec list, so there is no AV1 entry to take out",
-    ),
-    (
-        "StreamingCodecDisabler",
-        "disableH265Codec",
-        "this client offers H264 only in a voice connection's codec list, so there is no H265 entry to take out",
-    ),
-    (
-        "StreamingCodecDisabler",
         "disableVP8Codec",
-        "this client offers H264 only in a voice connection's codec list, so there is no VP8 entry to take out",
+        "this client offers AV1, H265, and H264 in a voice connection's codec list, so there is no VP8 entry to take out",
     ),
     (
         "StreamingCodecDisabler",
         "disableVP9Codec",
-        "this client offers H264 only in a voice connection's codec list, so there is no VP9 entry to take out",
+        "this client offers AV1, H265, and H264 in a voice connection's codec list, so there is no VP9 entry to take out",
     ),
     (
         "MoreCommands",

@@ -232,7 +232,8 @@ mod gif_maker;
 pub(in crate::ui) use gif_maker::gif_maker_picker;
 mod gif_provider_switcher;
 pub(in crate::ui) use gif_provider_switcher::{
-    gif_provider, gif_provider_badge, gif_provider_placeholder,
+    PROVIDER_OPTIONS as GIF_PROVIDER_OPTIONS, gif_provider, gif_provider_badge, gif_provider_key,
+    gif_provider_label, gif_provider_placeholder, gif_provider_switcher_on, set_gif_provider,
 };
 mod global_badges;
 mod greet_sticker_picker;

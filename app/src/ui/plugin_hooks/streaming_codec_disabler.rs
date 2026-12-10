@@ -1,22 +1,33 @@
 //! StreamingCodecDisabler (Equicord `src/equicordplugins/streamingCodecDisabler`, GPL-3.0-or-later): the video codecs
-//! it turns off go into the codec list of a voice connection with `encode: false` (`filterCodecs`). This client offers
-//! H264 only, so `disableH264Codec` is the one with something to act on; with it on the camera and the stream find no
-//! codec to send. Not part of the pinned client.
+//! it turns off go into the codec list of a voice/stream connection with `encode: false` (`filterCodecs`). Supports
+//! `disableAv1Codec`, `disableH265Codec`, and `disableH264Codec`. Not part of the pinned client.
 
 use crate::plugins::State;
+use dc_voice::DisabledCodecs;
 use serde_json::Value;
 
 const ID: &str = "StreamingCodecDisabler";
 
-fn h264_off(state: &State) -> bool {
+fn disabled_codecs(state: &State) -> DisabledCodecs {
+    if !state.is_on(ID) {
+        return DisabledCodecs::default();
+    }
     let flag = |key: &str| state.value(ID, key) == Value::Bool(true);
-    state.is_on(ID) && flag("disableH264Codec")
+    DisabledCodecs {
+        av1: flag("disableAv1Codec"),
+        h265: flag("disableH265Codec"),
+        h264: flag("disableH264Codec"),
+    }
 }
 
-/// Before each frame: the voice side's codec filter follows the setting (an atomic store; off it is false).
+/// Before each frame: the voice side's codec filter follows the settings (an atomic store; off they are all false).
 pub(in crate::ui) fn sync_streaming_codecs() {
-    let off = !crate::plugins::bypassed() && crate::plugins::with(h264_off);
-    dc_voice::set_h264_encode_disabled(off);
+    let disabled = if crate::plugins::bypassed() {
+        DisabledCodecs::default()
+    } else {
+        crate::plugins::with(disabled_codecs)
+    };
+    dc_voice::set_disabled_encode_codecs(disabled);
 }
 
 #[cfg(test)]
@@ -24,12 +35,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_switch_takes_h264_out() {
+    fn switches_disable_av1_h265_and_h264_independently() {
         let mut state = State::default();
-        assert!(!h264_off(&state));
-        state.set_enabled(ID, true);
-        assert!(!h264_off(&state));
+        assert_eq!(disabled_codecs(&state), DisabledCodecs::default());
+
+        state.set_value(ID, "disableAv1Codec", &Value::Bool(true));
+        state.set_value(ID, "disableH265Codec", &Value::Bool(true));
         state.set_value(ID, "disableH264Codec", &Value::Bool(true));
-        assert!(h264_off(&state));
+        assert_eq!(
+            disabled_codecs(&state),
+            DisabledCodecs::default(),
+            "plugin disabled must not block any codec"
+        );
+
+        state.set_enabled(ID, true);
+        assert_eq!(
+            disabled_codecs(&state),
+            DisabledCodecs {
+                av1: true,
+                h265: true,
+                h264: true,
+            }
+        );
+
+        state.set_value(ID, "disableH264Codec", &Value::Bool(false));
+        assert_eq!(
+            disabled_codecs(&state),
+            DisabledCodecs {
+                av1: true,
+                h265: true,
+                h264: false,
+            }
+        );
     }
 }

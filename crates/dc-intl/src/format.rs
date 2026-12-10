@@ -167,17 +167,8 @@ fn bind(
                 bind(out, children, values, formatters, plural_value);
             }
             Node::Select(name, options) => {
-                let Some(value) = value_of(values, name) else {
-                    missing(name);
-                    continue;
-                };
-                let key = value.js_string();
-                let chosen = options
-                    .iter()
-                    .find(|(option, _)| **option == *key)
-                    .or_else(|| options.iter().find(|(option, _)| &**option == "other"));
                 // The official call passes no `currentPluralValue` into a select's option.
-                if let Some((_, nodes)) = chosen {
+                if let Some(nodes) = select_branch(name, options, values) {
                     bind(out, nodes, values, formatters, None);
                 }
             }
@@ -187,27 +178,60 @@ fn bind(
                 offset,
                 ordinal,
             } => {
-                let Some(value) = value_of(values, name) else {
-                    missing(name);
-                    continue;
-                };
-                let exact = format!("={}", value.js_string());
-                let number = value.number().unwrap_or(f64::NAN);
-                let shifted = number - offset;
-                let chosen = options
-                    .iter()
-                    .find(|(option, _)| **option == *exact)
-                    .or_else(|| {
-                        let category = formatters.plural_category(shifted, *ordinal);
-                        options.iter().find(|(option, _)| &**option == category)
-                    })
-                    .or_else(|| options.iter().find(|(option, _)| &**option == "other"));
-                if let Some((_, nodes)) = chosen {
+                if let Some((nodes, shifted)) =
+                    plural_branch(name, options, *offset, *ordinal, values, formatters)
+                {
                     bind(out, nodes, values, formatters, Some(shifted));
                 }
             }
         }
     }
+}
+
+/// The option of a Select node its value picks, else `other`.
+fn select_branch<'n>(
+    name: &str,
+    options: &'n [(Box<str>, Vec<Node>)],
+    values: &Args<'_>,
+) -> Option<&'n [Node]> {
+    let Some(value) = value_of(values, name) else {
+        missing(name);
+        return None;
+    };
+    let key = value.js_string();
+    options
+        .iter()
+        .find(|(option, _)| **option == *key)
+        .or_else(|| options.iter().find(|(option, _)| &**option == "other"))
+        .map(|(_, nodes)| nodes.as_slice())
+}
+
+/// The option of a Plural node its value picks (`=n`, then the locale's category, then `other`), with the value less
+/// the offset that its `#` prints.
+fn plural_branch<'n>(
+    name: &str,
+    options: &'n [(Box<str>, Vec<Node>)],
+    offset: f64,
+    ordinal: bool,
+    values: &Args<'_>,
+    formatters: &Formatters,
+) -> Option<(&'n [Node], f64)> {
+    let Some(value) = value_of(values, name) else {
+        missing(name);
+        return None;
+    };
+    let exact = format!("={}", value.js_string());
+    let number = value.number().unwrap_or(f64::NAN);
+    let shifted = number - offset;
+    options
+        .iter()
+        .find(|(option, _)| **option == *exact)
+        .or_else(|| {
+            let category = formatters.plural_category(shifted, ordinal);
+            options.iter().find(|(option, _)| &**option == category)
+        })
+        .or_else(|| options.iter().find(|(option, _)| &**option == "other"))
+        .map(|(_, nodes)| (nodes.as_slice(), shifted))
 }
 
 /// `formatToPlainString` keeping where the rich-text tags were: the text in runs, each with the innermost tag around
@@ -218,7 +242,7 @@ pub fn runs(
     formatters: &Formatters,
 ) -> Vec<(String, Option<Box<str>>)> {
     let mut out: Vec<(String, Option<Box<str>>)> = Vec::new();
-    collect_runs(&mut out, nodes, values, formatters, None);
+    collect_runs(&mut out, nodes, values, formatters, None, None);
     out.retain(|(text, _)| !text.is_empty());
     out
 }
@@ -229,6 +253,7 @@ fn collect_runs(
     values: &Args<'_>,
     formatters: &Formatters,
     tag: Option<&str>,
+    plural_value: Option<f64>,
 ) {
     for node in nodes {
         match node {
@@ -242,7 +267,32 @@ fn collect_runs(
                 }
             }
             Node::Tag { name, children, .. } => {
-                collect_runs(out, children, values, formatters, Some(&**name));
+                collect_runs(
+                    out,
+                    children,
+                    values,
+                    formatters,
+                    Some(&**name),
+                    plural_value,
+                );
+            }
+            // A tag inside the chosen option keeps its run ("and <$link>3 others</$link>").
+            Node::Select(name, options) => {
+                if let Some(nodes) = select_branch(name, options, values) {
+                    collect_runs(out, nodes, values, formatters, tag, None);
+                }
+            }
+            Node::Plural {
+                name,
+                options,
+                offset,
+                ordinal,
+            } => {
+                if let Some((nodes, shifted)) =
+                    plural_branch(name, options, *offset, *ordinal, values, formatters)
+                {
+                    collect_runs(out, nodes, values, formatters, tag, Some(shifted));
+                }
             }
             other => {
                 let mut text = String::new();
@@ -251,7 +301,7 @@ fn collect_runs(
                     std::slice::from_ref(other),
                     values,
                     formatters,
-                    None,
+                    plural_value,
                 );
                 match out.last_mut() {
                     Some((last, last_tag)) if last_tag.as_deref() == tag => last.push_str(&text),

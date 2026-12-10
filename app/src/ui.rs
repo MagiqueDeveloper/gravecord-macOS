@@ -556,6 +556,8 @@ struct AvatarPrepKey {
     full_profile_user: Option<Id>,
     editor_open: bool,
     status_open: bool,
+    /// The open clip editor (its generation): its avatars join the prepared set.
+    clips_editor: Option<u64>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -624,6 +626,24 @@ pub(crate) fn set_theme(theme: Theme) {
 /// (`ColorResolve({theme, saturation})`, module 413599). Set each frame from the Saturation slider.
 static SATURATION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000);
 
+/// Set while the standalone login screen is active so user CSS themes, client theme overlays,
+/// and plugin theme tints from a prior session never bleed into the login interface.
+static THEME_OVERRIDES_SUSPENDED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Resets session theme state and suspends user theme overrides for the standalone login screen.
+pub(crate) fn enter_login_theme() {
+    THEME_OVERRIDES_SUSPENDED.store(true, std::sync::atomic::Ordering::Relaxed);
+    set_theme(Theme::Darker);
+    set_saturation(1.0);
+    settings::client_theme::reset_for_login();
+}
+
+/// Re-enables user theme overrides when an authenticated session starts.
+pub(crate) fn leave_login_theme() {
+    THEME_OVERRIDES_SUSPENDED.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub(crate) fn set_saturation(factor: f32) {
     SATURATION.store(
         factor.clamp(0., 1.).to_bits(),
@@ -643,6 +663,9 @@ fn desaturated(colour: Rgba, factor: f32) -> Rgba {
 }
 
 pub(crate) fn color(name: &str) -> Rgba {
+    if THEME_OVERRIDES_SUSPENDED.load(std::sync::atomic::Ordering::Relaxed) {
+        return rgba(theme().color(name));
+    }
     // Not in the pinned client: a plugin's colour scope (MessageLogger's deleted text, `plugin_hooks/message_logger.rs`).
     let name = plugin_hooks::scoped_token(name).unwrap_or(name);
     let colour = crate::themes::color_override(name, theme())
@@ -1507,6 +1530,8 @@ pub struct Root {
     inbox_read: HashSet<Id>,
     inbox_collapsed: HashSet<Id>,
     gifs: Option<gifs::Gifs>,
+    /// The GIF provider key (`"tenor"`, `"giphy"`, `"klipy"`) that populated `fetched["gifs:*"]`.
+    gif_cache_provider: Option<&'static str>,
     sticker_ui: stickers::Stickers,
     /// The favourite GIFs once this session changed them; until then the settings fetch is read.
     favorite_gifs: Option<Vec<dc_proto::frecency::FavoriteGif>>,
@@ -1525,6 +1550,7 @@ pub struct Root {
     favorite_nickname: Option<favorite_nickname::Dialog>,
     group_edit: Option<group_manage::Edit>,
     group_leave: Option<group_manage::Leave>,
+    group_transfer_owner: Option<group_manage::TransferOwner>,
     /// Kick, Ban, Timeout and Remove Timeout of a member's menu.
     member_action: Option<member_actions::Dialog>,
     quick_switcher: Option<quickswitcher::QuickSwitcher>,
@@ -1660,6 +1686,11 @@ pub struct Root {
     tip: Option<tooltip::Active>,
     /// The target whose delayed tooltip is waiting for the pointer to rest.
     tip_pending: Option<SharedString>,
+    /// The open, delay and close of a tooltip the pointer can reach (`Tip::held`): its target and its box both hold
+    /// it open.
+    tip_hover: hover_popout::HoverPopout,
+    /// Whether the pointer is over the clickable part of a reachable tooltip (`reactionTooltipInner:hover`).
+    tip_inner_hover: bool,
     pub(super) active_menu_slider_drag: Option<menu_slider::ActiveSliderDrag>,
     /// Channels whose first message has been loaded: the welcome goes above it.
     /// Width of a message's content column, set each frame: media never grows past it (`max-width: 100%`).
@@ -1846,6 +1877,7 @@ impl Root {
         })
         .detach();
         audio_menu::restore_audio_prefs();
+        last_channel::stop_recording();
         // The background updater reaches this session's window through the same channel as the tray.
         crate::updater::attach(updates.clone());
         let voice = settings::VoiceState::restore();
@@ -2289,6 +2321,7 @@ impl Root {
             inbox_read: HashSet::new(),
             inbox_collapsed: HashSet::new(),
             gifs: None,
+            gif_cache_provider: None,
             sticker_ui: stickers::Stickers::default(),
             favorite_gifs: None,
             emoji_favorites: None,
@@ -2304,6 +2337,7 @@ impl Root {
             favorite_nickname: None,
             group_edit: None,
             group_leave: None,
+            group_transfer_owner: None,
             member_action: None,
             quick_switcher: None,
             activity_shelf: None,
@@ -2398,6 +2432,8 @@ impl Root {
             last_typing_sent: None,
             tip: None,
             tip_pending: None,
+            tip_hover: Default::default(),
+            tip_inner_hover: false,
             active_menu_slider_drag: None,
             content_width: 793.,
             media_width_override: Cell::new(None),
@@ -2842,10 +2878,6 @@ impl Root {
             Update::SpotifySocket { account, connected } => {
                 self.spotify_socket_changed(&account, connected, cx);
             }
-            Update::SpotifySyncConfirmed {
-                generation,
-                drift_ms,
-            } => self.spotify_sync_confirmed(generation, drift_ms, cx),
             Update::SpotifyReply { request, reply } => self.spotify_reply(request, reply, cx),
             Update::Slowmode {
                 channel,
@@ -3201,6 +3233,7 @@ impl Root {
                 self.message_notifier_dispatch(&name, &data, cx);
                 plugin_hooks::reaction_timestamps::observe_dispatch(&name, &data);
                 self.who_reacted_dispatch(&name, &data);
+                self.reactors_dispatch(&name, &data);
                 if name == "MESSAGE_REACTION_ADD"
                     && let Some(cid) = data["channel_id"]
                         .as_str()
@@ -3333,9 +3366,9 @@ impl Root {
                     self.refresh_start_members();
                     self.guild_subscriptions_connection_open();
                     if let Some((prev_guild, prev_channel)) = ready_prev_place {
-                        self.reconcile_after_ready(prev_guild, prev_channel);
+                        self.reconcile_after_ready(prev_guild, prev_channel, cx);
                     } else {
-                        self.after_ready();
+                        self.after_ready(cx);
                     }
                     if start_cache::enabled() {
                         let trimming = std::time::Instant::now();
@@ -3365,6 +3398,13 @@ impl Root {
                             });
                         }
                     }
+                }
+                // `CHANNEL_DELETE` of `AppViewStore` (module 619921): a deleted DM is no longer the home link.
+                if name == "CHANNEL_DELETE"
+                    && data["guild_id"].is_null()
+                    && let Some(channel) = data["id"].as_str().and_then(|id| id.parse::<Id>().ok())
+                {
+                    last_channel::forget_dm(channel);
                 }
                 if matches!(
                     name.as_str(),
@@ -4561,6 +4601,11 @@ impl Root {
                 if self.jump_to_handle_fetch(&key, &body, cx) {
                     return;
                 }
+                let key = match gifs::unwrap_provider_fetch_key(&key) {
+                    gifs::ProviderFetchKey::Stale => return,
+                    gifs::ProviderFetchKey::Current(canonical) => canonical,
+                    gifs::ProviderFetchKey::Other => key,
+                };
                 let gif_answer = key.starts_with("gifs:");
                 let profile = key
                     .strip_prefix("profile:")
@@ -4618,14 +4663,22 @@ impl Root {
                 }
                 // Search results: their authors' avatars, attachments, embeds, and custom emojis.
                 if key == search::RESULTS_KEY {
-                    let messages: Vec<Message> =
+                    let raw_messages: Vec<serde_json::Value> =
                         search::results_body(&self.fetched[&key])["messages"]
                             .as_array()
                             .into_iter()
                             .flatten()
-                            .filter_map(|group| group.as_array().and_then(|group| group.first()))
-                            .filter_map(Message::from_value)
+                            .filter_map(|group| {
+                                group.as_array().and_then(|group| group.first()).cloned()
+                            })
                             .collect();
+                    for raw in &raw_messages {
+                        self.stores.merge_message_users(raw);
+                    }
+                    let messages: Vec<Message> = raw_messages
+                        .iter()
+                        .filter_map(Message::from_value)
+                        .collect();
                     self.prefetch_pin_assets(&messages);
                 }
                 // Who reacted: their avatars.
@@ -4636,8 +4689,10 @@ impl Root {
                         .flatten()
                         .filter_map(User::from_value)
                         .collect();
+                    // The modal's rows show the server avatar where there is one (`Avatar` under its guild id).
+                    let guild = self.view_reactions_guild();
                     for user in users {
-                        let (image, url) = avatar_source(&user);
+                        let (image, url) = self.guild_avatar_source_in(&user, guild);
                         self.request_image(image, url);
                     }
                 }
@@ -4652,6 +4707,9 @@ impl Root {
                             .map(|entry| entry["message"].clone())
                             .collect()
                     });
+                    for message in &list {
+                        self.stores.merge_message_users(message);
+                    }
                     let authors: Vec<User> = list
                         .iter()
                         .filter_map(|message| User::from_value(&message["author"]))
@@ -4826,15 +4884,20 @@ impl Root {
                     return;
                 }
                 if let Some(existing) = self.images.existing_if_identical(&key, &bytes) {
-                    self.image_arrived(&key);
+                    let network_back = self.image_arrived(&key);
                     self.start_picture_arrived(&key, &existing);
+                    if network_back {
+                        cx.notify();
+                    }
                     return;
                 }
                 let previous_thin_id = self.images.peek_thin_id(&key);
                 let format = image_format(&key, &bytes);
-                if !superseded {
-                    self.image_arrived(&key);
-                }
+                let network_back = if !superseded {
+                    self.image_arrived(&key)
+                } else {
+                    false
+                };
                 let image = Arc::new(Image::from_bytes(format, bytes));
                 // A picture kept without its bytes gets them back: a refill that waited for them is decoded.
                 image_cache::adopt_bytes(&image, cx);
@@ -4852,6 +4915,11 @@ impl Root {
                 let picker_only = crate::net::is_picker_image(&key);
                 let shop = key.starts_with("shop:img:") && self.shop_active();
                 self.images.insert(key, image);
+                if network_back {
+                    // Pictures resting after the failures go out again as the views draw them.
+                    cx.notify();
+                    return;
+                }
                 if picker_only {
                     regions::wake_main(cx);
                     return;
@@ -4911,21 +4979,35 @@ impl Root {
                 message,
                 emoji,
                 add,
+                burst,
+                user,
             } => {
-                let (name, emoji_id) = menu::parse_reaction_route(&emoji);
-                self.stores
-                    .apply_own_reaction(channel, message, name, emoji_id, !add);
-                self.who_reacted_own_change(message, &emoji, false, !add);
+                if let Some(user) = user {
+                    // `et`'s catch (module 649963): the reactor a moderator could not remove comes back.
+                    match self.stores.users.get(&user).map(reaction_tip::user_value) {
+                        Some(value) => self.note_reactor(message, &emoji, burst, &value, true),
+                        None => self.load_reactors(cx),
+                    }
+                } else {
+                    // Only plain reactions were counted ahead of the server.
+                    if !burst {
+                        let (name, emoji_id) = menu::parse_reaction_route(&emoji);
+                        self.stores
+                            .apply_own_reaction(channel, message, name, emoji_id, !add);
+                        self.who_reacted_own_change(message, &emoji, false, !add);
+                    }
+                    self.note_own_reactor(message, &emoji, burst, !add);
+                }
             }
         }
         cx.notify();
     }
 
-    fn after_ready(&mut self) {
+    fn after_ready(&mut self, cx: &mut Context<Self>) {
         self.request_blocked_domains();
-        // The app starts where it was closed: the server last shown on the channel it was left on, or Home. A first
-        // start, and a server that is gone, open Home as the official client does: opening a server marks its
-        // channel read, and nobody chose that server.
+        // The app starts where it was closed: the server last shown on the channel it was left on, or the Home page
+        // last shown. A first start, and a server that is gone, open Friends as the official client does: opening a
+        // server marks its channel read, and nobody chose that server.
         if !self.keep_current_channel_restore_on_ready() {
             let saved = last_channel::last();
             let guild = saved
@@ -4944,8 +5026,22 @@ impl Root {
                     let channel = self.last_channel_of(guild_id);
                     self.select(guild_id, channel);
                 }
+                None if saved == Some(None) => {
+                    let page = last_channel::home_target(|channel| {
+                        self.stores
+                            .private_channels
+                            .iter()
+                            .any(|dm| dm.id == channel)
+                    });
+                    self.open_home_page(page, cx);
+                }
                 None => self.select_home(None),
             }
+        }
+        // A start drawn from the start cache waits for READY: its DM list may miss a conversation opened just before
+        // the app was closed, and the Friends it fell back to must not replace the saved page.
+        if !self.hydrated_from_cache {
+            last_channel::start_recording();
         }
         // Opening on the last place is not a step back can return from.
         self.history = history::History::default();
@@ -4967,7 +5063,13 @@ impl Root {
         self.maybe_open_frames_announcement();
     }
 
-    fn reconcile_after_ready(&mut self, prev_guild: Option<Id>, prev_channel: Option<Id>) {
+    fn reconcile_after_ready(
+        &mut self,
+        prev_guild: Option<Id>,
+        prev_channel: Option<Id>,
+        cx: &mut Context<Self>,
+    ) {
+        let first_ready = !last_channel::recording();
         match prev_guild {
             Some(guild_id) => {
                 if let Some(guild) = self.stores.guild(guild_id) {
@@ -5005,9 +5107,22 @@ impl Root {
                     self.guild = None;
                     self.channel = None;
                     self.rebuild_rows();
+                    // The start from the cache fell back to Friends for a DM it did not know yet: READY has it now.
+                    if first_ready && last_channel::last() == Some(None) {
+                        let page = last_channel::home_target(|channel| {
+                            self.stores
+                                .private_channels
+                                .iter()
+                                .any(|dm| dm.id == channel)
+                        });
+                        if last_channel::HomePage::of_route(&self.route()) != Some(page) {
+                            self.open_home_page(page, cx);
+                        }
+                    }
                 }
             }
         }
+        last_channel::start_recording();
         self.request_images();
         self.request_emoji_button();
         self.request_frecency();
@@ -5808,11 +5923,11 @@ impl Root {
     }
 
     /// A picture arrived. When pictures were failing before it, the network works again: the ones resting after
-    /// transient failures go out at their next draw.
-    fn image_arrived(&mut self, key: &str) {
-        if self.images.retries.arrived(key) {
-            self.images.retries.online(image_retry::now_ms());
-        }
+    /// transient failures go out at their next draw, and true says every view must be drawn again for that draw to
+    /// come (a picture that arrived for one region alone redraws only that region).
+    fn image_arrived(&mut self, key: &str) -> bool {
+        self.images.retries.arrived(key)
+            && !self.images.retries.online(image_retry::now_ms()).is_empty()
     }
 
     /// Drains any on-demand image wants or resting/evicted misses recorded while building views.
@@ -8174,6 +8289,15 @@ impl Root {
         };
         if !self.translate_intercept_outgoing(&content, cx) {
             self.send(content);
+            if let Some(popout) = self.content_warning.as_ref() {
+                let held = popout.pending_content.clone();
+                self.composer.update(cx, |editor, _| {
+                    if editor.text().is_empty() && !held.is_empty() {
+                        editor.set_text(&held);
+                    }
+                });
+                cx.notify();
+            }
         }
     }
 
@@ -10124,7 +10248,9 @@ impl Root {
                         }
                         y += h;
                     }
-                    if row.kind == ChannelKind::Text || row.is_forum() {
+                    if matches!(row.kind, ChannelKind::Text | ChannelKind::Other(5))
+                        || row.is_forum()
+                    {
                         let thread_meta = self.sidebar_threads(row.id);
                         let rendered_threads = self.thread_rows(row.id, cx);
                         for thread in thread_meta {
@@ -13673,11 +13799,11 @@ impl Root {
                 let group = SharedString::from(format!("reaction-{}-{pill_key}", message.id));
                 // Who reacted: the first three of the pill's kind, fetched once when the pointer first reaches it.
                 let kind = u8::from(burst);
-                let fetch_key = format!(
-                    "reactors3:{}:{}{}",
+                let fetch_key = reaction_tip::reactors_key(
+                    reaction_tip::TIP_REACTORS_PREFIX,
                     message.id,
-                    reaction_route_name(reaction),
-                    if burst { ":burst" } else { "" }
+                    &reaction_route_name(reaction),
+                    burst,
                 );
                 let fetch_route = format!(
                     "/channels/{}/messages/{}/reactions/{}?limit={}&type={kind}",
@@ -13696,15 +13822,15 @@ impl Root {
                         ),
                         count: count as usize,
                         burst: burst.then(|| reaction_tip::BurstPrompt::of(mine, premium)),
+                        channel: message.channel_id,
+                        message: message.id,
+                        route: reaction_route_name(reaction),
+                        reactions: std::sync::Arc::new(message.reactions.clone()),
                     },
                     Side::Top,
                 )
-                // A super reaction's popout waits 750ms (`t?750:500`).
-                .after(if burst {
-                    reaction_tip::BURST_DELAY_MS
-                } else {
-                    reaction_tip::DELAY_MS
-                })
+                // A super reaction's popout waits 750ms (`t?750:500`); the pointer can cross onto it.
+                .held(reaction_tip::timing(burst))
                 .spaced(8.);
                 let emoji_el = {
                     let base = self.reaction_emoji(reaction, 20., 112.);
@@ -17639,7 +17765,7 @@ fn role_tint(color: u32, alpha: f32) -> Hsla {
 }
 
 /// A rounded box behind inline text: mentions, stamps and spoilers.
-fn pill(padding: f32, radius: f32, background: &str) -> BoxStyle {
+pub(crate) fn pill(padding: f32, radius: f32, background: &str) -> BoxStyle {
     BoxStyle {
         picture: None,
         icon: None,
@@ -17723,7 +17849,7 @@ fn reaction_row_padding() -> (f32, f32) {
     (container_top + top, below.max(0.))
 }
 
-fn inline_code_box() -> BoxStyle {
+pub(crate) fn inline_code_box() -> BoxStyle {
     BoxStyle {
         picture: None,
         icon: None,
@@ -17735,6 +17861,7 @@ fn inline_code_box() -> BoxStyle {
         radius: px(4.),
         text_line_height: px(18.),
         text_top: px(2.),
+        wrap: true,
         ..BoxStyle::default()
     }
 }
@@ -18003,6 +18130,7 @@ impl Render for Root {
         self.interaction_modal_frame(window, cx);
         self.ensure_billing_address_editors(cx);
         self.location_frame();
+        self.home_link_frame();
         self.customize_frame(cx);
         self.drafts_frame(cx);
         if std::mem::take(&mut self.chat_extra.back_to_login) {
@@ -18108,6 +18236,7 @@ impl Render for Root {
             full_profile_user: self.full_profile.as_ref().map(|profile| profile.user),
             editor_open: self.profile_editor.is_some(),
             status_open: self.status_popout.is_some(),
+            clips_editor: self.clips_editor_generation(),
         };
         if changed(&mut self.prepared.avatars, avatars) {
             self.prepare_member_avatars(window, cx);
@@ -18491,6 +18620,22 @@ impl Render for Root {
                     window.refresh();
                     cx.stop_propagation();
                     return;
+                }
+                if this.content_warning.is_some() && !event.is_held {
+                    let plain = !keys.modifiers.shift
+                        && !keys.modifiers.control
+                        && !keys.modifiers.alt
+                        && !keys.modifiers.platform;
+                    if keys.key == "enter" && plain {
+                        this.confirm_content_warning(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if keys.key == "escape" {
+                        this.cancel_content_warning(window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
                 }
                 if this.inline_search_key(keys, window, cx) {
                     cx.stop_propagation();
@@ -19184,7 +19329,13 @@ impl Render for Root {
                     return;
                 }
                 if event.keystroke.key == "escape" && this.vv.menu.take().is_some() {
+                    this.vv.quality_open = false;
                     cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                if event.keystroke.key == "escape" && this.panel.popout.is_some() {
+                    this.close_panel_popout(cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -19214,12 +19365,14 @@ impl Render for Root {
                         || this.favorite_nickname.is_some()
                         || this.group_edit.is_some()
                         || this.group_leave.is_some()
+                        || this.group_transfer_owner.is_some()
                         || this.member_action.is_some())
                 {
                     if this.group_edit.is_some() {
                         this.request_close_group_edit(cx);
                     }
                     this.group_leave = None;
+                    this.group_transfer_owner = None;
                     this.friend_menu = None;
                     this.confirm_remove_friend = None;
                     this.friend_nickname = None;
@@ -19316,8 +19469,11 @@ impl Render for Root {
                     cx.notify();
                     cx.stop_propagation();
                 } else if event.keystroke.key == "escape" && this.profile_editor.is_some() {
-                    this.profile_editor_escape(cx);
-                    cx.stop_propagation();
+                    // The bio field's own Escape cancels its edit and leaves the editor open.
+                    if !this.profile_editor_bio_focused(window, cx) {
+                        this.profile_editor_escape(cx);
+                        cx.stop_propagation();
+                    }
                 } else if event.keystroke.key == "escape" && this.sticker_popout.is_some() {
                     this.close_sticker_popout(cx);
                     cx.stop_propagation();
@@ -20404,6 +20560,7 @@ impl Render for Root {
             .children(self.group_edit_layer(window, cx))
             .children(self.chat_alert_modal_at(true, cx))
             .children(self.group_leave_layer(cx))
+            .children(self.group_transfer_owner_layer(cx))
             .children(self.member_action_layer(window, cx))
             .children(self.member_action_delete_select_layer(cx))
             .children(self.inventory_about_layer(cx))
@@ -21766,6 +21923,94 @@ mod tests {
             "https://cdn.discordapp.com/attachments/1/2/a.png".to_owned(),
         );
         assert_eq!(sent.len(), 1);
+    }
+
+    /// A unicode emoji asked for while the network fails is drawn as the system font's glyph, then as Discord's picture
+    /// once the network works again: transport failures back off and rest, a refusal answered in the middle of them
+    /// (a portal, a middlebox, the other origin) rests no longer than they do, and the picture replaces the glyph.
+    #[test]
+    fn an_emoji_that_failed_in_a_bad_network_becomes_its_picture_once_it_works() {
+        use super::image_retry::{Demand, Failure, MAX_RETRIES};
+        let mut images = super::image_retry::Images::default();
+        let mut requested = std::collections::HashSet::new();
+        let key = "emoji:\u{1f614}".to_owned();
+        let url = "https://discordapp.com/assets/1f614.svg".to_owned();
+        let mut sent: Vec<String> = Vec::new();
+        let flush = |images: &mut super::image_retry::Images,
+                     requested: &mut std::collections::HashSet<String>,
+                     sent: &mut Vec<String>| {
+            for (key, url) in images.take_wants() {
+                super::request_image_in(
+                    images,
+                    requested,
+                    |req| {
+                        if let super::Request::Image { key, .. } = req {
+                            sent.push(key);
+                        }
+                    },
+                    key,
+                    url,
+                );
+            }
+        };
+
+        // The first draw shows the glyph and asks for the picture.
+        assert!(super::resolve_inline_emoji(&images, key.clone(), url.clone()).is_none());
+        flush(&mut images, &mut requested, &mut sent);
+        assert_eq!(sent, vec![key.clone()]);
+
+        // Connections drop: each failure backs off, then a middlebox answers 403, and the picture rests. (Draws ask on
+        // the real clock, so the failures happen now.)
+        let now = super::image_retry::now_ms();
+        for _ in 0..MAX_RETRIES {
+            assert!(
+                images
+                    .retries
+                    .failed(&key, Failure::Transient, now, 0.)
+                    .is_some()
+            );
+            assert!(images.retries.resend(&key).is_some());
+        }
+        assert!(
+            images
+                .retries
+                .failed(&key, Failure::of_status(403), now, 0.)
+                .is_none()
+        );
+        // Every draw meanwhile keeps the glyph and sends nothing more.
+        for _ in 0..3 {
+            assert!(super::resolve_inline_emoji(&images, key.clone(), url.clone()).is_none());
+            flush(&mut images, &mut requested, &mut sent);
+        }
+        assert_eq!(sent.len(), 1);
+        assert!(matches!(
+            images.retries.demand(&key, None, now + 1),
+            Demand::Later(_)
+        ));
+
+        // The gateway connects again: the next draw asks at once, well before the rest would be over.
+        let back = super::image_retry::now_ms() + 1;
+        images.retries.online(back);
+        assert!(super::resolve_inline_emoji(&images, key.clone(), url.clone()).is_none());
+        for miss in images.take_misses() {
+            if let Demand::Send(_) = images.retries.demand(&miss, None, back) {
+                sent.push(miss);
+            }
+        }
+        flush(&mut images, &mut requested, &mut sent);
+        assert_eq!(sent, vec![key.clone(), key.clone()]);
+
+        // The picture arrives and replaces the glyph.
+        let picture = std::sync::Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Svg,
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>".to_vec(),
+        ));
+        images.retries.arrived(&key);
+        images.insert(key.clone(), picture.clone());
+        let drawn = super::resolve_inline_emoji(&images, key.clone(), url.clone());
+        assert!(drawn.is_some_and(|drawn| drawn.id == picture.id));
+        flush(&mut images, &mut requested, &mut sent);
+        assert_eq!(sent.len(), 2);
     }
 
     #[test]

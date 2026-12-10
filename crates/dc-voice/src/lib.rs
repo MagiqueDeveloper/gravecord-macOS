@@ -81,7 +81,10 @@ pub mod rtc_stats;
 mod rtp;
 mod session;
 mod signal;
-pub use signal::set_h264_encode_disabled;
+pub use signal::{
+    DisabledCodecs, VideoCodec, disabled_encode_codecs, set_disabled_encode_codecs,
+    set_h264_encode_disabled,
+};
 #[cfg(test)]
 mod capture_lab;
 #[cfg(test)]
@@ -96,10 +99,13 @@ mod speech_lab;
 mod stream_conn;
 pub mod streams;
 mod transport_cc;
+#[cfg(test)]
+mod vad_lab;
 mod video;
 pub mod voice_player;
 pub mod voice_recorder;
 pub mod voice_wave;
+mod webrtc_vad;
 pub use stream_conn::{StreamEvent, StreamSource, ended_locally};
 pub use video::{RemoteFrame, VideoHub, VideoSink, VideoSource};
 

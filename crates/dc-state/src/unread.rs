@@ -272,6 +272,7 @@ fn allowed_age(stores: &Stores, guild: &Guild, channel: &Channel) -> bool {
 fn mention_with(
     stores: &Stores,
     channel: Id,
+    guild_hint: Option<Id>,
     kind: u64,
     blocked_or_ignored: bool,
     now: DateTime<Utc>,
@@ -280,11 +281,16 @@ fn mention_with(
     if blocked_or_ignored {
         return None;
     }
-    if let Some(guild) = stores.guild_of_channel(channel) {
+    if let Some(guild) = stores
+        .guild_of_channel(channel)
+        .or_else(|| guild_hint.and_then(|gid| stores.guild(gid)))
+    {
         let thread = guild.threads.iter().find(|t| t.id == channel);
         let parent = thread.map_or(channel, |t| t.parent_id);
-        let target = guild.channels.iter().find(|c| c.id == parent)?;
-        if !allowed_age(stores, guild, target) {
+        let target = guild.channels.iter().find(|c| c.id == parent);
+        if let Some(target) = target
+            && !allowed_age(stores, guild, target)
+        {
             return None;
         }
         let settings = stores.guild_settings.guilds.get(&guild.id);
@@ -295,6 +301,7 @@ fn mention_with(
         ) {
             return Some(Importance::High);
         }
+        let target = target?;
         if stores.notification_flags & 32 != 0 {
             // 218461 MESSAGE_CREATE: a thread uses its own member level, anything else the channel's.
             let low = match thread {
@@ -330,15 +337,22 @@ fn mention_with(
 pub fn message_mention(stores: &Stores, message: &Value, now: DateTime<Utc>) -> Option<Importance> {
     let me = stores.current_user.as_ref()?.id;
     let channel = crate::id(&message["channel_id"])?;
+    let guild_hint = crate::id(&message["guild_id"]);
     let author = crate::id(&message["author"]["id"])?;
     if stores.is_silenced_author(author) {
         return None;
     }
     let kind = message["type"].as_u64().unwrap_or(0);
     let blocked = notifications::blocked_or_ignored_for_message(stores, message);
-    mention_with(stores, channel, kind, blocked, now, |roles, se, sr| {
-        notifications::mentions_user(message, me, roles, se, sr)
-    })
+    mention_with(
+        stores,
+        channel,
+        guild_hint,
+        kind,
+        blocked,
+        now,
+        |roles, se, sr| notifications::mentions_user(message, me, roles, se, sr),
+    )
 }
 
 /// Same mention rule evaluated against a stored [`crate::Message`] on delete.
@@ -360,6 +374,7 @@ pub(crate) fn stored_message_mention(
     mention_with(
         stores,
         message.channel_id,
+        None,
         message.kind,
         blocked,
         now,
@@ -1258,5 +1273,63 @@ mod tests {
             &json!({"id": "10", "ack_type": 1, "acked_id": "200"}),
         );
         assert!(!guild_counts(&stores, &stores.guilds[0], Utc::now()).unread);
+    }
+
+    #[test]
+    fn active_and_unindexed_thread_pings_increment_thread_mention_count() {
+        let mut stores = Stores::default();
+        stores.dispatch(
+            "READY",
+            &json!({
+                "user": {"id": "1", "username": "me"},
+                "guilds": [{
+                    "id": "10",
+                    "properties": {"name": "g", "default_message_notifications": 1},
+                    "roles": [
+                        {"id": "10", "permissions": "1024"},
+                        {"id": "77", "permissions": "0"}
+                    ],
+                    "members": [{"user": {"id": "1", "username": "me"}, "roles": ["77"]}],
+                    "channels": [{"id": "20", "name": "testing", "type": 15}],
+                    "threads": [{
+                        "id": "30",
+                        "parent_id": "20",
+                        "name": "testing",
+                        "type": 11,
+                        "member": {"flags": 0}
+                    }]
+                }]
+            }),
+        );
+        stores.guilds[0].my_roles = vec![77];
+        // Direct user ping in active forum thread
+        stores.dispatch(
+            "MESSAGE_CREATE",
+            &json!({
+                "id": "501",
+                "channel_id": "30",
+                "guild_id": "10",
+                "timestamp": "2026-11-09T12:00:00Z",
+                "author": {"id": "2", "username": "other"},
+                "content": "<@1>",
+                "mentions": [{"id": "1", "username": "me"}]
+            }),
+        );
+        assert_eq!(stores.read_states.mentions(30), 1);
+
+        // Role ping in a thread not yet listed in guild.threads
+        stores.dispatch(
+            "MESSAGE_CREATE",
+            &json!({
+                "id": "502",
+                "channel_id": "31",
+                "guild_id": "10",
+                "timestamp": "2026-11-09T12:00:00Z",
+                "author": {"id": "2", "username": "other"},
+                "content": "<@&77>",
+                "mention_roles": ["77"]
+            }),
+        );
+        assert_eq!(stores.read_states.mentions(31), 1);
     }
 }

@@ -111,8 +111,11 @@ const LOCAL_GATE_HOLD_TICKS: u8 = 2;
 /// VAD / manual sensitivity threshold in `gate.rs`), never a second hardcoded energy floor after the gate. Putting a
 /// second `-45 dBFS` floor here caused quiet speech, AGC ramp-up, and manual thresholds below `-45 dB` to transmit
 /// audio to remote peers while leaving the local green ring dark until the user spoke loudly.
-pub(crate) fn local_hold(latest: Option<&crate::Frame>, push_to_talk: bool, previous: u8) -> u8 {
-    if push_to_talk {
+///
+/// `bridge_jitter` holds the ring across a tick without frames. Only alone in a call: while sending, the pacer hands
+/// back the spurt's last voice frame until it closes, so the ring goes dark with the speaking update the server gets.
+pub(crate) fn local_hold(latest: Option<&crate::Frame>, bridge_jitter: bool, previous: u8) -> u8 {
+    if !bridge_jitter {
         return u8::from(latest.is_some());
     }
     if latest.is_some() {
@@ -143,16 +146,16 @@ mod tests {
     fn local_speaking_follows_voice_gate_for_both_ptt_and_vad() {
         let quiet_speech = [0.002; 960]; // ~-54 dBFS: below old -45 dBFS floor, but voice gate opened and sent it
         let loud = [0.1; 960];
-        // Push-to-talk: open while held, ends immediately when released.
-        assert!(local_hold(Some(&quiet_speech), true, 0) > 0);
-        assert!(local_hold(Some(&loud), true, 0) > 0);
-        assert_eq!(local_hold(None, true, 10), 0);
-        // Voice activity: lights immediately on the very first open-gate frame (even quiet speech below -45 dBFS),
-        // holds briefly across single-tick jitter, and clears cleanly once the gate closes.
-        assert_eq!(local_hold(Some(&quiet_speech), false, 0), LOCAL_GATE_HOLD_TICKS);
-        assert_eq!(local_hold(Some(&loud), false, 0), LOCAL_GATE_HOLD_TICKS);
-        assert_eq!(local_hold(None, false, LOCAL_GATE_HOLD_TICKS), LOCAL_GATE_HOLD_TICKS - 1);
-        assert_eq!(local_hold(None, false, 1), 0);
+        // Sending (or push to talk): lit while the pacer hands back a frame, dark the tick it stops.
+        assert!(local_hold(Some(&quiet_speech), false, 0) > 0);
+        assert!(local_hold(Some(&loud), false, 0) > 0);
+        assert_eq!(local_hold(None, false, 10), 0);
+        // Alone in a call with voice activity: lights immediately on the very first open-gate frame (even quiet
+        // speech below -45 dBFS), holds briefly across single-tick jitter, and clears cleanly once the gate closes.
+        assert_eq!(local_hold(Some(&quiet_speech), true, 0), LOCAL_GATE_HOLD_TICKS);
+        assert_eq!(local_hold(Some(&loud), true, 0), LOCAL_GATE_HOLD_TICKS);
+        assert_eq!(local_hold(None, true, LOCAL_GATE_HOLD_TICKS), LOCAL_GATE_HOLD_TICKS - 1);
+        assert_eq!(local_hold(None, true, 1), 0);
     }
 
     #[test]

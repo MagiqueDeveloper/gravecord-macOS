@@ -62,7 +62,7 @@ impl ThumbFallback {
     }
 
     /// Clears failure/queued state when a clip is deleted or its metadata document is rewritten.
-    pub(super) fn forget(&mut self, id: &str) {
+    pub(in crate::ui) fn forget(&mut self, id: &str) {
         self.failed.remove(id);
         let was_queued = self.queued.iter().any(|(queued_id, _)| queued_id == id);
         if was_queued {

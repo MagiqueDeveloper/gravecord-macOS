@@ -11,7 +11,7 @@ use crate::{
 use dc_state::{
     Id,
     presence::PresenceStore,
-    spotify::{DriftAction, PARTY_PREFIX, Resource, SyncIssue, SyncPhase, SyncStep},
+    spotify::{PARTY_PREFIX, Resource, StopAction, SyncStep},
 };
 use gpui::{
     AnyElement, Context, FontWeight, IntoElement, SharedString, div, img, prelude::*, px, svg,
@@ -24,7 +24,6 @@ use std::{
 
 pub(super) const ICON_KEY: &str = "text:spotify-user-play-icon";
 const METADATA_KEY: &str = "spotify-activity-metadata:";
-const SYNC_METADATA_KEY: &str = "spotify-sync-metadata:";
 const DEVICE_POLL_INTERVAL: Duration = Duration::from_millis(750);
 const DEVICE_POLL_MAX_ATTEMPTS: usize = 36;
 /// Support article opened by the host's "What is this?" (`U7N2Hs`) icon in Phoenix (`596339.js` `pX`).
@@ -36,14 +35,8 @@ pub(super) struct Actions {
     next: u64,
     pending: HashMap<u64, Pending>,
     pub premium_dialog: bool,
-    /// Whether the inline Spotify Connect device picker inside the Listen Along status bar is expanded.
-    pub device_picker_open: bool,
-    /// Tracks initial Listen Along start request -> sync generation so failures roll back cleanly.
-    initial_sync_generations: HashMap<u64, u64>,
     /// Active refcounted op 37 non-friend member subscription `(guild_id, user_id)`.
     pub(super) subscribed_member: Option<(Id, Id)>,
-    /// When the listened-to host's Spotify activity went away (`j`, the five-minute grace of module 655116).
-    host_gone_at: Option<std::time::Instant>,
     /// Generation counter for the 1.5s device polling loop while waiting after `spotify:` launch.
     device_poll_turn: u64,
     /// Since when the account has been speaking in a voice channel with Spotify playing (`V`), and the count of
@@ -52,8 +45,6 @@ pub(super) struct Actions {
     speaking_turn: u64,
     /// Last `(account_id, syncing, host_end_ms)` sent to the Spotify worker via `Command::SetSyncing`.
     last_sync_hint: Option<(String, bool, Option<i64>)>,
-    /// Timestamp of the last snapshot passed through `evaluate_drift` so stale snapshots are never re-evaluated.
-    last_drift_snapshot_ms: Option<i64>,
 }
 
 impl Actions {
@@ -75,26 +66,17 @@ struct Pending {
     waiting_metadata: bool,
     resolved_metadata: Option<Value>,
     loading: bool,
+    /// The listen-along's play went out (`ACTIVITY_SYNC`): its reply only completes the click.
+    synced: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ReplyOutcome {
     BeginSync,
-    OpenPremium { rollback: Option<u64> },
+    OpenPremium,
     RemovePending,
-    Toast {
-        message: String,
-        rollback: Option<u64>,
-    },
-    Rollback { rollback: Option<u64> },
+    Toast { message: String },
     Ignore,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BadgeTone {
-    Positive,
-    Neutral,
-    Warning,
 }
 
 fn failure_toast_message(reason: FailureReason) -> String {
@@ -122,33 +104,84 @@ fn failure_toast_message(reason: FailureReason) -> String {
     }
 }
 
-/// Pure decision function for `Root::spotify_reply`:
-/// - `Reply::Played` removes the completed `Pending` entry.
+/// Pure decision function for `Root::spotify_reply` of a click that has not synced:
+/// - `Reply::Played` and `Reply::Refused` remove the completed `Pending` entry.
 /// - `premium_dialog` opens ONLY on `Reply::Premium(false)`, `Reply::PremiumRequired`, or
-///   `Reply::Failed(FailureReason::PremiumRequired)` — NEVER on transient 429/502/timeout errors.
-/// - Failures roll back an initial sync start using `initial_gen`.
-fn resolve_reply_outcome(reply: Reply, initial_gen: Option<u64>) -> ReplyOutcome {
+///   `Reply::Failed(FailureReason::PremiumRequired)`, never on transient 429/502/timeout errors.
+fn resolve_reply_outcome(reply: Reply) -> ReplyOutcome {
     match reply {
         Reply::Premium(true) => ReplyOutcome::BeginSync,
         Reply::Premium(false)
         | Reply::PremiumRequired
-        | Reply::Failed(FailureReason::PremiumRequired) => ReplyOutcome::OpenPremium {
-            rollback: initial_gen,
-        },
-        Reply::Played => ReplyOutcome::RemovePending,
+        | Reply::Failed(FailureReason::PremiumRequired) => ReplyOutcome::OpenPremium,
+        Reply::Played | Reply::Refused => ReplyOutcome::RemovePending,
         Reply::RateLimited(wait) => ReplyOutcome::Toast {
             message: failure_toast_message(FailureReason::RateLimited(wait)),
-            rollback: initial_gen,
         },
         Reply::Failed(reason) => ReplyOutcome::Toast {
             message: failure_toast_message(reason),
-            rollback: initial_gen,
-        },
-        Reply::Refused => ReplyOutcome::Rollback {
-            rollback: initial_gen,
         },
         Reply::Paused | Reply::Controlled => ReplyOutcome::Ignore,
     }
+}
+
+/// What leaving a listen-along sends to the Spotify worker, and the clicks it drops. The shared track is paused on
+/// the active account when it still plays it (`es` of module 655116); the session's own account always loses its
+/// in-flight sync command, so a play sent just before leaving cannot land after it. Pending listen-along clicks
+/// are dropped so that a late reply cannot start the session again.
+fn leave_operations(
+    pending: &mut HashMap<u64, Pending>,
+    action: Option<&StopAction>,
+    pause_device: Option<String>,
+) -> Vec<Operation> {
+    pending.retain(|_, pending| !pending.sync);
+    let Some(action) = action else {
+        return Vec::new();
+    };
+    let mut operations = Vec::new();
+    if let Some(account) = &action.pause_account {
+        operations.push(Operation::SyncPause {
+            account: account.clone(),
+            device: pause_device,
+        });
+    }
+    if action.pause_account.as_deref() != Some(action.account_id.as_str()) {
+        operations.push(Operation::SyncStop {
+            account: action.account_id.clone(),
+        });
+    }
+    operations
+}
+
+/// The `SetSyncing` commands that bring the worker's probe hint from `last` to `desired`.
+fn sync_hint_commands(
+    last: &mut Option<(String, bool, Option<i64>)>,
+    desired: Option<(String, bool, Option<i64>)>,
+) -> Vec<Command> {
+    if *last == desired {
+        return Vec::new();
+    }
+    let mut commands = Vec::new();
+    if let Some((prev_account, true, _)) = last.take()
+        && desired
+            .as_ref()
+            .is_none_or(|(next_account, _, _)| next_account != &prev_account)
+    {
+        commands.push(Command::SetSyncing {
+            account: prev_account,
+            syncing: false,
+            host_end_ms: None,
+        });
+    }
+    if let Some((account, syncing, host_end_ms)) = desired.clone() {
+        commands.push(Command::SetSyncing {
+            account,
+            syncing,
+            host_end_ms,
+        });
+    }
+    *last = desired;
+    commands
 }
 
 /// Resolves the host's freshest Spotify activity from merged multi-guild presence, falling back
@@ -162,38 +195,6 @@ fn resolve_latest_sync_activity(
         .spotify_activity_merged(user)
         .map(|(scope, act)| (scope, act.clone()))
         .unwrap_or_else(|| (None, fallback.clone()))
-}
-
-fn format_drift_badge(phase: &SyncPhase, last_drift_ms: Option<i64>) -> (String, BadgeTone) {
-    match phase {
-        SyncPhase::Synced => match last_drift_ms {
-            Some(drift) => {
-                let secs = drift.abs() as f64 / 1000.0;
-                (format!("In sync (±{secs:.1}s)"), BadgeTone::Positive)
-            }
-            None => ("In sync".to_owned(), BadgeTone::Positive),
-        },
-        SyncPhase::Starting { .. } => ("Syncing…".to_owned(), BadgeTone::Neutral),
-        SyncPhase::AwaitingNextTrack { .. } => ("Next track…".to_owned(), BadgeTone::Neutral),
-        SyncPhase::HostLocalFile => ("Local file".to_owned(), BadgeTone::Neutral),
-        SyncPhase::HostPaused { offline: true, .. } => {
-            ("Host offline".to_owned(), BadgeTone::Warning)
-        }
-        SyncPhase::HostPaused { offline: false, .. } => {
-            ("Host paused".to_owned(), BadgeTone::Warning)
-        }
-        SyncPhase::UserDiverged { .. } => ("Paused".to_owned(), BadgeTone::Warning),
-        SyncPhase::Drifted { drift_ms } => {
-            let secs = (*drift_ms as f64 / 1000.0).round() as i64;
-            let text = if secs >= 0 {
-                format!("Out of sync (+{secs}s)")
-            } else {
-                format!("Out of sync ({secs}s)")
-            };
-            (text, BadgeTone::Warning)
-        }
-        SyncPhase::Reconnecting { .. } => ("Reconnecting…".to_owned(), BadgeTone::Warning),
-    }
 }
 
 fn metadata_route(user: Id, activity: &Value) -> Option<String> {
@@ -310,28 +311,9 @@ impl Root {
             .spotify
             .syncing_with()
             .map(|sync| (sync.account_id.clone(), true, sync.host_end_ms));
-        if self.spotify_actions.last_sync_hint == desired {
-            return;
+        for command in sync_hint_commands(&mut self.spotify_actions.last_sync_hint, desired) {
+            let _ = self.requests.send(Request::Spotify(command));
         }
-        if let Some((prev_account, true, _)) = self.spotify_actions.last_sync_hint.take()
-            && desired
-                .as_ref()
-                .is_none_or(|(next_account, _, _)| next_account != &prev_account)
-        {
-            let _ = self.requests.send(Request::Spotify(Command::SetSyncing {
-                account: prev_account,
-                syncing: false,
-                host_end_ms: None,
-            }));
-        }
-        if let Some((account, syncing, host_end_ms)) = desired.clone() {
-            let _ = self.requests.send(Request::Spotify(Command::SetSyncing {
-                account,
-                syncing,
-                host_end_ms,
-            }));
-        }
-        self.spotify_actions.last_sync_hint = desired;
     }
 
     pub(super) fn spotify_socket_changed(
@@ -340,104 +322,28 @@ impl Root {
         connected: bool,
         cx: &mut Context<Self>,
     ) {
-        self.stores
-            .spotify
-            .set_socket_connected(account, connected);
-        if connected {
-            self.listen_along_recheck(cx);
-        } else {
-            self.stores
-                .spotify
-                .set_sync_reconnecting(account, SyncIssue::SocketDisconnected, None);
-        }
+        self.stores.spotify.set_socket_connected(account, connected);
         self.spotify_devices_changed(cx);
-        cx.notify();
-    }
-
-    pub(super) fn spotify_sync_confirmed(
-        &mut self,
-        generation: u64,
-        drift_ms: Option<i64>,
-        cx: &mut Context<Self>,
-    ) {
-        self.stores.spotify.confirm_sync(
-            generation,
-            drift_ms,
-            dc_http::spotify::server_now_ms(),
-        );
-        self.spotify_actions
-            .initial_sync_generations
-            .retain(|_, tracked| *tracked != generation);
-        self.spotify_loading_changed();
         cx.notify();
     }
 
     fn handle_sync_step(&mut self, step: SyncStep, cx: &mut Context<Self>) {
         match step {
             SyncStep::Nothing => {}
-            SyncStep::HostBack => {
-                self.spotify_actions.host_gone_at = None;
-                self.spotify_presence_changed(cx);
-                cx.notify();
-            }
-            SyncStep::HostLocalFile => {
-                self.spotify_actions.host_gone_at = None;
-                self.spotify_sync_hint();
-                self.spotify_presence_changed(cx);
-                cx.notify();
-            }
-            SyncStep::Seek(plan) => {
-                self.spotify_actions.host_gone_at = None;
-                self.spotify_perform(0, Operation::SyncSeek(plan));
-                self.spotify_sync_hint();
+            SyncStep::HostBack | SyncStep::HostGone => {
                 self.spotify_presence_changed(cx);
                 cx.notify();
             }
             SyncStep::Replay(plan) => {
-                self.spotify_actions.host_gone_at = None;
-                if plan.allow_episode_fallback
-                    && let Some(sync) = self.stores.spotify.syncing_with()
-                    && let Some((_, act)) = self.stores.presence.spotify_activity_merged(sync.user_id)
-                    && let Some(route) = metadata_route(sync.user_id, act)
-                {
-                    let _ = self.requests.send(Request::Fetch {
-                        key: format!("{SYNC_METADATA_KEY}{}", plan.generation),
-                        route,
-                    });
-                }
                 self.spotify_perform(0, Operation::SyncPlay(plan));
-                self.update_spotify_member_subscription();
-                self.spotify_sync_hint();
                 self.spotify_presence_changed(cx);
-                cx.notify();
-            }
-            SyncStep::HostGone { .. } => {
-                // Schedule the 3s delayed local pause timer via `spotify_presence_changed`.
-                self.spotify_presence_changed(cx);
-                if self.spotify_actions.host_gone_at.is_none() {
-                    let since = std::time::Instant::now();
-                    self.spotify_actions.host_gone_at = Some(since);
-                    cx.spawn(async move |this, cx| {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(
-                                dc_state::spotify::LISTEN_ALONG_GRACE_MS,
-                            ))
-                            .await;
-                        let _ = this.update(cx, |this, cx| {
-                            if this.spotify_actions.host_gone_at == Some(since) {
-                                this.stop_listen_along(cx);
-                            }
-                        });
-                    })
-                    .detach();
-                }
                 cx.notify();
             }
         }
     }
 
     /// Evaluates the listened-to host's presence on `PRESENCE_UPDATE` using the merged `PresenceStore`
-    /// so per-guild `activity_restricted_guild_ids` updates never falsely fire `HostPaused`.
+    /// so per-guild `activity_restricted_guild_ids` updates never hide the host's activity.
     pub(super) fn listen_along_presence(&mut self, event: &Value, cx: &mut Context<Self>) {
         let Some(host_id) = self.stores.spotify.syncing_with().map(|sync| sync.user_id) else {
             return;
@@ -468,105 +374,40 @@ impl Root {
         self.handle_sync_step(step, cx);
     }
 
-    /// Explicitly stops Listen Along, pausing only if still on the shared track, restoring prior repeat
-    /// mode if changed, aborting in-flight sync work, and releasing any non-friend member subscription.
+    /// The stop button (`ACTIVITY_SYNC_STOP`).
     pub(super) fn stop_listen_along(&mut self, cx: &mut Context<Self>) {
-        self.spotify_actions.host_gone_at = None;
-        self.spotify_actions.device_picker_open = false;
-        self.spotify_actions.initial_sync_generations.clear();
-        if let Some(action) = self.stores.spotify.stop_sync_with_restore() {
-            let active_device_of = |account: &str| {
+        let action = self.stores.spotify.end_sync();
+        self.end_listen_along(action, cx);
+    }
+
+    /// Every way a listen-along ends (the stop button, `Y`, `j`, playing something else) comes through here, so
+    /// none of them leaves a session, a timer, a worker command, a member subscription or the bar behind.
+    fn end_listen_along(&mut self, action: Option<StopAction>, cx: &mut Context<Self>) {
+        if action.is_some() {
+            tracing::info!("Spotify listen along stopped");
+        }
+        let pause_device = action
+            .as_ref()
+            .and_then(|action| action.pause_account.as_deref())
+            .and_then(|account| {
                 self.stores
                     .spotify
                     .active_device()
                     .filter(|(a, _)| *a == account)
                     .map(|(_, d)| d.id.clone())
-            };
-            if let Some(account) = action.pause_account {
-                let device = active_device_of(&account);
-                self.spotify_perform(0, Operation::SyncPause { account, device });
-            } else if let Some(account) = action
-                .restore_repeat
-                .as_ref()
-                .map(|(a, _)| a.clone())
-                .or_else(|| {
-                    self.stores
-                        .spotify
-                        .active_device()
-                        .map(|(a, _)| a.to_owned())
-                })
-            {
-                self.spotify_perform(0, Operation::SyncStop { account });
-            }
-            if let Some((account, state)) = action.restore_repeat {
-                let device = active_device_of(&account);
-                self.spotify_perform(
-                    0,
-                    Operation::Repeat {
-                        account,
-                        state,
-                        device,
-                    },
-                );
-            }
+            });
+        for operation in leave_operations(
+            &mut self.spotify_actions.pending,
+            action.as_ref(),
+            pause_device,
+        ) {
+            self.spotify_perform(0, operation);
         }
+        self.spotify_loading_changed();
         self.update_spotify_member_subscription();
         self.spotify_sync_hint();
         self.spotify_presence_changed(cx);
         cx.notify();
-    }
-
-    /// Triggers an immediate precision Re-sync (bypassing drift cooldown and seek budget).
-    pub(super) fn resync_listen_along(&mut self, cx: &mut Context<Self>) {
-        if let Some(step) = self
-            .stores
-            .spotify
-            .prepare_resync(dc_http::spotify::server_now_ms())
-        {
-            self.handle_sync_step(step, cx);
-        }
-    }
-
-    fn spotify_evaluate_drift(&mut self, cx: &mut Context<Self>) {
-        if self.stores.spotify.take_ad_resync() {
-            self.resync_listen_along(cx);
-            return;
-        }
-        let Some(sync_account) = self
-            .stores
-            .spotify
-            .syncing_with()
-            .map(|sync| sync.account_id.clone())
-        else {
-            return;
-        };
-        let Some((position_ms, updated_at_ms)) = self
-            .stores
-            .spotify
-            .snapshot()
-            .filter(|snap| snap.account_id == sync_account && snap.is_playing && !snap.is_ad)
-            .map(|snap| (snap.position_ms, snap.updated_at_ms))
-        else {
-            return;
-        };
-        if self.spotify_actions.last_drift_snapshot_ms == Some(updated_at_ms) {
-            return;
-        }
-        self.spotify_actions.last_drift_snapshot_ms = Some(updated_at_ms);
-        match self
-            .stores
-            .spotify
-            .evaluate_drift(position_ms, updated_at_ms)
-        {
-            DriftAction::Seek(plan) => {
-                self.spotify_perform(0, Operation::SyncSeek(plan));
-                cx.notify();
-            }
-            DriftAction::Drifted { .. } | DriftAction::Synced { .. } => {
-                cx.notify();
-            }
-            DriftAction::None => {}
-        }
     }
 
     /// `ed` of module 655116, on the account's own `SPEAKING`: speaking in a voice channel while a Spotify track is
@@ -636,19 +477,18 @@ impl Root {
     }
 
     /// `SPOTIFY_PLAYER_STATE`, `SPOTIFY_PLAYER_PLAY`, `USER_CONNECTIONS_UPDATE`, and revoke events:
-    /// refreshes own presence, checks closed-loop drift, syncs op 37 member subscription, and manages
-    /// the track-end (`W`), listen-along divergence/next-track (`Y`), and delayed host-pause timers.
+    /// refreshes own presence, syncs the op 37 member subscription, and runs the track-end (`W`), own-playback
+    /// (`Y`) and host-gone (`j`) timers of module 655116.
     pub(super) fn spotify_presence_changed(&mut self, cx: &mut Context<Self>) {
         self.update_spotify_member_subscription();
         self.spotify_sync_hint();
-        self.spotify_evaluate_drift(cx);
         self.refresh_own_presence();
         self.schedule_presence_retry(cx);
         let now = dc_http::spotify::server_now_ms();
         let due = [
             self.stores.spotify.track_end_ms(),
             self.stores.spotify.listen_along_stop_ms(),
-            self.stores.spotify.host_pause_ms(),
+            self.stores.spotify.host_gone_ms(),
         ];
         for (slot, at) in due.into_iter().enumerate() {
             if self.detect.spotify_timers[slot] == at {
@@ -672,52 +512,18 @@ impl Root {
                             }
                         }
                         1 => {
-                            if let Some(action) = this.stores.spotify.expire_listen_along_action(now)
-                            {
+                            if let Some(action) = this.stores.spotify.expire_listen_along(now) {
                                 tracing::info!(
-                                    "Spotify listen along stopped: playback stopped or track changed"
+                                    "Spotify listen along active but playback stopped or track changed"
                                 );
-                                this.spotify_actions.host_gone_at = None;
-                                this.spotify_actions.device_picker_open = false;
-                                if let Some(account) = action.pause_account {
-                                    let device = this
-                                        .stores
-                                        .spotify
-                                        .active_device()
-                                        .filter(|(a, _)| *a == account)
-                                        .map(|(_, d)| d.id.clone());
-                                    this.spotify_perform(
-                                        0,
-                                        Operation::SyncPause { account, device },
-                                    );
-                                }
-                                if let Some((account, state)) = action.restore_repeat {
-                                    let device = this
-                                        .stores
-                                        .spotify
-                                        .active_device()
-                                        .filter(|(a, _)| *a == account)
-                                        .map(|(_, d)| d.id.clone());
-                                    this.spotify_perform(
-                                        0,
-                                        Operation::Repeat {
-                                            account,
-                                            state,
-                                            device,
-                                        },
-                                    );
-                                }
+                                this.end_listen_along(Some(action), cx);
+                                return;
                             }
                         }
                         2 => {
-                            if let Some(account) = this.stores.spotify.trigger_host_pause(now) {
-                                let device = this
-                                    .stores
-                                    .spotify
-                                    .active_device()
-                                    .filter(|(a, _)| *a == account)
-                                    .map(|(_, d)| d.id.clone());
-                                this.spotify_perform(0, Operation::SyncPause { account, device });
+                            if let Some(action) = this.stores.spotify.expire_host_gone(now) {
+                                this.end_listen_along(Some(action), cx);
+                                return;
                             }
                         }
                         _ => return,
@@ -807,6 +613,7 @@ impl Root {
                 waiting_metadata: false,
                 resolved_metadata: None,
                 loading: true,
+                synced: false,
             },
         );
         cx.spawn(async move |this, cx| {
@@ -815,7 +622,6 @@ impl Root {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.spotify_actions.pending.remove(&request);
-                this.spotify_actions.initial_sync_generations.remove(&request);
                 cx.notify();
             });
         })
@@ -1080,21 +886,16 @@ impl Root {
             host_guild,
             dc_http::spotify::server_now_ms(),
         ) {
-            self.spotify_actions.host_gone_at = None;
-            self.spotify_actions
-                .initial_sync_generations
-                .insert(request, plan.generation);
+            if let Some(pending) = self.spotify_actions.pending.get_mut(&request) {
+                pending.synced = true;
+            }
             self.spotify_perform(request, Operation::SyncPlay(plan));
             self.update_spotify_member_subscription();
             self.spotify_sync_hint();
             self.spotify_presence_changed(cx);
         } else {
+            // `ea` returns without a session: nothing is shown.
             self.spotify_actions.pending.remove(&request);
-            self.put_app_toast(
-                "Host is playing a track that cannot be synced.".to_owned(),
-                false,
-                cx,
-            );
         }
         self.spotify_loading_changed();
         cx.notify();
@@ -1140,30 +941,6 @@ impl Root {
         body: &Value,
         cx: &mut Context<Self>,
     ) -> bool {
-        if let Some(generation) = key
-            .strip_prefix(SYNC_METADATA_KEY)
-            .and_then(|raw| raw.parse::<u64>().ok())
-        {
-            if body["type"].as_str() == Some("episode")
-                && let Some(sync) = self.stores.spotify.syncing_with().cloned()
-                && sync.generation == generation
-                && sync.resource == Resource::Track
-                && let Some((scope, act)) = self.stores.presence.spotify_activity_merged(sync.user_id)
-            {
-                let act = act.clone();
-                if let Some(plan) = self.stores.spotify.start_sync_with_metadata(
-                    sync.user_id,
-                    &act,
-                    body,
-                    scope.or(sync.host_guild_id),
-                    dc_http::spotify::server_now_ms(),
-                ) {
-                    self.spotify_perform(0, Operation::SyncPlay(plan));
-                    cx.notify();
-                }
-            }
-            return true;
-        }
         let Some(request) = key
             .strip_prefix(METADATA_KEY)
             .and_then(|id| id.parse().ok())
@@ -1174,71 +951,31 @@ impl Root {
         true
     }
 
-    fn rollback_initial_sync(&mut self, generation: Option<u64>, cx: &mut Context<Self>) {
-        if let Some(gen_id) = generation
-            && self.stores.spotify.rollback_sync(gen_id).is_some()
-        {
-            self.spotify_actions.host_gone_at = None;
-            self.spotify_actions.device_picker_open = false;
-            self.update_spotify_member_subscription();
-            self.spotify_sync_hint();
-            self.spotify_presence_changed(cx);
-        }
-    }
-
     pub(super) fn spotify_reply(&mut self, request: u64, reply: Reply, cx: &mut Context<Self>) {
         if request == 0 {
-            // Background sync reply (host track switch / seek / auto-drift).
-            let account = self
-                .stores
-                .spotify
-                .syncing_with()
-                .map(|sync| sync.account_id.clone());
-            match reply {
-                Reply::PremiumRequired | Reply::Failed(FailureReason::PremiumRequired) => {
-                    self.stop_listen_along(cx);
-                    self.spotify_actions.premium_dialog = true;
-                }
-                Reply::RateLimited(wait) | Reply::Failed(FailureReason::RateLimited(wait)) => {
-                    if let Some(acc) = account {
-                        let retry_at = dc_http::spotify::server_now_ms()
-                            .saturating_add(wait.as_millis().min(i64::MAX as u128) as i64);
-                        self.stores.spotify.set_sync_reconnecting(
-                            &acc,
-                            SyncIssue::RateLimited,
-                            Some(retry_at),
-                        );
-                    }
-                }
-                Reply::Failed(FailureReason::NoActiveDevice) => {
-                    if let Some(acc) = account {
-                        self.stores.spotify.set_sync_reconnecting(
-                            &acc,
-                            SyncIssue::DeviceUnavailable,
-                            None,
-                        );
-                    }
-                }
-                Reply::Failed(FailureReason::Transport | FailureReason::Status(_)) => {
-                    if let Some(acc) = account {
-                        self.stores
-                            .spotify
-                            .set_sync_reconnecting(&acc, SyncIssue::Transport, None);
-                    }
-                }
-                _ => {}
-            }
+            // Background commands share request 0 (the listen-along's plays when the host moves, its pause on
+            // leaving, device refreshes, player controls). Like `ZH` in module 655116, a failed play neither retries
+            // nor ends the listen-along nor shows anything.
             cx.notify();
             return;
         }
-        if !self.spotify_actions.pending.contains_key(&request) {
+        let Some(synced) = self
+            .spotify_actions
+            .pending
+            .get(&request)
+            .map(|pending| pending.synced)
+        else {
+            return;
+        };
+        // The listen-along's play is fire and forget (`ea` never catches `ZH`): whatever it answers, the session
+        // stays as it is and only the click completes.
+        if synced {
+            self.spotify_actions.pending.remove(&request);
+            self.spotify_loading_changed();
+            cx.notify();
             return;
         }
-        let initial_gen = self
-            .spotify_actions
-            .initial_sync_generations
-            .remove(&request);
-        // If an optimistic play/sync hit `404 NoActiveDevice` (e.g. stale Computer device after Spotify closed)
+        // If an optimistic play hit `404 NoActiveDevice` (e.g. stale Computer device after Spotify closed)
         // and the `spotify:` protocol is registered, auto-launch Spotify Desktop and wait for its device.
         if matches!(reply, Reply::Failed(FailureReason::NoActiveDevice))
             && self.stores.spotify.protocol_registered()
@@ -1246,9 +983,8 @@ impl Root {
                 .spotify_actions
                 .pending
                 .get(&request)
-                .is_some_and(|pending| !pending.launched_protocol)
+                .is_some_and(|pending| !pending.launched_protocol && !pending.sync)
         {
-            self.rollback_initial_sync(initial_gen, cx);
             if let Some(pending) = self.spotify_actions.pending.get_mut(&request) {
                 pending.launched_protocol = true;
             }
@@ -1256,24 +992,18 @@ impl Root {
             cx.notify();
             return;
         }
-        match resolve_reply_outcome(reply, initial_gen) {
+        match resolve_reply_outcome(reply) {
             ReplyOutcome::BeginSync => self.spotify_begin_sync(request, cx),
-            ReplyOutcome::OpenPremium { rollback } => {
+            ReplyOutcome::OpenPremium => {
                 self.spotify_actions.pending.remove(&request);
-                self.rollback_initial_sync(rollback, cx);
                 self.spotify_actions.premium_dialog = true;
             }
             ReplyOutcome::RemovePending => {
                 self.spotify_actions.pending.remove(&request);
             }
-            ReplyOutcome::Toast { message, rollback } => {
+            ReplyOutcome::Toast { message } => {
                 self.spotify_actions.pending.remove(&request);
-                self.rollback_initial_sync(rollback, cx);
                 self.put_app_toast(message, false, cx);
-            }
-            ReplyOutcome::Rollback { rollback } => {
-                self.spotify_actions.pending.remove(&request);
-                self.rollback_initial_sync(rollback, cx);
             }
             ReplyOutcome::Ignore => {}
         }
@@ -1483,28 +1213,16 @@ impl Root {
         };
 
         if let Some(sync) = self.stores.spotify.syncing_with() {
+            // `pZ`: the party of the shared party id; `pQ` shows the bar only while it has more than one member.
             let mut party_members = self.stores.presence.party_members(&sync.party_id);
-            if !party_members.contains(&sync.user_id) {
-                party_members.insert(0, sync.user_id);
-            }
             if let Some(my_id) = me
                 && !party_members.contains(&my_id)
             {
                 party_members.push(my_id);
             }
-
-            let is_drifted = matches!(sync.phase, SyncPhase::Drifted { .. });
-            let (subtext, subtext_warn) = match &sync.phase {
-                SyncPhase::Synced => (dc_intl::t("0ZHLIi").to_owned(), false),
-                SyncPhase::Drifted { .. } => {
-                    let (label, _) = format_drift_badge(&sync.phase, sync.last_drift_ms);
-                    (label, true)
-                }
-                _ => {
-                    let (label, tone) = format_drift_badge(&sync.phase, sync.last_drift_ms);
-                    (label, tone == BadgeTone::Warning)
-                }
-            };
+            if party_members.len() <= 1 {
+                return None;
+            }
 
             let stop_btn = self.with_tip(
                 "listen-along-stop-tip",
@@ -1517,133 +1235,6 @@ impl Root {
                 cx,
             );
 
-            let picker_open = self.spotify_actions.device_picker_open;
-            let device_picker = picker_open.then(|| {
-                let devices: Vec<(String, String, String, String, bool)> = self
-                    .stores
-                    .spotify
-                    .unrestricted_devices()
-                    .into_iter()
-                    .map(|(acc, dev)| {
-                        let label = if dev.name.is_empty() {
-                            if dev.kind.is_empty() {
-                                dev.id.clone()
-                            } else {
-                                dev.kind.clone()
-                            }
-                        } else {
-                            dev.name.clone()
-                        };
-                        (
-                            acc.to_owned(),
-                            dev.id.clone(),
-                            label,
-                            dev.kind.clone(),
-                            dev.active,
-                        )
-                    })
-                    .collect();
-                let mut list = div()
-                    .mt(px(6.))
-                    .pt(px(6.))
-                    .border_t_1()
-                    .border_color(color("--border-subtle"))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.));
-                if devices.is_empty() {
-                    list = list.child(
-                        div()
-                            .px(px(6.))
-                            .py(px(4.))
-                            .text_size(px(12.))
-                            .text_color(color("--text-muted"))
-                            .child("No available Spotify devices"),
-                    );
-                } else {
-                    for (idx, (acc, dev_id, label, kind, is_active)) in
-                        devices.into_iter().enumerate()
-                    {
-                        list = list.child(
-                            div()
-                                .id(SharedString::from(format!("listen-along-dev-{idx}")))
-                                .px(px(6.))
-                                .py(px(4.))
-                                .rounded(px(4.))
-                                .cursor_pointer()
-                                .when(is_active, |d| d.bg(color("--background-mod-subtle")))
-                                .hover(|s| s.bg(color("--background-mod-normal")))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(6.))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .size(px(6.))
-                                                .rounded_full()
-                                                .bg(if is_active {
-                                                    color("--status-positive")
-                                                } else {
-                                                    color("--background-mod-strong")
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(px(12.))
-                                                .font_weight(FontWeight(if is_active {
-                                                    600.
-                                                } else {
-                                                    500.
-                                                }))
-                                                .text_color(if is_active {
-                                                    color("--text-strong")
-                                                } else {
-                                                    color("--text-default")
-                                                })
-                                                .child(label),
-                                        ),
-                                )
-                                .when(!kind.is_empty(), |row| {
-                                    row.child(
-                                        div()
-                                            .flex_none()
-                                            .text_size(px(11.))
-                                            .text_color(color("--text-muted"))
-                                            .child(kind),
-                                    )
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.spotify_actions.device_picker_open = false;
-                                    this.stores.spotify.dispatch(
-                                        "SPOTIFY_SET_ACTIVE_DEVICE",
-                                        &json!({"accountId": acc, "deviceId": dev_id}),
-                                        dc_http::spotify::server_now_ms(),
-                                    );
-                                    this.spotify_perform(
-                                        0,
-                                        Operation::Transfer {
-                                            account: acc.clone(),
-                                            device: dev_id.clone(),
-                                        },
-                                    );
-                                    this.resync_listen_along(cx);
-                                    cx.notify();
-                                })),
-                        );
-                    }
-                }
-                list
-            });
-
             return Some(
                 div()
                     .id("spotify-listen-along-bar")
@@ -1654,78 +1245,40 @@ impl Root {
                     .border_b_1()
                     .border_color(color("--border-subtle"))
                     .flex()
-                    .flex_col()
-                    .on_mouse_up(
-                        gpui::MouseButton::Right,
-                        cx.listener(|this, _, _, cx| {
-                            this.spotify_actions.device_picker_open =
-                                !this.spotify_actions.device_picker_open;
-                            if this.spotify_actions.device_picker_open {
-                                for account in this.stores.spotify.connected_account_ids() {
-                                    this.spotify_perform(0, Operation::RefreshDevices(account));
-                                }
-                            }
-                            cx.notify();
-                            cx.stop_propagation();
-                        }),
-                    )
+                    .items_center()
                     .child(
                         div()
-                            .w_full()
+                            .min_w(px(0.))
                             .flex()
-                            .items_center()
+                            .flex_col()
                             .child(
                                 div()
-                                    .min_w(px(0.))
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(px(14.))
-                                            .line_height(px(18.))
-                                            .font_weight(FontWeight(500.))
-                                            .text_color(color("--text-strong"))
-                                            .child(dc_intl::t("RZufbH")),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("listen-along-subtext")
-                                            .truncate()
-                                            .text_size(px(12.))
-                                            .line_height(px(14.))
-                                            .font_weight(FontWeight(500.))
-                                            .text_color(if subtext_warn {
-                                                color("--text-feedback-warning")
-                                            } else {
-                                                color("--text-subtle")
-                                            })
-                                            .when(is_drifted, |d| {
-                                                d.cursor_pointer().on_click(cx.listener(
-                                                    |this, _, _, cx| {
-                                                        this.resync_listen_along(cx);
-                                                    },
-                                                ))
-                                            })
-                                            .child(subtext),
-                                    ),
+                                    .truncate()
+                                    .text_size(px(14.))
+                                    .line_height(px(18.))
+                                    .font_weight(FontWeight(500.))
+                                    .text_color(color("--text-strong"))
+                                    .child(dc_intl::t("RZufbH")),
                             )
-                            .child(self.party_avatar_stack(
-                                &party_members,
-                                Some(sync.user_id),
-                                4,
-                                cx,
-                            ))
                             .child(
                                 div()
-                                    .flex_none()
-                                    .ml(px(4.))
-                                    .flex()
-                                    .items_center()
-                                    .child(stop_btn),
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .line_height(px(14.))
+                                    .font_weight(FontWeight(500.))
+                                    .text_color(color("--text-subtle"))
+                                    .child(dc_intl::t("0ZHLIi")),
                             ),
                     )
-                    .children(device_picker)
+                    .child(self.party_avatar_stack(&party_members, Some(sync.user_id), 4, cx))
+                    .child(
+                        div()
+                            .flex_none()
+                            .ml(px(4.))
+                            .flex()
+                            .items_center()
+                            .child(stop_btn),
+                    )
                     .into_any_element(),
             );
         }
@@ -2071,40 +1624,44 @@ mod tests {
             Reply::Failed(FailureReason::Transport),
             Reply::Failed(FailureReason::DeviceIgnored),
         ] {
-            let outcome = resolve_reply_outcome(transient, None);
+            let outcome = resolve_reply_outcome(transient);
             assert!(
-                matches!(outcome, ReplyOutcome::Toast { rollback: None, .. }),
+                matches!(outcome, ReplyOutcome::Toast { .. }),
                 "transient error {transient:?} must show toast, not open premium modal: {outcome:?}"
             );
         }
+        for premium in [
+            Reply::Premium(false),
+            Reply::PremiumRequired,
+            Reply::Failed(FailureReason::PremiumRequired),
+        ] {
+            assert_eq!(resolve_reply_outcome(premium), ReplyOutcome::OpenPremium);
+        }
         assert_eq!(
-            resolve_reply_outcome(Reply::Premium(false), Some(7)),
-            ReplyOutcome::OpenPremium { rollback: Some(7) }
-        );
-        assert_eq!(
-            resolve_reply_outcome(Reply::PremiumRequired, Some(8)),
-            ReplyOutcome::OpenPremium { rollback: Some(8) }
-        );
-        assert_eq!(
-            resolve_reply_outcome(Reply::Failed(FailureReason::PremiumRequired), Some(9)),
-            ReplyOutcome::OpenPremium { rollback: Some(9) }
+            resolve_reply_outcome(Reply::Played),
+            ReplyOutcome::RemovePending
         );
     }
 
-    #[test]
-    fn failed_initial_sync_rolls_back_syncing_and_played_removes_pending() {
-        assert_eq!(
-            resolve_reply_outcome(Reply::Played, Some(1)),
-            ReplyOutcome::RemovePending
-        );
-        let outcome = resolve_reply_outcome(Reply::Failed(FailureReason::DeviceIgnored), Some(1));
-        assert!(matches!(
-            outcome,
-            ReplyOutcome::Toast {
-                rollback: Some(1),
-                ..
-            }
-        ));
+    fn pending(user: Id, sync: bool, synced: bool) -> Pending {
+        Pending {
+            user,
+            activity: Value::Null,
+            sync,
+            surface: Surface::Popout,
+            account: Some("a".to_owned()),
+            track_before: None,
+            waiting_auth: false,
+            waiting_devices: None,
+            launched_protocol: false,
+            waiting_metadata: false,
+            resolved_metadata: None,
+            loading: true,
+            synced,
+        }
+    }
+
+    fn store_in(state: &str) -> dc_state::spotify::SpotifyStore {
         let mut store = dc_state::spotify::SpotifyStore::default();
         store.dispatch(
             "READY",
@@ -2117,14 +1674,91 @@ mod tests {
             &json!({"accountId":"a","devices":[{"id":"pc","type":"Computer","is_active":true}]}),
             0,
         );
-        let act = json!({"type":2,"name":"Spotify","sync_id":"trk","party":{"id":"spotify:2"},"timestamps":{"start":1000}});
-        let play = store.start_sync(2, &act, 2000).unwrap();
-        assert!(store.syncing_with().is_some());
-        // Wrong generation is ignored; matching generation rolls back syncing.
-        assert!(store.rollback_sync(play.generation + 99).is_none());
-        assert!(store.syncing_with().is_some());
-        assert_eq!(store.rollback_sync(play.generation), Some((2, None)));
-        assert!(store.syncing_with().is_none());
+        let host = json!({"type":2,"name":"Spotify","sync_id":"trk","party":{"id":"spotify:2"},
+            "timestamps":{"start":1_000,"end":201_000}});
+        store.start_sync(2, &host, 2_000).unwrap();
+        let frame = |track: &str, playing: bool, position: i64| {
+            json!({"accountId":"a","isPlaying":playing,"track":{"id":track,"duration":200_000},
+                "position":position,"device":{"id":"pc","type":"Computer"}})
+        };
+        let gone = json!({"user":{"id":"2"},"status":"online","activities":[]});
+        match state {
+            "playing" => store.dispatch("SPOTIFY_PLAYER_STATE", &frame("trk", true, 1_000), 2_000),
+            "host paused" => {
+                store.dispatch("SPOTIFY_PLAYER_STATE", &frame("trk", true, 1_000), 2_000);
+                store.presence_step(&gone, 3_000);
+            }
+            "host gone" => {
+                store.presence_step(&json!({"user":{"id":"2"},"status":"offline"}), 3_000);
+            }
+            // The play was refused or rate limited: the listener's player stayed on its own paused track.
+            "play failed" | "rate limited" => {
+                store.dispatch("SPOTIFY_PLAYER_STATE", &frame("mine", false, 40_000), 3_000);
+            }
+            other => panic!("{other}"),
+        }
+        store
+    }
+
+    /// Leaving from every state ends the session, drops both timers, sends the worker what ends its in-flight sync
+    /// command, clears the worker's probe hint, and drops pending listen-along clicks so a late reply cannot start
+    /// it again.
+    #[test]
+    fn leaving_from_every_state_tears_down_session_worker_and_bar() {
+        for state in [
+            "playing",
+            "host paused",
+            "host gone",
+            "play failed",
+            "rate limited",
+        ] {
+            let mut store = store_in(state);
+            let mut hint = None;
+            let desired = store
+                .syncing_with()
+                .map(|sync| (sync.account_id.clone(), true, sync.host_end_ms));
+            assert_eq!(sync_hint_commands(&mut hint, desired).len(), 1, "{state}");
+            let mut clicks = HashMap::new();
+            clicks.insert(1, pending(2, true, true));
+            clicks.insert(2, pending(3, true, false));
+            clicks.insert(3, pending(4, false, false));
+
+            let action = store.end_sync();
+            assert!(action.is_some(), "{state}");
+            let operations = leave_operations(&mut clicks, action.as_ref(), Some("pc".to_owned()));
+
+            assert!(store.syncing_with().is_none(), "{state}");
+            assert_eq!(store.listen_along_stop_ms(), None, "{state}");
+            assert_eq!(store.host_gone_ms(), None, "{state}");
+            let mut keys: Vec<_> = clicks.keys().copied().collect();
+            keys.sort_unstable();
+            assert_eq!(keys, [3], "{state}: only the plain play click is left");
+            let pauses_shared = matches!(state, "playing" | "host paused");
+            match operations.as_slice() {
+                [Operation::SyncPause { account, device }] if pauses_shared => {
+                    assert_eq!((account.as_str(), device.as_deref()), ("a", Some("pc")));
+                }
+                [Operation::SyncStop { account }] if !pauses_shared => assert_eq!(account, "a"),
+                other => panic!("{state}: {} operations", other.len()),
+            }
+            match sync_hint_commands(&mut hint, None).as_slice() {
+                [
+                    Command::SetSyncing {
+                        account,
+                        syncing: false,
+                        host_end_ms: None,
+                    },
+                ] => assert_eq!(account, "a", "{state}"),
+                other => panic!("{state}: {} hint commands", other.len()),
+            }
+            assert!(hint.is_none(), "{state}");
+            // Leaving again finds nothing and sends nothing.
+            assert!(store.end_sync().is_none(), "{state}");
+            assert!(
+                leave_operations(&mut clicks, None, None).is_empty(),
+                "{state}"
+            );
+        }
     }
 
     #[test]
@@ -2144,52 +1778,5 @@ mod tests {
         let (scope, picked) = resolve_latest_sync_activity(&presence, 2, &stale);
         assert_eq!(scope, Some(77));
         assert_eq!(picked["sync_id"], "freshTrack");
-    }
-
-    #[test]
-    fn drift_badge_formats_all_sync_phases() {
-        assert_eq!(
-            format_drift_badge(&SyncPhase::Synced, Some(-200)),
-            ("In sync (±0.2s)".to_owned(), BadgeTone::Positive)
-        );
-        assert_eq!(
-            format_drift_badge(
-                &SyncPhase::Starting {
-                    generation: 1,
-                    deadline_ms: 0
-                },
-                None
-            ),
-            ("Syncing…".to_owned(), BadgeTone::Neutral)
-        );
-        assert_eq!(
-            format_drift_badge(
-                &SyncPhase::HostPaused {
-                    since_ms: 0,
-                    offline: false,
-                    paused_locally: true
-                },
-                None
-            ),
-            ("Host paused".to_owned(), BadgeTone::Warning)
-        );
-        assert_eq!(
-            format_drift_badge(&SyncPhase::HostLocalFile, None),
-            ("Local file".to_owned(), BadgeTone::Neutral)
-        );
-        assert_eq!(
-            format_drift_badge(&SyncPhase::Drifted { drift_ms: 14_200 }, Some(14_200)),
-            ("Out of sync (+14s)".to_owned(), BadgeTone::Warning)
-        );
-        assert_eq!(
-            format_drift_badge(
-                &SyncPhase::Reconnecting {
-                    reason: SyncIssue::SocketDisconnected,
-                    retry_at_ms: None
-                },
-                None
-            ),
-            ("Reconnecting…".to_owned(), BadgeTone::Warning)
-        );
     }
 }

@@ -40,6 +40,8 @@ pub struct BoxStyle {
     pub icon_art: Option<IconArt>,
     /// Pieces of one group light up together while the pointer is over any of them.
     pub group: Option<u64>,
+    /// Whether a long box may wrap across lines (inline code spans).
+    pub wrap: bool,
 }
 
 /// A non-svg icon of a box: a picture with its corner radius, or a short text centred on a round background.
@@ -999,6 +1001,82 @@ fn split_long_word_slices(
     slices
 }
 
+/// Plans line-by-line byte ranges `(new_line_before, start, end)` for a wrappable inline box (such as
+/// `code.inline`), coalescing consecutive words on the same line into a single box fragment and splitting
+/// oversized unbreakable tokens with [`split_long_word_slices`].
+fn plan_wrapped_boxed_lines(
+    seg_text: &str,
+    words: &[(usize, &str, Option<u8>)],
+    start_x: f32,
+    limit: f32,
+    chrome: f32,
+    measure: impl Fn(&str) -> f32,
+) -> Vec<(bool, usize, usize)> {
+    let inner_limit = (limit - chrome).max(1.);
+    let mut line_x = start_x;
+    let mut out: Vec<(bool, usize, usize)> = Vec::new();
+    let mut current: Option<(bool, usize, usize, Option<u8>)> = None;
+    let mut pending_nl = false;
+
+    for &(at, word, level) in words {
+        let end = at + word.len();
+        if let Some((nl, s, e, cur_level)) = current {
+            if at == e && level == cur_level {
+                if line_x + measure(&seg_text[s..end]) + chrome <= limit {
+                    current = Some((nl, s, end, cur_level));
+                    continue;
+                }
+            } else {
+                let cur_w = measure(&seg_text[s..e]) + chrome;
+                if line_x + cur_w + measure(word) + chrome <= limit {
+                    out.push((nl, s, e));
+                    line_x += cur_w;
+                    current = Some((false, at, end, level));
+                    continue;
+                }
+            }
+            out.push((nl, s, e));
+            current = None;
+            line_x = 0.;
+            pending_nl = true;
+        }
+
+        let word_w = measure(word) + chrome;
+        if line_x + word_w <= limit {
+            current = Some((pending_nl, at, end, level));
+            pending_nl = false;
+        } else {
+            if line_x > 0. {
+                line_x = 0.;
+                pending_nl = true;
+            }
+            if word_w <= limit {
+                current = Some((pending_nl, at, end, level));
+                pending_nl = false;
+            } else {
+                let slices = split_long_word_slices(word, inner_limit, &measure);
+                let last = slices.len().saturating_sub(1);
+                for (i, (sub_at, sub)) in slices.into_iter().enumerate() {
+                    let sub_start = at + sub_at;
+                    let sub_end = sub_start + sub.len();
+                    if i < last {
+                        out.push((pending_nl, sub_start, sub_end));
+                        line_x = 0.;
+                        pending_nl = true;
+                    } else {
+                        current = Some((pending_nl, sub_start, sub_end, level));
+                        pending_nl = false;
+                    }
+                }
+            }
+        }
+    }
+    if let Some((nl, s, e, _)) = current {
+        out.push((nl, s, e));
+    }
+    out
+}
+
 struct SegmentBox {
     max_width: Option<Pixels>,
     truncate: bool,
@@ -1041,7 +1119,8 @@ fn lay_out_segment(
         );
         return true;
     }
-    if fits || piece.boxed.is_some() || seg_text.is_empty() {
+    let boxed_wrap = piece.boxed.as_ref().is_some_and(|style| style.wrap);
+    if fits || (piece.boxed.is_some() && !boxed_wrap) || seg_text.is_empty() {
         // Text that changes direction is cut where the level changes, so each part is one shaped fragment.
         if piece.boxed.is_none()
             && let Some(levels) = laid.bidi.clone()
@@ -1076,6 +1155,43 @@ fn lay_out_segment(
         return false;
     }
     let levels = laid.bidi.clone();
+    if boxed_wrap && let Some(limit) = cfg.max_width {
+        let words: Vec<(usize, &str, Option<u8>)> = split_words(levels.as_deref(), seg_text, seg_offset)
+            .into_iter()
+            .map(|(at, word)| {
+                let level = levels
+                    .as_deref()
+                    .map(|bidi| bidi.level_at(seg_offset + at));
+                (at, word, level)
+            })
+            .collect();
+        let chrome = f32::from(cfg.padding.0 + cfg.padding.1 + cfg.icon);
+        let planned = plan_wrapped_boxed_lines(
+            seg_text,
+            &words,
+            f32::from(*x),
+            f32::from(limit),
+            chrome,
+            |sub| f32::from(shape(piece, sub, window).width),
+        );
+        for (new_line, start, end) in planned {
+            if new_line {
+                laid.lines += 1;
+                *x = px(0.);
+            }
+            let shaped = shape(piece, &seg_text[start..end], window);
+            place(
+                laid,
+                x,
+                None,
+                (shaped, index, seg_offset + start),
+                cfg.padding,
+                cfg.icon,
+                false,
+            );
+        }
+        return false;
+    }
     for (at, word) in split_words(levels.as_deref(), seg_text, seg_offset) {
         let shaped = shape(piece, word, window);
         let trimmed_len = word.trim_end_matches([' ', '\t']).len();
@@ -3502,5 +3618,60 @@ mod tests {
         let row_a = hover_key(&piece, &fragment, PressTarget::Position(52, 88));
         let row_b = hover_key(&piece, &fragment, PressTarget::Position(52, 132));
         assert_ne!(row_a, row_b);
+    }
+
+    #[test]
+    fn wrapped_inline_code_coalesces_words_per_line_and_splits_long_tokens() {
+        use super::{plan_wrapped_boxed_lines, words};
+
+        // 10px per char, 8px horizontal chrome, 120px max width -> 112px (11 chars) per line.
+        let measure = |s: &str| (s.chars().count() as f32) * 10.;
+        let chrome = 8.;
+        let limit = 120.;
+
+        let text = "alpha beta gamma delta";
+        let w: Vec<(usize, &str, Option<u8>)> = words(text)
+            .into_iter()
+            .map(|(at, word)| (at, word, None))
+            .collect();
+        let planned = plan_wrapped_boxed_lines(text, &w, 0., limit, chrome, measure);
+        let lines: Vec<(bool, &str)> = planned
+            .iter()
+            .map(|&(nl, s, e)| (nl, &text[s..e]))
+            .collect();
+        assert_eq!(
+            lines,
+            vec![(false, "alpha beta "), (true, "gamma delta")]
+        );
+        for &(_, s, e) in &planned {
+            assert!(measure(&text[s..e]) + chrome <= limit);
+        }
+
+        // A single long unbreakable token starting mid-line moves to a new line and splits within limit.
+        let long = "abcdefghijklmnopqrstuvwxyz";
+        let lw: Vec<(usize, &str, Option<u8>)> = words(long)
+            .into_iter()
+            .map(|(at, word)| (at, word, None))
+            .collect();
+        let planned_long = plan_wrapped_boxed_lines(long, &lw, 40., limit, chrome, measure);
+        let long_lines: Vec<(bool, &str)> = planned_long
+            .iter()
+            .map(|&(nl, s, e)| (nl, &long[s..e]))
+            .collect();
+        assert_eq!(
+            long_lines,
+            vec![
+                (true, "abcdefghijk"),
+                (true, "lmnopqrstuv"),
+                (true, "wxyz"),
+            ]
+        );
+        for &(_, s, e) in &planned_long {
+            assert!(measure(&long[s..e]) + chrome <= limit);
+        }
+
+        // Inline code box opts into wrapping while mention pills stay atomic.
+        assert!(crate::ui::inline_code_box().wrap);
+        assert!(!crate::ui::pill(2., 3., "--mention-background").wrap);
     }
 }

@@ -44,6 +44,7 @@ impl Root {
             group_dm,
             group_edit,
             group_leave,
+            group_transfer_owner,
             invite,
             forward,
             report,

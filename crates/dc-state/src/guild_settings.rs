@@ -12,6 +12,10 @@ pub const ONLY_MENTIONS: u64 = 1;
 pub const NO_MESSAGES: u64 = 2;
 pub const INHERIT: u64 = 3;
 
+/// `ChannelNotificationSettingsFlags` (module 355097 `vv`).
+pub const NEW_FORUM_THREADS_OFF: u64 = 1 << 13;
+pub const NEW_FORUM_THREADS_ON: u64 = 1 << 14;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Override {
     pub flags: u64,
@@ -180,6 +184,31 @@ impl GuildSettingsStore {
             .get(&guild)
             .is_some_and(|settings| mute_active(settings.muted, settings.mute_end, now))
     }
+
+    /// `UserGuildSettingsStore.getNewForumThreadsCreated` (module 543465):
+    /// explicit `NEW_FORUM_THREADS_ON` / `NEW_FORUM_THREADS_OFF` override flags win, otherwise
+    /// falls back to whether the channel's resolved message notifications are `ALL_MESSAGES`.
+    pub fn new_forum_threads_created(&self, guild: Id, channel: Id, category: Option<Id>) -> bool {
+        let flags = self.channel(guild, channel).flags;
+        if flags & NEW_FORUM_THREADS_ON != 0 {
+            return true;
+        }
+        if flags & NEW_FORUM_THREADS_OFF != 0 {
+            return false;
+        }
+        self.resolved(guild, channel, category) == ALL_MESSAGES
+    }
+
+    /// `setForumThreadsCreated` (module 832712): sets `NEW_FORUM_THREADS_ON` and clears
+    /// `NEW_FORUM_THREADS_OFF` when `enabled`, or vice versa.
+    pub fn set_new_forum_threads_flags(flags: u64, enabled: bool) -> u64 {
+        let (set, clear) = if enabled {
+            (NEW_FORUM_THREADS_ON, NEW_FORUM_THREADS_OFF)
+        } else {
+            (NEW_FORUM_THREADS_OFF, NEW_FORUM_THREADS_ON)
+        };
+        (flags & !clear) | set
+    }
 }
 
 #[cfg(test)]
@@ -250,5 +279,31 @@ mod tests {
             "guild_id": "12", "muted": false, "mute_config": null
         }));
         assert!(!store.is_guild_muted(12, before));
+    }
+
+    #[test]
+    fn new_forum_threads_created_follows_flags_and_resolved_fallback() {
+        let mut store = GuildSettingsStore::default();
+        store.update(&json!({
+            "guild_id": "1",
+            "message_notifications": ALL_MESSAGES,
+            "channel_overrides": [
+                {"channel_id": "10", "message_notifications": ONLY_MENTIONS, "flags": 0},
+                {"channel_id": "11", "message_notifications": NO_MESSAGES, "flags": NEW_FORUM_THREADS_ON},
+                {"channel_id": "12", "message_notifications": ALL_MESSAGES, "flags": NEW_FORUM_THREADS_OFF}
+            ]
+        }));
+        // No explicit flag: falls back to resolved level == ALL_MESSAGES.
+        assert!(store.new_forum_threads_created(1, 99, None));
+        assert!(!store.new_forum_threads_created(1, 10, None));
+        // Explicit flags override resolved level.
+        assert!(store.new_forum_threads_created(1, 11, None));
+        assert!(!store.new_forum_threads_created(1, 12, None));
+        // Toggling flags preserves unrelated bits (e.g. OPT_IN_ENABLED = 1 << 12).
+        let base = 1u64 << 12;
+        let on = GuildSettingsStore::set_new_forum_threads_flags(base | NEW_FORUM_THREADS_OFF, true);
+        assert_eq!(on, base | NEW_FORUM_THREADS_ON);
+        let off = GuildSettingsStore::set_new_forum_threads_flags(on, false);
+        assert_eq!(off, base | NEW_FORUM_THREADS_OFF);
     }
 }

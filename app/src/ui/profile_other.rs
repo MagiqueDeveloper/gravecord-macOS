@@ -482,9 +482,12 @@ impl Root {
                                             this.profile = None;
                                             this.open_full_profile(id, window, cx);
                                         }))
-                                        .child(self.profile_avatar(&user, &presence, cx))
-                                        .child(super::profile::popout_avatar_hover_overlay(
+                                        .child(self.profile_avatar_hoverable(
+                                            &user,
+                                            self.guild,
+                                            &presence,
                                             "other-popout-avatar",
+                                            cx,
                                         )),
                                     cx,
                                 ),

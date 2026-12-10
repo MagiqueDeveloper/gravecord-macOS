@@ -5,8 +5,9 @@
 use super::{Config, Output, Profile};
 use crate::mfrt::Runtime;
 use crate::throttle::Waiter as HighResWaiter;
-use crate::{Error, Result, h264};
+use crate::{Error, Result, VideoCodec, av1_obu, h264, hevc};
 use std::collections::VecDeque;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use windows::{
     Win32::{
@@ -28,12 +29,56 @@ const INPUT_WAIT_INTERVALS: u32 = 1;
 const OUTPUT_WAIT: Duration = Duration::from_millis(25);
 const WAIT_POLL: Duration = Duration::from_millis(1);
 
+fn codec_subtype(codec: VideoCodec) -> Result<GUID> {
+    match codec {
+        VideoCodec::H264 => Ok(MFVideoFormat_H264),
+        VideoCodec::Hevc => Ok(MFVideoFormat_HEVC),
+        VideoCodec::Av1 => Ok(MFVideoFormat_AV1),
+        _ => Err(Error::Unsupported(
+            "hardware encoder does not support this video codec",
+        )),
+    }
+}
+
+/// Probes whether Windows has at least one hardware encoder MFT registered for `codec` (cached per codec).
+pub(super) fn probe_hardware_encoder(codec: VideoCodec) -> bool {
+    let slot = match codec {
+        VideoCodec::H264 => {
+            static H264: OnceLock<bool> = OnceLock::new();
+            &H264
+        }
+        VideoCodec::Hevc => {
+            static HEVC: OnceLock<bool> = OnceLock::new();
+            &HEVC
+        }
+        VideoCodec::Av1 => {
+            static AV1: OnceLock<bool> = OnceLock::new();
+            &AV1
+        }
+        _ => return false,
+    };
+    *slot.get_or_init(|| {
+        let Ok(subtype) = codec_subtype(codec) else {
+            return false;
+        };
+        let Ok(_runtime) = Runtime::open() else {
+            return false;
+        };
+        // SAFETY: enumerates registered MFT metadata without activating any MFT DLLs.
+        let found = unsafe { mft_enum_all(subtype) }
+            .map(|list| !list.is_empty())
+            .unwrap_or(false);
+        tracing::debug!(codec = codec.label(), found, "probed MF hardware video encoder");
+        found
+    })
+}
+
 fn unavailable(what: &str, error: impl std::fmt::Display) -> Error {
-    Error::unavailable(format!("hardware H.264 encoder: {what}: {error}"))
+    Error::unavailable(format!("hardware video encoder: {what}: {error}"))
 }
 
 fn failed(what: &str, error: impl std::fmt::Display) -> Error {
-    Error::failed(format!("hardware H.264 encoder: {what}: {error}"))
+    Error::failed(format!("hardware video encoder: {what}: {error}"))
 }
 
 const SAMPLE_POOL_LIMIT: usize = 4;
@@ -106,6 +151,8 @@ pub(super) struct Encoder {
     pending_outputs: VecDeque<Output>,
     force_next_keyframe: bool,
     sequence_header: Vec<u8>,
+    video_codec: VideoCodec,
+    output_subtype: GUID,
     waiter: HighResWaiter,
 }
 
@@ -449,13 +496,15 @@ impl Encoder {
     /// zero-copy D3D11 surface binding on candidates belonging to the preferred adapter first, then falls back cleanly
     /// to CPU-memory Media Foundation encoding without cross-adapter manager binding.
     pub(super) fn new_with_options(config: Config, options: OpenOptions) -> Result<Self> {
+        let subtype = codec_subtype(config.codec)?;
+        let codec_label = config.codec.label();
         let _runtime = Runtime::open()?;
         let preferred = options.preferred.resolve();
-        let mut last = Error::unavailable("no hardware H.264 encoder");
+        let mut last = Error::unavailable(format!("no hardware {codec_label} encoder"));
 
         if let Some(manager_raw) = options.d3d11_manager.filter(|&ptr| ptr != 0) {
             // SAFETY: enumerates metadata only; never calls `ActivateObject` on non-matching GPUs for D3D11 binding.
-            let d3d_candidates = unsafe { d3d11_encoder_candidates(preferred) };
+            let d3d_candidates = unsafe { d3d11_encoder_candidates(preferred, subtype) };
             for (index, activate) in d3d_candidates.into_iter().enumerate() {
                 let name = unsafe { friendly_name(&activate) };
                 match Self::open(
@@ -469,21 +518,23 @@ impl Encoder {
                     Ok(encoder) => {
                         tracing::debug!(
                             index,
+                            codec = codec_label,
                             name = name.as_deref().unwrap_or("unknown"),
                             bitrate = config.bitrate,
                             width = config.width,
                             height = config.height,
                             fps = config.fps,
                             d3d11 = true,
-                            "hardware H.264 encoder opened"
+                            "hardware video encoder opened"
                         );
                         return Ok(encoder);
                     }
                     Err(error) => {
                         tracing::debug!(
                             index,
+                            codec = codec_label,
                             name = name.as_deref().unwrap_or("unknown"),
-                            "hardware H.264 encoder {index} refused D3D11 mode: {error}"
+                            "hardware {codec_label} encoder {index} refused D3D11 mode: {error}"
                         );
                         last = error;
                     }
@@ -495,7 +546,9 @@ impl Encoder {
         // the capture/primary adapter succeeds.
         if let Some(luid) = preferred.luid {
             // SAFETY: MFTEnum2 filters registered MFT metadata by `MFT_ENUM_ADAPTER_LUID`.
-            let luid_only = unsafe { rank_activates(mft_enum_for_luid(luid), true, preferred.vendor_id) };
+            let luid_only = unsafe {
+                rank_activates(mft_enum_for_luid(luid, subtype), true, preferred.vendor_id)
+            };
             for (index, activate) in luid_only.into_iter().enumerate() {
                 let name = unsafe { friendly_name(&activate) };
                 match Self::open(
@@ -509,21 +562,23 @@ impl Encoder {
                     Ok(encoder) => {
                         tracing::debug!(
                             index,
+                            codec = codec_label,
                             name = name.as_deref().unwrap_or("unknown"),
                             bitrate = config.bitrate,
                             width = config.width,
                             height = config.height,
                             fps = config.fps,
                             d3d11 = false,
-                            "hardware H.264 encoder opened"
+                            "hardware video encoder opened"
                         );
                         return Ok(encoder);
                     }
                     Err(error) => {
                         tracing::debug!(
                             index,
+                            codec = codec_label,
                             name = name.as_deref().unwrap_or("unknown"),
-                            "hardware H.264 encoder {index} refused the configuration: {error}"
+                            "hardware {codec_label} encoder {index} refused the configuration: {error}"
                         );
                         last = error;
                     }
@@ -532,7 +587,7 @@ impl Encoder {
         }
 
         // SAFETY: fallback enumeration across all adapters, ordered by preferred LUID/vendor without activating first.
-        let candidates = unsafe { hardware_encoders(preferred)? };
+        let candidates = unsafe { hardware_encoders(preferred, subtype)? };
         for (index, activate) in candidates.into_iter().enumerate() {
             let name = unsafe { friendly_name(&activate) };
             match Self::open(
@@ -546,21 +601,23 @@ impl Encoder {
                 Ok(encoder) => {
                     tracing::debug!(
                         index,
+                        codec = codec_label,
                         name = name.as_deref().unwrap_or("unknown"),
                         bitrate = config.bitrate,
                         width = config.width,
                         height = config.height,
                         fps = config.fps,
                         d3d11 = false,
-                        "hardware H.264 encoder opened"
+                        "hardware video encoder opened"
                     );
                     return Ok(encoder);
                 }
                 Err(error) => {
                     tracing::debug!(
                         index,
+                        codec = codec_label,
                         name = name.as_deref().unwrap_or("unknown"),
-                        "hardware H.264 encoder {index} refused the configuration: {error}"
+                        "hardware {codec_label} encoder {index} refused the configuration: {error}"
                     );
                     last = error;
                 }
@@ -645,23 +702,31 @@ impl Encoder {
                 "hardware H.264 encoder codec API configured (pre-negotiation)"
             );
 
-            // An encoder that refuses `High` falls back to `Main`; an encoder that refuses colour attributes gets the
-            // same profile without them.
-            let output_type = |profile: u32, colour: bool| -> Result<IMFMediaType> {
-                let output = video_type(config, MFVideoFormat_H264, colour, bt709)?;
+            let subtype = codec_subtype(config.codec)?;
+            // An encoder that refuses `High` falls back to `Main`; HEVC and AV1 fall back to omitting the explicit
+            // profile attribute so vendor MFTs that ignore/reject `MF_MT_MPEG2_PROFILE` still negotiate cleanly.
+            let output_type = |profile: Option<u32>, colour: bool| -> Result<IMFMediaType> {
+                let output = video_type(config, subtype, colour, bt709)?;
                 output
                     .SetUINT32(&MF_MT_AVG_BITRATE, config.bitrate)
                     .map_err(|e| unavailable("bitrate", e))?;
-                let _ = output.SetUINT32(&MF_MT_MPEG2_PROFILE, profile);
+                if let Some(profile) = profile {
+                    let _ = output.SetUINT32(&MF_MT_MPEG2_PROFILE, profile);
+                }
                 Ok(output)
             };
-            let profiles: &[u32] = match config.profile {
-                Profile::Baseline => &[eAVEncH264VProfile_Base.0 as u32],
-                Profile::Main => &[eAVEncH264VProfile_Main.0 as u32],
-                Profile::High => &[
-                    eAVEncH264VProfile_High.0 as u32,
-                    eAVEncH264VProfile_Main.0 as u32,
-                ],
+            let profiles: &[Option<u32>] = match config.codec {
+                VideoCodec::H264 => match config.profile {
+                    Profile::Baseline => &[Some(eAVEncH264VProfile_Base.0 as u32)],
+                    Profile::Main => &[Some(eAVEncH264VProfile_Main.0 as u32)],
+                    Profile::High => &[
+                        Some(eAVEncH264VProfile_High.0 as u32),
+                        Some(eAVEncH264VProfile_Main.0 as u32),
+                    ],
+                },
+                VideoCodec::Hevc => &[Some(eAVEncH265VProfile_Main_420_8.0 as u32), None],
+                VideoCodec::Av1 => &[Some(eAVEncAV1VProfile_Main_420_8.0 as u32), None],
+                _ => &[None],
             };
             let mut out_res: Option<windows::core::Error> = None;
             let mut negotiated_profile = profiles[0];
@@ -720,9 +785,10 @@ impl Encoder {
                 apply_codec_api(&codec, config, gop_override, clips_preset);
             let rb = readback_codec_api(&codec);
             tracing::debug!(
+                codec = config.codec.label(),
                 clips_preset,
                 content = ?config.content,
-                negotiated_profile,
+                negotiated_profile = ?negotiated_profile,
                 bt709,
                 post_q,
                 post_vbr,
@@ -733,7 +799,7 @@ impl Encoder {
                 max_bitrate = ?rb.max_bitrate,
                 buffer_size_bytes = ?rb.buffer_size_bytes,
                 b_pictures = ?rb.b_pictures,
-                "hardware H.264 encoder codec API readback (post-negotiation)"
+                "hardware video encoder codec API readback (post-negotiation)"
             );
             let sequence_header = transform
                 .GetOutputCurrentType(0)
@@ -797,6 +863,8 @@ impl Encoder {
                 pending_outputs: VecDeque::new(),
                 force_next_keyframe: false,
                 sequence_header,
+                video_codec: config.codec,
+                output_subtype: subtype,
                 waiter: HighResWaiter::new(),
             })
         }
@@ -1108,7 +1176,7 @@ impl Encoder {
                     }
                 };
                 index += 1;
-                if candidate.GetGUID(&MF_MT_SUBTYPE) != Ok(MFVideoFormat_H264) {
+                if candidate.GetGUID(&MF_MT_SUBTYPE) != Ok(self.output_subtype) {
                     continue;
                 }
                 match self.transform.SetOutputType(0, &candidate, 0) {
@@ -1178,7 +1246,13 @@ impl Encoder {
                     match sample_bytes(&sample, self.max_bytes)? {
                         SampleRead::Bytes(data) if data.is_empty() => Ok(OutputStep::NeedMoreInput),
                         SampleRead::Bytes(data) => {
-                            let keyframe = h264::is_keyframe(&data);
+                            let keyframe = is_keyframe_for_codec(self.video_codec, &data);
+                            if keyframe && self.sequence_header.is_empty() {
+                                let extracted = extract_sequence_header_for_codec(self.video_codec, &data);
+                                if !extracted.is_empty() {
+                                    self.sequence_header = extracted;
+                                }
+                            }
                             // The transform copies the input's time onto its output; without one, the newest input.
                             let at = sample
                                 .GetSampleTime()
@@ -1186,6 +1260,7 @@ impl Encoder {
                                 .or(self.last_time)
                                 .map_or(Duration::ZERO, from_sample_time);
                             let data = prepend_sequence_header_if_needed(
+                                self.video_codec,
                                 data,
                                 keyframe,
                                 &self.sequence_header,
@@ -1337,14 +1412,14 @@ unsafe fn collect_activates(
     }
 }
 
-unsafe fn mft_enum_for_luid(luid: u64) -> Vec<IMFActivate> {
+unsafe fn mft_enum_for_luid(luid: u64, subtype: GUID) -> Vec<IMFActivate> {
     let input = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
         guidSubtype: MFVideoFormat_NV12,
     };
     let output = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
-        guidSubtype: MFVideoFormat_H264,
+        guidSubtype: subtype,
     };
     // SAFETY: MFTEnum2 filters registered MFT metadata by `MFT_ENUM_ADAPTER_LUID` without activating objects.
     unsafe {
@@ -1377,7 +1452,7 @@ unsafe fn mft_enum_for_luid(luid: u64) -> Vec<IMFActivate> {
     }
 }
 
-unsafe fn mft_enum_all() -> Result<Vec<IMFActivate>> {
+unsafe fn mft_enum_all(subtype: GUID) -> Result<Vec<IMFActivate>> {
     // SAFETY: MFTEnumEx allocates the array of activation objects; we take them all, clear the array and free it.
     unsafe {
         let input = MFT_REGISTER_TYPE_INFO {
@@ -1386,7 +1461,7 @@ unsafe fn mft_enum_all() -> Result<Vec<IMFActivate>> {
         };
         let output = MFT_REGISTER_TYPE_INFO {
             guidMajorType: MFMediaType_Video,
-            guidSubtype: MFVideoFormat_H264,
+            guidSubtype: subtype,
         };
         let mut entries = std::ptr::null_mut();
         let mut count = 0;
@@ -1434,16 +1509,16 @@ unsafe fn rank_activates(
 
 /// Returns only candidates matching `preferred`'s adapter so a D3D11 device manager is never handed to a different
 /// GPU's MFT (which would load unrelated vendor DLLs or fail cross-adapter).
-unsafe fn d3d11_encoder_candidates(preferred: AdapterPreference) -> Vec<IMFActivate> {
+unsafe fn d3d11_encoder_candidates(preferred: AdapterPreference, subtype: GUID) -> Vec<IMFActivate> {
     // SAFETY: metadata enumeration only; `ActivateObject` is never invoked here.
     unsafe {
         if let Some(luid) = preferred.luid {
-            let by_luid = mft_enum_for_luid(luid);
+            let by_luid = mft_enum_for_luid(luid, subtype);
             if !by_luid.is_empty() {
                 return rank_activates(by_luid, true, preferred.vendor_id);
             }
         }
-        let Ok(all) = mft_enum_all() else {
+        let Ok(all) = mft_enum_all(subtype) else {
             return Vec::new();
         };
         if let Some(want_vendor) = preferred.vendor_id {
@@ -1463,9 +1538,9 @@ unsafe fn d3d11_encoder_candidates(preferred: AdapterPreference) -> Vec<IMFActiv
     }
 }
 
-/// Enumerates hardware H.264 encoder activation objects ordered by `preferred` adapter LUID and PCI vendor ID,
+/// Enumerates hardware encoder activation objects for `subtype` ordered by `preferred` adapter LUID and PCI vendor ID,
 /// keeping non-matching adapters as fallback without activating any MFT DLL up front.
-unsafe fn hardware_encoders(preferred: AdapterPreference) -> Result<Vec<IMFActivate>> {
+unsafe fn hardware_encoders(preferred: AdapterPreference, subtype: GUID) -> Result<Vec<IMFActivate>> {
     struct Entry {
         activate: IMFActivate,
         luid_match: bool,
@@ -1478,7 +1553,7 @@ unsafe fn hardware_encoders(preferred: AdapterPreference) -> Result<Vec<IMFActiv
         let mut combined: Vec<Entry> = Vec::new();
         let mut seen = Vec::new();
         if let Some(luid) = preferred.luid {
-            for activate in mft_enum_for_luid(luid) {
+            for activate in mft_enum_for_luid(luid, subtype) {
                 let key = activate_key(&activate);
                 let vendor_attr = mft_string_attr(&activate, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute);
                 let name = key.2.clone();
@@ -1491,7 +1566,7 @@ unsafe fn hardware_encoders(preferred: AdapterPreference) -> Result<Vec<IMFActiv
                 });
             }
         }
-        let all = match mft_enum_all() {
+        let all = match mft_enum_all(subtype) {
             Ok(all) => all,
             Err(_) if !combined.is_empty() => Vec::new(),
             Err(err) => return Err(err),
@@ -1512,7 +1587,7 @@ unsafe fn hardware_encoders(preferred: AdapterPreference) -> Result<Vec<IMFActiv
             });
         }
         if combined.is_empty() {
-            return Err(Error::unavailable("no hardware H.264 encoder"));
+            return Err(Error::unavailable("no hardware video encoder"));
         }
         let meta: Vec<(bool, Option<&str>, Option<&str>)> = combined
             .iter()
@@ -1528,8 +1603,45 @@ unsafe fn hardware_encoders(preferred: AdapterPreference) -> Result<Vec<IMFActiv
     }
 }
 
-/// Prepends an Annex B SPS/PPS sequence header to keyframes emitted without inline parameter sets.
+fn is_keyframe_for_codec(codec: VideoCodec, data: &[u8]) -> bool {
+    match codec {
+        VideoCodec::H264 => h264::is_keyframe(data),
+        VideoCodec::Hevc => hevc::is_keyframe(data),
+        VideoCodec::Av1 => av1_obu::is_keyframe(data),
+        _ => false,
+    }
+}
+
+fn has_sequence_header_for_codec(codec: VideoCodec, data: &[u8]) -> bool {
+    match codec {
+        VideoCodec::H264 => h264::has_parameter_sets(data),
+        VideoCodec::Hevc => hevc::has_parameter_sets(data),
+        VideoCodec::Av1 => av1_obu::has_sequence_header(data),
+        _ => true,
+    }
+}
+
+fn extract_sequence_header_for_codec(codec: VideoCodec, data: &[u8]) -> Vec<u8> {
+    match codec {
+        VideoCodec::H264 => {
+            let mut out = Vec::new();
+            for nal in h264::nals(data) {
+                if matches!(nal[0] & 31, h264::NAL_SPS | h264::NAL_PPS) {
+                    out.extend_from_slice(&[0, 0, 0, 1]);
+                    out.extend_from_slice(nal);
+                }
+            }
+            out
+        }
+        VideoCodec::Hevc => hevc::extract_parameter_sets(data),
+        VideoCodec::Av1 => av1_obu::extract_sequence_header(data),
+        _ => Vec::new(),
+    }
+}
+
+/// Prepends cached parameter sets / sequence header to keyframes emitted without inline headers.
 fn prepend_sequence_header_if_needed(
+    codec: VideoCodec,
     data: Vec<u8>,
     keyframe: bool,
     header: &[u8],
@@ -1537,7 +1649,7 @@ fn prepend_sequence_header_if_needed(
 ) -> Vec<u8> {
     if !keyframe
         || header.is_empty()
-        || h264::has_parameter_sets(&data)
+        || has_sequence_header_for_codec(codec, &data)
         || header.len().saturating_add(data.len()) > max_bytes
     {
         return data;
@@ -1786,23 +1898,41 @@ mod tests {
     fn keyframes_without_sps_pps_receive_sequence_header_and_others_stay_intact() {
         let header = [0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e, 0, 0, 0, 1, 0x68, 0xce];
         let idr_only = vec![0, 0, 0, 1, 0x65, 0x88, 0x84];
-        let out = prepend_sequence_header_if_needed(idr_only.clone(), true, &header, 1024);
+        let out = prepend_sequence_header_if_needed(
+            VideoCodec::H264,
+            idr_only.clone(),
+            true,
+            &header,
+            1024,
+        );
         assert!(h264::has_parameter_sets(&out));
         assert!(out.starts_with(&header));
         assert!(out.ends_with(&idr_only));
 
         // Frame already carrying SPS/PPS is untouched.
-        let untouched = prepend_sequence_header_if_needed(out.clone(), true, &header, 1024);
+        let untouched = prepend_sequence_header_if_needed(
+            VideoCodec::H264,
+            out.clone(),
+            true,
+            &header,
+            1024,
+        );
         assert_eq!(untouched, out);
 
         // Delta frame or oversized payload stays untouched.
         let delta = vec![0, 0, 0, 1, 0x41, 0x9a];
         assert_eq!(
-            prepend_sequence_header_if_needed(delta.clone(), false, &header, 1024),
+            prepend_sequence_header_if_needed(VideoCodec::H264, delta.clone(), false, &header, 1024),
             delta
         );
         assert_eq!(
-            prepend_sequence_header_if_needed(idr_only.clone(), true, &header, 16),
+            prepend_sequence_header_if_needed(
+                VideoCodec::H264,
+                idr_only.clone(),
+                true,
+                &header,
+                16
+            ),
             idr_only
         );
     }
@@ -1810,6 +1940,7 @@ mod tests {
     #[test]
     fn hardware_encoder_flushes_and_shuts_down_cleanly_on_drop() {
         let config = Config {
+            codec: VideoCodec::H264,
             width: 320,
             height: 180,
             fps: 30,
@@ -1917,6 +2048,7 @@ mod tests {
     #[ignore = "opens the machine's hardware H.264 encoder with Clips preset (High, PeakConstrainedVBR, BT.709)"]
     fn clips_preset_high_profile_vbr_bt709_probe() {
         let cfg = Config {
+            codec: VideoCodec::H264,
             width: 1920,
             height: 1080,
             fps: 60,

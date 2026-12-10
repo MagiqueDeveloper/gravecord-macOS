@@ -133,6 +133,9 @@ impl Root {
             let Some(page_body) = self.fetched.remove(key) else {
                 return;
             };
+            for item in page_body["items"].as_array().into_iter().flatten() {
+                self.stores.merge_message_users(&item["message"]);
+            }
             let messages = if let Some(existing) = self.fetched.get_mut(&pins_key(channel)) {
                 merge_pins_page(existing, page_body)
             } else {
@@ -148,12 +151,17 @@ impl Root {
             self.prefetch_pin_assets(&messages);
             return;
         }
-        let messages: Vec<Message> = self
+        let raw_items: Vec<serde_json::Value> = self
             .fetched
             .get(key)
             .and_then(|body| body["items"].as_array())
-            .into_iter()
-            .flatten()
+            .cloned()
+            .unwrap_or_default();
+        for item in &raw_items {
+            self.stores.merge_message_users(&item["message"]);
+        }
+        let messages: Vec<Message> = raw_items
+            .iter()
             .filter_map(|item| Message::from_value(&item["message"]))
             .collect();
         self.prefetch_pin_assets(&messages);

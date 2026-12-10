@@ -165,6 +165,27 @@ impl HoverPopout {
         })
     }
 
+    /// The pointer entered the trigger `key` whose popout is still on screen while another trigger had taken over
+    /// (A, then B, then back to A within A's close delay): each trigger keeps its own waits in the official hook, so
+    /// A's enter only cancels A's pending close and its popout stays. Otherwise this is [`Self::enter_trigger`].
+    pub fn enter_trigger_on_screen(
+        &mut self,
+        key: SharedString,
+        timing: Timing,
+        on_screen: bool,
+    ) -> Option<Wait> {
+        if !on_screen || self.shown(&key) {
+            return self.enter_trigger(key, timing);
+        }
+        self.reset();
+        self.key = Some(key);
+        self.timing = Some(timing);
+        self.shown = true;
+        self.over_trigger = true;
+        self.bump();
+        None
+    }
+
     /// The pointer left the trigger `key`: an open popout closes after the close delay unless the pointer reaches it
     /// first; one still waiting to open never opens.
     pub fn leave_trigger(&mut self, key: &str) -> Option<Wait> {
@@ -551,6 +572,32 @@ mod tests {
         assert_eq!(hover.leave_trigger("icon"), None);
         assert!(hover.fire(wait.generation));
         assert!(hover.shown("next"));
+    }
+
+    #[test]
+    fn coming_back_to_a_trigger_whose_popout_is_on_screen_keeps_it() {
+        let mut hover = opened();
+        let close = hover.leave_trigger("icon").expect("a close wait");
+        // B takes over; its open wait is pending when the pointer leaves it again.
+        let open = hover
+            .enter_trigger("next".into(), DELAYED)
+            .expect("an open wait");
+        assert_eq!(hover.leave_trigger("next"), None);
+        // Back on A while its popout is still drawn: open at once, no wait.
+        assert_eq!(hover.enter_trigger_on_screen(key(), DELAYED, true), None);
+        assert!(hover.shown("icon"));
+        // Neither A's old close nor B's open applies any more.
+        assert!(!hover.fire(close.generation));
+        assert!(!hover.fire(open.generation));
+        assert!(hover.shown("icon"));
+        // A popout that is gone waits as usual.
+        let mut hover = HoverPopout::default();
+        assert!(
+            hover
+                .enter_trigger_on_screen(key(), DELAYED, false)
+                .is_some()
+        );
+        assert!(!hover.shown("icon"));
     }
 
     #[test]

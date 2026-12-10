@@ -198,30 +198,266 @@ pub(crate) fn heartbeat(nonce: u64, seq_ack: i64, server_version: u64) -> String
     }
 }
 
-/// Not in the pinned client: a client mod's codec filter (StreamingCodecDisabler) takes H264 out of what this client
-/// offers to encode (`encode: false`), as it rewrites the codec list before it is sent.
-static H264_ENCODE_DISABLED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+/// Live video codecs negotiated with Discord's voice / Go Live SFU (ordered by Discord's preference).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VideoCodec {
+    Av1,
+    H265,
+    H264,
+}
 
-/// Sets the filter above; the next codec list follows it.
+impl VideoCodec {
+    /// Wire name used by Discord voice signaling (`codecs[].name` and `video_codec`).
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            Self::Av1 => "AV1",
+            Self::H265 => "H265",
+            Self::H264 => "H264",
+        }
+    }
+
+    /// Parses Discord's `video_codec` field (accepting `"AV1X"` and `"HEVC"` aliases).
+    pub fn parse_wire(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("AV1") || name.eq_ignore_ascii_case("AV1X") {
+            Some(Self::Av1)
+        } else if name.eq_ignore_ascii_case("H265") || name.eq_ignore_ascii_case("HEVC") {
+            Some(Self::H265)
+        } else if name.eq_ignore_ascii_case("H264") {
+            Some(Self::H264)
+        } else {
+            None
+        }
+    }
+
+    pub fn to_media(self) -> dc_media::VideoCodec {
+        match self {
+            Self::Av1 => dc_media::VideoCodec::Av1,
+            Self::H265 => dc_media::VideoCodec::Hevc,
+            Self::H264 => dc_media::VideoCodec::H264,
+        }
+    }
+
+    pub fn from_media(codec: dc_media::VideoCodec) -> Option<Self> {
+        match codec {
+            dc_media::VideoCodec::Av1 => Some(Self::Av1),
+            dc_media::VideoCodec::Hevc => Some(Self::H265),
+            dc_media::VideoCodec::H264 => Some(Self::H264),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn to_davey(self) -> davey::Codec {
+        match self {
+            Self::Av1 => davey::Codec::AV1,
+            Self::H265 => davey::Codec::H265,
+            Self::H264 => davey::Codec::H264,
+        }
+    }
+}
+
+/// Per-codec outbound encode disable flags controlled by `StreamingCodecDisabler`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DisabledCodecs {
+    pub av1: bool,
+    pub h265: bool,
+    pub h264: bool,
+}
+
+const DISABLED_H264_BIT: u8 = 1 << 0;
+const DISABLED_H265_BIT: u8 = 1 << 1;
+const DISABLED_AV1_BIT: u8 = 1 << 2;
+
+static DISABLED_ENCODE_CODECS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Configures which outbound video codecs are marked `encode: false` in voice/stream signaling.
+pub fn set_disabled_encode_codecs(disabled: DisabledCodecs) {
+    let mut mask = 0u8;
+    if disabled.h264 {
+        mask |= DISABLED_H264_BIT;
+    }
+    if disabled.h265 {
+        mask |= DISABLED_H265_BIT;
+    }
+    if disabled.av1 {
+        mask |= DISABLED_AV1_BIT;
+    }
+    DISABLED_ENCODE_CODECS.store(mask, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Reads the current outbound video codec disable flags.
+pub fn disabled_encode_codecs() -> DisabledCodecs {
+    let mask = DISABLED_ENCODE_CODECS.load(std::sync::atomic::Ordering::Relaxed);
+    DisabledCodecs {
+        h264: mask & DISABLED_H264_BIT != 0,
+        h265: mask & DISABLED_H265_BIT != 0,
+        av1: mask & DISABLED_AV1_BIT != 0,
+    }
+}
+
+/// Convenience helper for toggling only the H.264 encode disable bit (preserving H.265 and AV1 bits).
 pub fn set_h264_encode_disabled(disabled: bool) {
-    H264_ENCODE_DISABLED.store(disabled, std::sync::atomic::Ordering::Relaxed);
+    let mut cur = disabled_encode_codecs();
+    cur.h264 = disabled;
+    set_disabled_encode_codecs(cur);
 }
 
-/// The codec list of ops 1 and 14: Opus, then H264 with the official payload types (`101 + 2 * i`
-/// and the RTX type after it; priorities are 1000 times the position, module 921747 `ez`).
-fn codecs() -> Value {
-    let encode = !H264_ENCODE_DISABLED.load(std::sync::atomic::Ordering::Relaxed);
-    json!([
-        {"name": "opus", "type": "audio", "priority": 1000, "payload_type": crate::rtp::OPUS_PAYLOAD_TYPE},
-        {"name": "H264", "type": "video", "priority": 1000,
-         "payload_type": crate::rtp::H264_PAYLOAD_TYPE,
-         "rtx_payload_type": crate::rtp::H264_RTX_PAYLOAD_TYPE,
-         "encode": encode, "decode": true},
-    ])
+/// One video codec entry advertised in Op 1 (`SelectProtocol`) and Op 14 (`SessionUpdate`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CodecEntry {
+    pub codec: VideoCodec,
+    pub priority: u32,
+    pub payload_type: u8,
+    pub rtx_payload_type: u8,
+    pub encode: bool,
+    pub decode: bool,
 }
 
-/// Op 1 with our discovered external address and the Opus and H264 codecs.
+/// Negotiated video codec table for one voice or Go Live connection.
+///
+/// Follows the official client's ordering (`[AV1], [H265], H264`, module 31595 & 921747 `ez`), assigning entry `i`
+/// priority `(i + 1) * 1000`, `payload_type = 101 + 2 * i`, and `rtx_payload_type = 102 + 2 * i`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CodecTable {
+    entries: Vec<CodecEntry>,
+}
+
+impl CodecTable {
+    /// Builds the codec table from machine capabilities and plugin disable flags.
+    ///
+    /// `allow_encode_hevc_av1` is `true` for Go Live streams and `false` for camera calls (which stay H.264 outbound
+    /// while still decoding incoming H.265/AV1 if offered).
+    pub fn build(
+        caps: dc_media::VideoCapabilities,
+        disabled: DisabledCodecs,
+        allow_encode_hevc_av1: bool,
+    ) -> Self {
+        let mut entries = Vec::with_capacity(3);
+        let mut push = |codec: VideoCodec, encode: bool, decode: bool| {
+            let i = entries.len() as u8;
+            entries.push(CodecEntry {
+                codec,
+                priority: u32::from(i + 1) * 1000,
+                payload_type: 101 + 2 * i,
+                rtx_payload_type: 102 + 2 * i,
+                encode,
+                decode,
+            });
+        };
+        let av1_encode = allow_encode_hevc_av1 && caps.av1.encode && !disabled.av1;
+        if av1_encode || caps.av1.decode {
+            push(VideoCodec::Av1, av1_encode, caps.av1.decode);
+        }
+        let h265_encode = allow_encode_hevc_av1 && caps.hevc.encode && !disabled.h265;
+        if h265_encode || caps.hevc.decode {
+            push(VideoCodec::H265, h265_encode, caps.hevc.decode);
+        }
+        let h264_encode = caps.h264.encode && !disabled.h264;
+        push(VideoCodec::H264, h264_encode, true);
+        Self { entries }
+    }
+
+    pub fn h264_only(encode: bool) -> Self {
+        Self {
+            entries: vec![CodecEntry {
+                codec: VideoCodec::H264,
+                priority: 1000,
+                payload_type: crate::rtp::H264_PAYLOAD_TYPE,
+                rtx_payload_type: crate::rtp::H264_RTX_PAYLOAD_TYPE,
+                encode,
+                decode: true,
+            }],
+        }
+    }
+
+    pub fn entry_for(&self, codec: VideoCodec) -> Option<CodecEntry> {
+        self.entries.iter().find(|e| e.codec == codec).copied()
+    }
+
+    pub fn lookup_media(&self, payload_type: u8) -> Option<VideoCodec> {
+        self.entries
+            .iter()
+            .find(|e| e.payload_type == payload_type)
+            .map(|e| e.codec)
+    }
+
+    pub fn lookup_rtx(&self, payload_type: u8) -> Option<VideoCodec> {
+        self.entries
+            .iter()
+            .find(|e| e.rtx_payload_type == payload_type)
+            .map(|e| e.codec)
+    }
+
+    pub fn accepts_payload_type(&self, payload_type: u8) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.payload_type == payload_type || e.rtx_payload_type == payload_type)
+    }
+
+    pub fn payload_types(&self) -> Vec<u8> {
+        let mut pts = Vec::with_capacity(self.entries.len() * 2);
+        for e in &self.entries {
+            pts.push(e.payload_type);
+            pts.push(e.rtx_payload_type);
+        }
+        pts
+    }
+
+    /// Marks `codec` as `encode: false` in place without changing payload types; returns `true` if changed.
+    pub fn disable_encode(&mut self, codec: VideoCodec) -> bool {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.codec == codec)
+            && entry.encode
+        {
+            entry.encode = false;
+            return true;
+        }
+        false
+    }
+
+    /// Marks `codec` as `decode: false` in place without changing payload types; returns `true` if changed.
+    pub fn disable_decode(&mut self, codec: VideoCodec) -> bool {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.codec == codec)
+            && entry.decode
+        {
+            entry.decode = false;
+            return true;
+        }
+        false
+    }
+
+    /// Best remaining outbound codec we still advertise `encode: true` for (falling back to H.264).
+    pub fn preferred_encode_codec(&self) -> VideoCodec {
+        self.entries
+            .iter()
+            .find(|e| e.encode)
+            .map_or(VideoCodec::H264, |e| e.codec)
+    }
+}
+
+/// The codec list of ops 1 and 14: Opus, followed by negotiated video codecs with official payload types (`101 + 2 * i`
+/// and RTX `102 + 2 * i`; priorities `1000 * (i + 1)`, module 921747 `ez`).
+fn codecs(table: &CodecTable) -> Value {
+    let mut list = Vec::with_capacity(1 + table.entries.len());
+    list.push(json!({
+        "name": "opus",
+        "type": "audio",
+        "priority": 1000,
+        "payload_type": crate::rtp::OPUS_PAYLOAD_TYPE,
+    }));
+    for entry in &table.entries {
+        list.push(json!({
+            "name": entry.codec.wire_name(),
+            "type": "video",
+            "priority": entry.priority,
+            "payload_type": entry.payload_type,
+            "rtx_payload_type": entry.rtx_payload_type,
+            "encode": entry.encode,
+            "decode": entry.decode,
+        }));
+    }
+    Value::Array(list)
+}
+
+/// Op 1 with our discovered external address and the negotiated audio/video codecs.
 /// `selectProtocol` of module 921747 for UDP: `{protocol, data: {address, port, mode}, ...transport info, codecs,
 /// rtc_connection_id, experiments}`. `experiments` is what `_chooseExperiments` adds; every entry there opts into
 /// server behaviour behind a flag of the official media engine or an experiment this client has no reading of
@@ -231,6 +467,7 @@ pub(crate) fn select_protocol(
     port: u16,
     mode: Mode,
     rtc_connection_id: &str,
+    table: &CodecTable,
 ) -> String {
     let address = address.to_string();
     op(
@@ -241,18 +478,17 @@ pub(crate) fn select_protocol(
             "address": address,
             "port": port,
             "mode": mode.as_str(),
-            "codecs": codecs(),
+            "codecs": codecs(table),
             "rtc_connection_id": rtc_connection_id,
             "experiments": [],
         }),
     )
 }
 
-/// Op 14, `updateSession`: the codec list again. The official client sends it only after an encoder or decoder
-/// fell back; this client's list does not change then, so only the tests build it.
-#[cfg(test)]
-pub(crate) fn session_update() -> String {
-    op(VoiceOp::SessionUpdate, json!({"codecs": codecs()}))
+/// Op 14, `updateSession`: sends the updated codec list after a runtime hardware encoder or decoder fallback,
+/// keeping previously advertised payload types stable.
+pub(crate) fn session_update(table: &CodecTable) -> String {
+    op(VoiceOp::SessionUpdate, json!({"codecs": codecs(table)}))
 }
 
 /// The `max_*` quality fields of a Go Live stream.
@@ -563,6 +799,11 @@ pub(crate) fn keyframe_interval(data: &Value) -> Option<u64> {
     data["keyframe_interval"].as_u64().filter(|ms| *ms > 0)
 }
 
+/// `video_codec` of op 4 (`SelectProtocolAck`) or op 14 (`SessionUpdate`): the outbound codec Discord's SFU selected.
+pub(crate) fn video_codec(data: &Value) -> Option<VideoCodec> {
+    data["video_codec"].as_str().and_then(VideoCodec::parse_wire)
+}
+
 /// Op 11: `user_ids`, bounded to the 64-participant limit of an end-to-end encrypted call. A Stage channel at DAVE
 /// protocol version 0 has no MLS group and no such limit (the official `client-connect` handler has none); the
 /// message size bound still holds.
@@ -834,11 +1075,13 @@ mod tests {
 
     #[test]
     fn select_protocol_and_speaking() {
+        let h264 = CodecTable::h264_only(true);
         let select = parsed(&select_protocol(
             "203.0.113.9".parse().unwrap(),
             50_000,
             Mode::Aes256GcmRtpSize,
             "6c1f0f0e-3b7a-4c55-9a10-2f2b3c4d5e6f",
+            &h264,
         ));
         assert_eq!(select["op"], 1);
         assert_eq!(select["d"]["protocol"], "udp");
@@ -860,9 +1103,57 @@ mod tests {
             json!({"name": "H264", "type": "video", "priority": 1000, "payload_type": 101,
                 "rtx_payload_type": 102, "encode": true, "decode": true})
         );
-        let update = parsed(&session_update());
+        let update = parsed(&session_update(&h264));
         assert_eq!(update["op"], 14);
         assert_eq!(update["d"]["codecs"], select["d"]["codecs"]);
+
+        // Multi-codec table matches official Discord AV1 -> H265 -> H264 priorities and PTs (101/102, 103/104, 105/106).
+        let caps = dc_media::VideoCapabilities {
+            av1: dc_media::CodecSupport {
+                encode: true,
+                decode: true,
+            },
+            hevc: dc_media::CodecSupport {
+                encode: true,
+                decode: true,
+            },
+            h264: dc_media::CodecSupport {
+                encode: true,
+                decode: true,
+            },
+        };
+        let mut multi = CodecTable::build(caps, DisabledCodecs::default(), true);
+        let multi_sel = parsed(&select_protocol(
+            "203.0.113.9".parse().unwrap(),
+            50_000,
+            Mode::Aes256GcmRtpSize,
+            "6c1f0f0e-3b7a-4c55-9a10-2f2b3c4d5e6f",
+            &multi,
+        ));
+        assert_eq!(
+            multi_sel["d"]["codecs"],
+            json!([
+                {"name": "opus", "type": "audio", "priority": 1000, "payload_type": 120},
+                {"name": "AV1", "type": "video", "priority": 1000, "payload_type": 101, "rtx_payload_type": 102, "encode": true, "decode": true},
+                {"name": "H265", "type": "video", "priority": 2000, "payload_type": 103, "rtx_payload_type": 104, "encode": true, "decode": true},
+                {"name": "H264", "type": "video", "priority": 3000, "payload_type": 105, "rtx_payload_type": 106, "encode": true, "decode": true},
+            ])
+        );
+        assert!(multi.disable_encode(VideoCodec::Av1));
+        assert_eq!(multi.entry_for(VideoCodec::Av1).unwrap().payload_type, 101);
+        assert!(!multi.entry_for(VideoCodec::Av1).unwrap().encode);
+        assert_eq!(
+            video_codec(&json!({"video_codec": "AV1X"})),
+            Some(VideoCodec::Av1)
+        );
+        assert_eq!(
+            video_codec(&json!({"video_codec": "H265"})),
+            Some(VideoCodec::H265)
+        );
+        assert_eq!(
+            video_codec(&json!({"video_codec": "H264"})),
+            Some(VideoCodec::H264)
+        );
         // `delay` is `getPacketDelay` of module 754712: 0 on the desktop client (`isPlatformEmbedded`).
         assert_eq!(
             parsed(&speaking(true, 9)),

@@ -72,6 +72,9 @@ fn every_token_literal_of_the_product_resolves_in_every_palette() {
     rust_files(&root.join("app/src"), &mut files);
     rust_files(&root.join("crates"), &mut files);
     files.retain(|path| !path.ends_with("dc-tokens/src/generated.rs"));
+    // The theme engine reads the custom properties that user stylesheets set and alias (old variable names, theme
+    // knobs such as `--background-image`): names from those stylesheets, not palette tokens the product draws with.
+    files.retain(|path| !path.components().any(|part| part.as_os_str() == "dc-themes"));
     assert!(files.len() > 200, "the scan found {} files", files.len());
 
     // The families are the palette's own first segments, so a new family is checked without a list to keep up.

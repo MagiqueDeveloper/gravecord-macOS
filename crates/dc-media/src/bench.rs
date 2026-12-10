@@ -118,6 +118,7 @@ fn bench_go_live_1440p60_picture_path() {
 
     // The encoder the share would use (hardware when the machine has one).
     let config = Config {
+        codec: crate::VideoCodec::H264,
         width: WIDTH as u32,
         height: HEIGHT as u32,
         fps: FPS,
@@ -313,6 +314,7 @@ fn bench_screen_keyframe_sizes_by_rate() {
             500_000u32, 700_000, 1_200_000, 2_000_000, 4_000_000, 8_000_000,
         ] {
             let config = Config {
+                codec: crate::VideoCodec::H264,
                 width: W as u32,
                 height: H as u32,
                 fps: FPS,
@@ -383,6 +385,7 @@ fn bench_screen_requested_keyframe_payback() {
             .collect();
         for bitrate in [1_200_000u32, 2_000_000, 8_000_000] {
             let config = Config {
+                codec: crate::VideoCodec::H264,
                 width: W as u32,
                 height: H as u32,
                 fps: FPS,
@@ -458,6 +461,7 @@ fn a_hardware_keyframe_decodes_on_the_software_path() {
     };
     to_yuv420(raw, W, H, Chroma::Interleaved, &mut nv12).unwrap();
     let config = Config {
+        codec: crate::VideoCodec::H264,
         width: W as u32,
         height: H as u32,
         fps: 30,

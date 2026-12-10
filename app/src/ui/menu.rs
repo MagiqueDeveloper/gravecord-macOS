@@ -2210,7 +2210,12 @@ impl Root {
             add: op.add,
             location: op.location,
             burst: op.burst,
+            user: None,
         });
+        // `N("MESSAGE_REACTION_ADD"/"_REMOVE")` in module 649963: the reactors of an open popout or modal follow.
+        if !crate::inert::on() && !crate::storage::is_capture_run() {
+            self.note_own_reactor(message, &op.emoji, op.burst, op.add);
+        }
         // The optimistic change counts plain reactions; a super reaction waits for the gateway's echo.
         if !op.burst && !crate::inert::on() && !crate::storage::is_capture_run() {
             let (name, emoji_id) = parse_reaction_route(&op.emoji);

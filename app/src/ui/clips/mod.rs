@@ -98,13 +98,34 @@ pub(in crate::ui) struct ClipsCoachmarkState {
     pub save_error: bool,
 }
 
+/// How the editor is left (module 657766): `e1` its Back button, `e3` its close (Escape, the end of a delete) and `B`
+/// the modal's own close, which the editor's X is given as `onExit`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui) enum EditorExit {
+    Back,
+    Close,
+    Exit,
+}
+
+impl EditorExit {
+    /// Whether the whole modal closes: `B` always, `e3` when the modal opened straight into the editor (`e0.current`),
+    /// `e1` never.
+    fn closes_modal(self, direct: bool) -> bool {
+        match self {
+            EditorExit::Back => false,
+            EditorExit::Close => direct,
+            EditorExit::Exit => true,
+        }
+    }
+}
+
 /// The gallery modal: the editor panel slides over the gallery grid. Opened straight into the editor (the Quick Bar's
 /// thumbnails), closing the editor closes the modal; opened from the grid, it goes back to the grid
-/// (`initialEditingClipId`, module 657766 `e3`).
+/// (`initialEditingClipId`, module 657766 `e3`). The editor's Back button always goes to the grid (`e1`).
 pub(in crate::ui) struct Modal {
     pub editor: Option<editor::Editor>,
     pub direct: bool,
-    /// The gallery behind the editor; none when the modal opened straight into the editor.
+    /// The gallery behind the editor, kept while a clip is edited so Back finds its facet and scroll position.
     pub gallery: Option<gallery::State>,
 }
 
@@ -133,17 +154,111 @@ impl Root {
         self.clips.engine.ui.modal.is_some() || self.clips.engine.ui.confirm_delete.is_some()
     }
 
-    /// Opens the editor on `clip` (module 271597 `p` with `initialEditingClipId`): the modal opens straight into it.
+    /// Opens the editor on `clip` (module 271597 `p` with `initialEditingClipId`): the modal opens straight into it,
+    /// over a gallery reset to its first view (`resetAll`), which Back returns to.
     pub(in crate::ui) fn open_clip_editor(&mut self, clip: dc_clips::Clip, cx: &mut Context<Self>) {
         self.clips_close_menus();
+        let gallery = self.clips_new_gallery(Facet::All);
         let editor = editor::Editor::open(&clip, cx);
         self.clips.engine.ui.modal = Some(Modal {
             editor: Some(editor),
             direct: true,
-            gallery: None,
+            gallery: Some(gallery),
         });
         self.clips_start_polling(cx);
         cx.notify();
+    }
+
+    /// Leaves the editor (module 657766). The edit is written as on any close. When the modal stays, the grid shows
+    /// again with its facet and scroll position, and from then on closing the editor returns to it
+    /// (`e0.current = false`).
+    fn clips_editor_exit(&mut self, exit: EditorExit, cx: &mut Context<Self>) {
+        let direct = self
+            .clips
+            .engine
+            .ui
+            .modal
+            .as_ref()
+            .is_none_or(|modal| modal.direct);
+        if exit.closes_modal(direct) {
+            self.close_clips_modal(cx);
+            return;
+        }
+        self.clips_close_editor(cx);
+        let gallery = self
+            .clips
+            .engine
+            .ui
+            .modal
+            .as_ref()
+            .is_some_and(|modal| modal.gallery.is_some());
+        let fresh = (!gallery).then(|| self.clips_new_gallery(Facet::All));
+        if let Some(modal) = self.clips.engine.ui.modal.as_mut() {
+            modal.direct = false;
+            if let Some(fresh) = fresh {
+                modal.gallery = Some(fresh);
+            }
+        }
+        cx.notify();
+    }
+
+    /// `e1`, the editor's Back button.
+    fn clips_editor_back(&mut self, cx: &mut Context<Self>) {
+        self.clips_editor_exit(EditorExit::Back, cx);
+    }
+
+    /// The open editor's generation, so avatar preparation runs again when it opens or closes.
+    pub(in crate::ui) fn clips_editor_generation(&self) -> Option<u64> {
+        self.clips
+            .engine
+            .ui
+            .modal
+            .as_ref()
+            .and_then(|modal| modal.editor.as_ref())
+            .map(|editor| editor.generation)
+    }
+
+    /// The avatars the open editor draws: the header stack at 16, the audio rows at 20 and the speaking overlay at 24
+    /// (modules 342952, 97808 and 773503).
+    pub(in crate::ui) fn clips_avatar_keys(&self) -> Vec<(Id, member_avatars::Size)> {
+        let Some(editor) = self
+            .clips
+            .engine
+            .ui
+            .modal
+            .as_ref()
+            .and_then(|modal| modal.editor.as_ref())
+        else {
+            return Vec::new();
+        };
+        let mut ids: Vec<Id> = editor
+            .clip
+            .meta
+            .users
+            .iter()
+            .filter_map(|id| id.parse::<Id>().ok())
+            .collect();
+        if let Some(loaded) = editor.player.shared.loaded.get() {
+            ids.extend(
+                loaded
+                    .tracks
+                    .iter()
+                    .filter_map(|(name, _)| model::voice_track_user_id(name))
+                    .filter_map(|id| id.parse::<Id>().ok()),
+            );
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        ids.into_iter()
+            .flat_map(|id| {
+                [
+                    member_avatars::Size::Small16,
+                    member_avatars::Size::Small20,
+                    member_avatars::Size::Small24,
+                ]
+                .map(|size| (id, size))
+            })
+            .collect()
     }
 
     /// Closes the modal; an edit that changed something is written to the clip first.
@@ -155,18 +270,7 @@ impl Root {
 
     /// `e3`: closing the editor closes the modal when it was opened into the editor, else returns to the grid.
     fn clips_editor_closed(&mut self, cx: &mut Context<Self>) {
-        let direct = self
-            .clips
-            .engine
-            .ui
-            .modal
-            .as_ref()
-            .is_none_or(|modal| modal.direct);
-        self.clips_close_editor(cx);
-        if direct {
-            self.clips.engine.ui.modal = None;
-        }
-        cx.notify();
+        self.clips_editor_exit(EditorExit::Close, cx);
     }
 
     fn clips_close_menus(&mut self) {
@@ -246,6 +350,36 @@ impl Root {
             }
             ["reminder"] => Some(format!("reminder open {}", self.clips_reminder_open())),
             ["grid"] => Some(self.clips_grid_status()),
+            // The editor's Back button; `clips edit <index|id>` opens the editor from the grid as a card press does,
+            // `clips scroll <y>` scrolls the grid.
+            ["back"] => {
+                self.clips_editor_back(cx);
+                Some(self.clips_grid_status())
+            }
+            ["edit", which] => {
+                let id = self.clips_view_state().and_then(|state| {
+                    let list = gallery::visible(&self.clips.engine.clips, &state.facet);
+                    list.iter()
+                        .find(|clip| clip.meta.id == *which)
+                        .or_else(|| which.parse::<usize>().ok().and_then(|at| list.get(at)))
+                        .map(|clip| clip.meta.id.clone())
+                });
+                Some(match id {
+                    Some(id) => {
+                        self.clips_edit_from_grid(&id, cx);
+                        format!("editing {id}")
+                    }
+                    None => "no such clip in the grid".to_owned(),
+                })
+            }
+            ["scroll", y] => {
+                let y = y.parse::<f32>().unwrap_or_default();
+                if let Some(state) = self.clips_gallery_mut() {
+                    state.scroll.set_offset(gpui::point(px(0.), px(-y)));
+                }
+                cx.notify();
+                Some(self.clips_grid_status())
+            }
             ["close"] => {
                 self.close_clips_modal(cx);
                 Some("closed".to_owned())
@@ -938,6 +1072,18 @@ pub(in crate::ui) fn modal_size(viewport: (f32, f32)) -> (f32, f32, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn back_keeps_the_modal_and_the_x_always_closes_it() {
+        // Opened from the grid: Back, Escape and the end of a delete return to it; the X closes the modal.
+        assert!(!EditorExit::Back.closes_modal(false));
+        assert!(!EditorExit::Close.closes_modal(false));
+        assert!(EditorExit::Exit.closes_modal(false));
+        // Opened straight into the editor: Back still shows the grid, Escape closes the modal.
+        assert!(!EditorExit::Back.closes_modal(true));
+        assert!(EditorExit::Close.closes_modal(true));
+        assert!(EditorExit::Exit.closes_modal(true));
+    }
 
     #[test]
     fn the_modal_leaves_forty_pixels_and_fills_a_narrow_window() {

@@ -14,7 +14,7 @@ use super::thumbnail_from;
 use super::{LocalSink, Settings};
 use crate::convert::{Chroma, PixelOrder, Raw, SourceMeta, downscale_rgba, to_yuv420_vec};
 use crate::encode::{Backend, Config, Content, Encoder, Profile};
-use crate::{EncodedFrame, Error, Layout, Picture, Result, h264, rtp_ticks};
+use crate::{EncodedFrame, Error, Layout, Picture, Result, VideoCodec, h264, rtp_ticks};
 #[cfg(target_os = "macos")]
 use std::sync::Condvar;
 use std::sync::{
@@ -42,12 +42,32 @@ const START_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(target_os = "linux")]
 const START_TIMEOUT: Duration = Duration::from_secs(190);
 
+fn codec_to_u8(codec: VideoCodec) -> u8 {
+    match codec {
+        VideoCodec::Hevc => 1,
+        VideoCodec::Av1 => 2,
+        _ => 0,
+    }
+}
+
+fn u8_to_codec(raw: u8) -> VideoCodec {
+    match raw {
+        1 => VideoCodec::Hevc,
+        2 => VideoCodec::Av1,
+        _ => VideoCodec::H264,
+    }
+}
+
 struct State {
     stop: AtomicBool,
     finished: AtomicBool,
     keyframe: AtomicBool,
     bitrate: AtomicU32,
     backend: AtomicU8,
+    requested_codec: AtomicU8,
+    active_codec: AtomicU8,
+    /// Failed hardware codec + 1 (`0` = none, `1` = H264, `2` = Hevc, `3` = Av1), read once by the transport.
+    codec_failure: AtomicU8,
     fell_back: AtomicBool,
     captured: AtomicU64,
     hdr_frames: AtomicU64,
@@ -73,6 +93,8 @@ struct State {
     drop_every: AtomicU32,
     /// System audio capture (`AudioCapture`) failed to start while video capture kept running.
     soundshare_failed: AtomicBool,
+    /// Milliseconds since `origin` when the last fresh frame arrived from the capturer.
+    last_fresh_ms: AtomicU64,
     origin: Instant,
 }
 
@@ -212,6 +234,9 @@ impl Worker {
             keyframe: AtomicBool::new(true),
             bitrate: AtomicU32::new(settings.clamp_bitrate(bitrate)),
             backend: AtomicU8::new(0),
+            requested_codec: AtomicU8::new(codec_to_u8(settings.codec)),
+            active_codec: AtomicU8::new(codec_to_u8(settings.codec)),
+            codec_failure: AtomicU8::new(0),
             fell_back: AtomicBool::new(false),
             captured: AtomicU64::new(0),
             hdr_frames: AtomicU64::new(0),
@@ -229,6 +254,7 @@ impl Worker {
             held: AtomicBool::new(false),
             drop_every: AtomicU32::new(0),
             soundshare_failed: AtomicBool::new(false),
+            last_fresh_ms: AtomicU64::new(0),
             origin: Instant::now(),
         });
         let (started_send, started) = mpsc::sync_channel::<Result<()>>(1);
@@ -324,6 +350,34 @@ impl Worker {
         self.state.bitrate.store(bitrate, Ordering::Release);
     }
 
+    /// Switches the encoder's output video codec live (e.g. when Discord's SFU sends `video_codec` in Op 4 or Op 14).
+    ///
+    /// Takes effect before the next encoded frame, tearing down the old encoder session first and starting on a
+    /// keyframe. If a hardware HEVC/AV1 encoder fails to open, the worker falls back to H.264 and reports the failed
+    /// codec via [`Self::take_codec_failure`].
+    pub fn set_codec(&self, codec: VideoCodec) {
+        let code = codec_to_u8(codec);
+        if self.state.requested_codec.swap(code, Ordering::AcqRel) != code {
+            self.state.keyframe.store(true, Ordering::Release);
+        }
+    }
+
+    /// The video codec currently running on the encode thread.
+    pub fn active_codec(&self) -> VideoCodec {
+        u8_to_codec(self.state.active_codec.load(Ordering::Acquire))
+    }
+
+    /// Returns a hardware codec (HEVC or AV1) that failed to open or failed mid-stream and triggered fallback to H.264,
+    /// clearing the latched value so the caller can send a single Op 14 `SessionUpdate` disabling that codec's encode.
+    pub fn take_codec_failure(&self) -> Option<VideoCodec> {
+        match self.state.codec_failure.swap(0, Ordering::AcqRel) {
+            1 => Some(VideoCodec::H264),
+            2 => Some(VideoCodec::Hevc),
+            3 => Some(VideoCodec::Av1),
+            _ => None,
+        }
+    }
+
     /// While held the capture skips frames before encoding them. The sender holds it while encoded pictures queue up
     /// behind its pacer: a picture dropped after encoding would break the viewers' reference chain until the next
     /// keyframe, one never encoded costs nothing but a lower rate for a moment.
@@ -405,6 +459,13 @@ impl Worker {
     /// Frames the capture API delivered that the pacing gate accepted.
     pub fn captured(&self) -> u64 {
         self.state.captured.load(Ordering::Acquire)
+    }
+
+    /// How long has elapsed since the capturer delivered a fresh frame.
+    pub fn stale_for(&self) -> Duration {
+        let now_ms = self.state.origin.elapsed().as_millis() as u64;
+        let last_ms = self.state.last_fresh_ms.load(Ordering::Acquire);
+        Duration::from_millis(now_ms.saturating_sub(last_ms))
     }
 
     /// Frames tonemapped from an HDR capture source.
@@ -574,6 +635,7 @@ fn drain_pending_outputs(
             data: out.data,
             keyframe: out.keyframe,
             timestamp: rtp_ticks(out_time(out.at, last_out)),
+            codec: encoder.codec(),
         });
         *last_encoded = Instant::now();
     }
@@ -746,7 +808,12 @@ fn run(
     let _ = started.try_send(Ok(()));
 
     let clips_preset = settings.overrides.clips_preset;
-    let config = Config {
+    let mut active_codec = u8_to_codec(state.requested_codec.load(Ordering::Acquire));
+    state
+        .active_codec
+        .store(codec_to_u8(active_codec), Ordering::Release);
+    let base_config = Config {
+        codec: active_codec,
         width: settings.width,
         height: settings.height,
         fps: settings.fps,
@@ -766,6 +833,20 @@ fn run(
     let mut encoder: Option<Encoder> = None;
     #[cfg(windows)]
     let mut gpu_mode = false;
+    let record_codec_failure = |state: &State, failed: VideoCodec| {
+        if failed != VideoCodec::H264 {
+            state
+                .codec_failure
+                .store(codec_to_u8(failed) + 1, Ordering::Release);
+            state
+                .requested_codec
+                .store(codec_to_u8(VideoCodec::H264), Ordering::Release);
+            state
+                .active_codec
+                .store(codec_to_u8(VideoCodec::H264), Ordering::Release);
+            state.keyframe.store(true, Ordering::Release);
+        }
+    };
     #[cfg(windows)]
     {
         if super::capture::gpu_encode_enabled()
@@ -773,7 +854,11 @@ fn run(
         {
             let bitrate = settings.clamp_bitrate(state.bitrate.load(Ordering::Acquire));
             match Encoder::new_with_d3d11_preset(
-                Config { bitrate, ..config },
+                Config {
+                    codec: active_codec,
+                    bitrate,
+                    ..base_config
+                },
                 gop_override,
                 capture.adapter_luid(),
                 capture.adapter_vendor(),
@@ -791,12 +876,13 @@ fn run(
                             Ordering::Release,
                         );
                         tracing::info!(
+                            codec = active_codec.label(),
                             width = settings.width,
                             height = settings.height,
                             clips_preset,
                             bt709 = crate::picture::is_hd_bt709(settings.height),
                             separate_encode_device = capture.uses_separate_encode_device(),
-                            "enabled zero-copy GPU WGC -> NV12 -> Media Foundation H.264 encode"
+                            "enabled zero-copy GPU WGC -> NV12 -> Media Foundation encode"
                         );
                     } else if enc.uses_d3d11() {
                         let _ = enc.disable_d3d11();
@@ -805,8 +891,13 @@ fn run(
                 }
                 Err(error) => {
                     tracing::debug!(
-                        "D3D11 hardware encoder startup unavailable ({error}); using CPU path"
+                        codec = active_codec.label(),
+                        "D3D11 hardware encoder startup unavailable ({error}); trying fallback"
                     );
+                    if active_codec != VideoCodec::H264 {
+                        record_codec_failure(state, active_codec);
+                        active_codec = VideoCodec::H264;
+                    }
                 }
             }
         }
@@ -876,6 +967,10 @@ fn run(
                 // Allow the capture thread to read back the next cadence-admitted frame in parallel with YUV/encode.
                 keyframe_wait = None;
                 last_fresh = Instant::now();
+                state.last_fresh_ms.store(
+                    state.origin.elapsed().as_millis() as u64,
+                    Ordering::Release,
+                );
                 #[cfg(any(windows, target_os = "linux"))]
                 {
                     stale_taken = 0;
@@ -888,14 +983,32 @@ fn run(
             }
             None => {
                 if let Some(enc) = encoder.as_mut() {
-                    drain_pending_outputs(
+                    if let Err(error) = drain_pending_outputs(
                         state,
                         enc,
                         &mut publish,
                         &mut last_encoded,
                         &mut stats,
                         &mut last_out,
-                    )?;
+                    ) {
+                        if active_codec != VideoCodec::H264 {
+                            tracing::warn!(
+                                codec = active_codec.label(),
+                                "hardware encoder pending output failed ({error}); falling back to H.264"
+                            );
+                            encoder = None;
+                            #[cfg(windows)]
+                            if gpu_mode {
+                                gpu_mode = false;
+                                gpu_active.store(false, Ordering::Release);
+                                capture.set_gpu_output(None);
+                            }
+                            record_codec_failure(state, active_codec);
+                            active_codec = VideoCodec::H264;
+                            continue;
+                        }
+                        return Err(error);
+                    }
                     #[cfg(windows)]
                     {
                         capture.poll_encode_releases();
@@ -960,27 +1073,140 @@ fn run(
             last_preview = Instant::now();
         }
 
+        let wanted_codec = u8_to_codec(state.requested_codec.load(Ordering::Acquire));
+        if wanted_codec != active_codec {
+            tracing::info!(
+                from = active_codec.label(),
+                to = wanted_codec.label(),
+                "switching screen share encoder codec"
+            );
+            // Release the scarce GPU encoder session before opening the replacement codec.
+            encoder = None;
+            #[cfg(windows)]
+            if gpu_mode {
+                gpu_mode = false;
+                gpu_active.store(false, Ordering::Release);
+                capture.set_gpu_output(None);
+            }
+            stats.keyframes = KeyframeWatch::default();
+            active_codec = wanted_codec;
+            state
+                .active_codec
+                .store(codec_to_u8(active_codec), Ordering::Release);
+            state.keyframe.store(true, Ordering::Release);
+        }
+
         if encoder.is_none() {
             // Opened at the rate asked for now, not the top: the first keyframe is sized for it.
             let bitrate = settings.clamp_bitrate(state.bitrate.load(Ordering::Acquire));
-            encoder = Some(open_encoder(
-                &capture,
-                config,
-                bitrate,
-                gop_override,
-                clips_preset,
-            )?);
+            #[cfg_attr(not(windows), allow(unused_mut))]
+            let mut try_open = |codec: VideoCodec| -> Result<(Encoder, bool)> {
+                let cfg = Config { codec, ..base_config };
+                #[cfg(windows)]
+                if super::capture::gpu_encode_enabled()
+                    && let Some(manager_raw) = capture.d3d11_manager_raw()
+                    && let Ok(mut enc) = Encoder::new_with_d3d11_preset(
+                        Config { bitrate, ..cfg },
+                        gop_override,
+                        capture.adapter_luid(),
+                        capture.adapter_vendor(),
+                        Some(manager_raw),
+                        clips_preset,
+                    )
+                {
+                    if enc.uses_d3d11()
+                        && capture.set_gpu_output(Some((settings.width, settings.height)))
+                    {
+                        return Ok((enc, true));
+                    } else if enc.uses_d3d11() {
+                        let _ = enc.disable_d3d11();
+                    }
+                    return Ok((enc, false));
+                }
+                open_encoder(&capture, cfg, bitrate, gop_override, clips_preset)
+                    .map(|enc| (enc, false))
+            };
+            match try_open(active_codec) {
+                Ok((enc, used_gpu)) => {
+                    #[cfg(windows)]
+                    if used_gpu {
+                        gpu_mode = true;
+                        gpu_active.store(true, Ordering::Release);
+                        state.local_bt709.store(
+                            crate::picture::is_hd_bt709(settings.height),
+                            Ordering::Release,
+                        );
+                    }
+                    #[cfg(not(windows))]
+                    let _ = used_gpu;
+                    encoder = Some(enc);
+                }
+                Err(error) if active_codec != VideoCodec::H264 => {
+                    tracing::warn!(
+                        codec = active_codec.label(),
+                        "hardware encoder unavailable ({error}); falling back to H.264"
+                    );
+                    record_codec_failure(state, active_codec);
+                    active_codec = VideoCodec::H264;
+                    let (enc, used_gpu) = try_open(VideoCodec::H264)?;
+                    #[cfg(windows)]
+                    if used_gpu {
+                        gpu_mode = true;
+                        gpu_active.store(true, Ordering::Release);
+                        state.local_bt709.store(
+                            crate::picture::is_hd_bt709(settings.height),
+                            Ordering::Release,
+                        );
+                    }
+                    #[cfg(not(windows))]
+                    let _ = used_gpu;
+                    encoder = Some(enc);
+                }
+                Err(error) => return Err(error),
+            }
         }
-        let Some(encoder) = encoder.as_mut() else {
+        let Some(encoder_ref) = encoder.as_mut() else {
             continue;
         };
-        encoder.set_bitrate(settings.clamp_bitrate(state.bitrate.load(Ordering::Acquire)))?;
+        if let Err(error) =
+            encoder_ref.set_bitrate(settings.clamp_bitrate(state.bitrate.load(Ordering::Acquire)))
+        {
+            if active_codec != VideoCodec::H264 {
+                tracing::warn!(
+                    codec = active_codec.label(),
+                    "hardware encoder bitrate update failed ({error}); falling back to H.264"
+                );
+                encoder = None;
+                #[cfg(windows)]
+                if gpu_mode {
+                    gpu_mode = false;
+                    gpu_active.store(false, Ordering::Release);
+                    capture.set_gpu_output(None);
+                }
+                record_codec_failure(state, active_codec);
+                active_codec = VideoCodec::H264;
+                continue;
+            }
+            return Err(error);
+        }
         #[cfg(windows)]
-        if gpu_mode && (!encoder.uses_d3d11() || frame.gpu.is_none()) {
+        if gpu_mode && (!encoder_ref.uses_d3d11() || frame.gpu.is_none()) {
             gpu_mode = false;
             gpu_active.store(false, Ordering::Release);
             capture.set_gpu_output(None);
-            encoder.disable_d3d11()?;
+            if let Err(error) = encoder_ref.disable_d3d11() {
+                if active_codec != VideoCodec::H264 {
+                    tracing::warn!(
+                        codec = active_codec.label(),
+                        "hardware encoder D3D11 fallback failed ({error}); falling back to H.264"
+                    );
+                    encoder = None;
+                    record_codec_failure(state, active_codec);
+                    active_codec = VideoCodec::H264;
+                    continue;
+                }
+                return Err(error);
+            }
         }
 
         let force = state.keyframe.swap(false, Ordering::AcqRel);
@@ -988,22 +1214,53 @@ fn run(
             stats.keyframes.asked(Instant::now());
         }
         // An encoder that keeps ignoring keyframe requests (the viewers wait for one, and every picture until it is
-        // dropped) is opened again, and after a second time handed to openh264, which always answers.
+        // dropped) is opened again, and after a second time handed to openh264 (or H.264 fallback for HEVC/AV1).
         if let Some(step) = stats.keyframes.overdue(Instant::now()) {
             tracing::warn!(
                 ?step,
+                codec = active_codec.label(),
                 waited_ms = stats.keyframes.waited_ms(Instant::now()),
-                backend = ?encoder.backend(),
+                backend = ?encoder_ref.backend(),
                 "screen share encoder does not answer keyframe requests"
             );
-            match encoder.restart(step == KeyframeStep::Software) {
-                Ok(()) => {
-                    tracing::info!(backend = ?encoder.backend(), "screen share encoder restarted")
+            if step == KeyframeStep::Software && active_codec != VideoCodec::H264 {
+                encoder = None;
+                #[cfg(windows)]
+                if gpu_mode {
+                    gpu_mode = false;
+                    gpu_active.store(false, Ordering::Release);
+                    capture.set_gpu_output(None);
                 }
-                Err(error) => tracing::warn!("screen share encoder restart failed: {error}"),
+                record_codec_failure(state, active_codec);
+                active_codec = VideoCodec::H264;
+                continue;
+            }
+            match encoder_ref.restart(step == KeyframeStep::Software) {
+                Ok(()) => {
+                    tracing::info!(
+                        codec = active_codec.label(),
+                        backend = ?encoder_ref.backend(),
+                        "screen share encoder restarted"
+                    )
+                }
+                Err(error) => {
+                    tracing::warn!("screen share encoder restart failed: {error}");
+                    if active_codec != VideoCodec::H264 {
+                        encoder = None;
+                        #[cfg(windows)]
+                        if gpu_mode {
+                            gpu_mode = false;
+                            gpu_active.store(false, Ordering::Release);
+                            capture.set_gpu_output(None);
+                        }
+                        record_codec_failure(state, active_codec);
+                        active_codec = VideoCodec::H264;
+                        continue;
+                    }
+                }
             }
             #[cfg(windows)]
-            if gpu_mode && !encoder.uses_d3d11() {
+            if gpu_mode && !encoder_ref.uses_d3d11() {
                 gpu_mode = false;
                 gpu_active.store(false, Ordering::Release);
                 capture.set_gpu_output(None);
@@ -1027,6 +1284,7 @@ fn run(
         let mut encoded_on_gpu = false;
         #[cfg(windows)]
         let mut local_nv12_ready = false;
+        let mut encode_fallback_to_h264 = false;
         #[cfg(windows)]
         let (convert_elapsed, encode_elapsed, output, local_chroma) = if gpu_mode
             && let Some(gpu) = frame.gpu.as_ref()
@@ -1045,7 +1303,7 @@ fn run(
             }
             let encoding = Instant::now();
             let encode_tex = capture.prepare_encode_gpu(gpu);
-            let encoded = encoder.encode_d3d11_at(&encode_tex, force, at);
+            let encoded = encoder_ref.encode_d3d11_at(&encode_tex, force, at);
             capture.finish_encode_gpu(gpu);
             match encoded {
                 Ok(output) => {
@@ -1059,27 +1317,47 @@ fn run(
                 }
                 Err(error) => {
                     tracing::warn!(
+                        codec = active_codec.label(),
                         "disabling zero-copy GPU encode after failure ({error}); switching to CPU path"
                     );
                     gpu_mode = false;
                     gpu_active.store(false, Ordering::Release);
                     capture.set_gpu_output(None);
-                    encoder.disable_d3d11()?;
-                    let converting = Instant::now();
-                    if capture.read_nv12_frame(gpu, &mut yuv).is_err() {
-                        last_frame = None;
-                        state.keyframe.store(true, Ordering::Release);
-                        continue;
+                    let disable_res = encoder_ref.disable_d3d11();
+                    if let Err(err) = disable_res {
+                        if active_codec != VideoCodec::H264 {
+                            encode_fallback_to_h264 = true;
+                            (Duration::ZERO, Duration::ZERO, None, Chroma::Interleaved)
+                        } else {
+                            return Err(err);
+                        }
+                    } else {
+                        let converting = Instant::now();
+                        if capture.read_nv12_frame(gpu, &mut yuv).is_err() {
+                            last_frame = None;
+                            state.keyframe.store(true, Ordering::Release);
+                            continue;
+                        }
+                        let convert_elapsed = converting.elapsed();
+                        let re_encoding = Instant::now();
+                        match encoder_ref.encode_at(&yuv, Chroma::Interleaved, true, at) {
+                            Ok(output) => (
+                                convert_elapsed,
+                                re_encoding.elapsed(),
+                                output,
+                                Chroma::Interleaved,
+                            ),
+                            Err(err) if active_codec != VideoCodec::H264 => {
+                                tracing::warn!(
+                                    codec = active_codec.label(),
+                                    "hardware encoder failed on CPU path ({err}); falling back to H.264"
+                                );
+                                encode_fallback_to_h264 = true;
+                                (convert_elapsed, re_encoding.elapsed(), None, Chroma::Interleaved)
+                            }
+                            Err(err) => return Err(err),
+                        }
                     }
-                    let convert_elapsed = converting.elapsed();
-                    let re_encoding = Instant::now();
-                    let output = encoder.encode_at(&yuv, Chroma::Interleaved, true, at)?;
-                    (
-                        convert_elapsed,
-                        re_encoding.elapsed(),
-                        output,
-                        Chroma::Interleaved,
-                    )
                 }
             }
         } else if let Some(gpu) = frame.gpu.as_ref() {
@@ -1091,18 +1369,28 @@ fn run(
             }
             let convert_elapsed = converting.elapsed();
             let encoding = Instant::now();
-            let output = encoder.encode_at(&yuv, Chroma::Interleaved, force, at)?;
-            (
-                convert_elapsed,
-                encoding.elapsed(),
-                output,
-                Chroma::Interleaved,
-            )
+            match encoder_ref.encode_at(&yuv, Chroma::Interleaved, force, at) {
+                Ok(output) => (
+                    convert_elapsed,
+                    encoding.elapsed(),
+                    output,
+                    Chroma::Interleaved,
+                ),
+                Err(err) if active_codec != VideoCodec::H264 => {
+                    tracing::warn!(
+                        codec = active_codec.label(),
+                        "hardware encoder failed ({err}); falling back to H.264"
+                    );
+                    encode_fallback_to_h264 = true;
+                    (convert_elapsed, encoding.elapsed(), None, Chroma::Interleaved)
+                }
+                Err(err) => return Err(err),
+            }
         } else {
             if yuv.len() != yuv_len {
                 yuv.resize(yuv_len, 0);
             }
-            let chroma = encoder.chroma();
+            let chroma = encoder_ref.chroma();
             let converting = Instant::now();
             to_yuv420_vec(
                 &mut frame.data,
@@ -1119,8 +1407,18 @@ fn run(
             )?;
             let convert_elapsed = converting.elapsed();
             let encoding = Instant::now();
-            let output = encoder.encode_at(&yuv, chroma, force, at)?;
-            (convert_elapsed, encoding.elapsed(), output, chroma)
+            match encoder_ref.encode_at(&yuv, chroma, force, at) {
+                Ok(output) => (convert_elapsed, encoding.elapsed(), output, chroma),
+                Err(err) if active_codec != VideoCodec::H264 => {
+                    tracing::warn!(
+                        codec = active_codec.label(),
+                        "hardware encoder failed ({err}); falling back to H.264"
+                    );
+                    encode_fallback_to_h264 = true;
+                    (convert_elapsed, encoding.elapsed(), None, chroma)
+                }
+                Err(err) => return Err(err),
+            }
         };
 
         #[cfg(not(windows))]
@@ -1128,7 +1426,7 @@ fn run(
             if yuv.len() != yuv_len {
                 yuv.resize(yuv_len, 0);
             }
-            let chroma = encoder.chroma();
+            let chroma = encoder_ref.chroma();
             let converting = Instant::now();
             to_yuv420_vec(
                 &mut frame.data,
@@ -1145,9 +1443,32 @@ fn run(
             )?;
             let convert_elapsed = converting.elapsed();
             let encoding = Instant::now();
-            let output = encoder.encode_at(&yuv, chroma, force, at)?;
-            (convert_elapsed, encoding.elapsed(), output, chroma)
+            match encoder_ref.encode_at(&yuv, chroma, force, at) {
+                Ok(output) => (convert_elapsed, encoding.elapsed(), output, chroma),
+                Err(err) if active_codec != VideoCodec::H264 => {
+                    tracing::warn!(
+                        codec = active_codec.label(),
+                        "hardware encoder failed ({err}); falling back to H.264"
+                    );
+                    encode_fallback_to_h264 = true;
+                    (convert_elapsed, encoding.elapsed(), None, chroma)
+                }
+                Err(err) => return Err(err),
+            }
         };
+
+        if encode_fallback_to_h264 {
+            encoder = None;
+            #[cfg(windows)]
+            if gpu_mode {
+                gpu_mode = false;
+                gpu_active.store(false, Ordering::Release);
+                capture.set_gpu_output(None);
+            }
+            record_codec_failure(state, active_codec);
+            active_codec = VideoCodec::H264;
+            continue;
+        }
 
         stats.frame(
             convert_elapsed,
@@ -1155,7 +1476,7 @@ fn run(
             output.as_ref().map_or(0, |output| output.data.len()),
         );
         state.backend.store(
-            match encoder.backend() {
+            match encoder_ref.backend() {
                 Backend::Hardware => 1,
                 Backend::Software => 2,
             },
@@ -1163,14 +1484,15 @@ fn run(
         );
         state
             .fell_back
-            .store(encoder.fell_back(), Ordering::Release);
+            .store(encoder_ref.fell_back(), Ordering::Release);
         last_encoded = Instant::now();
         if let Some(output) = &output {
             stats.keyframes.output(output.keyframe, Instant::now());
         }
+        let emitted_codec = encoder_ref.codec();
         match output {
             Some(output) => {
-                if force && !output.keyframe && encoder.backend() == Backend::Software {
+                if force && !output.keyframe && encoder_ref.backend() == Backend::Software {
                     // Synchronous software encoder did not honor it; ask again. Asynchronous HW
                     // encoders (`mf::Encoder`) may emit the preceding delta frame `N-1` while frame
                     // `N`'s forced IDR is still in flight—re-arming here triggers 2-3 back-to-back IDRs.
@@ -1181,26 +1503,45 @@ fn run(
                     data: output.data,
                     keyframe: output.keyframe,
                     timestamp: rtp_ticks(out_time(output.at, &mut last_out)),
+                    codec: emitted_codec,
                 });
             }
             None => {
-                if force && encoder.backend() == Backend::Software {
+                if force && encoder_ref.backend() == Backend::Software {
                     state.keyframe.store(true, Ordering::Release);
                 }
             }
         }
-        drain_pending_outputs(
+        if let Err(error) = drain_pending_outputs(
             state,
-            encoder,
+            encoder_ref,
             &mut publish,
             &mut last_encoded,
             &mut stats,
             &mut last_out,
-        )?;
+        ) {
+            if active_codec != VideoCodec::H264 {
+                tracing::warn!(
+                    codec = active_codec.label(),
+                    "hardware encoder drain failed ({error}); falling back to H.264"
+                );
+                encoder = None;
+                #[cfg(windows)]
+                if gpu_mode {
+                    gpu_mode = false;
+                    gpu_active.store(false, Ordering::Release);
+                    capture.set_gpu_output(None);
+                }
+                record_codec_failure(state, active_codec);
+                active_codec = VideoCodec::H264;
+                continue;
+            }
+            return Err(error);
+        }
         #[cfg(windows)]
         {
             capture.poll_encode_releases();
-            if gpu_mode && !encoder.uses_d3d11() {
+            if gpu_mode && !encoder_ref.uses_d3d11() {
                 gpu_mode = false;
                 gpu_active.store(false, Ordering::Release);
                 capture.set_gpu_output(None);
@@ -1209,7 +1550,7 @@ fn run(
         stats.report(
             (frame_w, frame_h),
             (settings.width, settings.height),
-            encoder.backend(),
+            encoder_ref.backend(),
             settings.clamp_bitrate(state.bitrate.load(Ordering::Acquire)),
         );
 
@@ -1480,6 +1821,14 @@ pub(super) fn thumbnail(
     max_width: u32,
     max_height: u32,
 ) -> Result<Picture> {
+    // Minimized or cloaked windows produce no WGC frames until restored; fail immediately instead of stalling the
+    // picker's sequential thumbnail loop for 3 seconds per minimized application.
+    #[cfg(windows)]
+    if let super::SourceId::Window(hwnd) = source
+        && super::enumerate::is_window_minimized_or_cloaked(hwnd)
+    {
+        return Err(Error::unavailable("minimized window has no live preview"));
+    }
     let (send, receive) = mpsc::sync_channel::<Frame>(1);
     let cancel = AtomicBool::new(false);
     let captured = Arc::new(AtomicBool::new(false));
@@ -1758,6 +2107,7 @@ mod tests {
         assert!(planes[..luma].iter().all(|&y| y == 16));
         assert!(planes[luma..].iter().all(|&uv| uv == 128));
         let mut encoder = Encoder::software(Config {
+            codec: VideoCodec::H264,
             width: width as u32,
             height: height as u32,
             fps: 30,
