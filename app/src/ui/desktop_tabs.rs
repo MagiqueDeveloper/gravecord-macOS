@@ -550,6 +550,22 @@ impl Root {
         self.finish_desktop_tab(selected, cx);
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn close_active_tab_for_mac(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.layers_open() || self.modal_open() > 0 {
+            return false;
+        }
+        if self.native_tabs_enabled() {
+            self.sync_desktop_tabs();
+            if self.channel_tabs.tabs.len() > 1 {
+                self.close_desktop_tab(None, Close::One, cx);
+                return true;
+            }
+            return false;
+        }
+        self.channel_tabs_close_active_if_multiple(cx)
+    }
+
     pub(super) fn desktop_tab_shortcut(
         &mut self,
         key: &gpui::Keystroke,

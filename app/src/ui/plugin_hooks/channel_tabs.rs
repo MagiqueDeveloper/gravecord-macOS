@@ -503,6 +503,32 @@ impl Root {
         cx.notify();
     }
 
+    #[cfg(target_os = "macos")]
+    pub(in crate::ui) fn channel_tabs_close_active_if_multiple(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.desktop_tabs_enabled {
+            return false;
+        }
+        let Some(cfg) = config() else {
+            return false;
+        };
+        if !cfg.enable_close_tab_shortcut {
+            return false;
+        }
+        let active = STATE.with(|c| {
+            let st = c.borrow();
+            (st.tabs.len() > 1).then_some(st.active_tab_id).flatten()
+        });
+        if let Some(active) = active {
+            crate::plugins::note(ID);
+            self.channel_tabs_close_tab(active, cx);
+            return true;
+        }
+        false
+    }
+
     pub(in crate::ui) fn channel_tabs_key(
         &mut self,
         ks: &Keystroke,

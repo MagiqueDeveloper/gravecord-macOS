@@ -688,9 +688,26 @@ gpui::actions!(
         ToggleFullScreen,
         MinimizeWindow,
         ZoomWindow,
+        CloseTab,
         CloseWindow,
     ]
 );
+
+#[cfg(target_os = "macos")]
+fn close_native_window(active: gpui::AnyWindowHandle, cx: &mut App) {
+    // GPUI takes the active window out of its lookup table during action dispatch.
+    cx.defer(move |cx| {
+        let Ok(Some(native)) = active.update(cx, |_, window, _| {
+            notifications::macos::native_window(window)
+        }) else {
+            return;
+        };
+        // performClose calls GPUI's should-close handler, which needs to borrow the app again.
+        cx.foreground_executor()
+            .spawn(async move { native.performClose(None) })
+            .detach();
+    });
+}
 
 #[cfg(target_os = "macos")]
 fn mac_app_menu(
@@ -699,6 +716,7 @@ fn mac_app_menu(
 ) {
     use gpui::{KeyBinding, Menu, MenuItem};
 
+    let close_main = main_window.clone();
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
@@ -748,22 +766,35 @@ fn mac_app_menu(
                 .detach();
         });
     });
-    cx.on_action(|_: &CloseWindow, cx| {
+    cx.on_action(move |_: &CloseTab, cx| {
         let Some(active) = cx.active_window() else {
             return;
         };
-        // GPUI takes the active window out of its lookup table during action dispatch.
+        let main = close_main.get();
         cx.defer(move |cx| {
+            if let Some(main) = main
+                && gpui::AnyWindowHandle::from(main).window_id() == active.window_id()
+                && main
+                    .update(cx, |shell, _, cx| shell.close_active_tab(cx))
+                    .unwrap_or(false)
+            {
+                return;
+            }
             let Ok(Some(native)) = active.update(cx, |_, window, _| {
                 notifications::macos::native_window(window)
             }) else {
                 return;
             };
-            // performClose calls GPUI's should-close handler, which needs to borrow the app again.
             cx.foreground_executor()
                 .spawn(async move { native.performClose(None) })
                 .detach();
         });
+    });
+    cx.on_action(|_: &CloseWindow, cx| {
+        let Some(active) = cx.active_window() else {
+            return;
+        };
+        close_native_window(active, cx);
     });
     cx.bind_keys([
         KeyBinding::new("cmd-,", OpenSettings, None),
@@ -772,7 +803,8 @@ fn mac_app_menu(
         KeyBinding::new("cmd-alt-h", HideOthers, None),
         KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
         KeyBinding::new("cmd-m", MinimizeWindow, None),
-        KeyBinding::new("cmd-w", CloseWindow, None),
+        KeyBinding::new("cmd-w", CloseTab, None),
+        KeyBinding::new("cmd-shift-w", CloseWindow, None),
     ]);
     cx.set_menus([
         Menu::new(crate::branding::PRODUCT_NAME).items([
@@ -796,6 +828,7 @@ fn mac_app_menu(
             MenuItem::action("Minimize", MinimizeWindow),
             MenuItem::action("Zoom", ZoomWindow),
             MenuItem::separator(),
+            MenuItem::action("Close Tab", CloseTab),
             MenuItem::action("Close Window", CloseWindow),
         ]),
     ]);
