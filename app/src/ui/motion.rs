@@ -609,8 +609,13 @@ struct Motion {
     /// The views that asked for another frame for something they alone draw (`keep_animating_here`): the main view
     /// is then redrawn without its regions.
     local_views: std::collections::HashSet<gpui::EntityId>,
+    /// The views whose own drawing stays as it is until the clock reads this (`keep_animating_here_from`): their
+    /// next frame is asked for then.
+    local_from: HashMap<gpui::EntityId, f64>,
     views: HashMap<gpui::EntityId, ViewFrames>,
     view: Option<gpui::EntityId>,
+    /// Set while values are read for something that is not drawn (`unseen`): their movement asks for no frame.
+    unseen: bool,
     reduced: bool,
     reduced_override: Option<bool>,
     /// Frames requested because something was moving, over the process's life.
@@ -658,6 +663,9 @@ impl Motion {
     /// Records that something on screen is still moving, for the view being built, or for every view when no view is
     /// being built (the caller then draws somewhere this module cannot tell).
     fn mark_active(&mut self) {
+        if self.unseen {
+            return;
+        }
         match self.view {
             Some(view) => {
                 self.active_views.insert(view);
@@ -668,12 +676,40 @@ impl Motion {
 
     /// As `mark_active`, for something drawn entirely by the view being built.
     fn mark_local(&mut self) {
+        if self.unseen {
+            return;
+        }
         match self.view {
             Some(view) => {
                 self.local_views.insert(view);
             }
             None => self.active = true,
         }
+    }
+
+    /// As `mark_local`, for a drawing that does not change before the clock reads `at`.
+    fn mark_local_from(&mut self, at: f64) {
+        if self.unseen {
+            return;
+        }
+        match self.view {
+            Some(view) => {
+                let first = self.local_from.entry(view).or_insert(at);
+                *first = first.min(at);
+            }
+            None => self.active = true,
+        }
+    }
+
+    /// How long from now the main view or a region may wait for the frame it asked for: nothing when something in
+    /// it moves, the time to its next change when all it draws is still until then, `None` when it asked for none.
+    fn frame_wait(&mut self, moving: bool, view: gpui::EntityId) -> Option<std::time::Duration> {
+        if moving {
+            return Some(std::time::Duration::ZERO);
+        }
+        let at = *self.local_from.get(&view)?;
+        let left = (at - self.clock()).max(0.);
+        Some(std::time::Duration::from_secs_f64(left / 1000.))
     }
 
     /// Whether `view` asked for another frame, for any reason.
@@ -706,6 +742,7 @@ pub fn begin_view(view: gpui::EntityId) {
         );
         motion.active_views.remove(&view);
         motion.local_views.remove(&view);
+        motion.local_from.remove(&view);
         motion.view = Some(view);
     });
 }
@@ -718,6 +755,7 @@ pub fn animating_views() -> (Vec<gpui::EntityId>, bool) {
         let views = motion
             .active_views
             .union(&motion.local_views)
+            .chain(motion.local_from.keys())
             .copied()
             .collect();
         (views, motion.active)
@@ -827,7 +865,10 @@ pub fn frames_requested() -> u64 {
 /// Whether anything read this frame is still moving (what the driver acts on).
 pub fn is_active() -> bool {
     with(|motion| {
-        motion.active || !motion.active_views.is_empty() || !motion.local_views.is_empty()
+        motion.active
+            || !motion.active_views.is_empty()
+            || !motion.local_views.is_empty()
+            || !motion.local_from.is_empty()
     })
 }
 
@@ -1486,10 +1527,47 @@ pub fn keep_animating() {
     with(|motion| motion.mark_active());
 }
 
+/// Runs `read` for something that keeps its place in its transitions but is not drawn (a row far outside a
+/// windowed list): what moves in it asks for no frame. The values follow the clock, so they are where they should
+/// be whenever the row is drawn again.
+pub fn unseen<R>(read: impl FnOnce() -> R) -> R {
+    #[cfg(feature = "capture")]
+    if crate::perf::legacy("far_frames") {
+        return read();
+    }
+    let was = with(|motion| std::mem::replace(&mut motion.unseen, true));
+    let out = read();
+    with(|motion| motion.unseen = was);
+    out
+}
+
 /// As [`keep_animating`], for a looping animation that the view being built draws by itself and that changes
 /// nothing another view reads (the typing dots). In the main view this redraws the main view alone, not every region.
 pub fn keep_animating_here() {
     with(|motion| motion.mark_local());
+}
+
+/// As [`keep_animating_here`], for a drawing that stays exactly as it is until the clock reads `at`: its next frame
+/// is the first tick of the frame clock after that time, and the ticks before it, which would draw the same
+/// thing again, are not asked for.
+pub fn keep_animating_here_from(at: f64) {
+    #[cfg(feature = "capture")]
+    if crate::perf::legacy("typing_frames") {
+        return keep_animating_here();
+    }
+    with(|motion| motion.mark_local_from(at));
+}
+
+/// How long the CSS typing dot at `phase` (0..1 of its period) keeps its look, as a part of the period: to the next
+/// of the `steps` steps between two keyframes, or over the still half to the end of the period.
+fn typing_dot_holds(phase: f64, steps: f64) -> f64 {
+    if phase >= 0.5 {
+        return 1. - phase;
+    }
+    let start = if phase < 0.25 { 0. } else { 0.25 };
+    // The step it is on, counted as `typing_dot` counts it.
+    let on = (((phase - start) / 0.25) * steps).floor();
+    (start + (on + 1.) / steps * 0.25 - phase).max(0.)
 }
 
 /// The typing indicator's dot, `typing-dot-pulse_U9Tvvz` (stylesheet of `.dot_U9Tvvz`): 1.2 s, `steps(12)` between
@@ -1507,7 +1585,7 @@ pub fn typing_dot(index: usize, window_active: bool) -> (f32, f32) {
     };
     let time = now() + period - stagger * index as f64;
     let phase = (time % period) / period;
-    keep_animating_here();
+    keep_animating_here_from(now() + typing_dot_holds(phase, steps) * period);
     let (from, to, start, end) = if phase < 0.25 {
         ((0.32, 0.8), (1., 1.), 0., 0.25)
     } else if phase < 0.5 {
@@ -2086,26 +2164,33 @@ pub fn driver() -> AnyElement {
             |_, _, _| (),
             |_, _, window, cx| {
                 ghosts_step(window);
+                if crate::latency::enabled() {
+                    latency_frame_end(window, cx);
+                }
                 let root = window.current_view();
-                let wake = with(|motion| {
+                let (wake, wait) = with(|motion| {
+                    let live = motion.frozen.is_none();
+                    let moving = motion.local_views.contains(&root);
+                    let wait = motion.frame_wait(moving, root).filter(|_| live);
                     let wake = root_wake(
-                        motion.frozen.is_none(),
+                        live,
                         motion.active,
                         motion.active_views.contains(&root),
-                        motion.local_views.contains(&root),
+                        wait.is_some(),
                     );
                     if wake != RootWake::None {
                         motion.requested += 1;
                     }
-                    wake
+                    (wake, wait.unwrap_or_default())
                 });
+                let now = std::time::Duration::ZERO;
                 match wake {
                     RootWake::None => {}
                     // Only the main view's own drawing moves: its regions keep their frames.
-                    RootWake::Main => paced(window, cx, super::regions::wake_main),
+                    RootWake::Main => paced(window, cx, wait, super::regions::wake_main),
                     // The main view's notify redraws every region (they observe it).
-                    RootWake::Root => paced(window, cx, super::regions::notify_root),
-                    RootWake::Everywhere => paced(window, cx, |cx| {
+                    RootWake::Root => paced(window, cx, now, super::regions::notify_root),
+                    RootWake::Everywhere => paced(window, cx, now, |cx| {
                         super::regions::notify_root(cx);
                         super::regions::notify_all(cx);
                     }),
@@ -2119,23 +2204,48 @@ pub fn driver() -> AnyElement {
     .into_any_element()
 }
 
+/// The latency spans' end of a main window frame (this canvas paints last), and the input that will ask for the
+/// next one: listeners last only for the frame they were registered in, so each frame registers them again.
+fn latency_frame_end(window: &mut gpui::Window, cx: &mut gpui::App) {
+    crate::latency::frame_end(
+        window.window_handle().window_id().as_u64(),
+        window.refresh_interval(cx),
+        window.is_window_active(),
+        cx.power_mode() == gpui::PowerMode::LowPower,
+    );
+    use crate::latency::Trigger;
+    fn input(phase: gpui::DispatchPhase, kind: Trigger) {
+        if phase == gpui::DispatchPhase::Capture {
+            crate::latency::trigger(kind);
+        }
+    }
+    window.on_mouse_event(|_: &gpui::MouseDownEvent, phase, _, _| input(phase, Trigger::Input));
+    window.on_mouse_event(|_: &gpui::MouseUpEvent, phase, _, _| input(phase, Trigger::Input));
+    window.on_mouse_event(|_: &gpui::MouseMoveEvent, phase, _, _| input(phase, Trigger::Hover));
+    window.on_mouse_event(|_: &gpui::ScrollEvent, phase, _, _| input(phase, Trigger::Input));
+    window.on_key_event(|_: &gpui::KeyDownEvent, phase, _, _| input(phase, Trigger::Input));
+}
+
 /// Runs `wake` on the next tick of the shared frame clock (the grid of `gif_tiles::shared_epoch` at the refresh
 /// interval of the window's display, 60 a second when the display does not say): a moving thing is drawn no more
 /// often than the display shows frames, however fast the platform hands out frame callbacks, and every animation of
-/// the window wakes on the same ticks.
+/// the window wakes on the same ticks. With `after`, the first tick past that much time.
 fn paced(
     window: &mut gpui::Window,
     cx: &mut gpui::App,
+    after: std::time::Duration,
     wake: impl FnOnce(&mut gpui::App) + 'static,
 ) {
-    let wait = until_tick(
-        window.refresh_interval(cx),
-        super::gif_tiles::shared_epoch(),
-        Instant::now(),
-    );
+    let wait = after
+        + until_tick(
+            window.refresh_interval(cx),
+            super::gif_tiles::shared_epoch(),
+            Instant::now() + after,
+        );
     window
         .spawn(cx, async move |cx| {
             cx.background_executor().timer(wait).await;
+            crate::latency::trigger(crate::latency::Trigger::Timer);
             let _ = cx.update(|_, cx| wake(cx));
         })
         .detach();
@@ -2147,7 +2257,12 @@ pub(crate) fn wake_main_paced(window: &mut gpui::Window, cx: &mut gpui::App) {
     if is_frozen() {
         return;
     }
-    paced(window, cx, super::regions::wake_main);
+    paced(
+        window,
+        cx,
+        std::time::Duration::ZERO,
+        super::regions::wake_main,
+    );
 }
 
 /// The time from `now` to the next tick of the grid that starts at `epoch` and steps by the display's refresh
@@ -2235,15 +2350,18 @@ pub fn region_driver() -> AnyElement {
         |_, _, _| (),
         |_, _, window, cx| {
             let view = window.current_view();
-            let want = with(|motion| {
-                let want = motion.wants_frame(view) && motion.frozen.is_none();
-                if want {
+            let wait = with(|motion| {
+                let moving = motion.wants_frame(view);
+                let wait = motion
+                    .frame_wait(moving, view)
+                    .filter(|_| motion.frozen.is_none());
+                if wait.is_some() {
                     motion.requested += 1;
                 }
-                want
+                wait
             });
-            if want {
-                paced(window, cx, move |cx| cx.notify(view));
+            if let Some(wait) = wait {
+                paced(window, cx, wait, move |cx| cx.notify(view));
             }
         },
     )

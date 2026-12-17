@@ -137,7 +137,7 @@ impl Root {
         data: &Value,
         cx: &mut Context<Self>,
     ) {
-        if name != "MESSAGE_CREATE" {
+        if name != "MESSAGE_CREATE" || self.stores.notification_quiet_mode() {
             return;
         }
         let Some(settings) = current() else {

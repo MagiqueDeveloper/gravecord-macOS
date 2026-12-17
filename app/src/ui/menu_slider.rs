@@ -22,11 +22,11 @@ pub(super) const SLIDER_HEIGHT: f32 = 24.;
 /// Horizontal track inset inside the slider row (`--custom-track-inset: 5px`).
 pub(super) const TRACK_INSET: f32 = 5.;
 
-const BAR_IDLE: f32 = 4.;
-const BAR_ACTIVE: f32 = 6.;
-const GRABBER_IDLE: f32 = 16.;
-const GRABBER_ACTIVE: f32 = 20.;
-const TRANSITION_MS: f64 = 100.;
+pub(super) const BAR_IDLE: f32 = 4.;
+pub(super) const BAR_ACTIVE: f32 = 6.;
+pub(super) const GRABBER_IDLE: f32 = 16.;
+pub(super) const GRABBER_ACTIVE: f32 = 20.;
+pub(super) const TRANSITION_MS: f64 = 100.;
 
 /// Color resolution palette for menus rendered in standard, Midnight (in-call), or Onyx (overlay) themes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -166,7 +166,7 @@ fn thumb_anchor(track: Bounds<Pixels>, fraction: f32, grabber_size: f32) -> Boun
     )
 }
 
-fn show_slider_tip(
+pub(super) fn show_slider_tip(
     this: &mut Root,
     tip_key: SharedString,
     track: Bounds<Pixels>,

@@ -755,6 +755,35 @@ fn queued_vk_down(vk: u32) -> bool {
     unsafe { GetKeyState(vk as i32) < 0 }
 }
 
+fn resolve_key_with(
+    candidates: &[u32],
+    held: &[u32],
+    down: bool,
+    is_down: impl Fn(u32) -> bool,
+) -> Option<u32> {
+    if candidates.len() <= 1 {
+        return candidates.first().copied();
+    }
+    if down {
+        candidates
+            .iter()
+            .copied()
+            .find(|&vk| !held.contains(&vk) && is_down(vk))
+            .or_else(|| candidates.iter().copied().find(|&vk| is_down(vk)))
+    } else {
+        candidates
+            .iter()
+            .copied()
+            .find(|&vk| held.contains(&vk) && !is_down(vk))
+    }
+}
+
+/// Resolves an ambiguous keystroke (e.g. numpad vs main-row digit or operator) using the calling
+/// thread's synchronous message-queue key state (`GetKeyState`).
+pub fn resolve_key_code(candidates: &[u32], held: &[u32], down: bool) -> Option<u32> {
+    resolve_key_with(candidates, held, down, queued_vk_down)
+}
+
 /// Resolves generic window modifier booleans to exact Windows left/right virtual-key codes,
 /// filtering out Windows' synthetic `VK_LCONTROL` injected for `AltGr` even when `WH_KEYBOARD_LL`
 /// has not observed the event.
@@ -2451,6 +2480,85 @@ mod tests {
         tap.stop();
         assert!(!WANT_MODIFIER_TAP.load(Ordering::Acquire));
         assert!(lock(&SERVICE).is_none());
+    }
+
+    #[test]
+    fn resolve_key_with_distinguishes_numpad_from_main_keys_on_press_and_release() {
+        const MAIN_3: u32 = 51;
+        const NUMPAD_3: u32 = 99;
+        const CANDIDATES: &[u32] = &[NUMPAD_3, MAIN_3];
+
+        // Numpad 3 pressed alone, then released.
+        assert_eq!(
+            resolve_key_with(CANDIDATES, &[], true, |vk| vk == NUMPAD_3),
+            Some(NUMPAD_3)
+        );
+        assert_eq!(
+            resolve_key_with(CANDIDATES, &[NUMPAD_3], false, |_| false),
+            Some(NUMPAD_3)
+        );
+
+        // Main 3 pressed alone, then released.
+        assert_eq!(
+            resolve_key_with(CANDIDATES, &[], true, |vk| vk == MAIN_3),
+            Some(MAIN_3)
+        );
+        assert_eq!(
+            resolve_key_with(CANDIDATES, &[MAIN_3], false, |_| false),
+            Some(MAIN_3)
+        );
+
+        // Both held simultaneously: pressing main 3 while numpad 3 is held picks main 3,
+        // and releasing numpad 3 while main 3 stays held releases only numpad 3.
+        assert_eq!(
+            resolve_key_with(CANDIDATES, &[NUMPAD_3], true, |vk| matches!(
+                vk,
+                NUMPAD_3 | MAIN_3
+            )),
+            Some(MAIN_3)
+        );
+        assert_eq!(
+            resolve_key_with(CANDIDATES, &[NUMPAD_3, MAIN_3], false, |vk| vk == MAIN_3),
+            Some(NUMPAD_3)
+        );
+
+        // Neither down in queue state -> None so caller falls back to layout mapping.
+        assert_eq!(resolve_key_with(CANDIDATES, &[], true, |_| false), None);
+    }
+
+    #[test]
+    fn both_digits_can_be_held_and_released_in_either_order_in_the_window_queue() {
+        // This disposable thread has its own keyboard state. No system input
+        // or hook is used and no other window sees these synthetic keys.
+        std::thread::spawn(|| {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetKeyboardState;
+            let set = |keys: &[u32]| {
+                let mut state = [0_u8; 256];
+                for key in keys {
+                    state[*key as usize] = 0x80;
+                }
+                // SAFETY: SetKeyboardState reads 256 bytes for this thread's queue.
+                assert_ne!(unsafe { SetKeyboardState(state.as_ptr()) }, 0);
+            };
+            for digit in 0..=9 {
+                let pair = [96 + digit, 48 + digit];
+                for [first, second] in [pair, [pair[1], pair[0]]] {
+                    set(&[first]);
+                    assert_eq!(resolve_key_code(&pair, &[], true), Some(first));
+                    set(&pair);
+                    assert_eq!(resolve_key_code(&pair, &[first], true), Some(second));
+                    set(&[second]);
+                    assert_eq!(resolve_key_code(&pair, &pair, false), Some(first));
+                    // Only the second key is ours now. A late release from
+                    // the other key must not end the shortcut still held.
+                    assert_eq!(resolve_key_code(&pair, &[second], false), None);
+                    set(&[]);
+                    assert_eq!(resolve_key_code(&pair, &[second], false), Some(second));
+                }
+            }
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

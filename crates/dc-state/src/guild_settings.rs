@@ -189,14 +189,38 @@ impl GuildSettingsStore {
     /// explicit `NEW_FORUM_THREADS_ON` / `NEW_FORUM_THREADS_OFF` override flags win, otherwise
     /// falls back to whether the channel's resolved message notifications are `ALL_MESSAGES`.
     pub fn new_forum_threads_created(&self, guild: Id, channel: Id, category: Option<Id>) -> bool {
-        let flags = self.channel(guild, channel).flags;
-        if flags & NEW_FORUM_THREADS_ON != 0 {
+        self.new_forum_threads_created_or(guild, channel, category, ALL_MESSAGES)
+    }
+
+    /// [`Self::new_forum_threads_created`] for a server whose `default_message_notifications` is `default`: with no
+    /// settings saved for the server, `getMessageNotifications` answers the server's default (543465 `W`/`H`).
+    pub fn new_forum_threads_created_or(
+        &self,
+        guild: Id,
+        channel: Id,
+        category: Option<Id>,
+        default: u64,
+    ) -> bool {
+        let own = self.channel(guild, channel);
+        if own.flags & NEW_FORUM_THREADS_ON != 0 {
             return true;
         }
-        if flags & NEW_FORUM_THREADS_OFF != 0 {
+        if own.flags & NEW_FORUM_THREADS_OFF != 0 {
             return false;
         }
-        self.resolved(guild, channel, category) == ALL_MESSAGES
+        let resolved = Some(own.message_notifications)
+            .filter(|level| *level != INHERIT)
+            .or_else(|| {
+                category
+                    .map(|category| self.channel(guild, category).message_notifications)
+                    .filter(|level| *level != INHERIT)
+            })
+            .unwrap_or_else(|| {
+                self.guilds
+                    .get(&guild)
+                    .map_or(default, |settings| settings.message_notifications)
+            });
+        resolved == ALL_MESSAGES
     }
 
     /// `setForumThreadsCreated` (module 832712): sets `NEW_FORUM_THREADS_ON` and clears
@@ -305,5 +329,22 @@ mod tests {
         assert_eq!(on, base | NEW_FORUM_THREADS_ON);
         let off = GuildSettingsStore::set_new_forum_threads_flags(on, false);
         assert_eq!(off, base | NEW_FORUM_THREADS_OFF);
+    }
+
+    #[test]
+    fn new_forum_threads_created_falls_back_to_the_servers_default_without_settings() {
+        let mut store = GuildSettingsStore::default();
+        store.update(&json!({
+            "guild_id": "1",
+            "message_notifications": ONLY_MENTIONS,
+            "channel_overrides": [{"channel_id": "5", "message_notifications": ALL_MESSAGES}]
+        }));
+        // Saved server settings answer before the server's default.
+        assert!(!store.new_forum_threads_created_or(1, 10, None, ALL_MESSAGES));
+        // A category's own level answers before the server's.
+        assert!(store.new_forum_threads_created_or(1, 10, Some(5), ONLY_MENTIONS));
+        // Nothing saved for the server: its default decides.
+        assert!(!store.new_forum_threads_created_or(2, 10, None, ONLY_MENTIONS));
+        assert!(store.new_forum_threads_created_or(2, 10, None, ALL_MESSAGES));
     }
 }

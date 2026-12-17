@@ -45,6 +45,24 @@ const ACCOUNT_TITLES: &[&str] = &[
     "Close your account",
 ];
 
+/// The Clips page is drawn by hand, so its titles are listed here (`clips_page`).
+const CLIPS_TITLES: &[&str] = &[
+    "Clipping",
+    "Enable Clipping",
+    "Clipping Keybind",
+    "Record clips without streaming",
+    "Record my microphone",
+    "Auto Clipping",
+    "Capture Settings",
+    "Clip Length",
+    "Clip Frame Rate",
+    "Clip Resolution",
+    "Clip Quality",
+    "Enable Reminders",
+    "Storage",
+    "Storage Location",
+];
+
 fn terms_of(key: &str) -> &'static [&'static str] {
     TERMS
         .iter()
@@ -94,6 +112,9 @@ pub(super) fn page_matches(page: Page, label: &str, query: &str) -> bool {
     if page == Page::Account {
         return matches_any(query, ACCOUNT_TITLES);
     }
+    if page == Page::Clips {
+        return matches_any(query, CLIPS_TITLES);
+    }
     pages::nodes(page)
         .iter()
         .any(|node| node_matches(node, query))
@@ -114,8 +135,8 @@ impl crate::ui::Root {
             return;
         }
         let editor = cx.new(|cx| {
-            let mut editor = crate::editor::Editor::new(field_style(), cx);
-            editor.set_single_line(true);
+            let mut editor = crate::editor::Editor::search(field_style(), cx);
+            editor.set_keeps_text(true);
             editor.set_placeholder_message("Search");
             editor
         });
@@ -191,5 +212,27 @@ mod tests {
             .flat_map(|(_, entries)| entries.iter())
             .any(|entry| page_matches(entry.page, entry.label, "zzzz"));
         assert!(!any);
+    }
+
+    #[test]
+    fn record_clips_without_streaming_finds_clips_page() {
+        assert!(page_matches(
+            Page::Clips,
+            "Clips",
+            "record clips without streaming"
+        ));
+        assert!(page_matches(Page::Clips, "Clips", "without streaming"));
+        assert!(!page_matches(
+            Page::Mods,
+            "Gravecord",
+            "record clips without streaming"
+        ));
+    }
+
+    #[test]
+    fn record_my_microphone_finds_clips_page() {
+        assert!(page_matches(Page::Clips, "Clips", "record my microphone"));
+        assert!(page_matches(Page::Clips, "Clips", "microphone"));
+        assert!(!page_matches(Page::Mods, "Gravecord", "record my microphone"));
     }
 }

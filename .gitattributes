@@ -1,0 +1,6 @@
+# CRLF conversion breaks unified diffs with empty context lines on Windows.
+patches/gpui.patch text eol=lf
+# Bash parses a carriage return after a function brace as part of the token.
+packaging/arch/PKGBUILD text eol=lf
+app/assets/models/*.tflite binary
+app/assets/models/LICENSE text eol=lf

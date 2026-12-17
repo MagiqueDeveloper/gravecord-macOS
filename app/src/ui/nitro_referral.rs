@@ -469,7 +469,11 @@ impl Root {
                                     .gap(px(8.))
                                     .child(icon("search", 16., "--icon-muted"))
                                     .child(
-                                        div().flex_1().min_w(px(0.)).child(modal.search.clone()),
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .overflow_hidden()
+                                            .child(modal.search.clone()),
                                     ),
                             )
                             .child(
@@ -593,7 +597,7 @@ impl Root {
     ) -> String {
         let search = cx.new(|cx| {
             let mut ed = Editor::new(editor_style(), cx);
-            ed.set_single_line(true);
+            ed.set_scrolling_single_line();
             ed.set_placeholder(dc_intl::t("Kd5RaI").to_owned());
             ed
         });

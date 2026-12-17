@@ -41,7 +41,11 @@ pub(super) fn number(count: u64, background: &'static str, probe: Option<&'stati
 pub(super) fn rail_number(count: u64, low_importance: bool, probe: Option<&'static str>) -> Div {
     div()
         .absolute()
-        .right(px(14.))
+        .right(px(if super::horizontal_rail().is_some() {
+            -2.
+        } else {
+            14.
+        }))
         .bottom(px(-2.))
         .w(px(number_width(count) + 4.))
         .h(px(20.))
@@ -188,6 +192,11 @@ impl Root {
     }
 
     pub(super) fn guild_rail_counts(&self, guild: &Guild) -> Counts {
+        self.guild_rail_counts_as(guild, true)
+    }
+
+    /// The counts of a server whose rail tile is or is not `drawn` (`dc_state::unread::guild_counts_unseen`).
+    pub(super) fn guild_rail_counts_as(&self, guild: &Guild, drawn: bool) -> Counts {
         #[cfg(feature = "capture")]
         if guild.id == 1568692564637524109
             && let Some((count, low)) = self.capture_badge
@@ -198,7 +207,14 @@ impl Root {
                 unread: count > 0,
             };
         }
-        dc_state::unread::guild_counts(&self.stores, guild, chrono::Utc::now())
+        let now = chrono::Utc::now();
+        #[cfg(feature = "capture")]
+        let drawn = drawn || crate::perf::legacy("far_counts");
+        if drawn {
+            dc_state::unread::guild_counts(&self.stores, guild, now)
+        } else {
+            dc_state::unread::guild_counts_unseen(&self.stores, guild, now)
+        }
     }
 
     #[cfg(feature = "capture")]

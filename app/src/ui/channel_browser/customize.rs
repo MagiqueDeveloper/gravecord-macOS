@@ -90,7 +90,7 @@ fn number_badge_width(count: usize) -> f32 {
 }
 
 /// `u` of module 812993: the count, or thousands as `Nk+` (at most `9k+`).
-fn number_badge_text(count: usize) -> String {
+pub(in crate::ui) fn number_badge_text(count: usize) -> String {
     if count < 1000 {
         count.to_string()
     } else {

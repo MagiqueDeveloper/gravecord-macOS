@@ -325,6 +325,32 @@ pub fn rank_members(query: &str, members: &[(&User, Option<&str>)], limit: usize
     exact
 }
 
+/// The `User` row of module 927659: the server nickname, else outside a server the friend nickname
+/// (`RelationshipStore.getNickname`), else `getName` (the global name, else the username, else `???`).
+pub fn user_row_name(
+    user: &User,
+    server_nick: Option<&str>,
+    friend_nick: Option<&str>,
+    in_guild: bool,
+) -> String {
+    server_nick
+        .or(if in_guild { None } else { friend_nick })
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            [user.global_name.as_deref(), Some(user.username.as_str())]
+                .into_iter()
+                .flatten()
+                .find(|name| !name.is_empty())
+                .unwrap_or("???")
+                .to_owned()
+        })
+}
+
+/// The `User` row's secondary text: `getUserTag` with `mode: "username"`, the plain username.
+pub fn user_row_tag(user: &User) -> &str {
+    &user.username
+}
+
 /// A mention the list offers besides people and roles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Global {
@@ -841,6 +867,77 @@ mod tests {
         let refs = [(&people[0], None), (&people[1], Some("Zorro"))];
         assert_eq!(rank_members("zor", &refs, 10)[0].index, 1);
         assert_eq!(rank_members("1234", &refs, 10)[0].index, 0);
+    }
+
+    #[test]
+    fn a_friend_nickname_finds_the_recipient_as_do_their_own_names() {
+        // A group DM: `queryChannelUsers` passes each recipient's friend nickname as the name to rank by.
+        let people = [
+            user(1, "the_robloxian", Some("Greg Murfen")),
+            user(2, "jacobsen", None),
+            user(3, "someone", Some("Other")),
+        ];
+        let refs = [
+            (&people[0], Some("jacob p")),
+            (&people[1], None),
+            (&people[2], None),
+        ];
+        let order = |query: &str| -> Vec<usize> {
+            rank_members(query, &refs, LIMIT)
+                .into_iter()
+                .map(|ranked| ranked.index)
+                .collect()
+        };
+        // The friend nickname and the username both start with the query: equal scores keep the given order.
+        assert_eq!(order("jacob"), vec![0, 1]);
+        assert_eq!(order("jacob p"), vec![0]);
+        assert_eq!(order("greg"), vec![0], "the global display name");
+        assert_eq!(order("the_rob"), vec![0], "the username");
+        assert_eq!(order("oth"), vec![2]);
+        // Without the friend nickname nobody named jacob p is found.
+        let plain: Vec<(&User, Option<&str>)> = people.iter().map(|user| (user, None)).collect();
+        assert!(
+            rank_members("jacob p", &plain, LIMIT).is_empty(),
+            "the friend nickname is what matches"
+        );
+    }
+
+    #[test]
+    fn a_server_nickname_ranks_like_the_other_names_and_prefixes_beat_loose_matches() {
+        let people = [
+            user(1, "jxaxcxoxb", None),
+            user(2, "alpha", Some("Beta")),
+            user(3, "gamma", None),
+        ];
+        let refs = [
+            (&people[0], None),
+            (&people[1], None),
+            (&people[2], Some("Jacob the Nick")),
+        ];
+        let ranked = rank_members("jacob", &refs, LIMIT);
+        let order: Vec<usize> = ranked.iter().map(|ranked| ranked.index).collect();
+        assert_eq!(order, vec![2, 0], "the nickname prefix before the fuzzy username");
+        assert_eq!(ranked[0].score, 10_000);
+        assert_eq!(ranked[1].score, 1_000);
+    }
+
+    #[test]
+    fn the_user_row_shows_the_friend_nickname_outside_a_server_and_the_username_beside_it() {
+        let greg = user(1, "the_robloxian", Some("Greg Murfen"));
+        // A DM or group DM: the friend nickname, with the username as the secondary text.
+        assert_eq!(user_row_name(&greg, None, Some("jacob p"), false), "jacob p");
+        assert_eq!(user_row_tag(&greg), "the_robloxian");
+        // A server: the server nickname, else the global name; the friend nickname is not used there.
+        assert_eq!(
+            user_row_name(&greg, Some("Server Nick"), Some("jacob p"), true),
+            "Server Nick"
+        );
+        assert_eq!(user_row_name(&greg, None, Some("jacob p"), true), "Greg Murfen");
+        // Without nicknames: the global name, else the username.
+        assert_eq!(user_row_name(&greg, None, None, false), "Greg Murfen");
+        let plain = user(2, "plain", Some(""));
+        assert_eq!(user_row_name(&plain, None, None, false), "plain");
+        assert_eq!(user_row_name(&user(3, "", None), None, None, false), "???");
     }
 
     #[test]

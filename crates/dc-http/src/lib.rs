@@ -144,6 +144,22 @@ fn single_shot(method: &Method, route: &str) -> bool {
     path.starts_with("/quests/") && (path.ends_with("/claim-reward") || path.ends_with("/enroll"))
 }
 
+/// A friend request or an accept (`sendRequest` / `addRelationship` of module 49229): the pinned client answers a 429
+/// with its "too quickly" alert instead of sending it again.
+fn relationship_write(method: &Method, route: &str) -> bool {
+    let path = route.split('?').next().unwrap_or(route);
+    match path.strip_prefix("/users/@me/relationships") {
+        Some("") => *method == Method::POST,
+        Some(rest) => {
+            *method == Method::PUT
+                && rest
+                    .strip_prefix('/')
+                    .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+        }
+        None => false,
+    }
+}
+
 /// A route as the debug log writes it: the path only. Queries can carry what the user typed (a search) or a
 /// refresh token, and debug logs leave the machine in bug reports.
 fn log_path(route: &str) -> &str {
@@ -1832,8 +1848,17 @@ impl Client {
         context: Option<&str>,
         captcha: Option<&CaptchaHeaders>,
     ) -> Result<Value, Error> {
-        self.request_with_client(None, method, route, self.use_alt_origin(), body, context, captcha)
-            .await
+        self.request_with_client(
+            None,
+            method,
+            route,
+            self.use_alt_origin(),
+            body,
+            context,
+            captcha,
+            MAX_RATE_LIMIT_RETRIES,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1847,8 +1872,17 @@ impl Client {
         context: Option<&str>,
         captcha: Option<&CaptchaHeaders>,
     ) -> Result<Value, Error> {
-        self.request_with_client(Some(client), method, route, alt_origin, body, context, captcha)
-            .await
+        self.request_with_client(
+            Some(client),
+            method,
+            route,
+            alt_origin,
+            body,
+            context,
+            captcha,
+            MAX_RATE_LIMIT_RETRIES,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1861,11 +1895,12 @@ impl Client {
         body: Option<&Value>,
         context: Option<&str>,
         captcha: Option<&CaptchaHeaders>,
+        rate_limit_retries: u32,
     ) -> Result<Value, Error> {
         let diagnostic = diagnostic_route(route);
         let super_props = self.resolve_super_properties(route, captcha);
         let mut last_retry_after = None;
-        for attempt in 0..=MAX_RATE_LIMIT_RETRIES {
+        for attempt in 0..=rate_limit_retries {
             let asked = std::time::Instant::now();
             let response = match client {
                 Some(client) => {
@@ -1902,8 +1937,9 @@ impl Client {
             }
             if status == StatusCode::TOO_MANY_REQUESTS {
                 let body: Value = response.json().await.unwrap_or(Value::Null);
-                if single_shot(&method, route) || captcha.is_some() {
-                    // A purchase, quest claim/enroll, or solved CAPTCHA token is never sent a second time.
+                if single_shot(&method, route) || captcha.is_some() || relationship_write(&method, route) {
+                    // A purchase, quest claim/enroll, solved CAPTCHA token or friend request is never sent a second
+                    // time.
                     return Err(Error::RateLimited {
                         route: diagnostic.to_owned(),
                         retry_after: body["retry_after"].as_f64(),
@@ -1922,7 +1958,7 @@ impl Client {
                     "{} rate limited for {wait:?}, attempt {attempt}",
                     log_path(route)
                 );
-                if attempt == MAX_RATE_LIMIT_RETRIES {
+                if attempt == rate_limit_retries {
                     // No attempt follows; the caller gets the wait instead.
                     break;
                 }
@@ -2389,6 +2425,22 @@ impl Client {
                 .error_for_status()?;
             Ok(())
         })
+    }
+
+    /// For callers that already schedule their own retries and need the first
+    /// 429's retry_after before they schedule the next batch of reads.
+    pub async fn get_without_rate_limit_retry(&self, route: &str) -> Result<Value, Error> {
+        self.request_with_client(
+            None,
+            Method::GET,
+            route,
+            self.use_alt_origin(),
+            None,
+            None,
+            None,
+            0,
+        )
+        .await
     }
 
     pub async fn get(&self, route: &str) -> Result<Value, Error> {
@@ -3676,6 +3728,120 @@ mod tests {
         assert!(raw_headers.contains("x-captcha-session-id: secret_session"));
     }
 
+    /// One request read whole (head and `content-length` body), answered `reply`.
+    async fn capture_one(listener: tokio::net::TcpListener, reply: &'static str) -> (String, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut raw = Vec::new();
+        let mut buf = [0_u8; 4096];
+        loop {
+            let n = stream.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+            if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&raw[..end]).into_owned();
+                let length = header(&head, "content-length")
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if raw.len() >= end + 4 + length {
+                    let body = String::from_utf8_lossy(&raw[end + 4..end + 4 + length]).into_owned();
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                    return (head, body);
+                }
+            }
+        }
+        (String::from_utf8_lossy(&raw).into_owned(), String::new())
+    }
+
+    /// A header's value in a raw request head, its name matched without case.
+    fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+        head.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name).then(|| value.trim())
+        })
+    }
+
+    #[tokio::test]
+    async fn a_friend_request_carries_its_location() {
+        use base64::Engine as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(capture_one(
+            listener,
+            "HTTP/1.1 204 No Content\r\ncontent-length: 0\r\n\r\n",
+        ));
+        let client = Client::new(Token::new("fixture"), Identity::new())
+            .unwrap()
+            .with_api_base(format!("http://{address}"));
+        let context = serde_json::json!({"location": "Add Friend"});
+        client
+            .request_with_context(
+                Method::POST,
+                "/users/@me/relationships",
+                Some(&serde_json::json!({"username": "wumpus", "discriminator": null})),
+                &context,
+            )
+            .await
+            .expect("the request is answered");
+        let (head, body) = server.await.unwrap();
+        assert!(head.starts_with("POST /users/@me/relationships HTTP/1.1"), "{head}");
+        let sent = header(&head, "x-context-properties").expect("context header");
+        assert_eq!(sent, "eyJsb2NhdGlvbiI6IkFkZCBGcmllbmQifQ==");
+        let decoded = base64::engine::general_purpose::STANDARD.decode(sent).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&decoded).unwrap(),
+            serde_json::json!({"location": "Add Friend"})
+        );
+        assert!(header(&head, "x-super-properties").is_some());
+        assert!(header(&head, "x-captcha-key").is_none());
+        assert_eq!(body, r#"{"username":"wumpus","discriminator":null}"#);
+    }
+
+    #[tokio::test]
+    async fn a_friend_request_retried_after_a_captcha_keeps_its_location() {
+        use base64::Engine as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(capture_one(
+            listener,
+            "HTTP/1.1 204 No Content\r\ncontent-length: 0\r\n\r\n",
+        ));
+        let client = Client::new(Token::new("fixture"), Identity::new())
+            .unwrap()
+            .with_api_base(format!("http://{address}"));
+        let context = serde_json::json!({"location": "ContextMenu"});
+        let captcha = CaptchaHeaders {
+            key: "SOLVED".to_owned(),
+            rqtoken: Some("RQTOKEN".to_owned()),
+            session_id: Some("SESSION".to_owned()),
+            super_properties_override: None,
+        };
+        client
+            .request_with_context_and_captcha(
+                Method::PUT,
+                "/users/@me/relationships/41",
+                Some(&serde_json::json!({})),
+                &context,
+                &captcha,
+            )
+            .await
+            .expect("the retry is answered");
+        let (head, body) = server.await.unwrap();
+        assert!(head.starts_with("PUT /users/@me/relationships/41 HTTP/1.1"), "{head}");
+        let sent = header(&head, "x-context-properties").expect("context header");
+        let decoded = base64::engine::general_purpose::STANDARD.decode(sent).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&decoded).unwrap(),
+            serde_json::json!({"location": "ContextMenu"})
+        );
+        assert_eq!(header(&head, "x-captcha-key"), Some("SOLVED"));
+        assert_eq!(header(&head, "x-captcha-rqtoken"), Some("RQTOKEN"));
+        assert_eq!(header(&head, "x-captcha-session-id"), Some("SESSION"));
+        assert_eq!(body, "{}");
+    }
+
     #[test]
     fn cdn_host_reset_does_not_reset_api_pool() {
         let client = Client::new(Token::new("fixture"), identity()).unwrap();
@@ -3835,6 +4001,59 @@ mod tests {
         ));
         assert!(!single_shot(&Method::GET, "/quests/@me"));
         assert!(!single_shot(&Method::POST, "/channels/123/messages"));
+    }
+
+    #[tokio::test]
+    async fn caller_scheduled_reads_return_the_first_rate_limit_without_sleeping() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut buf = [0; 2048];
+            while !head.windows(4).any(|part| part == b"\r\n\r\n") {
+                let n = socket.read(&mut buf).await.unwrap();
+                assert!(n > 0);
+                head.extend_from_slice(&buf[..n]);
+            }
+            assert!(head.starts_with(b"GET /channels/42/messages?limit=1 "));
+            let body = r#"{"retry_after":45.5}"#;
+            let response = format!(
+                "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let client = Client::new(Token::new("fixture"), Identity::new())
+            .unwrap()
+            .with_api_base(format!("http://{address}"));
+        let answer = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.get_without_rate_limit_retry("/channels/42/messages?limit=1"),
+        )
+        .await
+        .expect("no internal retry timer");
+        server.await.unwrap();
+        assert!(matches!(
+            answer,
+            Err(Error::RateLimited {
+                retry_after: Some(45.5),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_rate_limited_friend_request_is_not_sent_again() {
+        assert!(relationship_write(&Method::POST, "/users/@me/relationships"));
+        assert!(relationship_write(&Method::PUT, "/users/@me/relationships/41"));
+        assert!(!relationship_write(&Method::GET, "/users/@me/relationships"));
+        assert!(!relationship_write(&Method::DELETE, "/users/@me/relationships/41"));
+        assert!(!relationship_write(&Method::PATCH, "/users/@me/relationships/41"));
+        assert!(!relationship_write(&Method::PUT, "/users/@me/relationships/41/ignore"));
+        // Only the 429 retry changes: the request keeps the ordinary pool and its connection recovery.
+        assert!(!single_shot(&Method::POST, "/users/@me/relationships"));
     }
 
     #[test]

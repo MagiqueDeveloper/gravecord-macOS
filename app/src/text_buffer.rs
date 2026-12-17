@@ -72,14 +72,51 @@ impl TextBuffer {
 
     pub fn set_single_line(&mut self, single_line: bool) {
         self.single_line = single_line;
+        if single_line && self.text.contains(['\r', '\n']) {
+            let map = |at: usize| -> usize {
+                let bytes = self.text.as_bytes();
+                let limit = at.min(bytes.len());
+                let (mut i, mut out) = (0, 0);
+                while i < limit {
+                    if bytes[i] == b'\r' {
+                        out += 1;
+                        i += if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                            2
+                        } else {
+                            1
+                        };
+                    } else if bytes[i] == b'\n' {
+                        out += 1;
+                        i += 1;
+                    } else {
+                        let step = self.text[i..].chars().next().map_or(1, char::len_utf8);
+                        out += step;
+                        i += step;
+                    }
+                }
+                out
+            };
+            self.selection = map(self.selection.start)..map(self.selection.end);
+            self.marked = self.marked.as_ref().map(|r| map(r.start)..map(r.end));
+            self.text = self.text.replace("\r\n", " ").replace(['\r', '\n'], " ");
+        }
     }
 
     pub fn is_single_line(&self) -> bool {
         self.single_line
     }
 
+    /// `text` with the line ends the field keeps. A text area has only `\n`, as in a browser: a pasted `\r` would
+    /// stay behind when its `\n` is deleted and break the line inside the row that is drawn.
     fn sanitized_text<'a>(&self, text: &'a str, composing: bool) -> Cow<'a, str> {
-        if !self.single_line || !text.contains(['\r', '\n']) {
+        if !self.single_line {
+            return if text.contains('\r') {
+                Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+            } else {
+                Cow::Borrowed(text)
+            };
+        }
+        if !text.contains(['\r', '\n']) {
             return Cow::Borrowed(text);
         }
         Cow::Owned(if composing {
@@ -481,6 +518,18 @@ mod tests {
         lines.insert("one two\nthree");
         lines.select_line_at(9);
         assert_eq!(lines.selected_text(), "three");
+    }
+
+    #[test]
+    fn joining_pasted_lines_leaves_no_line_end_behind() {
+        let mut buffer = TextBuffer::default();
+        buffer.insert("hello\r\n\twell\rdone");
+        assert_eq!(buffer.text(), "hello\n\twell\ndone");
+        buffer.set_caret("hello\n\t".len());
+        buffer.backspace();
+        buffer.backspace();
+        assert_eq!(buffer.text(), "hellowell\ndone");
+        assert_eq!(buffer.caret(), 5);
     }
 
     #[test]

@@ -14,8 +14,8 @@ use crate::net::Request;
 use crate::ui::settings::client_theme::solid;
 use dc_state::{Id, User};
 use gpui::{
-    AnyElement, Context, Entity, FontWeight, IntoElement, SharedString, Subscription, div, img,
-    prelude::*, px,
+    AnyElement, Context, Entity, FontWeight, IntoElement, SharedString, Subscription, Window, div,
+    img, prelude::*, px, svg,
 };
 use serde_json::Value;
 
@@ -30,6 +30,97 @@ const NO_BANS_ART: &str = "https://discordapp.com/assets/626d8d0fc1024e29.svg";
 
 /// `InviteFlags.IS_APPLICATION_BYPASS` (module 821418): members joining through the link skip join applications.
 pub(super) const INVITE_APPLICATION_BYPASS: u64 = 8;
+
+/// `card_5Yn7E3:before` (`f720d710dad5c259.css`, module 252149): `inset-inline: -20px`.
+pub(super) const INVITE_CARD_INSET_X: f32 = 20.;
+/// `inviteSettingsInviteRow_k0kUi1` (`81b1ea0dff3b8b38.css`, module 833414): `height: 62px`.
+pub(super) const INVITE_ROW_HEIGHT: f32 = 62.;
+/// `revokeInvite_k0kUi1` (`81b1ea0dff3b8b38.css`, module 833414): `inset-inline-end: -31px; top: -12px`.
+pub(super) const INVITE_REVOKE_RIGHT_FROM_ROW: f32 = 31.;
+pub(super) const INVITE_REVOKE_TOP: f32 = -12.;
+/// `RemoveButton` (module 414079) renders `CircleXIcon` (module 285796) at `size="xs"` (`16px`, module 27989).
+pub(super) const INVITE_REVOKE_SIZE: f32 = 16.;
+pub(super) const INVITE_REVOKE_ICON: &str = "icons/circle_x_small.svg";
+
+/// Builds an invite settings row (`ea` of module 422542; modules 833414, 252149, 414079, 519693, 285796):
+/// - Outer `.group(group)` spans `inset-inline: -20px` (`card_5Yn7E3:before`) so the hover hitbox covers both
+///   the row content and the 20px card overhang bridging the row to the revoke button.
+/// - First child paints `card_5Yn7E3:before` (`--interactive-background-hover`, 1px `--border-subtle`, 5px radius,
+///   `top: 0; bottom: -1px; inset-inline: -20px`), visible while either the card or the revoke button is hovered.
+/// - Middle child holds the row content and its bottom `--border-subtle` hairline.
+/// - Last child paints `RemoveButton` (`button_DjGQtl revokeInvite_k0kUi1`: 16×16 `CircleXIcon` at `top: -12px`,
+///   `inset-inline-end: -31px` from the row = `-11px` from the card edge, `--icon-subtle` / `--icon-strong` on
+///   hover), kept visible via both `group_hover` and its own `hover`.
+pub(in crate::ui) fn build_invite_settings_row(
+    group: SharedString,
+    revoke_id: SharedString,
+    revoke_hovered: bool,
+    content: gpui::Div,
+    on_revoke_hover: impl Fn(&bool, &mut Window, &mut gpui::App) + 'static,
+    on_revoke: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> gpui::Div {
+    let card_right_overhang = INVITE_REVOKE_RIGHT_FROM_ROW - INVITE_CARD_INSET_X;
+    let button = div()
+        .id(revoke_id)
+        .absolute()
+        .right(px(-card_right_overhang))
+        .top(px(INVITE_REVOKE_TOP))
+        .size(px(INVITE_REVOKE_SIZE))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .text_color(color("--icon-subtle"))
+        .opacity(if revoke_hovered { 1. } else { 0. })
+        .group_hover(group.clone(), |style| style.opacity(1.))
+        .hover(|style| style.opacity(1.).text_color(color("--icon-strong")))
+        .on_hover(on_revoke_hover)
+        .child(
+            svg()
+                .path(INVITE_REVOKE_ICON)
+                .size(px(INVITE_REVOKE_SIZE))
+                .flex_none(),
+        )
+        .on_click(on_revoke);
+    #[cfg(all(test, feature = "capture"))]
+    let button = button.child(
+        div()
+            .absolute()
+            .inset_0()
+            .child(
+                gpui::canvas(|_, _, _| {}, |bounds, _, window, _| {
+                    invite_row_tests::record_revoke_paint(bounds, window);
+                })
+                .size_full(),
+            ),
+    );
+    div()
+        .relative()
+        .mx(px(-INVITE_CARD_INSET_X))
+        .px(px(INVITE_CARD_INSET_X))
+        .h(px(INVITE_ROW_HEIGHT))
+        .group(group.clone())
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .bottom(px(-1.))
+                .rounded(px(5.))
+                .border_1()
+                .border_color(color("--border-subtle"))
+                .bg(color("--interactive-background-hover"))
+                .opacity(if revoke_hovered { 1. } else { 0. })
+                .group_hover(group, |style| style.opacity(1.)),
+        )
+        .child(
+            content
+                .relative()
+                .h_full()
+                .border_b_1()
+                .border_color(color("--border-subtle")),
+        )
+        .child(button)
+}
 
 /// A role an invite grants, as the server has it.
 #[derive(Clone, Debug, PartialEq)]
@@ -180,7 +271,7 @@ impl Root {
                     .is_some_and(|open| open.bans.is_none())
                 {
                     let search = cx.new(|cx| {
-                        let mut editor = Editor::new(super::editor_style(), cx);
+                        let mut editor = Editor::search(super::editor_style(), cx);
                         editor.set_placeholder("Search Bans by User Id or Username".to_owned());
                         editor
                     });
@@ -1341,6 +1432,40 @@ impl Root {
         self.open_context_menu(super::context_menu::Target::InviteRoles, at, cx);
     }
 
+    /// Shared invite row wrapper for Server Settings > Invites, Channel Settings > Invites, and linked channels.
+    pub(in crate::ui) fn invite_settings_row(
+        &self,
+        group: SharedString,
+        revoke_id: SharedString,
+        content: gpui::Div,
+        on_revoke: impl Fn(&mut Self, &gpui::ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let revoke_hovered = self.hovered_invite_revoke.as_ref() == Some(&revoke_id);
+        let hover_id = revoke_id.clone();
+        build_invite_settings_row(
+            group,
+            revoke_id,
+            revoke_hovered,
+            content,
+            cx.listener(move |this, hovered: &bool, _, cx| {
+                let changed = if *hovered {
+                    this.hovered_invite_revoke.as_ref() != Some(&hover_id)
+                } else {
+                    this.hovered_invite_revoke.as_ref() == Some(&hover_id)
+                };
+                if changed {
+                    this.hovered_invite_revoke = hovered.then(|| hover_id.clone());
+                    cx.notify();
+                }
+            }),
+            cx.listener(move |this, event, window, cx| {
+                this.hovered_invite_revoke = None;
+                on_revoke(this, event, window, cx);
+            }),
+        )
+    }
+
     /// Invites (`header_k0kUi1`, `actions_yu8zQD`, the table): columns 190, 142, 48, 95 and 95 wide, 20 apart.
     pub(super) fn server_invites_page(&self, guild: Id, cx: &mut Context<Self>) -> AnyElement {
         let invites: Vec<Value> = self
@@ -1401,12 +1526,8 @@ impl Root {
                 // (8, module 821418) of its flags.
                 let roles = invite_roles(self.stores.guild(guild), &invite);
                 let source = self.invite_source_cell(&code, &invite, cx);
-                div()
-                    .group(group.clone())
-                    .relative()
-                    .h(px(62.))
-                    .border_b_1()
-                    .border_color(color("--border-subtle"))
+                let revoke_id = SharedString::from(format!("server-invite-revoke-{code}"));
+                let content = div()
                     .flex()
                     .gap(px(20.))
                     .items_center()
@@ -1456,37 +1577,31 @@ impl Root {
                             .w(px(95.))
                             .flex_none()
                             .children(self.invite_roles_cell(&code, &roles, cx)),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("server-invite-revoke-{code}")))
-                            .absolute()
-                            .right(px(-31.))
-                            .top(px(-12.))
-                            .size(px(16.))
-                            .cursor_pointer()
-                            .opacity(0.)
-                            .group_hover(group, |style| style.opacity(1.))
-                            .child(icon("modal_close", 16., "--icon-subtle"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let _ = this.requests.send(Request::Rest {
-                                    key: None,
-                                    method: reqwest::Method::DELETE,
-                                    route: format!("/invites/{revoke}"),
-                                    body: None,
-                                });
-                                if let Some(list) = this
-                                    .fetched
-                                    .get_mut(&format!("{INVITES_PREFIX}{guild}"))
-                                    .and_then(|body| body.as_array_mut())
-                                {
-                                    list.retain(|invite| {
-                                        invite["code"].as_str() != Some(revoke.as_str())
-                                    });
-                                }
-                                cx.notify();
-                            })),
-                    )
+                    );
+                self.invite_settings_row(
+                    group,
+                    revoke_id,
+                    content,
+                    move |this, _, _, cx| {
+                        let _ = this.requests.send(Request::Rest {
+                            key: None,
+                            method: reqwest::Method::DELETE,
+                            route: format!("/invites/{revoke}"),
+                            body: None,
+                        });
+                        if let Some(list) = this
+                            .fetched
+                            .get_mut(&format!("{INVITES_PREFIX}{guild}"))
+                            .and_then(|body| body.as_array_mut())
+                        {
+                            list.retain(|invite| {
+                                invite["code"].as_str() != Some(revoke.as_str())
+                            });
+                        }
+                        cx.notify();
+                    },
+                    cx,
+                )
             })
             .collect::<Vec<_>>();
         let linked = self.linked_channels_for_guild(guild, None);
@@ -1969,5 +2084,308 @@ mod tests {
                 vec!["903573240566399026".to_owned()]
             )
         );
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod invite_row_tests {
+    use super::*;
+    use gpui::{
+        BorderStyle, Bounds, ContentMask, Corners, Edges, Hsla, Modifiers, Pixels, Render,
+        ScrollHandle, TestAppContext, point, quad,
+    };
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy)]
+    struct RevokePaintSample {
+        bounds: Bounds<Pixels>,
+        clip: ContentMask<Pixels>,
+        text_color: Hsla,
+    }
+
+    thread_local! {
+        static LAST_REVOKE_PAINT: Cell<Option<RevokePaintSample>> = const { Cell::new(None) };
+        static LAST_ROW_BOUNDS: Cell<Option<Bounds<Pixels>>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn record_revoke_paint(bounds: Bounds<Pixels>, window: &mut Window) {
+        let color = window.text_style().color;
+        LAST_REVOKE_PAINT.with(|slot| {
+            slot.set(Some(RevokePaintSample {
+                bounds,
+                clip: window.content_mask(),
+                text_color: color,
+            }));
+        });
+        window.paint_quad(quad(
+            bounds,
+            Corners::default(),
+            color,
+            Edges::all(px(1.)),
+            color,
+            BorderStyle::default(),
+        ));
+    }
+
+    struct InviteRowHarness {
+        scroll: ScrollHandle,
+        revoke_hovered: bool,
+        revoked: usize,
+    }
+
+    impl Render for InviteRowHarness {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let content = div()
+                .flex()
+                .gap(px(20.))
+                .items_center()
+                .child(div().w(px(190.)).h(px(20.)).flex_none().child("inviter"));
+            let row = build_invite_settings_row(
+                SharedString::from("test-invite-row"),
+                SharedString::from("test-invite-revoke"),
+                self.revoke_hovered,
+                content,
+                cx.listener(|this, hovered: &bool, _, cx| {
+                    if this.revoke_hovered != *hovered {
+                        this.revoke_hovered = *hovered;
+                        cx.notify();
+                    }
+                }),
+                cx.listener(|this, _, _, cx| {
+                    this.revoked += 1;
+                    this.revoke_hovered = false;
+                    cx.notify();
+                }),
+            );
+            // Mirrors `server-settings-scroller` (`content_region` 908px, `mt(32)`, `pt(60)`, `px(40)`, 660px column).
+            div()
+                .w(px(908.))
+                .h(px(720.))
+                .child(
+                    div()
+                        .id("test-server-settings-scroller")
+                        .mt(px(32.))
+                        .w_full()
+                        .h_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.scroll)
+                        .flex()
+                        .items_start()
+                        .child(
+                            div()
+                                .w_full()
+                                .pt(px(60.))
+                                .px(px(40.))
+                                .pb(px(100.))
+                                .child(
+                                    div()
+                                        .w(px(660.))
+                                        .flex()
+                                        .flex_col()
+                                        .child(div().h(px(176.)))
+                                        .child(
+                                            div()
+                                                .relative()
+                                                .child(
+                                                    div().absolute().inset_0().child(
+                                                        gpui::canvas(
+                                                            |bounds, _, _| {
+                                                                LAST_ROW_BOUNDS
+                                                                    .with(|slot| slot.set(Some(bounds)));
+                                                            },
+                                                            |_, _, _, _| {},
+                                                        )
+                                                        .size_full(),
+                                                    ),
+                                                )
+                                                .child(row),
+                                        ),
+                                ),
+                        ),
+                )
+        }
+    }
+
+    fn draw_harness(
+        cx: &mut gpui::VisualTestContext,
+    ) -> (RevokePaintSample, Bounds<Pixels>, Vec<gpui::Quad>, f32) {
+        LAST_REVOKE_PAINT.with(|slot| slot.set(None));
+        LAST_ROW_BOUNDS.with(|slot| slot.set(None));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let (quads, scale) = cx.update(|window, _| (window.painted_quads(), window.scale_factor()));
+        let revoke = LAST_REVOKE_PAINT
+            .with(|slot| slot.get())
+            .expect("revoke button painted");
+        let row = LAST_ROW_BOUNDS
+            .with(|slot| slot.get())
+            .expect("invite row laid out");
+        (revoke, row, quads, scale)
+    }
+
+    fn painted_visible(quads: &[gpui::Quad], expected: Bounds<Pixels>, scale: f32) -> bool {
+        let ex = f32::from(expected.origin.x) * scale;
+        let ey = f32::from(expected.origin.y) * scale;
+        let ew = f32::from(expected.size.width) * scale;
+        let eh = f32::from(expected.size.height) * scale;
+        quads.iter().any(|q| {
+            (q.bounds.origin.x.as_f32() - ex).abs() < 1.5
+                && (q.bounds.origin.y.as_f32() - ey).abs() < 1.5
+                && (q.bounds.size.width.as_f32() - ew).abs() < 1.5
+                && (q.bounds.size.height.as_f32() - eh).abs() < 1.5
+                && (!q.background.is_transparent() || q.border_color.a > 0.01)
+        })
+    }
+
+    fn card_bounds_for(row: Bounds<Pixels>) -> Bounds<Pixels> {
+        Bounds::new(
+            point(row.origin.x - px(INVITE_CARD_INSET_X), row.origin.y),
+            gpui::size(
+                row.size.width + px(INVITE_CARD_INSET_X * 2.),
+                row.size.height + px(1.),
+            ),
+        )
+    }
+
+    #[gpui::test]
+    fn invite_revoke_button_bounds_match_official_row_and_stay_within_clip(
+        cx: &mut TestAppContext,
+    ) {
+        let (_, cx) = cx.add_window_view(|_, _| InviteRowHarness {
+            scroll: ScrollHandle::new(),
+            revoke_hovered: false,
+            revoked: 0,
+        });
+        let (revoke, row, quads, scale) = draw_harness(cx);
+
+        // `RemoveButton` (module 414079) renders `CircleXIcon` (module 285796) at `size="xs"` (`16px`).
+        assert_eq!(INVITE_REVOKE_ICON, "icons/circle_x_small.svg");
+
+        // `inviteSettingsInviteRow_k0kUi1` (660×62) + `revokeInvite_k0kUi1` (`inset-inline-end: -31px; top: -12px`, 16×16).
+        assert!((f32::from(row.size.width) - 660.).abs() < 0.5, "row={row:?}");
+        assert!(
+            (f32::from(row.size.height) - INVITE_ROW_HEIGHT).abs() < 0.5,
+            "row={row:?}"
+        );
+        assert!((f32::from(revoke.bounds.size.width) - INVITE_REVOKE_SIZE).abs() < 0.5);
+        assert!((f32::from(revoke.bounds.size.height) - INVITE_REVOKE_SIZE).abs() < 0.5);
+        assert!(
+            (f32::from(revoke.bounds.right() - row.right()) - INVITE_REVOKE_RIGHT_FROM_ROW).abs()
+                < 0.5,
+            "revoke={:?} row={row:?}",
+            revoke.bounds
+        );
+        assert!(
+            (f32::from(revoke.bounds.top() - row.top()) - INVITE_REVOKE_TOP).abs() < 0.5,
+            "revoke={:?} row={row:?}",
+            revoke.bounds
+        );
+
+        // Entire button and `card_5Yn7E3:before` stay inside the scroller's visible clip mask.
+        let card = card_bounds_for(row);
+        assert!(revoke.bounds.left() >= revoke.clip.bounds.left());
+        assert!(revoke.bounds.right() <= revoke.clip.bounds.right());
+        assert!(revoke.bounds.top() >= revoke.clip.bounds.top());
+        assert!(revoke.bounds.bottom() <= revoke.clip.bounds.bottom());
+        assert!(card.left() >= revoke.clip.bounds.left());
+        assert!(card.right() <= revoke.clip.bounds.right());
+
+        // The 16×16 button overlaps the `card_5Yn7E3:before` top-right corner with no dead gap.
+        assert!(revoke.bounds.left() < card.right());
+        assert!(revoke.bounds.bottom() > card.top());
+
+        // Unhovered: both hover card and revoke button paint transparent.
+        assert!(!painted_visible(&quads, revoke.bounds, scale));
+        assert!(!painted_visible(&quads, card, scale));
+
+        // Hovering the row reveals both `card_5Yn7E3:before` and the revoke button.
+        cx.simulate_mouse_move(
+            point(row.origin.x + px(100.), row.origin.y + px(30.)),
+            None,
+            Modifiers::default(),
+        );
+        let (revoke_on_row, _, quads_on_row, scale) = draw_harness(cx);
+        assert!(
+            painted_visible(&quads_on_row, card, scale),
+            "hovering an invite row draws the card_5Yn7E3:before hover backdrop"
+        );
+        assert!(
+            painted_visible(&quads_on_row, revoke_on_row.bounds, scale),
+            "revoke button must be visible when row hovered"
+        );
+    }
+
+    #[gpui::test]
+    fn invite_revoke_button_stays_visible_and_clickable_when_moving_outside_row(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(|_, _| InviteRowHarness {
+            scroll: ScrollHandle::new(),
+            revoke_hovered: false,
+            revoked: 0,
+        });
+        let (revoke, row, _, _) = draw_harness(cx);
+        let card = card_bounds_for(row);
+        let subtle = Hsla::from(color("--icon-subtle"));
+        let strong = Hsla::from(color("--icon-strong"));
+
+        // 1. Enter the row body.
+        cx.simulate_mouse_move(
+            point(row.origin.x + px(200.), row.origin.y + px(20.)),
+            None,
+            Modifiers::default(),
+        );
+        let (sample, _, quads, scale) = draw_harness(cx);
+        assert!(painted_visible(&quads, sample.bounds, scale));
+        assert!(painted_visible(&quads, card, scale));
+        assert!((sample.text_color.l - subtle.l).abs() < 0.01);
+
+        // 2. Move past the 660px row's right edge across the card overhang toward the button.
+        cx.simulate_mouse_move(
+            point(row.right() + px(10.), row.top() + px(2.)),
+            None,
+            Modifiers::default(),
+        );
+        let (sample, _, quads, scale) = draw_harness(cx);
+        assert!(
+            painted_visible(&quads, sample.bounds, scale),
+            "revoke button disappeared while moving from row across card overhang"
+        );
+        assert!(
+            painted_visible(&quads, card, scale),
+            "hover card disappeared while moving across card overhang"
+        );
+
+        // 3. Move onto the part of the revoke button that extends OUTSIDE both the row and card.
+        let outside_point = point(revoke.bounds.right() - px(4.), revoke.bounds.top() + px(4.));
+        assert!(outside_point.x > card.right() && outside_point.y < row.top());
+        cx.simulate_mouse_move(outside_point, None, Modifiers::default());
+        let (sample, _, quads, scale) = draw_harness(cx);
+        assert!(
+            painted_visible(&quads, sample.bounds, scale),
+            "revoke button disappeared when pointer moved onto its outer portion"
+        );
+        assert!(
+            painted_visible(&quads, card, scale),
+            "hover card disappeared when pointer moved onto the button's outer portion"
+        );
+        assert!(
+            (sample.text_color.l - strong.l).abs() < 0.01,
+            "button_DjGQtl:hover must tint CircleXIcon with --icon-strong"
+        );
+
+        // 4. Clicking the outer portion revokes the invite.
+        cx.simulate_click(outside_point, Modifiers::default());
+        assert_eq!(view.read_with(cx, |v, _| v.revoked), 1);
+
+        // 5. Moving away hides both the button and hover card.
+        cx.simulate_mouse_move(
+            point(row.origin.x + px(50.), row.bottom() + px(80.)),
+            None,
+            Modifiers::default(),
+        );
+        let (sample, _, quads, scale) = draw_harness(cx);
+        assert!(!painted_visible(&quads, sample.bounds, scale));
+        assert!(!painted_visible(&quads, card, scale));
     }
 }

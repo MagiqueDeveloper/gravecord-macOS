@@ -10,6 +10,7 @@
 use crate::{Id, Message, User, id, text};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
+use std::sync::{Arc, LazyLock};
 
 pub const DEFAULT: u64 = 0;
 pub const RECIPIENT_ADD: u64 = 1;
@@ -111,6 +112,21 @@ pub enum Presentation {
     Nothing,
 }
 
+/// Module 117096 routes type 24 to either an action on a user's message
+/// (n4) or a safety notification (iC). Neither requires top-level text.
+/// Only accept the structured embeds on the actual system message type.
+pub fn automod_embed(message: &Message) -> Option<&crate::Embed> {
+    if message.kind != AUTO_MODERATION_ACTION {
+        return None;
+    }
+    message.embeds.iter().find(|embed| {
+        matches!(
+            embed.kind.as_str(),
+            "auto_moderation_message" | "auto_moderation_notification"
+        )
+    })
+}
+
 /// The system table's entry for a type: whether it draws anything for this message.
 pub fn presentation(message: &Message) -> Presentation {
     let kind = message.kind;
@@ -133,18 +149,8 @@ pub fn presentation(message: &Message) -> Presentation {
         | REPORT_TO_MOD_KICK_USER
         | REPORT_TO_MOD_BAN_USER
         | REPORT_TO_MOD_CLOSED_REPORT => Presentation::Nothing,
-        // `I.ER`: AutoMod's own card needs its notification embed; without one the handler returns `null`.
-        AUTO_MODERATION_ACTION => {
-            if message
-                .embeds
-                .iter()
-                .any(|embed| embed.kind == "auto_moderation_notification")
-            {
-                Presentation::Normal
-            } else {
-                Presentation::Nothing
-            }
-        }
+        AUTO_MODERATION_ACTION if automod_embed(message).is_some() => Presentation::Normal,
+        AUTO_MODERATION_ACTION => Presentation::Nothing,
         // `eB` needs the result fields of the first embed.
         POLL_RESULT => {
             if message.embeds.first().is_some_and(|embed| {
@@ -219,11 +225,40 @@ pub struct RoleSubscription {
     pub renewal: bool,
 }
 
+/// Ordinary chat messages share an empty view. Snapshots of richer
+/// messages keep the same fields until a poll, reply or component changes.
+#[derive(Clone, Debug, Default)]
+pub struct MessageExtra(Option<Arc<MessageFields>>);
+
+static NO_FIELDS: LazyLock<MessageFields> = LazyLock::new(MessageFields::default);
+
+impl std::ops::Deref for MessageExtra {
+    type Target = MessageFields;
+
+    fn deref(&self) -> &MessageFields {
+        self.0.as_deref().unwrap_or(&NO_FIELDS)
+    }
+}
+
+impl std::ops::DerefMut for MessageExtra {
+    fn deref_mut(&mut self) -> &mut MessageFields {
+        Arc::make_mut(self.0.get_or_insert_with(Arc::default))
+    }
+}
+
+impl PartialEq for MessageExtra {
+    fn eq(&self, other: &Self) -> bool {
+        (self.0.is_none() && other.0.is_none()) || **self == **other
+    }
+}
+
 /// The parts of a message that only some types carry.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct MessageExtra {
+pub struct MessageFields {
     /// `mentions`: the users named in the message (the target of a group add or remove).
     pub mention_users: Vec<User>,
+    /// The member who added an app, resolved from the merged user store.
+    pub actor_id: Option<Id>,
     pub application: Option<(Id, String)>,
     pub call: Option<CallInfo>,
     pub purchase_product: Option<String>,
@@ -367,13 +402,19 @@ pub struct PollEmoji {
 }
 
 impl MessageExtra {
+    /// For the memory report. A snapshot can share this storage.
+    pub fn allocated_fields(&self) -> Option<&MessageFields> {
+        self.0.as_deref()
+    }
+
     pub fn from_value(value: &Value) -> Self {
         let parse_time = |time: &Value| {
             time.as_str()
                 .and_then(|time| DateTime::parse_from_rfc3339(time).ok())
                 .map(|time| time.with_timezone(&Utc))
         };
-        Self {
+        let fields = MessageFields {
+            actor_id: id(&value["actor"]["id"]),
             mention_users: value["mentions"]
                 .as_array()
                 .into_iter()
@@ -421,7 +462,8 @@ impl MessageExtra {
             components: super::components::parse(&value["components"]),
             soundboard_sounds: MessageSound::list(&value["soundboard_sounds"]),
             gift_info: MessageGiftInfo::from_value(&value["gift_info"]),
-        }
+        };
+        Self((fields != *NO_FIELDS).then(|| Arc::new(fields)))
     }
 }
 
@@ -962,6 +1004,53 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_messages_need_no_separate_storage_and_edits_are_local() {
+        let mut plain = MessageExtra::from_value(&serde_json::json!({
+            "content": "hello", "mentions": [], "components": [], "attachments": []
+        }));
+        assert_eq!(
+            std::mem::size_of::<MessageExtra>(),
+            std::mem::size_of::<usize>()
+        );
+        assert!(plain.allocated_fields().is_none());
+        assert!(plain.poll.is_none() && !plain.has_components);
+        assert!(plain.allocated_fields().is_none());
+        let snapshot = plain.clone();
+        plain.reference_deleted = true;
+        assert!(plain.reference_deleted);
+        assert!(!snapshot.reference_deleted);
+        plain.reference_deleted = false;
+        assert_eq!(snapshot, plain);
+    }
+
+    #[test]
+    fn message_snapshots_share_read_only_details_but_keep_independent_changes() {
+        let original = MessageExtra::from_value(&serde_json::json!({
+            "call":{"participants":["7","8"]}, "mentions": [{"id":"8","username":"ko"}]
+        }));
+        let mut copy = original.clone();
+        assert!(std::ptr::eq(
+            original.allocated_fields().unwrap(),
+            copy.allocated_fields().unwrap()
+        ));
+        copy.call.as_mut().unwrap().participants.pop();
+        assert_eq!(original.call.as_ref().unwrap().participants, [7, 8]);
+        assert_eq!(copy.call.as_ref().unwrap().participants, [7]);
+        assert_eq!(copy.mention_users[0].id, 8);
+        assert_ne!(original, copy);
+    }
+
+    #[test]
+    fn an_app_join_retains_the_member_who_added_it() {
+        let raw = serde_json::json!({"type": 7, "actor": {"id": "4242", "username": "member"}});
+        assert_eq!(MessageExtra::from_value(&raw).actor_id, Some(4242));
+        assert_eq!(
+            MessageExtra::from_value(&serde_json::json!({"type": 7})).actor_id,
+            None
+        );
+    }
+
+    #[test]
     fn user_messages_use_the_ordinary_layout() {
         for kind in [0, 19, 20, 23, 26, 41, 45, 47, 68] {
             assert_eq!(presentation(&message(kind)), Presentation::Normal, "{kind}");
@@ -1210,7 +1299,7 @@ mod tests {
     }
 
     #[test]
-    fn automod_needs_its_notification_embed() {
+    fn automod_keeps_user_actions_and_safety_notices_separate_from_ordinary_embeds() {
         let mut alert = message(AUTO_MODERATION_ACTION);
         assert_eq!(presentation(&alert), Presentation::Nothing);
         alert.embeds.push(crate::Embed {
@@ -1218,6 +1307,18 @@ mod tests {
             ..crate::Embed::default()
         });
         assert_eq!(presentation(&alert), Presentation::Normal);
+        alert.embeds[0].kind = "auto_moderation_message".into();
+        alert.embeds[0].description = Some("blocked content".into());
+        assert_eq!(presentation(&alert), Presentation::Normal);
+        assert_eq!(
+            automod_embed(&alert).unwrap().description.as_deref(),
+            Some("blocked content")
+        );
+        alert.kind = 0;
+        assert!(automod_embed(&alert).is_none());
+        alert.kind = AUTO_MODERATION_ACTION;
+        alert.embeds[0].kind = "rich".into();
+        assert_eq!(presentation(&alert), Presentation::Nothing);
     }
 
     /// The lines' words come from the catalog: the line builder's string literals are catalog keys and the names of

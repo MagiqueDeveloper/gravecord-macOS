@@ -128,7 +128,7 @@ impl Accounts {
     /// Updates cached switcher rows when fresher user metadata is present in `users`.
     pub(super) fn sync_known_users(
         &mut self,
-        users: &std::collections::HashMap<dc_state::Id, User>,
+        users: &dc_state::users::Users,
     ) -> bool {
         let mut changed = false;
         for account in &mut self.users {
@@ -1059,6 +1059,7 @@ mod tests {
         known.discriminator = "1234".into();
         let mut map = std::collections::HashMap::new();
         map.insert(77u64, known);
+        let map = dc_state::users::Users::from(map);
 
         assert!(accounts.sync_known_users(&map));
         assert_eq!(accounts.users[0].username, "freshname");

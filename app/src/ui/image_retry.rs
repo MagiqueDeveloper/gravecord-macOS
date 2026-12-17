@@ -527,6 +527,9 @@ impl Images {
                 return None;
             }
             self.touch_at(key.as_ref(), at_ms);
+            if crate::latency::enabled() {
+                note_latency(key.as_ref(), Some(image.id));
+            }
             let mut forgotten = self.forgotten_unpainted.borrow_mut();
             if !forgotten.is_empty() {
                 forgotten.remove(&image.id);
@@ -540,6 +543,10 @@ impl Images {
         } else if self.retries.is_resting(key) {
             // A picture that failed to load and waits for its next try: not one that was shown and went away.
             self.misses.borrow_mut().push(key.as_ref().to_owned());
+        }
+        if found.is_none() && crate::latency::enabled() {
+            crate::latency::image_wanted(key.as_ref());
+            note_latency(key.as_ref(), None);
         }
         found
     }
@@ -1081,6 +1088,19 @@ pub(super) fn shrink_set_if_sparse<T: Eq + Hash>(set: &mut HashSet<T>) {
 }
 
 /// The redraw that lets a resting picture on a still view go out once its rest is over.
+/// The latency spans of a picture a view asked for: one drawn from memory (`id`) when it is not on screen, and the
+/// message list's avatars in the first frame of a newly opened channel.
+fn note_latency(key: &str, id: Option<u64>) {
+    if let Some(id) = id {
+        crate::latency::image_drawn_from_memory(key, id);
+    }
+    if crate::latency::MessageRows::building()
+        && crate::latency::ImageKind::of(key) == crate::latency::ImageKind::Avatar
+    {
+        crate::latency::nav_avatar(key, id);
+    }
+}
+
 #[derive(Default)]
 struct Wake {
     wanted: Option<u64>,

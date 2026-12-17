@@ -279,14 +279,13 @@ impl UpdateSplash {
     /// The spinner's frame for now, made into a picture when it changes; the one before is released.
     fn frame(&mut self, window: &mut Window, cx: &mut App) -> Option<Arc<RenderImage>> {
         let clip = self.clip.clone()?;
-        let at = (self.started.elapsed().as_secs_f32() * spinner::FPS) as usize
-            % clip.frames.len().max(1);
+        let at = (self.started.elapsed().as_secs_f32() * spinner::FPS) as usize % clip.len();
         if let Some((shown, image)) = &self.shown
             && *shown == at
         {
             return Some(image.clone());
         }
-        let buffer = image::RgbaImage::from_raw(clip.width, clip.height, clip.bgra(at))?;
+        let buffer = clip.bgra(at)?;
         let image = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
         if let Some((_, old)) = self.shown.replace((at, image.clone())) {
             cx.drop_image(old, Some(window));

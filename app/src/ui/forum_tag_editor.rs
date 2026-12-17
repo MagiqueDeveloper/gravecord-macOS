@@ -167,7 +167,6 @@ impl Root {
     }
 
     /// Opens the Create Tag or Edit Tag modal (module `950989`).
-    #[allow(dead_code)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn open_forum_tag_editor(
         &mut self,
@@ -188,7 +187,7 @@ impl Root {
         let clamped_name: String = name.chars().take(MAX_TAG_LEN).collect();
         let name_editor = cx.new(|cx| {
             let mut editor = Editor::new(editor_style(), cx);
-            editor.set_single_line(true);
+            editor.set_scrolling_single_line();
             editor.set_keeps_text(true);
             editor.set_max_utf16(MAX_TAG_LEN);
             editor.set_placeholder(dc_intl::t("5vpeb4").to_owned());
@@ -196,22 +195,22 @@ impl Root {
             editor
         });
         let name_sub = cx.subscribe(&name_editor, |this, editor, event: &EditorEvent, cx| {
+            let Some(modal) = this
+                .forum_tag_editor
+                .as_mut()
+                .filter(|modal| modal.name_editor.entity_id() == editor.entity_id())
+            else {
+                return;
+            };
             match event {
-                EditorEvent::Edited => {
-                    let typed = editor.read(cx).text().chars().take(MAX_TAG_LEN).collect();
-                    if let Some(m) = this.forum_tag_editor.as_mut() {
-                        m.name = typed;
-                        m.error = None;
+                // The editor keeps its buffer on Enter and emits an empty Submit payload.
+                EditorEvent::Edited | EditorEvent::Submit(_) => {
+                    modal.name = editor.read(cx).text().chars().take(MAX_TAG_LEN).collect();
+                    modal.error = None;
+                    if matches!(event, EditorEvent::Submit(_)) {
+                        this.submit_forum_tag_editor(cx);
                     }
                     cx.notify();
-                }
-                EditorEvent::Submit(submitted) => {
-                    let typed: String = submitted.chars().take(MAX_TAG_LEN).collect();
-                    editor.update(cx, |e, _| e.set_text(&typed));
-                    if let Some(m) = this.forum_tag_editor.as_mut() {
-                        m.name = typed;
-                    }
-                    this.submit_forum_tag_editor(cx);
                 }
                 EditorEvent::Cancel => {
                     this.close_forum_tag_editor(cx);
@@ -405,7 +404,13 @@ impl Root {
                                     ))
                                     .child(emoji_btn_content),
                             )
-                            .child(div().flex_1().min_w_0().child(modal.name_editor.clone()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .child(modal.name_editor.clone()),
+                            )
                             .when(has_clearable, |row| {
                                 row.child(
                                     div()
@@ -631,6 +636,84 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "capture")]
+    #[test]
+    fn enter_keeps_the_tag_name_for_create_rename_and_retry() {
+        std::thread::Builder::new()
+            .stack_size(128 << 20)
+            .spawn(check_enter)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[cfg(feature = "capture")]
+    fn check_enter() {
+        let mut app = gpui::TestAppContext::single();
+        let (requests, mut queue) = crate::net::request_channel();
+        let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+        let (root, cx) = app.add_window_view(|_, cx| Root::new(requests, updates, cx));
+        for (id, name, method, route) in [
+            (None, "New tag", reqwest::Method::POST, "/channels/7/tags"),
+            (
+                Some("81"),
+                "Renamed",
+                reqwest::Method::PUT,
+                "/channels/7/tags/81",
+            ),
+        ] {
+            let field = root.update(cx, |root, cx| {
+                root.open_forum_tag_editor(
+                    7,
+                    id.map(str::to_owned),
+                    "Old".to_owned(),
+                    None,
+                    None,
+                    false,
+                    cx,
+                );
+                root.forum_tag_editor.as_ref().unwrap().name_editor.clone()
+            });
+            for attempt in 0..2 {
+                field.update(cx, |field, cx| {
+                    if attempt == 0 {
+                        field.set_text(name);
+                    }
+                    field.submit(cx);
+                });
+                cx.run_until_parked();
+                let mut sent = 0;
+                while let Some(request) = queue.try_recv() {
+                    if let Request::Rest {
+                        key: Some(key),
+                        method: actual,
+                        route: target,
+                        body: Some(body),
+                    } = request
+                        && key == TAG_SAVE_KEY
+                    {
+                        sent += 1;
+                        assert_eq!(actual, method);
+                        assert_eq!(target, route);
+                        assert_eq!(body["name"], name);
+                    }
+                }
+                assert_eq!(sent, 1);
+                root.update(cx, |root, cx| {
+                    let modal = root.forum_tag_editor.as_ref().unwrap();
+                    assert_eq!(modal.name, name);
+                    assert_eq!(field.read(cx).text(), name);
+                    let reply =
+                        serde_json::json!({"ok":attempt==1,"body":{"message":"Please retry"}});
+                    root.handle_forum_tag_response(TAG_SAVE_KEY, &reply, cx);
+                    assert_eq!(root.forum_tag_editor.is_none(), attempt == 1);
+                });
+            }
+        }
+        app.update(|cx| cx.quit());
+        app.run_until_parked();
+    }
 
     #[test]
     fn builds_tag_payload_with_max_20_chars_and_emoji_rules() {

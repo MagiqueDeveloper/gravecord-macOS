@@ -834,13 +834,7 @@ impl Root {
             );
 
         Some(
-            div()
-                .relative()
-                .w(px(72.))
-                .h(px(40.))
-                .flex_none()
-                .flex()
-                .justify_center()
+            crate::ui::rail_folders::tile()
                 .child(super::super::motion::rail::pill(
                     "questify", selected, show_pill,
                 ))

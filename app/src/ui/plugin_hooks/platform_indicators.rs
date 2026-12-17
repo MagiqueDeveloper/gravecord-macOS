@@ -77,8 +77,10 @@ fn status_tint(status: &str) -> &'static str {
 }
 
 /// `isMobileOnline` with `colorMobileIndicator`: a mobile client at all, and no online desktop or VR one.
-pub(super) fn mobile_any_in(clients: &Value) -> bool {
-    !clients["mobile"].is_null() && clients["desktop"] != "online" && clients["vr"] != "online"
+pub(super) fn mobile_any_in(clients: &dc_state::presence::Clients) -> bool {
+    clients.has("mobile")
+        && clients.get("desktop") != Some("online")
+        && clients.get("vr") != Some("online")
 }
 
 /// Whether the avatar status shows the phone for this person: as the pinned client (mobile and online), or with
@@ -103,13 +105,12 @@ impl Root {
     fn client_statuses(&self, user: Id) -> Vec<(String, String)> {
         let presence = self.stores.presence.get(user, None);
         let mut out: Vec<(String, String)> = presence
-            .and_then(|presence| presence.clients.as_object())
-            .map(|clients| {
-                clients
-                    .iter()
-                    .filter_map(|(platform, status)| {
-                        Some((platform.clone(), status.as_str()?.to_owned()))
-                    })
+            .map(|presence| {
+                presence
+                    .clients
+                    .statuses()
+                    .into_iter()
+                    .map(|(platform, status)| (platform.to_owned(), status.to_owned()))
                     .collect()
             })
             .unwrap_or_default();
@@ -321,10 +322,11 @@ mod tests {
         );
         state.set_value(ID, "messages", &json!(false));
         assert!(!on_at(&state, Place::Message(1)));
-        assert!(mobile_any_in(&json!({"mobile": "idle"})));
-        assert!(!mobile_any_in(
-            &json!({"mobile": "idle", "desktop": "online"})
-        ));
-        assert!(!mobile_any_in(&json!({"web": "online"})));
+        let clients = |sent: Value| dc_state::presence::Clients::from_value(&sent);
+        assert!(mobile_any_in(&clients(json!({"mobile": "idle"}))));
+        assert!(!mobile_any_in(&clients(
+            json!({"mobile": "idle", "desktop": "online"})
+        )));
+        assert!(!mobile_any_in(&clients(json!({"web": "online"}))));
     }
 }

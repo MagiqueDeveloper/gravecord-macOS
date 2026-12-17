@@ -672,6 +672,7 @@ impl Root {
         let (icon, name, unknown): (AnyElement, String, bool) = if let Some(known) = known_channel {
             let facts = super::super::channel_icon::Facts {
                 kind: known.kind,
+                linked_lobby: known.linked_lobby_application_id.is_some(),
                 rules: false,
                 nsfw: known.nsfw,
                 private: false,

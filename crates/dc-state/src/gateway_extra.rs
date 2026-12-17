@@ -77,6 +77,42 @@ impl Stores {
         }
     }
 
+    /// A message event that changed nothing when it arrived, because its message was not in memory, applied to the
+    /// messages put in since (a page kept on disk): the message's own change only. The counts the event moves
+    /// (mentions, a thread's total) were settled when it arrived.
+    pub fn apply_unseen_message_event(&mut self, name: &str, data: &Value) {
+        match name {
+            "MESSAGE_UPDATE" => self.update_message(data),
+            "MESSAGE_REACTION_ADD" => self.react(data, 1),
+            "MESSAGE_REACTION_REMOVE" => self.react(data, -1),
+            "MESSAGE_REACTION_ADD_MANY" => self.reaction_add_many(data),
+            "MESSAGE_REACTION_REMOVE_ALL" => self.reactions_removed(data, false),
+            "MESSAGE_REACTION_REMOVE_EMOJI" => self.reactions_removed(data, true),
+            "MESSAGE_DELETE" | "MESSAGE_DELETE_BULK" => {
+                let Some(channel) = id(&data["channel_id"]) else {
+                    return;
+                };
+                let ids: Vec<Id> = if name == "MESSAGE_DELETE" {
+                    id(&data["id"]).into_iter().collect()
+                } else {
+                    data["ids"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(id)
+                        .collect()
+                };
+                if let Some(list) = self.messages.get_mut(&channel) {
+                    let window = self.windows.entry(channel).or_default();
+                    for message in ids {
+                        window.remove(list, message);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// `USER_UPDATE`: the account's own user object changed (name, avatar, banner, flags, premium). The cached copy
     /// every list reads is replaced too, and the private half the account settings read is refreshed.
     pub(crate) fn user_update(&mut self, data: &Value) {
@@ -160,6 +196,55 @@ mod tests {
             .map(|state| state.user_id)
             .collect();
         assert_eq!(users, vec![6]);
+    }
+
+    #[test]
+    fn an_event_missed_by_a_message_not_in_memory_applies_to_it_later_without_moving_counts() {
+        let mut stores = Stores::default();
+        me(&mut stores);
+        let react = json!({"channel_id": "23", "message_id": "5", "user_id": "11", "emoji": {"name": "a", "id": null}});
+        let edit = json!({"id": "5", "channel_id": "23", "content": "edited",
+                          "edited_timestamp": "2026-11-11T12:05:00.000000+00:00"});
+        let delete = json!({"id": "6", "channel_id": "23"});
+        // Nothing of channel 23 is in memory: the events change nothing as they arrive.
+        for (name, data) in [
+            ("MESSAGE_REACTION_ADD", &react),
+            ("MESSAGE_UPDATE", &edit),
+            ("MESSAGE_DELETE", &delete),
+        ] {
+            stores.dispatch(name, data);
+        }
+        assert!(stores.messages.get(&23).is_none_or(Vec::is_empty));
+        stores
+            .read_states
+            .states
+            .entry(23)
+            .or_default()
+            .mention_count = 1;
+        stores.load_messages(23, &json!([message(23, 7), message(23, 6), message(23, 5)]));
+        stores.apply_unseen_message_event("MESSAGE_REACTION_ADD", &react);
+        stores.apply_unseen_message_event("MESSAGE_UPDATE", &edit);
+        stores.apply_unseen_message_event("MESSAGE_DELETE", &delete);
+        let list = &stores.messages[&23];
+        assert_eq!(
+            list.iter().map(|known| known.id).collect::<Vec<_>>(),
+            vec![5, 7]
+        );
+        assert_eq!((list[0].content.as_str(), list[0].edited), ("edited", true));
+        assert_eq!(list[0].reactions.len(), 1);
+        assert_eq!(list[0].reactions[0].count, 1);
+        assert_eq!(stores.read_states.states[&23].mention_count, 1);
+        stores.apply_unseen_message_event(
+            "MESSAGE_DELETE_BULK",
+            &json!({"channel_id": "23", "ids": ["7", "99"]}),
+        );
+        assert_eq!(
+            stores.messages[&23]
+                .iter()
+                .map(|known| known.id)
+                .collect::<Vec<_>>(),
+            vec![5]
+        );
     }
 
     #[test]

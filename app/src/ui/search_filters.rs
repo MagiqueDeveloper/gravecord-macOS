@@ -2,7 +2,7 @@
 //! From, In, Has, Mentions, Date, Author Type and Pinned, with Clear Filters (n), Cancel and Apply Filters. Measured in
 //! `design/dom/modals/search-filters*.json`. Apply puts the filters in the search field and runs the search.
 //!
-//! The Date field of the official dialog opens a calendar; here the date is typed (`Nov 9, 2026` or `2026-11-09`).
+//! A click opens the date picker (582306). Typing a date in either supported format also works.
 //! From, In and Mentions list matching people and channels of the server as the field is typed in, and stay empty
 //! ("No items to show") until then, as the official one does.
 
@@ -10,7 +10,7 @@ use super::{Root, color, editor_style, icon};
 use crate::editor::{Editor, EditorEvent};
 use crate::parity::Parity;
 use crate::ui::motion::Transitions as _;
-use chrono::{Duration, Local, NaiveDate, TimeZone};
+use chrono::{Datelike, Duration, Local, Months, NaiveDate, TimeZone};
 use dc_state::Id;
 use gpui::{
     AnyElement, Context, Entity, FontWeight, IntoElement, ScrollHandle, SharedString, Subscription,
@@ -66,11 +66,13 @@ pub(crate) enum Field {
     Pinned,
     /// The type select of the date filter at this index.
     DateKind(usize),
+    Calendar(usize),
 }
 
 pub(crate) struct DateFilter {
     pub kind: DateKind,
     pub date: NaiveDate,
+    month: NaiveDate,
     pub text: Entity<Editor>,
     _events: Subscription,
 }
@@ -173,7 +175,49 @@ fn date_text(date: NaiveDate) -> String {
     date.format("%b %-d, %Y").to_string()
 }
 
+const CALENDAR_WIDTH: f32 = 322.;
+const CALENDAR_HEIGHT: f32 = 364.8;
+
+fn first_day(date: NaiveDate) -> NaiveDate {
+    date.with_day(1).unwrap_or(date)
+}
+
+fn calendar_month(date: NaiveDate, today: NaiveDate) -> NaiveDate {
+    first_day(date.clamp(SEARCH_START, today.max(SEARCH_START)))
+}
+
+const SEARCH_START: NaiveDate = NaiveDate::from_ymd_opt(2015, 5, 15).unwrap();
+
+fn picker_position(
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+    viewport: (f32, f32),
+) -> (f32, f32) {
+    let x = left + (width - CALENDAR_WIDTH) / 2.;
+    let below = top + height + 4.;
+    let above = top - CALENDAR_HEIGHT - 4.;
+    let y = if below + CALENDAR_HEIGHT + 8. <= viewport.1
+        || (above < 8. && viewport.1 - below >= top)
+    {
+        below
+    } else {
+        above
+    };
+    (
+        x.clamp(8., (viewport.0 - CALENDAR_WIDTH - 8.).max(8.)),
+        y.clamp(8., (viewport.1 - CALENDAR_HEIGHT - 8.).max(8.)),
+    )
+}
+
 impl SearchFilters {
+    fn dates_valid(&self, cx: &gpui::App) -> bool {
+        self.dates
+            .iter()
+            .all(|row| parse_date(row.text.read(cx).text()).is_some())
+    }
+
     /// How many filters are chosen: the number in Clear Filters (n).
     pub(crate) fn count(&self) -> usize {
         self.from.len()
@@ -274,7 +318,8 @@ impl Root {
             .unwrap_or_default();
         let field = |placeholder: String, cx: &mut Context<Self>| {
             let editor = cx.new(|cx| {
-                let mut editor = Editor::new(editor_style(), cx);
+                let mut editor = Editor::search(editor_style(), cx);
+                editor.set_keeps_text(true);
                 editor.set_placeholder(placeholder);
                 editor
             });
@@ -404,6 +449,13 @@ impl Root {
     }
 
     fn apply_search_filters(&mut self, cx: &mut Context<Self>) {
+        if self
+            .search_filters
+            .as_ref()
+            .is_some_and(|filters| !filters.dates_valid(cx))
+        {
+            return;
+        }
         let Some(filters) = self.search_filters.take() else {
             return;
         };
@@ -480,6 +532,7 @@ impl Root {
                 filters.pinned = Some(label == "true");
                 filters.open = None;
             }
+            Field::Calendar(_) => return,
             Field::DateKind(at) => {
                 if let Some(filter) = filters.dates.get_mut(at) {
                     filter.kind = DateKind::ALL
@@ -512,26 +565,35 @@ impl Root {
             return;
         }
         let text = cx.new(|cx| {
-            let mut editor = Editor::new(editor_style(), cx);
+            let mut editor = Editor::search(editor_style(), cx);
+            editor.set_keeps_text(true);
             editor.set_text(&date_text(date));
             editor
         });
-        let index = filters.dates.len();
-        let events = cx.subscribe(&text, move |this, editor, event: &EditorEvent, cx| {
+        // Earlier rows can be removed. Resolve the editor still in the
+        // dialog on every change instead of retaining its original index.
+        let events = cx.subscribe(&text, |this, editor, event: &EditorEvent, cx| {
             if matches!(event, EditorEvent::Edited)
-                && let Some(date) = parse_date(editor.read(cx).text())
-                && let Some(filter) = this
-                    .search_filters
-                    .as_mut()
-                    .and_then(|filters| filters.dates.get_mut(index))
+                && let Some(filters) = this.search_filters.as_mut()
+                && let Some((index, filter)) = filters
+                    .dates
+                    .iter_mut()
+                    .enumerate()
+                    .find(|(_, row)| row.text.entity_id() == editor.entity_id())
             {
-                filter.date = date;
+                if let Some(date) = parse_date(editor.read(cx).text()) {
+                    filter.date = date;
+                }
+                if filters.open == Some(Field::Calendar(index)) {
+                    filters.open = None;
+                }
+                cx.notify();
             }
-            cx.notify();
         });
         filters.dates.push(DateFilter {
             kind,
             date,
+            month: first_day(date),
             text,
             _events: events,
         });
@@ -543,13 +605,20 @@ impl Root {
             && index < filters.dates.len()
         {
             filters.dates.remove(index);
-            // The change handlers count dates by position.
-            for (at, filter) in filters.dates.iter().enumerate().skip(index) {
-                let _ = (at, filter);
-            }
             filters.open = None;
         }
         cx.notify();
+    }
+
+    fn toggle_filter_calendar(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(filters) = self.search_filters.as_mut()
+            && let Some(row) = filters.dates.get_mut(index)
+        {
+            let field = Field::Calendar(index);
+            filters.open = (filters.open != Some(field)).then_some(field);
+            row.month = calendar_month(row.date, Local::now().date_naive());
+            cx.notify();
+        }
     }
 
     /// The rows of the open field's list.
@@ -624,6 +693,7 @@ impl Root {
                     checked: filters.pinned == Some(*text == "true"),
                 })
                 .collect(),
+            Field::Calendar(_) => Vec::new(),
             Field::DateKind(at) => DateKind::ALL
                 .iter()
                 .enumerate()
@@ -922,7 +992,7 @@ impl Root {
                 cx.notify();
             }))
             .into_any_element();
-        let changed = count > 0;
+        let changed = count > 0 && filters.dates_valid(cx);
         let dropdown = self.filters_dropdown(cx);
         let modal = super::modal::render_with_input(
             super::modal::Spec {
@@ -1140,6 +1210,12 @@ impl Root {
             .search_filters
             .as_ref()
             .is_some_and(|filters| filters.open == Some(Field::DateKind(index)));
+        let field = Field::Calendar(index);
+        let calendar_open = self
+            .search_filters
+            .as_ref()
+            .is_some_and(|filters| filters.open == Some(field));
+        let valid = parse_date(filter.text.read(cx).text()).is_some();
         div()
             .flex()
             .gap(px(8.))
@@ -1193,18 +1269,62 @@ impl Root {
             )
             .child(
                 div()
+                    .id(("search-filter-date", index))
+                    .relative()
+                    .child(self.anchor_probe(probe_key(field)))
                     .flex_none()
                     .w(px(254.))
                     .h(px(40.))
                     .rounded(px(8.))
                     .border_1()
-                    .border_color(color("--input-border-default"))
+                    .border_color(color(if !valid {
+                        "--text-feedback-critical"
+                    } else if calendar_open {
+                        "--input-border-active"
+                    } else {
+                        "--input-border-default"
+                    }))
                     .bg(color("--input-background-default"))
-                    .px(px(12.))
+                    .pl(px(12.))
                     .flex()
                     .items_center()
-                    .child(div().flex_1().child(filter.text.clone()))
-                    .child(icon("search_date_calendar", 18., "--text-strong")),
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_filter_calendar(index, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .cursor_text()
+                            .child(filter.text.clone()),
+                    )
+                    .child(
+                        div()
+                            .id(("search-filter-calendar", index))
+                            .focusable()
+                            .tab_index(0)
+                            .flex_none()
+                            .w(px(42.))
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_filter_calendar(index, cx);
+                            }))
+                            .child(icon(
+                                "search_date_calendar",
+                                18.,
+                                if calendar_open {
+                                    "--text-brand"
+                                } else {
+                                    "--text-strong"
+                                },
+                            )),
+                    ),
             )
             .child(
                 div()
@@ -1229,6 +1349,81 @@ impl Root {
     fn filters_dropdown(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let field = self.search_filters.as_ref()?.open?;
         let anchor = self.tip_anchors.borrow().get(&probe_key(field)).copied()?;
+        let close = cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+            let on_field = event.button == gpui::MouseButton::Left
+                && this
+                    .tip_anchors
+                    .borrow()
+                    .get(&probe_key(field))
+                    .is_some_and(|bounds| bounds.dilate(px(1.)).contains(&event.position));
+            if !on_field
+                && this.press_outside(super::keyboard::Layer::SearchFilters, cx)
+                && event.button != gpui::MouseButton::Right
+            {
+                cx.stop_propagation();
+            }
+        });
+        if let Field::Calendar(index) = field {
+            let row = self.search_filters.as_ref()?.dates.get(index)?;
+            let (x, y) = picker_position(
+                f32::from(anchor.left()),
+                f32::from(anchor.top()),
+                f32::from(anchor.size.width),
+                f32::from(anchor.size.height),
+                self.viewport,
+            );
+            let calendar = super::guild_events::pickers::calendar(
+                row.month,
+                row.date,
+                SEARCH_START,
+                Local::now().date_naive(),
+                move |this, day, _, cx| {
+                    if let Some(filters) = this.search_filters.as_mut()
+                        && filters.open == Some(field)
+                        && let Some(row) = filters.dates.get_mut(index)
+                    {
+                        row.date = day;
+                        row.text.update(cx, |editor, cx| {
+                            editor.set_text(&date_text(day));
+                            cx.notify();
+                        });
+                        filters.open = None;
+                    }
+                },
+                move |this, step, _, _| {
+                    if let Some(filters) = this.search_filters.as_mut()
+                        && filters.open == Some(field)
+                        && let Some(row) = filters.dates.get_mut(index)
+                    {
+                        let month = if step < 0 {
+                            row.month.checked_sub_months(Months::new(1))
+                        } else {
+                            row.month.checked_add_months(Months::new(1))
+                        };
+                        if let Some(month) = month {
+                            row.month = calendar_month(month, Local::now().date_naive());
+                        }
+                    }
+                },
+                cx,
+            );
+            return Some(
+                deferred(
+                    div()
+                        .id("search-filter-calendar-popover")
+                        .occlude()
+                        .absolute()
+                        .left(px(x))
+                        .top(px(y))
+                        .w(px(CALENDAR_WIDTH))
+                        .h(px(CALENDAR_HEIGHT))
+                        .on_mouse_down_out(close)
+                        .child(calendar),
+                )
+                .with_priority(3)
+                .into_any_element(),
+            );
+        }
         let options = self.filter_options(field, cx);
         let anchor = anchor.dilate(px(1.));
         let rows_height = if options.is_empty() {
@@ -1330,24 +1525,7 @@ impl Root {
                         spread_radius: px(0.),
                         inset: false,
                     }])
-                    .on_mouse_down_out(cx.listener(
-                        move |this, event: &gpui::MouseDownEvent, _, cx| {
-                            let on_field = event.button == gpui::MouseButton::Left
-                                && this
-                                    .tip_anchors
-                                    .borrow()
-                                    .get(&probe_key(field))
-                                    .is_some_and(|bounds| {
-                                        bounds.dilate(px(1.)).contains(&event.position)
-                                    });
-                            if !on_field
-                                && this.press_outside(super::keyboard::Layer::SearchFilters, cx)
-                                && event.button != gpui::MouseButton::Right
-                            {
-                                cx.stop_propagation();
-                            }
-                        },
-                    ))
+                    .on_mouse_down_out(close)
                     .child(if rows.is_empty() {
                         div()
                             .size_full()
@@ -1436,6 +1614,23 @@ mod tests {
 
     fn day(y: i32, m: u32, d: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, d).unwrap()
+    }
+
+    #[test]
+    fn search_calendar_stays_on_screen_and_uses_whole_months() {
+        let today = day(2026, 12, 15);
+        assert_eq!(calendar_month(day(2010, 1, 1), today), day(2015, 5, 1));
+        assert_eq!(calendar_month(day(2030, 1, 1), today), day(2026, 12, 1));
+        assert_eq!(calendar_month(day(2024, 2, 29), today), day(2024, 2, 1));
+        let (x, y) = picker_position(110., 140., 254., 40., (1000., 800.));
+        assert_eq!(x, 76.);
+        assert_eq!(y, 184.);
+        let (x, y) = picker_position(780., 610., 254., 40., (1000., 800.));
+        assert!(x + CALENDAR_WIDTH < 1000. && y + CALENDAR_HEIGHT < 610.);
+        assert_eq!(
+            picker_position(-55., 20., 250., 40., (300., 300.)),
+            (8., 8.)
+        );
     }
 
     #[test]

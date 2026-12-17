@@ -4,9 +4,11 @@
 //! recording" (the microphone with the plugin's `echoCancellation` and `noiseSuppression`, Ogg Opus) and "Upload File"
 //! (any audio file, also dropped on the buttons), then "Preview": the recorded or chosen audio in the voice message
 //! player, or a pill with a dot, the time and "RECORDING" / "----"; "Failed to parse selected audio file: …" when it
-//! cannot be decoded, and the iOS warning for a file that is not Ogg Opus. Send uploads it as a voice message (the
-//! waveform and length the plugin computes, the pending reply, SilentMessageToggle's flag) with the "Now sending voice
-//! message... Please be patient" toast. Not part of the pinned client.
+//! cannot be decoded, and the iOS warning while a file that is not Ogg Opus is read. Unlike the original, which uploads
+//! any chosen file as it is under `voice-message.ogg`, a file that is not Ogg Opus is encoded to Ogg Opus first (see
+//! [`prepare`]), so every client can play what is sent. Send uploads it as a voice message (the waveform and length
+//! the plugin computes, the pending reply, SilentMessageToggle's flag) with the "Now sending voice message... Please be
+//! patient" toast. Not part of the pinned client.
 //!
 //! GAP: the toast's clock icon (the app toast has none); the convertio link of the warning is drawn as its text.
 
@@ -107,6 +109,50 @@ fn generate_waveform(samples: &[f32], duration: f64) -> String {
         }
     }
     base64::engine::general_purpose::STANDARD.encode(out)
+}
+
+/// A chosen or recorded file made ready to send: the file that is uploaded, the attachment's `waveform` and
+/// `duration_secs`, and the decoded audio for the preview player.
+struct Prepared {
+    file: Vec<u8>,
+    /// Whether `file` was made here from audio of another kind.
+    converted: bool,
+    waveform: String,
+    duration: f64,
+    clip: dc_voice::voice_player::Clip,
+}
+
+/// A voice message is an Ogg Opus file (`voice-message.ogg`, `audio/ogg`; module 198620), the only kind every client
+/// plays: the iOS app plays nothing else, and this client's player decodes a voice message as Ogg Opus first. An Ogg
+/// Opus file is sent as it is; any other audio file (mp3, wav, m4a, WebM...) is decoded and encoded again as mono
+/// 48 kHz Ogg Opus, the shape of a recording, so the attachment matches its name. The length is that of the audio
+/// that is sent.
+fn prepare(bytes: Vec<u8>) -> Result<Prepared, &'static str> {
+    if let Ok(pcm) = dc_voice::ogg_opus::decode(&bytes) {
+        let duration = pcm.seconds();
+        return Ok(Prepared {
+            waveform: generate_waveform(&pcm.samples, duration),
+            duration,
+            clip: dc_voice::voice_player::Clip::from_samples(pcm.samples),
+            file: bytes,
+            converted: false,
+        });
+    }
+    let clip = dc_voice::voice_player::Clip::from_file(bytes)?;
+    if clip.is_empty() {
+        return Err("The sound file holds no audio");
+    }
+    let mut writer = dc_voice::ogg_opus::Writer::new()?;
+    writer.push(clip.samples());
+    let duration = writer.seconds();
+    let file = writer.finish();
+    Ok(Prepared {
+        waveform: generate_waveform(clip.samples(), duration),
+        duration,
+        clip,
+        file,
+        converted: true,
+    })
 }
 
 /// `isUnsupportedFormat`: not `audio/ogg`, or a codec that is not Opus.
@@ -282,32 +328,38 @@ impl Root {
         let Some(generation) = generation else {
             return;
         };
-        let task = cx.background_executor().spawn(async move {
-            let decoded = dc_voice::sound::decode_attachment(bytes.to_vec());
-            let clip = dc_voice::voice_player::Clip::from_file(bytes.to_vec()).ok();
-            (decoded, clip)
-        });
+        let task = cx
+            .background_executor()
+            .spawn(async move { prepare(bytes.to_vec()) });
         cx.spawn(async move |this, cx| {
-            let (decoded, clip) = task.await;
+            let prepared = task.await;
             let _ = this.update(cx, |this, cx| {
-                let meta = match decoded {
-                    Ok(decoded) => {
-                        let channels = usize::from(decoded.channels.max(1));
-                        let first: Vec<f32> =
-                            decoded.samples.iter().step_by(channels).copied().collect();
-                        let duration = first.len() as f64 / f64::from(decoded.rate.max(1));
+                let (meta, file, clip) = match prepared {
+                    Ok(prepared) => (
                         Meta::Ready {
-                            waveform: generate_waveform(&first, duration),
-                            duration,
-                        }
-                    }
-                    Err(_) => Meta::Failed("Unable to decode audio data".to_owned()),
+                            waveform: prepared.waveform,
+                            duration: prepared.duration,
+                        },
+                        prepared.converted.then_some(prepared.file),
+                        Some(prepared.clip),
+                    ),
+                    Err(_) => (
+                        Meta::Failed("Unable to decode audio data".to_owned()),
+                        None,
+                        None,
+                    ),
                 };
                 let current = DIALOG.with(|dialog| {
                     let mut dialog = dialog.borrow_mut();
                     match dialog.as_mut() {
                         Some(dialog) if dialog.generation == generation => {
                             dialog.meta = meta;
+                            if let Some(file) = file {
+                                dialog.blob = Some(Blob {
+                                    bytes: Arc::new(file),
+                                    mime: "audio/ogg".to_owned(),
+                                });
+                            }
                             true
                         }
                         _ => false,
@@ -380,16 +432,12 @@ impl Root {
         if !self.stores.can_send_messages_to(channel) {
             return;
         }
-        let (waveform, duration) = match meta {
-            Meta::Ready { waveform, duration } => (waveform, duration),
-            _ => (DEFAULT_WAVEFORM.to_owned(), DEFAULT_DURATION),
+        // Only a file that was read (and made Ogg Opus) is sent: one still being read or one that could not be is
+        // not a voice message any client plays.
+        let Meta::Ready { waveform, duration } = meta else {
+            return;
         };
-        let ping = self.reply_ping;
-        let reply = self
-            .replying
-            .take()
-            .filter(|_| self.channel == Some(channel))
-            .map(|message| (self.guild, message.id, ping));
+        let reply = self.take_channel_reply(channel);
         let extra_flags = self.silent_message_take_flag();
         let _ = self.requests.send(crate::net::Request::SendVoice {
             key: format!("{}{channel}", super::super::voice_message::VOICE_SEND_KEY),
@@ -596,7 +644,7 @@ impl Root {
             buttons: vec![modal::button(
                 "voice-messages-send",
                 "Send",
-                if has_blob {
+                if has_blob && matches!(meta, Meta::Ready { .. }) {
                     modal::Tone::Primary
                 } else {
                     modal::Tone::PrimaryDisabled
@@ -645,5 +693,48 @@ mod tests {
                 && !unsupported("audio/ogg")
         );
         assert!(unsupported("audio/ogg; codecs=vorbis"));
+    }
+
+    /// An uploaded file that is not Ogg Opus is sent as one: the file that goes out is read by the player's Ogg Opus
+    /// decoder, at the length and with the waveform the attachment states.
+    #[test]
+    fn an_uploaded_mp3_is_sent_as_ogg_opus() {
+        let mp3 = include_bytes!("../../../../tests/fixtures/voice_message_not_ogg.mp3");
+        let prepared = prepare(mp3.to_vec()).expect("prepares");
+        assert!(prepared.converted);
+        assert_eq!(&prepared.file[..4], b"OggS");
+        assert_eq!(&prepared.file[28..36], b"OpusHead");
+        let stream = dc_voice::ogg_opus::demux(&prepared.file).expect("demux");
+        assert_eq!(stream.channels, 1);
+        assert!((stream.seconds() - prepared.duration).abs() < 1e-6);
+        let clip = dc_voice::voice_player::Clip::from_ogg(&prepared.file).expect("plays");
+        assert!((clip.seconds() - prepared.duration).abs() < 1e-3);
+        assert!(
+            (prepared.duration - 1.5).abs() < 0.1,
+            "{}",
+            prepared.duration
+        );
+        use base64::Engine as _;
+        let bins = base64::engine::general_purpose::STANDARD
+            .decode(&prepared.waveform)
+            .unwrap();
+        assert_eq!(bins.len(), 32);
+        assert!(bins.iter().any(|value| *value > 0));
+        assert!(prepare(b"not audio".to_vec()).is_err());
+    }
+
+    /// An Ogg Opus file is sent byte for byte, its length read from the file.
+    #[test]
+    fn an_ogg_opus_file_is_sent_as_it_is() {
+        let ogg = include_bytes!("../../../../tests/fixtures/voice_message_libopus_stereo.ogg");
+        let prepared = prepare(ogg.to_vec()).expect("prepares");
+        assert!(!prepared.converted);
+        assert_eq!(prepared.file, ogg.to_vec());
+        assert!(
+            (prepared.duration - 1.5).abs() < 0.01,
+            "{}",
+            prepared.duration
+        );
+        assert!((prepared.clip.seconds() - prepared.duration).abs() < 1e-9);
     }
 }

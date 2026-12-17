@@ -152,6 +152,40 @@ pub(crate) struct Process {
     /// Each process heap's committed and allocated bytes, the default (Rust) heap first.
     pub heap_list: Vec<(u64, u64)>,
     pub ws_modules: Vec<(String, u64)>,
+    /// Address space held without memory behind it (reserved, not committed): all of it, then per allocation that
+    /// holds at least [`LISTED_RESERVE`], largest first.
+    pub reserved: u64,
+    pub large_reserves: Vec<Reserve>,
+}
+
+/// An allocation that reserves more address space than it commits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Reserve {
+    pub reserved: u64,
+    pub committed: u64,
+    pub kind: ReserveKind,
+}
+
+/// What reserves the address space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReserveKind {
+    Heap,
+    Stack,
+    /// A mapped view (a section larger than what was touched).
+    Mapped,
+    Other,
+}
+
+/// The smallest reservation listed on its own.
+pub(crate) const LISTED_RESERVE: u64 = 16 << 20;
+
+/// The reservations of at least [`LISTED_RESERVE`], largest first, those of one size and kind together.
+fn large_reserves(all: impl Iterator<Item = Reserve>) -> Vec<Reserve> {
+    let mut listed: Vec<Reserve> = all
+        .filter(|reserve| reserve.reserved >= LISTED_RESERVE)
+        .collect();
+    listed.sort_by_key(|reserve| std::cmp::Reverse(reserve.reserved));
+    listed
 }
 
 /// Where a page of the private working set is, as [`Process::ws_parts`] orders them.
@@ -242,6 +276,35 @@ pub(crate) fn render(
         mib(process.mapped),
         mib(process.private_committed)
     ));
+    if process.reserved > 0 {
+        let listed: Vec<String> = process
+            .large_reserves
+            .iter()
+            .map(|reserve| {
+                format!(
+                    "{} {} ({} committed)",
+                    mib(reserve.reserved),
+                    match reserve.kind {
+                        ReserveKind::Heap => "heap",
+                        ReserveKind::Stack => "stack",
+                        ReserveKind::Mapped => "mapped",
+                        ReserveKind::Other => "other",
+                    },
+                    mib(reserve.committed)
+                )
+            })
+            .collect();
+        out.push_str(&format!(
+            "reserved without memory behind it (exact): {}; allocations holding 16 MiB or more: {}
+",
+            mib(process.reserved),
+            if listed.is_empty() {
+                "none".to_string()
+            } else {
+                listed.join(", ")
+            }
+        ));
+    }
     let labels = [">=16MiB", "1-16MiB", "256KiB-1MiB", "<256KiB"];
     let by_size: Vec<String> = labels
         .iter()
@@ -367,7 +430,7 @@ pub(crate) fn process() -> Process {
     };
     use windows::Win32::System::Memory::{
         GetProcessHeap, GetProcessHeaps, HEAP_SUMMARY, HeapLock, HeapSummary, HeapUnlock, HeapWalk,
-        MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, MEMORY_BASIC_INFORMATION, PAGE_GUARD,
+        MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_GUARD,
         PROCESS_HEAP_ENTRY, VirtualQuery,
     };
     use windows::Win32::System::ProcessStatus::{
@@ -465,6 +528,8 @@ pub(crate) fn process() -> Process {
         windows::Win32::System::Memory::PAGE_TYPE,
         usize,
     )> = Vec::with_capacity(8192);
+    // Reserved bytes by allocation, and whether the allocation is a mapped view.
+    let mut reserves: std::collections::HashMap<usize, (u64, bool)> = Default::default();
     let mut address = 0usize;
     loop {
         let mut info = MEMORY_BASIC_INFORMATION::default();
@@ -507,6 +572,13 @@ pub(crate) fn process() -> Process {
                 }
             }
         }
+        if info.State == MEM_RESERVE {
+            let size = info.RegionSize as u64;
+            process.reserved += size;
+            let held = reserves.entry(info.AllocationBase as usize).or_default();
+            held.0 += size;
+            held.1 = info.Type == MEM_MAPPED;
+        }
         let next = (info.BaseAddress as usize).saturating_add(info.RegionSize);
         if next <= address {
             break;
@@ -518,6 +590,20 @@ pub(crate) fn process() -> Process {
             block.kind = BlockKind::Heap;
         }
     }
+    process.large_reserves = large_reserves(reserves.iter().map(|(base, &(reserved, mapped))| {
+        let block = private_blocks.get(base);
+        Reserve {
+            reserved,
+            committed: block.map_or(0, |block| block.committed),
+            kind: match block.map(|block| block.kind) {
+                _ if mapped => ReserveKind::Mapped,
+                Some(BlockKind::Heap) => ReserveKind::Heap,
+                Some(BlockKind::Stack) => ReserveKind::Stack,
+                _ if heap_bases.contains(base) => ReserveKind::Heap,
+                _ => ReserveKind::Other,
+            },
+        }
+    }));
     let own = unsafe { GetCurrentProcessId() };
     let modules = snapshot_modules(own);
 
@@ -875,6 +961,29 @@ mod tests {
                 bytes: 4096
             }
         );
+    }
+
+    #[test]
+    fn reservations_of_sixteen_mib_or_more_are_listed_largest_first() {
+        let reserve = |mib: u64, kind| Reserve {
+            reserved: mib << 20,
+            committed: 1 << 20,
+            kind,
+        };
+        let listed = large_reserves(
+            [
+                reserve(15, ReserveKind::Stack),
+                reserve(32, ReserveKind::Heap),
+                reserve(1024, ReserveKind::Other),
+                reserve(16, ReserveKind::Mapped),
+            ]
+            .into_iter(),
+        );
+        let sizes: Vec<u64> = listed
+            .iter()
+            .map(|reserve| reserve.reserved >> 20)
+            .collect();
+        assert_eq!(sizes, [1024, 32, 16]);
     }
 
     #[test]

@@ -17,6 +17,25 @@ const RAIL: f32 = 73.;
 /// `--custom-clips-header-height`.
 const HEADER: f32 = 68.;
 
+/// A large scrollbar jump may move a row into view after layout. Ask
+/// for the real cards on the next frame instead of leaving a blank row.
+fn distant_row(scroll: gpui::ScrollHandle, height: f32) -> AnyElement {
+    gpui::canvas(
+        move |bounds, window, _| {
+            let viewport = scroll.bounds();
+            if bounds.bottom() > viewport.top() && bounds.top() < viewport.bottom() {
+                window.request_animation_frame();
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .flex_none()
+    .w_full()
+    .h(px(height))
+    .mb(px(20.))
+    .into_any_element()
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -167,7 +186,7 @@ impl Root {
                     .child(if clips.is_empty() || list.is_empty() {
                         self.clips_empty(clips.is_empty())
                     } else {
-                        self.clips_grid(state, &list, content_width, cx)
+                        self.clips_grid(state, &list, content_width, size.1 - HEADER, cx)
                     }),
             )
             .into_any_element()
@@ -443,21 +462,27 @@ impl Root {
         state: &State,
         list: &[&Clip],
         width: f32,
+        viewport: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let now = chrono::Local::now();
         let columns = gallery::columns(width);
         let tile = gallery::tile_width(width, columns);
+        let top = -f32::from(state.scroll.offset().y);
+        let height = gallery::tile_height(tile);
+        let mut y = 0.;
         let mut body = div().flex().flex_col().px(px(24.));
         for section in gallery::sections(list, now) {
             let auto = list[section.start..section.end]
                 .iter()
                 .any(|clip| clip.meta.clip_method == "auto");
             let described = section.title == "Today" && auto;
+            let heading = if described { 66. } else { 44. };
+            y += heading;
             body = body.child(
                 div()
                     .flex_none()
-                    .h(px(if described { 66. } else { 44. }))
+                    .h(px(heading))
                     .py(px(12.))
                     .child(
                         div()
@@ -478,6 +503,17 @@ impl Root {
                     })),
             );
             for row in list[section.start..section.end].chunks(columns) {
+                let near = gallery::near_row(y, height, top, viewport);
+                y += height + 20.;
+                if !near
+                    && !state
+                        .menu
+                        .as_ref()
+                        .is_some_and(|(id, _)| row.iter().any(|clip| &clip.meta.id == id))
+                {
+                    body = body.child(distant_row(state.scroll.clone(), height));
+                    continue;
+                }
                 body = body.child(
                     div()
                         .flex_none()
@@ -1049,8 +1085,14 @@ impl Root {
     }
 
     pub(super) fn clips_export_clip(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(clip) = self.clips.engine.clips.get(id) else {
+            return;
+        };
+        let (edit, _) = super::model::Edit::of(&clip.meta, clip.meta.length as f64 / 1000.);
+        let file_name =
+            actions::export_file_name(edit.name.as_deref(), clip.meta.created_at, "mp4");
         if let Some(job) = self.clips_stored_job(id) {
-            self.clips_export_job(job, cx);
+            self.clips_export_job(job, file_name, cx);
         }
     }
 

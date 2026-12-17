@@ -98,70 +98,66 @@ impl TrackEncoder {
     }
 }
 
-fn decode_track_raw(channels: u8, pre_skip: u16, packets: &[Vec<u8>]) -> (usize, Vec<f32>) {
-    let ch = if channels == 1 { 1 } else { 2 };
+// Convert each Opus frame directly to its destination layout. The editor
+// needs only mono; a full 120 s stereo staging buffer costs another 44 MiB.
+fn decode_track<const OUT: usize>(channels: u8, pre_skip: u16, packets: &[Vec<u8>]) -> Vec<f32> {
     if packets.is_empty() || channels == 0 {
-        return (ch, Vec::new());
+        return Vec::new();
     }
-    let layout = if ch == 1 {
+    let layout = if channels == 1 {
         Channels::Mono
     } else {
         Channels::Stereo
     };
+    let ch = if channels == 1 { 1 } else { 2 };
     let Ok(mut decoder) = Decoder::new(48_000, layout) else {
-        return (ch, Vec::new());
+        return Vec::new();
     };
+    let mut skip = usize::from(pre_skip);
     let mut frame = vec![0.0f32; PACKET_SAMPLES * ch];
-    let mut pcm = Vec::with_capacity(packets.len() * PACKET_SAMPLES * ch);
+    let mut pcm = Vec::with_capacity((packets.len() * PACKET_SAMPLES).saturating_sub(skip) * OUT);
+    let clean = |s: f32| {
+        if s.is_finite() {
+            s.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        }
+    };
     for packet in packets {
         let count = match decoder.decode_float(packet, &mut frame, false) {
-            Ok(samples) => samples.min(PACKET_SAMPLES) * ch,
+            Ok(samples) => samples.min(PACKET_SAMPLES),
             Err(_) => {
                 frame.fill(0.0);
-                PACKET_SAMPLES * ch
+                PACKET_SAMPLES
             }
         };
-        pcm.extend(frame[..count].iter().map(|&s| {
-            if s.is_finite() {
-                s.clamp(-1.0, 1.0)
-            } else {
-                0.0
-            }
-        }));
+        let drop_len = skip.min(count);
+        skip -= drop_len;
+        let data = &frame[drop_len * ch..count * ch];
+        if ch == OUT {
+            pcm.extend(data.iter().copied().map(clean));
+        } else if OUT == 1 {
+            pcm.extend(
+                data.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&[l, r]| (clean(l) + clean(r)) * 0.5),
+            );
+        } else {
+            pcm.extend(data.iter().copied().flat_map(|s| [clean(s); 2]));
+        }
     }
-    let skip = usize::from(pre_skip) * ch;
-    let drop_len = skip.min(pcm.len());
-    pcm.drain(..drop_len);
-    (ch, pcm)
+    pcm
 }
 
 /// Decodes one MP4 Opus track to mono 48 kHz samples after stripping `pre_skip`.
 pub fn decode_track_mono(channels: u8, pre_skip: u16, packets: &[Vec<u8>]) -> Vec<f32> {
-    let (ch, raw) = decode_track_raw(channels, pre_skip, packets);
-    if ch == 1 {
-        raw
-    } else {
-        raw.as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&[left, right]| ((left + right) * 0.5).clamp(-1.0, 1.0))
-            .collect()
-    }
+    decode_track::<1>(channels, pre_skip, packets)
 }
 
 /// Decodes one MP4 Opus track to interleaved stereo 48 kHz samples after stripping `pre_skip`.
 pub fn decode_track_stereo(channels: u8, pre_skip: u16, packets: &[Vec<u8>]) -> Vec<f32> {
-    let (ch, raw) = decode_track_raw(channels, pre_skip, packets);
-    if ch == 1 {
-        let mut stereo = Vec::with_capacity(raw.len() * 2);
-        for sample in raw {
-            stereo.push(sample);
-            stereo.push(sample);
-        }
-        stereo
-    } else {
-        raw
-    }
+    decode_track::<2>(channels, pre_skip, packets)
 }
 
 /// Encodes interleaved stereo 48 kHz PCM into 20 ms Opus packets and returns `(pre_skip, packets)`.
@@ -226,6 +222,33 @@ mod tests {
         let second = encoder.push(&vec![0.0f32; 960], 105);
         assert_eq!(first[0].start_ms, 80);
         assert_eq!(second[0].start_ms, 100);
+    }
+
+    #[test]
+    fn direct_downmix_matches_whole_track_including_pre_skip() {
+        let samples: Vec<f32> = (0..8 * PACKET_SAMPLES)
+            .map(|i| (i as f32 * 0.032).sin() * 0.5)
+            .collect();
+        let (_, packets) = encode_stereo_packets(&samples);
+        assert_eq!(packets.len(), 4);
+        let stereo = decode_track_stereo(2, 0, &packets);
+        let first = decode_track_mono(1, 0, &packets);
+        for skip in [0, 312, 960, 1009, 4096] {
+            let expected: Vec<f32> = stereo
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .skip(usize::from(skip))
+                .map(|s| (s[0] + s[1]) * 0.5)
+                .collect();
+            assert_eq!(decode_track_mono(2, skip, &packets), expected);
+            let mono = decode_track_stereo(1, skip, &packets);
+            assert!(mono.as_chunks::<2>().0.iter().all(|s| s[0] == s[1]));
+            assert_eq!(
+                mono.len(),
+                2 * first.len().saturating_sub(usize::from(skip))
+            );
+        }
     }
 
     #[test]

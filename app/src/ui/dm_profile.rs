@@ -359,16 +359,106 @@ fn games_route(ids: &[String]) -> String {
     format!("/games?{}", url.query().unwrap_or_default())
 }
 
-/// A `GET /games` record's icon hash: `media.icon` of type `hash` (module 997013 `getIconURL`), else the record's
-/// `icon_hash`. The records carry no top-level `icon`; the capture demo's synthetic records still do.
-pub(super) fn game_icon_hash(game: &Value) -> Option<&str> {
-    let media = &game["media"]["icon"];
-    (media["type"] == "hash")
-        .then(|| media["value"].as_str())
-        .flatten()
-        .or_else(|| game["icon_hash"].as_str())
-        .or_else(|| game["icon"].as_str())
-        .filter(|hash| !hash.is_empty())
+/// The size the collection breadcrumb asks its icons at: `getIconURL(48)` in `eo` of module 312294.
+pub(super) const BREADCRUMB_ICON_SIZE: f32 = 48.;
+
+/// A `GET /games` record's icon address (module 997013 `getIconURL`, through module 744700 `A`): only `media.icon`
+/// names one. A `hash` is the application icon on the CDN (module 486020 `k`), a `url` is that address sized by module
+/// 534573 `Ec`; an empty value, or any other type, has none. `side` is `kr(size * devicePixelRatio)`.
+pub(super) fn game_icon_url(game: &Value, side: u32) -> Option<String> {
+    let icon = &game["media"]["icon"];
+    let value = icon["value"].as_str().filter(|value| !value.is_empty())?;
+    match icon["type"].as_str()? {
+        "hash" => {
+            let id = game["id"].as_str().filter(|id| !id.is_empty())?;
+            Some(super::cdn::app_icon(id, value, side))
+        }
+        "url" => Some(super::cdn::sized_picture(value, side)),
+        _ => None,
+    }
+}
+
+/// The user a `profile-games:` answer belongs to, for any of its twenty-id batches.
+pub(super) fn profile_games_user(key: &str) -> Option<Id> {
+    let rest = key.strip_prefix("profile-games:")?;
+    rest.split(':').next()?.parse().ok()
+}
+
+/// Where the collection breadcrumb is drawn: `themeType` of the profile around it (module 996988).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BreadcrumbSurface {
+    /// The profile popouts (`POPOUT`).
+    Popout,
+    /// The DM sidebar (`SIDEBAR`), redesigned or not.
+    Sidebar { redesign: bool },
+}
+
+/// The layout values of the collection breadcrumb on one surface (`innerContainer_s6-upr` and its label).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct BreadcrumbMetrics {
+    /// `padding`: 8px, `--space-12` in the sidebar that is not redesigned.
+    pub pad: f32,
+    /// The card's outer height: the 24px row and its padding.
+    pub height: f32,
+    /// The label's `body-sm/medium` (sidebar) or `body-xs/medium` (popouts) size and line height.
+    pub label_size: f32,
+    pub label_line: f32,
+}
+
+impl BreadcrumbSurface {
+    pub(super) fn metrics(self) -> BreadcrumbMetrics {
+        let pad = match self {
+            Self::Sidebar { redesign: false } => 12.,
+            _ => 8.,
+        };
+        let (label_size, label_line) = match self {
+            Self::Sidebar { .. } => (14., 18.),
+            Self::Popout => (12., 16.),
+        };
+        BreadcrumbMetrics {
+            pad,
+            height: BREADCRUMB_ICON_SIDE + pad * 2.,
+            label_size,
+            label_line,
+        }
+    }
+}
+
+/// `icon_s6-upr`: 24px tiles, 4px apart, `--radius-xs` corners.
+pub(super) const BREADCRUMB_ICON_SIDE: f32 = 24.;
+const BREADCRUMB_ICON_GAP: f32 = 4.;
+const BREADCRUMB_ICON_RADIUS: f32 = 4.;
+
+/// The breadcrumb's icons from the widget games in order and the `/games` records that have arrived (`E` of `eo`):
+/// a game whose record has not arrived, or that has no icon, is left out (there is no placeholder), then the first
+/// four. Each is `(id, name, icon address)`. The second value is how many games the widgets name (`d.length`).
+pub(super) fn breadcrumb_icons(
+    ids: &[String],
+    records: &[&Value],
+    side: u32,
+) -> (Vec<(String, String, String)>, usize) {
+    let shown = ids
+        .iter()
+        .filter_map(|id| {
+            let game = records
+                .iter()
+                .find(|game| game["id"].as_str() == Some(id.as_str()))?;
+            let url = game_icon_url(game, side)?;
+            Some((
+                id.clone(),
+                game["name"].as_str().unwrap_or_default().to_owned(),
+                url,
+            ))
+        })
+        .take(BREADCRUMB_GAMES)
+        .collect();
+    (shown, ids.len())
+}
+
+/// `ed`'s `displayCount` and `gameCount`: the last icon shown carries "+N" (N the games not shown) when the widgets
+/// name more than four games.
+pub(super) fn breadcrumb_count(index: usize, shown: usize, total: usize) -> Option<usize> {
+    (index + 1 == shown && total > BREADCRUMB_GAMES).then(|| total.saturating_sub(shown))
 }
 
 /// The cards `renderCards` of module 312294 makes from the widgets: one collection breadcrumb for every game widget
@@ -1608,28 +1698,14 @@ impl Root {
             .collect()
     }
 
-    /// The games of the collection breadcrumb, once their answer is in: `(id, name, image key)`.
+    /// The icons of the collection breadcrumb, once their games' answer is in (`breadcrumb_icons`), and how many games
+    /// the widgets name.
     fn breadcrumb_games(&self, user: Id) -> (Vec<(String, String, String)>, usize) {
         let Some(body) = self.fetched.get(&format!("profile:{user}")) else {
             return (Vec::new(), 0);
         };
-        let ids = widget_games(body);
-        let records = self.profile_game_records(user);
-        let games: Vec<(String, String, String)> = ids
-            .iter()
-            .filter_map(|id| {
-                let game = records
-                    .iter()
-                    .find(|game| game["id"].as_str() == Some(id))?;
-                game_icon_hash(game)?;
-                Some((
-                    id.clone(),
-                    game["name"].as_str().unwrap_or_default().to_owned(),
-                    format!("profile-game:{id}"),
-                ))
-            })
-            .collect();
-        (games, ids.len())
+        let side = super::cdn::side_for(BREADCRUMB_ICON_SIZE, super::media_image::pixel_ratio());
+        breadcrumb_icons(&widget_games(body), &self.profile_game_records(user), side)
     }
 
     /// Asks for the game data, icons and wishlist a profile's cards need (module 312294's `x`, the wishlist read of
@@ -1652,17 +1728,15 @@ impl Root {
                 });
             }
         }
+        let icon_side =
+            super::cdn::side_for(BREADCRUMB_ICON_SIZE, super::media_image::pixel_ratio());
         let pictures: Vec<(String, String)> = self
             .profile_game_records(user)
             .into_iter()
             .flat_map(|game| {
                 let id = game["id"].as_str().unwrap_or_default();
-                let icon = game_icon_hash(game).map(|icon| {
-                    (
-                        super::profile_board::icon_key(id),
-                        format!("https://cdn.discordapp.com/app-icons/{id}/{icon}.png?size=48"),
-                    )
-                });
+                let icon = game_icon_url(game, icon_side)
+                    .map(|url| (super::profile_board::icon_key(id), url));
                 // `getCoverURL` of module 997013 (the Board's covers, module 201438).
                 let cover = super::inventory_popout::game_cover_url(game)
                     .map(|url| (super::profile_board::cover_key(id), url));
@@ -1745,19 +1819,19 @@ impl Root {
     pub(super) fn game_collection(
         &self,
         place: &str,
+        surface: BreadcrumbSurface,
         user: Id,
         palette: &Palette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let (games, total) = self.breadcrumb_games(user);
+        let (shown, total) = self.breadcrumb_games(user);
         let body = self.fetched.get(&format!("profile:{user}"))?;
         if widget_games(body).is_empty() {
             return None;
         }
         let cards = widget_card_count(body);
-        let shown: Vec<_> = games.into_iter().take(BREADCRUMB_GAMES).collect();
-        let last = shown.len().saturating_sub(1);
-        let rest = total.saturating_sub(shown.len());
+        let metrics = surface.metrics();
+        let count = shown.len();
         let light_card = palette
             .theme
             .map_or(super::theme() == dc_tokens::Theme::Light, |theme| {
@@ -1772,38 +1846,39 @@ impl Root {
         } else {
             "--background-mod-strong"
         });
-        let icons = shown.into_iter().enumerate().map(|(index, (_, _, key))| {
-            let counted = index == last && total > BREADCRUMB_GAMES;
+        // The tile's colour shows until the icon has loaded; the "+N" text sits over the last icon at half opacity.
+        let icons = shown.into_iter().enumerate().map(|(index, (id, _, _))| {
+            let rest = breadcrumb_count(index, count, total);
+            let counted = rest.is_some();
+            let key = super::profile_board::icon_key(&id);
             div()
                 .relative()
-                .size(px(24.))
-                .rounded(px(4.))
+                .size(px(BREADCRUMB_ICON_SIDE))
+                .rounded(px(BREADCRUMB_ICON_RADIUS))
                 .bg(tile)
                 .children(self.images.get(&key).cloned().map(|picture| {
                     img(picture)
-                        .size(px(24.))
-                        .rounded(px(4.))
+                        .size(px(BREADCRUMB_ICON_SIDE))
+                        .rounded(px(BREADCRUMB_ICON_RADIUS))
                         .when(counted, |this| this.opacity(0.5))
                 }))
-                .when(counted, |this| {
-                    this.child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .size(px(24.))
-                            .rounded(px(4.))
-                            .bg(hsla(0., 0., 0., 0.6))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(12.))
-                            .line_height(px(16.))
-                            .font_weight(FontWeight(500.))
-                            .text_color(color("--neutral-9"))
-                            .child(format!("+{rest}")),
-                    )
-                })
+                .children(rest.map(|rest| {
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size(px(BREADCRUMB_ICON_SIDE))
+                        .rounded(px(BREADCRUMB_ICON_RADIUS))
+                        .bg(hsla(0., 0., 0., 0.6))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .font_weight(FontWeight(500.))
+                        .text_color(color("--neutral-9"))
+                        .child(format!("+{rest}"))
+                }))
         });
         let overlay = palette.token("--user-profile-overlay-background");
         let hover = palette.token("--user-profile-overlay-background-hover");
@@ -1812,8 +1887,8 @@ impl Root {
             .parity("dm-profile-game-collection")
             .relative()
             .cursor_pointer()
-            .h(px(40.))
-            .p(px(8.))
+            .h(px(metrics.height))
+            .p(px(metrics.pad))
             .rounded(px(8.))
             .bg(overlay)
             .hover(move |this| this.bg(hover))
@@ -1826,13 +1901,19 @@ impl Root {
             .justify_between()
             .child(
                 div()
-                    .text_size(px(14.))
-                    .line_height(px(18.))
+                    .text_size(px(metrics.label_size))
+                    .line_height(px(metrics.label_line))
                     .font_weight(FontWeight(500.))
                     .text_color(palette.token("--text-strong"))
                     .child(dc_intl::t!("JjiwFx")),
             )
-            .child(div().flex().items_center().gap(px(4.)).children(icons))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(BREADCRUMB_ICON_GAP))
+                    .children(icons),
+            )
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.status_popout = None;
                 this.open_full_profile_tab(user, super::full_profile::Tab::Board, window, cx);
@@ -1926,7 +2007,9 @@ impl Root {
                     .when(is_self, |card| {
                         card.child(
                             div()
-                                .id(SharedString::from(format!("{place}-wishlist-details-{sku}")))
+                                .id(SharedString::from(format!(
+                                    "{place}-wishlist-details-{sku}"
+                                )))
                                 .absolute()
                                 .left(px(4.))
                                 .right(px(4.))
@@ -2346,7 +2429,15 @@ impl Root {
             palette.token("--text-strong").into(),
             palette.token("--text-default").into(),
         );
-        let games = self.game_collection("dm-profile", user_id, palette, cx);
+        let games = self.game_collection(
+            "dm-profile",
+            BreadcrumbSurface::Sidebar {
+                redesign: self.sidebar_redesign(),
+            },
+            user_id,
+            palette,
+            cx,
+        );
         let activity = self.live_activity_cards(
             user_id,
             super::live_activity::Surface::Sidebar,
@@ -2389,7 +2480,7 @@ impl Root {
             self.profile_effect_layer(
                 "dm-profile",
                 sku,
-                super::profile_effects::Surface::profile(width, hovering),
+                super::profile_effects::Surface::dm_profile(width, hovering, user),
                 window,
                 cx,
             )
@@ -3094,7 +3185,10 @@ impl Root {
         let names = ["ULTRAKILL", "Signalis", "Hades", "Hollow Knight", "Celeste"];
         let tints = [0x7a9a3a_u32, 0xc0392b, 0xd35400, 0x34495e, 0x8e44ad];
         let games: Vec<Value> = (0..5)
-            .map(|index| serde_json::json!({"id": format!("100{}", index + 1), "name": names[index], "icon": "demo"}))
+            .map(|index| {
+                serde_json::json!({"id": format!("100{}", index + 1), "name": names[index],
+                "media": {"icon": {"type": "hash", "value": "demo"}}})
+            })
             .collect();
         self.fetched
             .insert(format!("profile-games:{user}"), Value::Array(games));
@@ -3180,28 +3274,145 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn a_games_record_names_its_icon_in_media_not_at_the_top() {
-        // The shape `GET /games` answers with: `icon_hash` and `media.icon`, no top-level `icon`.
+    fn a_games_record_names_its_icon_in_media_only() {
+        // The shape `GET /games` answers with (TRAFFIC/game-fortnite.json): `icon_hash` and `media.icon`, no top-level
+        // `icon`. Module 744700 reads `media.icon` alone.
         let record = json!({
             "id": "5", "name": "Game", "icon_hash": "abc",
             "media": {"icon": {"type": "hash", "value": "def"},
                       "cover": {"type": "url", "value": "https://images-ext-1.discordapp.net/external/x/https/images.igdb.com/c.jpg"}}
         });
-        assert_eq!(game_icon_hash(&record), Some("def"));
         assert_eq!(
-            game_icon_hash(&json!({"id": "5", "icon_hash": "abc"})),
-            Some("abc")
+            game_icon_url(&record, 48).as_deref(),
+            Some("https://cdn.discordapp.com/app-icons/5/def.png?size=48&keep_aspect_ratio=false")
+        );
+        // The pixel ratio picks the step: `kr(48 * 1.5)`.
+        assert_eq!(
+            game_icon_url(&record, crate::ui::cdn::side_for(BREADCRUMB_ICON_SIZE, 1.5)).as_deref(),
+            Some("https://cdn.discordapp.com/app-icons/5/def.png?size=80&keep_aspect_ratio=false")
+        );
+        // A `url` icon (the profile editor writes these) is sized as module 534573 does.
+        assert_eq!(
+            game_icon_url(
+                &json!({"id": "5", "media": {"icon": {"type": "url",
+                    "value": "https://cdn.discordapp.com/app-icons/5/def.png?size=128"}}}),
+                48
+            )
+            .as_deref(),
+            Some("https://cdn.discordapp.com/app-icons/5/def.png?size=48")
         );
         assert_eq!(
-            game_icon_hash(&json!({"id": "5", "media": {"icon": {"type": "url", "value": "x"}}})),
+            game_icon_url(&json!({"id": "5", "icon_hash": "abc"}), 48),
             None
         );
-        assert_eq!(game_icon_hash(&json!({"id": "5"})), None);
+        assert_eq!(
+            game_icon_url(
+                &json!({"id": "5", "media": {"icon": {"type": "hash", "value": ""}}}),
+                48
+            ),
+            None
+        );
+        assert_eq!(game_icon_url(&json!({"id": "5"}), 48), None);
         let cover = crate::ui::inventory_popout::game_cover_url(&record).expect("a cover");
         assert!(
             cover.ends_with("keep_aspect_ratio=true&format=webp"),
             "{cover}"
         );
+    }
+
+    #[test]
+    fn the_popout_dump_asks_for_its_icons_at_48() {
+        // design/dom/popouts/pt-member-multi-darker-cozy.json (dpr 1): Half-Life 2's icon in the breadcrumb.
+        let record = json!({"id": "359510373361254400", "name": "Half-Life 2",
+            "media": {"icon": {"type": "hash", "value": "45ac0bc7f739607366bca0b4dc4c7918"}}});
+        assert_eq!(
+            game_icon_url(&record, crate::ui::cdn::side_for(BREADCRUMB_ICON_SIZE, 1.)).as_deref(),
+            Some(
+                "https://cdn.discordapp.com/app-icons/359510373361254400/45ac0bc7f739607366bca0b4dc4c7918.png?size=48&keep_aspect_ratio=false"
+            )
+        );
+    }
+
+    #[test]
+    fn breadcrumb_icons_leave_out_games_without_one() {
+        let ids: Vec<String> = ["1", "2", "3", "4", "5", "6", "7"]
+            .iter()
+            .map(|id| (*id).to_owned())
+            .collect();
+        let icon = |id: &str| {
+            json!({"id": id, "name": format!("G{id}"),
+            "media": {"icon": {"type": "hash", "value": "h"}}})
+        };
+        // Game 2 has no icon and game 7's record has not arrived: neither has a tile, and no placeholder is drawn.
+        let records = [
+            icon("1"),
+            json!({"id": "2", "name": "G2", "media": {}}),
+            icon("3"),
+            icon("4"),
+            icon("5"),
+            icon("6"),
+        ];
+        let refs: Vec<&Value> = records.iter().collect();
+        let (shown, total) = breadcrumb_icons(&ids, &refs, 48);
+        assert_eq!(total, 7);
+        let shown_ids: Vec<&str> = shown.iter().map(|(id, _, _)| id.as_str()).collect();
+        assert_eq!(shown_ids, ["1", "3", "4", "5"]);
+        assert_eq!(shown[0].1, "G1");
+        // Nothing has arrived yet: the label alone.
+        assert!(breadcrumb_icons(&ids, &[], 48).0.is_empty());
+        // "+N" on the last icon only, past four games: the games not shown.
+        assert_eq!(breadcrumb_count(3, 4, 7), Some(3));
+        assert_eq!(breadcrumb_count(2, 4, 7), None);
+        assert_eq!(breadcrumb_count(3, 4, 4), None);
+        // Fewer icons than games (some without one): the count is on the last icon there is.
+        assert_eq!(breadcrumb_count(1, 2, 6), Some(4));
+        // The dump's row: four icons for eleven games, "+7".
+        assert_eq!(breadcrumb_count(3, 4, 11), Some(7));
+    }
+
+    #[test]
+    fn breadcrumb_layout_follows_its_surface() {
+        // `innerContainer_s6-upr` in the popout dump: 268x40 with 8px padding, the label body-xs/medium (16px tall).
+        let popout = BreadcrumbSurface::Popout.metrics();
+        assert_eq!(
+            popout,
+            BreadcrumbMetrics {
+                pad: 8.,
+                height: 40.,
+                label_size: 12.,
+                label_line: 16.
+            }
+        );
+        // The sidebar's label is body-sm/medium; the sidebar that is not redesigned pads with `--space-12`.
+        assert_eq!(
+            BreadcrumbSurface::Sidebar { redesign: true }.metrics(),
+            BreadcrumbMetrics {
+                pad: 8.,
+                height: 40.,
+                label_size: 14.,
+                label_line: 18.
+            }
+        );
+        assert_eq!(
+            BreadcrumbSurface::Sidebar { redesign: false }.metrics(),
+            BreadcrumbMetrics {
+                pad: 12.,
+                height: 48.,
+                label_size: 14.,
+                label_line: 18.
+            }
+        );
+        // `icons_s6-upr`: four 24px tiles 4px apart make the dump's 108px.
+        assert_eq!(4. * BREADCRUMB_ICON_SIDE + 3. * BREADCRUMB_ICON_GAP, 108.);
+        assert_eq!(BREADCRUMB_ICON_RADIUS, 4.);
+    }
+
+    #[test]
+    fn a_games_answer_names_its_profile() {
+        assert_eq!(profile_games_user("profile-games:7"), Some(7));
+        assert_eq!(profile_games_user("profile-games:7:2"), Some(7));
+        assert_eq!(profile_games_user("profile:7"), None);
+        assert_eq!(profile_games_user("profile-games:"), None);
     }
 
     #[test]

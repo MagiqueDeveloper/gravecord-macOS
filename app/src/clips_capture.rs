@@ -300,6 +300,8 @@ pub type Running<'a> = (&'a Game, (u32, u32, u32), Option<String>);
 pub struct Situation<'a> {
     /// Enable Clipping is on and the account is listed for it.
     pub enabled: bool,
+    /// Recording detected games without an active stream is enabled.
+    pub decoupled: bool,
     /// Our own stream feeds the buffer (one capture serves both).
     pub own_stream: bool,
     /// A storage location was chosen.
@@ -326,11 +328,11 @@ pub struct Plan {
     pub start: bool,
 }
 
-/// The decoupled branch of `yd` (module 489496): capture the visible game window while Clipping is on, nothing of
-/// ours streams and a game with a window is visible; stop when that no longer holds, the game or the quality changes,
-/// or the capture ended by itself.
+/// The decoupled branch of `yd` (module 489496): capture the visible game window while Clipping and no-stream game
+/// recording are on, nothing of ours streams and a game with a window is visible; stop when that no longer holds, the
+/// game or the quality changes, or the capture ended by itself.
 pub fn plan(s: &Situation) -> Plan {
-    let wanted = s.enabled && !s.own_stream && s.location_set && s.game.is_some();
+    let wanted = s.enabled && s.decoupled && !s.own_stream && s.location_set && s.game.is_some();
     let mut stop = None;
     let mut running = false;
     if let Some((game, quality, ended)) = &s.running {
@@ -340,7 +342,14 @@ pub fn plan(s: &Situation) -> Plan {
         } else if s.own_stream {
             stop = Some("a stream took over the clip buffer".to_owned());
         } else if !wanted {
-            stop = Some("clipping off, no game or no storage location".to_owned());
+            stop = Some(
+                if !s.decoupled {
+                    "background game clipping turned off"
+                } else {
+                    "clipping off, no game or no storage location"
+                }
+                .to_owned(),
+            );
         } else if s.game.is_none_or(|candidate| !candidate.same_target(game)) {
             stop = Some("the game changed".to_owned());
         } else if *quality != s.quality {
@@ -777,6 +786,7 @@ mod tests {
     fn base(game: &Game) -> Situation<'_> {
         Situation {
             enabled: true,
+            decoupled: true,
             own_stream: false,
             location_set: true,
             game: Some(game),
@@ -935,7 +945,10 @@ mod tests {
         assert_eq!(since_keyframe(origin, 0, origin + s(5)), None);
         let raw_at_origin = encode_keyframe_ms(origin, origin);
         assert_eq!(raw_at_origin, 1);
-        assert_eq!(since_keyframe(origin, raw_at_origin, origin + s(2)), Some(s(2)));
+        assert_eq!(
+            since_keyframe(origin, raw_at_origin, origin + s(2)),
+            Some(s(2))
+        );
         let raw_later = encode_keyframe_ms(origin, origin + ms(1250));
         assert_eq!(
             since_keyframe(origin, raw_later, origin + ms(3250)),
@@ -1025,7 +1038,10 @@ mod tests {
         let mut debounce = GameChangeDebounce::default();
 
         // Start a pending switch at t0.
-        assert_eq!(debounce.resolve(Some(&g), false, Some(&other), t0), Some(&g));
+        assert_eq!(
+            debounce.resolve(Some(&g), false, Some(&other), t0),
+            Some(&g)
+        );
 
         // Capture ended (`ended.is_some()`): passes `other` through immediately and stops with ended reason.
         let eff = debounce.resolve(Some(&g), true, Some(&other), t0 + ms(100));
@@ -1035,7 +1051,10 @@ mod tests {
         assert_eq!(plan(&s).stop.as_deref(), Some("window closed"));
 
         // Visible game becomes `None`: stops immediately.
-        assert_eq!(debounce.resolve(Some(&g), false, Some(&other), t0), Some(&g));
+        assert_eq!(
+            debounce.resolve(Some(&g), false, Some(&other), t0),
+            Some(&g)
+        );
         let none_eff = debounce.resolve(Some(&g), false, None, t0 + ms(100));
         assert_eq!(none_eff, None);
         let mut s = base(&g);
@@ -1113,5 +1132,65 @@ mod tests {
         };
         assert!(!initial.same_target(&diff_hwnd));
         assert!(!initial.same_target(&diff_pid));
+    }
+
+    #[test]
+    fn decoupled_option_gates_no_stream_capture_and_leaves_stream_handover_alone() {
+        let g = game(1);
+
+        // No stream, decoupled off: never starts a standalone capture.
+        let mut s = base(&g);
+        s.decoupled = false;
+        assert_eq!(
+            plan(&s),
+            Plan {
+                stop: None,
+                start: false,
+            }
+        );
+
+        // Turning decoupled off while a standalone capture is running stops it immediately.
+        s.running = Some((&g, s.quality, None));
+        assert_eq!(
+            plan(&s),
+            Plan {
+                stop: Some("background game clipping turned off".to_owned()),
+                start: false,
+            }
+        );
+
+        // No stream, decoupled on: starts standalone capture.
+        let mut s = base(&g);
+        s.decoupled = true;
+        assert_eq!(
+            plan(&s),
+            Plan {
+                stop: None,
+                start: true,
+            }
+        );
+
+        // Active stream with decoupled off or on: standalone capture does not start,
+        // and any running standalone capture yields to the stream.
+        for decoupled in [false, true] {
+            let mut s = base(&g);
+            s.decoupled = decoupled;
+            s.own_stream = true;
+            assert_eq!(
+                plan(&s),
+                Plan {
+                    stop: None,
+                    start: false,
+                }
+            );
+            s.running = Some((&g, s.quality, None));
+            assert_eq!(
+                plan(&s),
+                Plan {
+                    stop: Some("a stream took over the clip buffer".to_owned()),
+                    start: false,
+                }
+            );
+        }
     }
 }

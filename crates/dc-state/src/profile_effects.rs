@@ -41,11 +41,12 @@ pub struct Equipped {
 }
 
 impl Equipped {
-    /// The effect of one `collectibles` list: the last type-1 entry, unless it has lapsed.
-    fn from_collectibles(list: &Value, now_ms: f64) -> Option<Self> {
+    /// The last matching collectible in one profile section, unless it
+    /// has expired. Frames and effects share this shape and lifetime.
+    pub fn collectible(list: &Value, kind: i64, now_ms: f64) -> Option<Self> {
         let mut found = None;
         for entry in list.as_array()? {
-            if entry["type"].as_i64() == Some(COLLECTIBLE_PROFILE_EFFECT) {
+            if entry["type"].as_i64() == Some(kind) {
                 found = Some(Self {
                     sku_id: crate::id(&entry["sku_id"]).or_else(|| entry["sku_id"].as_u64())?,
                     expires_at: entry["expires_at"]
@@ -78,6 +79,13 @@ impl Equipped {
             .then_some(effect)
     }
 
+    /// The effect attached to this profile alone. Profile editing needs
+    /// to distinguish an inherited effect from a server override.
+    pub fn from_section(profile: &Value, now_ms: f64) -> Option<Self> {
+        Self::collectible(&profile["collectibles"], COLLECTIBLE_PROFILE_EFFECT, now_ms)
+            .or_else(|| Self::from_legacy_object(&profile["profile_effect"], now_ms))
+    }
+
     /// The effect a profile payload shows: the server profile's own effect when the viewer looks at that server
     /// (`t?.profileEffect ?? e.profileEffect` in the display profile of module 527212), else the account's.
     pub fn from_profile(body: &Value, guild: Option<Id>, now_ms: f64) -> Option<Self> {
@@ -87,13 +95,8 @@ impl Equipped {
             .and_then(|id| id.parse::<Id>().ok());
         let scoped = guild
             .filter(|guild| Some(*guild) == member_guild)
-            .and_then(|_| {
-                Self::from_collectibles(&member["collectibles"], now_ms)
-                    .or_else(|| Self::from_legacy_object(&member["profile_effect"], now_ms))
-            });
-        scoped
-            .or_else(|| Self::from_collectibles(&body["user_profile"]["collectibles"], now_ms))
-            .or_else(|| Self::from_legacy_object(&body["user_profile"]["profile_effect"], now_ms))
+            .and_then(|_| Self::from_section(member, now_ms));
+        scoped.or_else(|| Self::from_section(&body["user_profile"], now_ms))
     }
 }
 

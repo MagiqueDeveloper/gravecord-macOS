@@ -107,6 +107,7 @@ pub(super) fn consent_args(kind: &str) -> Option<oauth::Args> {
         channel_id: None,
         prompt: None,
         integration_type: None,
+        disable_guild_select: false,
     })
 }
 

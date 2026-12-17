@@ -743,6 +743,11 @@ impl ModifierTap {
     pub fn stop(self) {}
 }
 
+pub fn resolve_key_code(candidates: &[u32], held: &[u32], down: bool) -> Option<u32> {
+    let _ = (candidates, held, down);
+    None
+}
+
 /// Side-specific modifier query; `None` lets callers fall back to window modifier booleans.
 pub fn active_modifier_codes(
     control: bool,

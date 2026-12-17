@@ -3,7 +3,7 @@
 //! with no query the rows are friends plus affinity users who are not friends, blocked or ignored, sorted by
 //! affinity (`communicationProbability`) and then by name; typing filters by name. Rows toggle into tags in the
 //! search field (Backspace on an empty query drops the last); Up/Down move the highlighted row and Enter toggles it.
-//! Create sends `POST /users/@me/channels {recipients}`: one person opens the DM, more make a group.
+//! Create goes through `group_dm_create.rs`: one person opens the DM, more make a group, non-friends get an invite link.
 //! Measured in `design/dom/friends/group-dm-darker-cozy.json` and `group-dm-selected-darker-cozy.json`.
 
 use super::{Root, avatar_source, color, editor_style, icon, modal, status_dot};
@@ -70,7 +70,7 @@ pub(super) fn candidates(
     friends: &[User],
     affinity: &[(Id, f64)],
     relationships: &std::collections::HashMap<Id, u64>,
-    users: &std::collections::HashMap<Id, User>,
+    users: &dc_state::users::Users,
     me: Option<Id>,
     query: &str,
 ) -> Vec<User> {
@@ -147,7 +147,7 @@ impl Root {
             route: "/users/@me/affinities/v2/users".to_owned(),
         });
         let search = cx.new(|cx| {
-            let mut editor = Editor::new(editor_style(), cx);
+            let mut editor = Editor::search(editor_style(), cx);
             editor.set_placeholder("Search".to_owned());
             editor
         });
@@ -265,73 +265,40 @@ impl Root {
         true
     }
 
-    fn group_dm_create(&mut self, cx: &mut Context<Self>) {
+    /// Create, Create Group Message or Add: `handleInviteUsers` with the picked people (`group_dm_create.rs`).
+    pub(super) fn group_dm_create(&mut self, cx: &mut Context<Self>) {
         let Some(picker) = self.group_dm.as_ref() else {
             return;
         };
-        // Adding to a group DM puts each person in it (`PUT /channels/{id}/recipients/{user}`); adding to a 1:1 DM
-        // makes a new group with both.
-        if let Some(channel) = picker.channel {
-            if picker.selected.is_empty() {
-                return;
-            }
-            let group = self
-                .stores
-                .private_channels
-                .iter()
-                .find(|known| known.id == channel)
-                .is_some_and(|known| known.kind == 3);
-            if group {
-                for user in picker.selected.clone() {
-                    let _ = self.requests.send(Request::Rest {
-                        key: None,
-                        method: reqwest::Method::PUT,
-                        route: format!("/channels/{channel}/recipients/{user}"),
-                        body: Some(json!({})),
-                    });
-                }
-                self.group_dm = None;
-                cx.notify();
-                return;
-            }
-        }
-        let mut members = self.group_dm_members();
-        let recipients: Vec<Id> = if picker.selected.is_empty() {
+        let channel = picker.channel;
+        let picked: Vec<Id> = if !picker.selected.is_empty() {
+            picker.selected.clone()
+        } else if channel.is_none() {
             // `l.length>s&&this.handleSelect(s)`: with nothing picked, Create takes the highlighted row.
             self.group_dm_rows()
                 .get(picker.row)
                 .map(|user| vec![user.id])
                 .unwrap_or_default()
         } else {
-            picker.selected.clone()
+            // `null != e && 0 === t.size` disables the button on an open DM.
+            Vec::new()
         };
-        if recipients.is_empty() {
+        if picked.is_empty() {
             return;
         }
-        members.extend(recipients.iter().copied());
-        let recipients = members;
-        if let [user] = recipients[..]
-            && let Some(channel) = self
-                .stores
-                .private_channels
-                .iter()
-                .find(|channel| channel.kind == 1 && channel.recipients == [user])
-                .map(|channel| channel.id)
-        {
-            self.group_dm = None;
-            self.select_home(Some(channel));
-            cx.notify();
-            return;
-        }
-        let ids: Vec<String> = recipients.iter().map(Id::to_string).collect();
-        let _ = self.requests.send(Request::Rest {
-            key: Some(super::friends::OPEN_DM_KEY.to_owned()),
-            method: reqwest::Method::POST,
-            route: "/users/@me/channels".to_owned(),
-            body: Some(json!({ "recipients": ids })),
-        });
+        let target = self.group_dm_target(channel);
         self.group_dm = None;
-        cx.notify();
+        self.group_dm_run(target, &picked, cx);
+    }
+
+    /// `u` of `renderSearchBar`: someone picked who is neither a friend nor a bot.
+    fn group_dm_picks_stranger(&self) -> bool {
+        self.group_dm.as_ref().is_some_and(|picker| {
+            picker.selected.iter().any(|user| {
+                self.stores.relationships.get(user) != Some(&RELATIONSHIP_FRIEND)
+                    && self.stores.users.get(user).is_some_and(|user| !user.bot)
+            })
+        })
     }
 
     fn group_dm_tag(&self, user: &User, cx: &mut Context<Self>) -> AnyElement {
@@ -539,6 +506,11 @@ impl Root {
         let invite_channel = picker.channel;
         let field = div()
             .parity_with_border("group-dm-search", 1.)
+            .cursor_text()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                crate::editor::Editor::focus_on_padding(&search, cx),
+            )
             .flex_1()
             .min_h(px(42.))
             .px(px(4.))
@@ -691,13 +663,19 @@ impl Root {
                     .when(adding, |this| this.child(add_button)),
             )
             .child(
+                // `helperTextContainer_VhFsFg`: 418px wide; the longer non-friend text takes a second line.
                 div()
                     .mt(px(4.))
-                    .h(px(16.))
+                    .min_h(px(16.))
                     .text_size(px(12.))
                     .line_height(px(16.))
                     .text_color(color("--text-subtle"))
-                    .child("Add friends or server members to group DMs."),
+                    // `helperText`: `xHuK72` once a non-friend is picked, else `FIHggl`.
+                    .child(dc_intl::t(if self.group_dm_picks_stranger() {
+                        "xHuK72"
+                    } else {
+                        "FIHggl"
+                    })),
             )
             .child(
                 div()
@@ -800,6 +778,7 @@ mod tests {
         let mut users = HashMap::new();
         users.insert(3, user(3, "mor"));
         users.insert(4, user(4, "blocked"));
+        let users = dc_state::users::Users::from(users);
         let relationships = HashMap::from([(1, 1), (2, 1), (4, 2)]);
         let affinity = vec![(3, 0.5), (4, 0.9), (1, 0.1)];
         let list = candidates(&friends, &affinity, &relationships, &users, Some(9), "");
@@ -826,7 +805,8 @@ mod tests {
         let mut bot_aff = user(12, "other-bot");
         bot_aff.bot = true;
         let friends = vec![bot_friend, human];
-        let users = HashMap::from([(12, bot_aff), (13, user(13, "bob"))]);
+        let users =
+            dc_state::users::Users::from(HashMap::from([(12, bot_aff), (13, user(13, "bob"))]));
         let relationships = HashMap::from([(10, 1), (11, 1)]);
         let affinity = vec![(12, 0.9), (13, 0.4)];
         let list = candidates(&friends, &affinity, &relationships, &users, Some(9), "");

@@ -300,6 +300,7 @@ impl Root {
             Which::AddApp => (menu.anchor, self.add_app_menu_rows(user, cx)),
             Which::Friend => {
                 // `x` in module 508882: Remove Friend for a friend, Accept Friend Request for an incoming one.
+                let anchor = menu.anchor;
                 let row = match relationship {
                     Some(RELATIONSHIP_FRIEND) => Some(
                         self.profile_row(
@@ -325,9 +326,10 @@ impl Root {
                             false,
                             cx,
                         )
+                        // Module 803664's item: `addRelationship` from the profile's place, without the stranger check.
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.profile_menu = None;
-                            this.set_relationship(user, Some(RELATIONSHIP_FRIEND), cx);
+                            this.put_relationship(user, super::relationship_write::location::profile(anchor));
                             cx.notify();
                         }))
                         .into_any_element(),
@@ -560,7 +562,7 @@ impl Root {
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.profile_menu = None;
-                            this.set_relationship(user, None, cx);
+                            this.set_relationship(user, false, cx);
                         }))
                         .into_any_element(),
                     );
@@ -728,8 +730,8 @@ impl Root {
             .when(disabled, |this| this.opacity(0.5))
             .when(!disabled, |this| this.cursor_pointer())
             .on_click(cx.listener(move |this, _, _, cx| match relationship {
-                Some(RELATIONSHIP_OUTGOING) if cancel => this.set_relationship(user, None, cx),
-                None | Some(0) => this.set_relationship(user, Some(0), cx),
+                Some(RELATIONSHIP_OUTGOING) if cancel => this.set_relationship(user, false, cx),
+                None | Some(0) => this.add_friend(user, super::relationship_write::location::USER_PROFILE_SIDEBAR, cx),
                 Some(RELATIONSHIP_FRIEND | RELATIONSHIP_INCOMING) => {
                     this.open_profile_menu(user, Which::Friend, cx)
                 }

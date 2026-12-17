@@ -363,6 +363,9 @@ impl Root {
         {
             return;
         }
+        // A channel with nothing loaded draws the page kept of it (`page_shelf`) while its page is asked for: the
+        // window stays stale, so the request below still goes out.
+        self.paint_kept_page(channel);
         // 123363 `P` on `CHANNEL_SELECT`: a channel whose messages are loading, or loaded and kept current by the
         // gateway since this session opened (`ready`; READY makes every window stale), is not fetched again.
         if !self
@@ -986,32 +989,32 @@ impl Root {
         let key = motion::key(&("flash", flash.channel, flash.message, flash.sequence));
         let css = if on { FADE_IN } else { FADE_OUT };
         let level = motion::value_from(key, 0., if on { 1. } else { 0. }, css);
-        let mut tint = color("--message-highlight-background-default");
+        let tint = super::message_background("--message-highlight-background-default");
         let pulse = if motion::reduced() {
             None
         } else {
             pulse_opacity(elapsed)
         };
         let overlay = pulse.unwrap_or(level);
-        tint.a *= level;
-        let mut edge = color("--message-highlight-background-default");
-        edge.a *= overlay;
         let mut brand = color("--text-brand");
         brand.a *= overlay;
+        let thickness = super::theme_layout().and_then(|layout| layout.shell.divider_thickness);
         vec![
             div()
                 .absolute()
                 .inset_0()
                 .rounded_r(px(4.))
-                .bg(tint)
+                .bg(tint.opacity(level))
                 .into_any_element(),
             div()
                 .absolute()
                 .inset_0()
                 .rounded_r(px(4.))
-                .border_l(px(2.))
-                .border_color(brand)
-                .bg(edge)
+                .when(thickness.is_none(), |bar| {
+                    bar.border_l(px(2.)).border_color(brand)
+                })
+                .bg(tint.opacity(overlay))
+                .children(thickness.map(|width| super::message_edge(brand, Some(width))))
                 .into_any_element(),
         ]
     }

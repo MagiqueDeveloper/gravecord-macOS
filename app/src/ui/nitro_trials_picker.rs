@@ -212,7 +212,7 @@ impl Root {
         let placeholder = dc_intl::t("Kd5RaI").to_owned();
         let editor = cx.new(|cx| {
             let mut ed = crate::editor::Editor::new(editor_style(), cx);
-            ed.set_single_line(true);
+            ed.set_scrolling_single_line();
             ed.set_placeholder(placeholder);
             ed
         });
@@ -746,7 +746,13 @@ impl Root {
                                     modal
                                         .search_editor
                                         .clone()
-                                        .map(|ed| div().flex_1().min_w(px(120.)).child(ed)),
+                                        .map(|ed| {
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(120.))
+                                                .overflow_hidden()
+                                                .child(ed)
+                                        }),
                                 ),
                         )
                     })

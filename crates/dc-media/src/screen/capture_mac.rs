@@ -357,6 +357,15 @@ impl Capture {
         unsafe { gc_screen_window_exists(window_id) }
     }
 
+    /// Maps window liveness to the worker's `SourceState` contract.
+    pub(super) fn source_state(&self, stopping: bool) -> super::worker::SourceState {
+        if stopping || !self.is_source_alive() {
+            super::worker::SourceState::Closed
+        } else {
+            super::worker::SourceState::Alive
+        }
+    }
+
     pub(super) fn start(
         settings: Settings,
         want: impl Fn() -> bool + Send + Sync + 'static,

@@ -379,7 +379,7 @@ impl Root {
         file_name: &str,
         cx: &mut Context<Self>,
     ) -> bool {
-        let blocked = animated_upload_blocked(banner, file_name, self.premium());
+        let blocked = animated_upload_blocked(banner, file_name, self.account_premium());
         if blocked {
             self.animated_upload_upsell = Some(banner);
             cx.notify();

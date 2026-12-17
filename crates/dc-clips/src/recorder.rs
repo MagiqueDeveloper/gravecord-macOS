@@ -9,7 +9,7 @@
 use crate::audio::TrackEncoder;
 use crate::autoclip::{AutoClipDetector, AutoClipTrigger};
 use crate::buffer::{
-    AudioPacket, AudioRing, MAX_VIDEO_BYTES, PACKET_MS, VideoFrame, VideoRing, now_ms,
+    AudioPacket, AudioRing, MAX_VIDEO_BYTES, PACKET_MS, SavedFrames, VideoData, VideoRing, now_ms,
 };
 use crate::metadata::ClipMetadata;
 use crate::mp4::{self, AudioInput, VideoInput, VideoSample};
@@ -78,6 +78,9 @@ pub enum SnapshotError {
     /// The first keyframe has no usable parameter sets.
     #[error("the stream has no parameter sets")]
     NoParameterSets,
+    /// An overlapping save needs a keyframe from a completed clip.
+    #[error("a saved video frame could not be read or has changed")]
+    SavedFrameUnavailable,
 }
 
 struct TrackBuf {
@@ -183,7 +186,7 @@ pub struct Recorder {
     /// The generation attached by Go Live (`attach_stream`), 0 when the source is standalone game capture or none.
     stream_generation: AtomicU64,
     next_generation: AtomicU64,
-    inner: Mutex<Inner>,
+    inner: std::sync::Arc<Mutex<Inner>>,
 }
 
 /// A recorder of its own, for tests and replays; it lives as long as the process.
@@ -193,7 +196,7 @@ pub fn standalone() -> &'static Recorder {
         live: AtomicU64::new(0),
         stream_generation: AtomicU64::new(0),
         next_generation: AtomicU64::new(1),
-        inner: Mutex::new(Inner::new()),
+        inner: std::sync::Arc::new(Mutex::new(Inner::new())),
     }))
 }
 
@@ -205,7 +208,7 @@ pub fn recorder() -> &'static Recorder {
         live: AtomicU64::new(0),
         stream_generation: AtomicU64::new(0),
         next_generation: AtomicU64::new(1),
-        inner: Mutex::new(Inner::new()),
+        inner: std::sync::Arc::new(Mutex::new(Inner::new())),
     })
 }
 
@@ -243,6 +246,24 @@ impl Recorder {
         self.take_due_autoclip_at(now_ms())
     }
 
+    /// Notes that a due auto-clip trigger cannot start because the app is at its save-in-flight cap.
+    /// Returns `true` the first time the trigger is deferred so the caller can log once.
+    pub fn note_autoclip_deferred_in_flight(&self) -> bool {
+        self.note_autoclip_deferred_in_flight_at(now_ms())
+    }
+
+    /// [`Recorder::note_autoclip_deferred_in_flight`] with an explicit clock for tests.
+    pub fn note_autoclip_deferred_in_flight_at(&self, now: u64) -> bool {
+        if !self.is_enabled() || !self.has_source() {
+            return false;
+        }
+        let mut inner = self.lock();
+        if inner.video.is_empty() {
+            return false;
+        }
+        inner.autoclip.note_deferred_in_flight(now)
+    }
+
     /// [`Recorder::take_due_autoclip`] with an explicit clock for tests.
     pub fn take_due_autoclip_at(&self, now: u64) -> Option<AutoClipTrigger> {
         if !self.is_enabled() || !self.has_source() {
@@ -250,6 +271,9 @@ impl Recorder {
         }
         let mut inner = self.lock();
         if inner.video.is_empty() {
+            if inner.autoclip.has_due(now) {
+                inner.autoclip.defer_for_no_buffer(now);
+            }
             return None;
         }
         inner.autoclip.take_due(now)
@@ -376,7 +400,7 @@ impl Recorder {
             return;
         }
         let mut inner = self.lock();
-        if self.live.load(Ordering::Acquire) != generation {
+        if !self.recording(generation) {
             return;
         }
         inner
@@ -436,19 +460,19 @@ impl Recorder {
         }
     }
 
-    /// Bytes of video and the number of audio packets held, for the log.
+    /// In-memory video bytes and the number of audio packets held, for the log.
     pub fn held(&self) -> (usize, usize, usize) {
         let inner = self.lock();
         let voice_packets: usize = inner.voices.values().map(|buf| buf.ring.len()).sum();
         (
-            inner.video.bytes(),
+            inner.video.resident_bytes(),
             inner.application.ring.len(),
             voice_packets,
         )
     }
 
     /// Cuts the newest window of the buffer, as `saveClipEx` is asked to (`startMs = now - clipsLength`, `endMs = now`),
-    /// copying it out so the file can be written without holding the buffer.
+    /// retaining shared samples so I/O never needs the ring lock or a second video buffer.
     pub fn snapshot(&self) -> Result<Snapshot, SnapshotError> {
         self.snapshot_at(now_ms())
     }
@@ -479,14 +503,14 @@ impl Recorder {
             .ok_or(SnapshotError::NoParameterSets)?;
         let info = sps::parse(&params.0).ok_or(SnapshotError::NoParameterSets)?;
         // The window ends where the picture parameters change (a restarted encoder): one clip, one size.
-        let mut frames: Vec<&VideoFrame> = window
+        let mut frames = window.as_slice();
+        if let Some(changed) = frames
             .iter()
-            .enumerate()
-            .take_while(|(index, frame)| {
-                *index == 0 || frame.params.as_ref().is_none_or(|other| *other == params)
-            })
-            .map(|(_, frame)| *frame)
-            .collect();
+            .skip(1)
+            .position(|frame| frame.params.as_ref().is_some_and(|other| *other != params))
+        {
+            frames = &frames[..changed + 1];
+        }
         // If there is a multi-second PTS stall in the middle of the window (e.g. a capture/codec glitch),
         // prefer starting from the latest keyframe after the stall so a single frozen frame never dominates.
         if let Some(gap_idx) = frames
@@ -498,7 +522,7 @@ impl Recorder {
             .next_back()
             && let Some(rel_kf) = frames[gap_idx..].iter().position(|frame| frame.keyframe)
         {
-            frames = frames[gap_idx + rel_kf..].to_vec();
+            frames = &frames[gap_idx + rel_kf..];
         }
         let first_arrival = frames[0].arrival_ms;
         let last_arrival = frames[frames.len() - 1].arrival_ms;
@@ -516,15 +540,15 @@ impl Recorder {
                 fallback = duration;
             }
             samples.push(VideoSample {
-                data: mp4::to_length_prefixed(&frame.data),
+                data: frame.data.clone(),
                 duration: duration.max(1),
                 sync: frame.keyframe,
             });
         }
         // The last picture's duration was a guess (the one before it); the others are exact.
         let video = VideoInput {
-            sps: params.0.clone(),
-            pps: params.1.clone(),
+            sps: params.0,
+            pps: params.1,
             info,
             samples,
         };
@@ -549,7 +573,7 @@ impl Recorder {
                     name: "application".to_owned(),
                     channels: 2,
                     pre_skip,
-                    packets: continuous(&packets, first_arrival, &TrackEncoder::silence(2)),
+                    packets: continuous(packets, first_arrival, &TrackEncoder::silence(2)),
                 });
             }
         }
@@ -570,7 +594,7 @@ impl Recorder {
                 name,
                 channels: 1,
                 pre_skip,
-                packets: continuous(&packets, first_arrival, &TrackEncoder::silence(1)),
+                packets: continuous(packets, first_arrival, &TrackEncoder::silence(1)),
             });
         }
 
@@ -625,14 +649,17 @@ impl Recorder {
             }
         }
 
-        // The thumbnail's input: the parameter sets, then the first keyframe, so it decodes on its own.
-        let mut first_keyframe = Vec::new();
-        for nal in [&params.0, &params.1] {
-            first_keyframe.extend_from_slice(&[0, 0, 0, 1]);
-            first_keyframe.extend_from_slice(nal);
-        }
-        first_keyframe.extend_from_slice(&frames[0].data);
+        // The snapshot now owns the samples. Reading its first picture
+        // from an overlapping clip must never block capture on file I/O.
+        drop(guard);
+        let mut scratch = Vec::new();
+        let picture = video.samples[0]
+            .data
+            .read_into(&mut scratch)
+            .map_err(|_| SnapshotError::SavedFrameUnavailable)?;
+        let first_keyframe = crate::preview::annex_b(&video.sps, &video.pps, true, picture);
         Ok(Snapshot {
+            origin: std::sync::Arc::downgrade(&self.inner),
             source,
             start_ms: first_arrival,
             end_ms: end_of_clip,
@@ -659,8 +686,13 @@ impl Inner {
 
 /// Packets as one run of 20 ms packets from `start_ms`: silence packets fill the stretches in which the source gave
 /// nothing (a muted microphone, a quiet application), so the track stays in step with the video.
-fn continuous(packets: &[AudioPacket], start_ms: u64, silence: &[u8]) -> Vec<Vec<u8>> {
-    let mut out = Vec::with_capacity(packets.len());
+fn continuous<'a>(
+    packets: impl IntoIterator<Item = &'a AudioPacket>,
+    start_ms: u64,
+    silence: &[u8],
+) -> Vec<Vec<u8>> {
+    let packets = packets.into_iter();
+    let mut out = Vec::with_capacity(packets.size_hint().0);
     let mut expected = start_ms as i64;
     for packet in packets {
         let gap = packet.start_ms as i64 - expected;
@@ -700,7 +732,7 @@ impl Tap {
             return;
         }
         let mut inner = self.recorder.lock();
-        if self.recorder.live.load(Ordering::Acquire) != self.generation {
+        if !self.recording() {
             return;
         }
         // A restart of the capture starts a new group: only a keyframe may open the buffer.
@@ -709,7 +741,7 @@ impl Tap {
         }
         inner
             .video
-            .push(now, frame.timestamp, frame.keyframe, frame.data.clone());
+            .push(now, frame.timestamp, frame.keyframe, &frame.data);
         let (length, max) = (inner.length_ms, inner.max_bytes);
         inner.video.evict(now, length, max);
     }
@@ -725,7 +757,7 @@ impl Tap {
             return;
         }
         let mut inner = self.recorder.lock();
-        if self.recorder.live.load(Ordering::Acquire) != self.generation {
+        if !self.recording() {
             return;
         }
         let keep = inner.length_ms + AUDIO_SLACK_MS;
@@ -774,13 +806,14 @@ impl Drop for TapGuard {
 
 /// A cut window, ready to be written.
 pub struct Snapshot {
+    origin: std::sync::Weak<Mutex<Inner>>,
     pub source: SourceInfo,
     /// The steady-clock times the window covers.
     pub start_ms: u64,
     pub end_ms: u64,
     /// Length of the video in milliseconds: the clip's `length`.
     pub duration_ms: u64,
-    pub video: VideoInput,
+    pub video: VideoInput<VideoData>,
     pub audio: Vec<AudioInput>,
     /// The first picture (a keyframe, Annex B, with the parameter sets in front), for the thumbnail.
     pub first_keyframe: Vec<u8>,
@@ -802,11 +835,13 @@ impl Snapshot {
         let result = (|| {
             let file = fs::File::create(&part)?;
             let mut writer = BufWriter::new(file);
-            let size = mp4::write(
+            let mut offsets = Vec::with_capacity(self.video.samples.len());
+            let size = mp4::write_indexed(
                 &mut writer,
                 &self.video,
                 &self.audio,
                 meta.to_json().as_bytes(),
+                |offset| offsets.push(offset),
             )?;
             use std::io::Write;
             writer.flush()?;
@@ -814,7 +849,16 @@ impl Snapshot {
                 .into_inner()
                 .map_err(|e| e.into_error())?
                 .sync_all()?;
+            // Take a read handle before publishing the file. The directory
+            // may be write-only. In that case saving still works and the
+            // recorder keeps the original bytes until normal eviction.
+            let reader = fs::File::open(&part).ok();
             fs::rename(&part, path)?;
+            if let (Some(file), Some(origin)) = (reader, self.origin.upgrade()) {
+                let saved = SavedFrames::new(file, &self.video.samples, offsets);
+                let mut inner = origin.lock().unwrap_or_else(|e| e.into_inner());
+                inner.video.use_saved(&saved);
+            }
             Ok(size)
         })();
         if result.is_err()
@@ -905,6 +949,70 @@ mod tests {
         assert!(live_tap.is_live());
         live_tap.finish();
         assert!(recorder.try_attach_game(game).is_some());
+    }
+
+    #[test]
+    fn saves_share_the_ring_and_outlive_both_eviction_and_stop() {
+        use std::sync::Arc;
+
+        let recorder = standalone();
+        recorder.configure(true, 2_000);
+        let tap = recorder.attach();
+        let mut generator = dc_media::synthetic::Generator::new(320, 180, 10, 400_000).unwrap();
+        let mut keyframe = generator.next(true).unwrap().unwrap();
+        keyframe.timestamp = 0;
+        let expected = mp4::to_length_prefixed(&keyframe.data);
+        tap.push_video_at(&keyframe, 0);
+        let delta = dc_media::EncodedFrame {
+            timestamp: 9_000,
+            keyframe: false,
+            codec: dc_media::VideoCodec::H264,
+            data: vec![0, 0, 1, 0x41, 1, 2, 3],
+        };
+        tap.push_video_at(&delta, 100);
+        let first = recorder.snapshot_at(100).unwrap();
+        let second = recorder.snapshot_at(100).unwrap();
+        assert_eq!(first.video.samples.len(), 2);
+        assert_eq!(first.video.samples[0].data.memory().unwrap(), &expected);
+        assert_eq!(
+            first.video.samples[1].data.memory().unwrap(),
+            &mp4::to_length_prefixed(&delta.data)
+        );
+        let reference = Arc::downgrade(first.video.samples[0].data.memory().unwrap());
+        {
+            let inner = recorder.lock();
+            let window = inner.video.cut(100, 2_000).unwrap();
+            for ((a, b), frame) in first
+                .video
+                .samples
+                .iter()
+                .zip(&second.video.samples)
+                .zip(window)
+            {
+                assert!(Arc::ptr_eq(
+                    a.data.memory().unwrap(),
+                    frame.data.memory().unwrap()
+                ));
+                assert!(Arc::ptr_eq(
+                    b.data.memory().unwrap(),
+                    frame.data.memory().unwrap()
+                ));
+            }
+        }
+        keyframe.timestamp = 90_000;
+        tap.push_video_at(&keyframe, 1_000);
+        keyframe.timestamp = 270_000;
+        tap.push_video_at(&keyframe, 3_000);
+        assert_eq!(recorder.lock().video.span(), Some((1_000, 3_000)));
+        recorder.configure(false, 2_000);
+        assert_eq!(recorder.held(), (0, 0, 0));
+        tap.finish();
+        drop(first);
+        assert_eq!(second.video.samples[0].data.memory().unwrap(), &expected);
+        assert!(dc_media::h264::has_parameter_sets(&second.first_keyframe));
+        assert!(dc_media::h264::is_keyframe(&second.first_keyframe));
+        drop(second);
+        assert!(reference.upgrade().is_none());
     }
 
     #[test]
@@ -1118,6 +1226,67 @@ mod tests {
                 name: "Resolved Game Title".into(),
                 application_id: Some("1234567890".into()),
             })
+        );
+    }
+
+    #[test]
+    fn due_autoclip_waits_briefly_for_video_buffer_and_expires_if_stale() {
+        // Case 1: due trigger waits while video buffer is empty, then fires once a keyframe arrives.
+        let recorder = standalone();
+        recorder.configure(true, 30_000);
+        recorder.set_autoclip_enabled(true);
+        let tap = recorder.attach();
+        let normal = vec![0.04; 960];
+        let shout = vec![0.20; 960];
+        for step in 0..250u64 {
+            recorder.push_user_voice_at(7, &normal, 1_000 + step * 20);
+        }
+        for step in 0..100u64 {
+            recorder.push_user_voice_at(7, &shout, 6_000 + step * 20);
+        }
+        // Poll at 19 s (past 10 s post-trigger delay) while video is still empty -> deferred, not lost.
+        assert!(recorder.take_due_autoclip_at(19_000).is_none());
+        // Video keyframe arrives 2 s later -> the waiting trigger now fires.
+        tap.push_video_at(
+            &dc_media::EncodedFrame {
+                data: vec![0, 0, 0, 1, 0x65, 1, 2, 3],
+                keyframe: true,
+                timestamp: 0,
+                codec: dc_media::VideoCodec::H264,
+            },
+            20_500,
+        );
+        let trigger = recorder
+            .take_due_autoclip_at(21_000)
+            .expect("waiting trigger must fire once video arrives");
+        assert_eq!(trigger.kind, crate::SignalKind::Shouting);
+
+        // Case 2: if video never arrives past MAX_DEFER_MS, the stale trigger expires cleanly.
+        let recorder2 = standalone();
+        recorder2.configure(true, 30_000);
+        recorder2.set_autoclip_enabled(true);
+        let tap2 = recorder2.attach();
+        for step in 0..250u64 {
+            recorder2.push_user_voice_at(8, &normal, 1_000 + step * 20);
+        }
+        for step in 0..100u64 {
+            recorder2.push_user_voice_at(8, &shout, 6_000 + step * 20);
+        }
+        assert!(recorder2.take_due_autoclip_at(19_000).is_none());
+        // Well past MAX_DEFER_MS without video -> expires.
+        assert!(recorder2.take_due_autoclip_at(32_000).is_none());
+        tap2.push_video_at(
+            &dc_media::EncodedFrame {
+                data: vec![0, 0, 0, 1, 0x65, 1, 2, 3],
+                keyframe: true,
+                timestamp: 0,
+                codec: dc_media::VideoCodec::H264,
+            },
+            32_500,
+        );
+        assert!(
+            recorder2.take_due_autoclip_at(33_000).is_none(),
+            "expired trigger must not fire late"
         );
     }
 }

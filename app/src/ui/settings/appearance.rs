@@ -194,6 +194,52 @@ fn palette_of(name: &str) -> Option<Theme> {
 }
 
 impl Root {
+    pub(super) fn desktop_tabs_switch(&self, cx: &mut Context<Self>) -> AnyElement {
+        let toggle = super::render::plain_switch_with(
+            "appearance-desktop-tabs".into(),
+            self.desktop_tabs_enabled,
+            false,
+            |root, on, cx| root.set_desktop_tabs_enabled(on, cx),
+            cx,
+        );
+        let hint =
+            if !crate::plugins::bypassed() && crate::plugins::with(|p| p.is_on("ChannelTabs")) {
+                "Show the ChannelTabs bar and use its shortcuts. Your plugin settings stay saved."
+            } else {
+                "Open servers, channels and DMs in tabs. Turning this off keeps your open tabs."
+            };
+        div()
+            .flex()
+            .items_center()
+            .gap(px(16.))
+            .pb(px(24.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .line_height(px(20.))
+                            .font_weight(FontWeight(500.))
+                            .text_color(color("--text-strong"))
+                            .child("Desktop tabs"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .line_height(px(19.))
+                            .text_color(color("--text-subtle"))
+                            .child(hint),
+                    ),
+            )
+            .child(toggle)
+            .into_any_element()
+    }
+
     pub(super) fn icon_set_picker(&self, cx: &mut Context<Self>) -> AnyElement {
         use crate::branding::{self, IconSet};
         let selected = branding::selected();

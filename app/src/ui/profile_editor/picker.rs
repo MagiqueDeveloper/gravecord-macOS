@@ -838,11 +838,13 @@ impl Root {
         let mut user: User = self.profile_editor_user();
         match kind {
             Kind::Nameplate => {
-                user.nameplate = choice.map(|sku_id| dc_state::collectibles::Nameplate {
-                    sku_id,
-                    label: String::new(),
-                    palette: String::new(),
-                });
+                user.nameplate = choice
+                    .map(|sku_id| dc_state::collectibles::Nameplate {
+                        sku_id,
+                        label: String::new(),
+                        palette: String::new(),
+                    })
+                    .map(std::sync::Arc::new);
                 let row = |index: u32| {
                     div()
                         .h(px(42.))

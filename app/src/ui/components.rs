@@ -1704,7 +1704,7 @@ impl Root {
                             .py(px(10.))
                             .border_b_1()
                             .border_color(color("--border-subtle"))
-                            .child(search),
+                            .child(div().w_full().min_w(px(0.)).overflow_hidden().child(search)),
                     )
                 },
             )

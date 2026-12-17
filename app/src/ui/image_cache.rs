@@ -374,6 +374,7 @@ pub(super) fn sweep(cx: &mut App) -> bool {
     }
     refill_wanted(cx);
     if reconcile {
+        crate::latency::trigger(crate::latency::Trigger::Sweep);
         super::regions::notify_root(cx);
     } else if has_bytes_wanted() {
         super::regions::wake_main(cx);
@@ -670,6 +671,7 @@ fn refill(
                     }
                 });
                 if current {
+                    crate::latency::image_refilled(id);
                     count_refills(|refills| refills.done += 1);
                     REFILLED.with(|refilled| refilled.borrow_mut().insert(id, Instant::now()));
                     gpui::replace_decoded_image(&image, full, cx);

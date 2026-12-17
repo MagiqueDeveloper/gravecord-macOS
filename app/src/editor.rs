@@ -22,6 +22,60 @@ mod rich;
 use rich::Line;
 pub use rich::{AtomLook, Pill};
 
+/// Windows documents WM_IME_CHAR as WM_CHAR for Unicode windows. Passing
+/// it to DefWindowProc instead queues a fresh WM_CHAR after any following
+/// backspaces. That reverses edits from input methods which replace a word
+/// in several steps, such as Telex. Deliver the committed UTF-16 units in
+/// order to GPUI's own focused input handler. Leave marked composition,
+/// normal key dispatch, and every other window alone.
+#[cfg(windows)]
+pub(crate) fn install_ime_input(window: &Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::{
+        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+        UI::{
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+            WindowsAndMessaging::{IsWindowUnicode, WM_CHAR, WM_IME_CHAR, WM_NCDESTROY},
+        },
+    };
+
+    unsafe extern "system" fn committed_text(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        id: usize,
+        _: usize,
+    ) -> LRESULT {
+        // SAFETY: installed only on the GPUI window that owns this callback.
+        // No references or window data survive a call to the next handler.
+        unsafe {
+            if msg == WM_NCDESTROY {
+                let _ = RemoveWindowSubclass(hwnd, Some(committed_text), id);
+            }
+            let msg = if msg == WM_IME_CHAR { WM_CHAR } else { msg };
+            DefSubclassProc(hwnd, msg, wparam, lparam)
+        }
+    }
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(raw) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = HWND(raw.hwnd.get() as *mut _);
+    // SAFETY: called on the window's UI thread during creation. The
+    // callback detaches itself on destruction and owns no allocation.
+    unsafe {
+        if IsWindowUnicode(hwnd).as_bool()
+            && !SetWindowSubclass(hwnd, Some(committed_text), 1, 0).as_bool()
+        {
+            tracing::warn!("ordered IME input unavailable");
+        }
+    }
+}
+
 /// The composer's text: 16px on 22px lines. Other fields (the quick switcher's 22px) set their own.
 pub const LINE_HEIGHT: f32 = 22.;
 pub const FONT_SIZE: f32 = 16.;
@@ -286,6 +340,51 @@ pub fn scroll_to_caret(
     }
 }
 
+/// The caret and text length a scrolling box last followed.
+type CaretSeen = Rc<std::cell::Cell<Option<(usize, usize)>>>;
+
+/// Keeps the caret of `editor` in view inside the scrolling box `handle` follows after the caret moved or the text
+/// changed, as a browser does for a focused text field; a wheel scroll is left alone while the caret stays put. Painted
+/// after the editor, whose paint lays the caret's line out for the frame.
+pub(crate) fn caret_follow(
+    editor: Entity<Editor>,
+    handle: gpui::ScrollHandle,
+    seen: CaretSeen,
+) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| {},
+        move |_, _, window, cx| {
+            let (focused, line) = {
+                let editor = editor.read(cx);
+                (editor.focus.is_focused(window), editor.caret_line())
+            };
+            if !focused {
+                return;
+            }
+            let Some(line) = line else {
+                return;
+            };
+            if seen.replace(Some((line.caret, line.len))) == Some((line.caret, line.len)) {
+                return;
+            }
+            let view = handle.bounds();
+            let offset = handle.offset();
+            if let Some(next) = scroll_to_caret(
+                f32::from(offset.y),
+                f32::from(view.top()),
+                f32::from(view.bottom()),
+                f32::from(line.top),
+                f32::from(line.height),
+            ) {
+                handle.set_offset(gpui::point(offset.x, px(next)));
+                window.refresh();
+            }
+        },
+    )
+    .absolute()
+    .size_0()
+}
+
 /// The bullet a masked field shows for each character.
 const MASK: char = '\u{2022}';
 
@@ -454,9 +553,16 @@ pub struct Editor {
     align_end: bool,
     /// Sizes horizontally to its text up to the available width, then wraps onto new lines (inline slash option pill).
     fit_content: bool,
+    /// Opt-in horizontal panning for a single-line input in a clipped parent.
+    single_line_scroll: Option<std::cell::Cell<Pixels>>,
+    /// The height past which a text area scrolls inside itself.
+    scroll_box: Option<(Pixels, gpui::ScrollHandle, CaretSeen)>,
     /// Keeps the visual column across short lines and the side of a soft-wrap boundary.
     vertical: Option<VerticalMove>,
     tab_stop: bool,
+    /// A read-only text area (`readOnly`, `canFocus: false`): keys, input methods, presses, pasting, inserting and
+    /// Enter do nothing, while `set_text` still swaps the text it keeps.
+    disabled: bool,
     /// How each void of the text is drawn (the composer's mentions and custom emoji); a token with no look is text.
     looks: Rc<std::collections::HashMap<AtomKind, Rc<AtomLook>>>,
 }
@@ -487,6 +593,33 @@ impl Focusable for Editor {
 }
 
 impl Editor {
+    /// Search results must follow keyboard edits (delete, paste, undo) as
+    /// well as text delivered by the input method. Callers still decide
+    /// whether Enter uses the search text or leaves it in the field.
+    pub fn search(style: EditorStyle, cx: &mut Context<Self>) -> Self {
+        let mut input = Self::new(style, cx);
+        input.set_scrolling_single_line();
+        input.set_reports_all_edits(true);
+        input
+    }
+
+    /// The Editor handles presses on its text, including shift and double
+    /// clicks. Its parent handles the unused height, padding and search icon.
+    pub fn focus_on_padding(
+        field: &Entity<Self>,
+        cx: &App,
+    ) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + use<> {
+        let focus = field.read(cx).focus_handle(cx);
+        move |_, window, cx| {
+            window.prevent_default();
+            cx.stop_propagation();
+            window.focus(&focus, cx);
+            if !window.has_focused_text_input(&focus) {
+                window.refresh();
+            }
+        }
+    }
+
     pub fn new(style: EditorStyle, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         FIELDS.with(|fields| fields.borrow_mut().push(focus.downgrade()));
@@ -505,11 +638,14 @@ impl Editor {
             keeps_text: false,
             align_end: false,
             fit_content: false,
+            single_line_scroll: None,
+            scroll_box: None,
             spell: None,
             markdown: false,
             tokens: None,
             vertical: None,
             tab_stop: false,
+            disabled: false,
             looks: Rc::default(),
         }
     }
@@ -813,7 +949,7 @@ impl Editor {
     }
 
     pub fn cut_selection(&mut self, cx: &mut Context<Self>) {
-        if self.masked || self.buffer.selection().is_empty() {
+        if self.disabled || self.masked || self.buffer.selection().is_empty() {
             return;
         }
         self.copy_selection(cx);
@@ -824,6 +960,9 @@ impl Editor {
     }
 
     pub fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
+        if self.disabled {
+            return;
+        }
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             self.insert(&text, cx);
         }
@@ -865,6 +1004,60 @@ impl Editor {
 
     pub fn set_single_line(&mut self, on: bool) {
         self.buffer.set_single_line(on);
+        if !on {
+            self.single_line_scroll = None;
+        }
+    }
+
+    /// Like a text input, keep the whole value on one line and reveal the
+    /// caret when it moves. The containing field clips the overflow.
+    pub fn set_scrolling_single_line(&mut self) {
+        self.set_single_line(true);
+        self.single_line_scroll = Some(std::cell::Cell::new(px(0.)));
+    }
+
+    /// Grow with the text up to `height`, then scroll and follow the caret.
+    pub fn set_max_height(&mut self, height: Pixels) {
+        match &mut self.scroll_box {
+            Some((max, ..)) => *max = height,
+            None => {
+                self.scroll_box = Some((height, gpui::ScrollHandle::new(), Rc::default()));
+            }
+        }
+    }
+
+    fn scrolled_input_bounds(
+        &self,
+        mut bounds: Bounds<Pixels>,
+        lines: &[(Line, usize)],
+        focused: bool,
+    ) -> Bounds<Pixels> {
+        let Some(scroll) = &self.single_line_scroll else {
+            return bounds;
+        };
+        let mut offset = px(0.);
+        if focused && let Some((line, _)) = lines.first() {
+            let caret = self.buffer.caret();
+            let index = if self.masked {
+                self.buffer.text()[..caret].chars().count() * MASK.len_utf8()
+            } else {
+                caret
+            };
+            let height = px(self.style.line_height);
+            if let Some(at) = line.position(index, height) {
+                let available = (bounds.size.width - px(2.)).max(px(0.));
+                let last = (line.width(height) - available).max(px(0.));
+                offset = scroll
+                    .get()
+                    .max(at.x - available)
+                    .min(at.x)
+                    .clamp(px(0.), last);
+            }
+        }
+        scroll.set(offset);
+        bounds.origin.x -= offset;
+        bounds.size.width += offset;
+        bounds
     }
 
     /// The containing view excludes a field covered by a dialog from the page's tab order.
@@ -874,6 +1067,20 @@ impl Editor {
             self.focus = self.focus.clone().tab_index(0).tab_stop(on);
             cx.notify();
         }
+    }
+
+    /// Makes the field read-only, or takes input again. The text it holds is kept either way.
+    pub fn set_disabled(&mut self, on: bool) {
+        self.disabled = on;
+    }
+
+    pub fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+
+    /// The input method owns Enter while a candidate is being composed.
+    pub fn is_composing(&self) -> bool {
+        self.buffer.marked().is_some()
     }
 
     pub fn set_text(&mut self, text: &str) {
@@ -962,6 +1169,9 @@ impl Editor {
 
     /// Types `text` at the caret, replacing any selection, as a paste would.
     pub fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.disabled {
+            return;
+        }
         self.vertical = None;
         self.buffer.insert(text);
         cx.emit(EditorEvent::Edited);
@@ -991,6 +1201,9 @@ impl Editor {
         text: &str,
         cx: &mut Context<Self>,
     ) {
+        if self.disabled {
+            return;
+        }
         self.vertical = None;
         self.buffer.replace(Some(range), text);
         cx.emit(EditorEvent::Edited);
@@ -999,6 +1212,9 @@ impl Editor {
 
     /// Enter. An empty field still submits, because the composer may have files to send; listeners decide.
     pub fn submit(&mut self, cx: &mut Context<Self>) {
+        if self.disabled {
+            return;
+        }
         self.vertical = None;
         if self.keeps_text {
             cx.emit(EditorEvent::Submit(String::new()));
@@ -1063,6 +1279,9 @@ impl Editor {
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.disabled {
+            return;
+        }
         let stroke = &event.keystroke;
         let modifiers = stroke.modifiers;
         let shortcut = modifiers.secondary(cx);
@@ -1071,7 +1290,7 @@ impl Editor {
         let line = mac && modifiers.platform;
         let shift = modifiers.shift;
         // While the input method composes, it owns these keys.
-        if self.buffer.marked().is_some() {
+        if self.is_composing() {
             return;
         }
         let vertical = matches!(stroke.key.as_str(), "up" | "down")
@@ -1211,6 +1430,16 @@ impl Editor {
                     buffer.insert(&text);
                 }
             }
+            "insert"
+                if shift
+                    && !stroke.modifiers.control
+                    && !stroke.modifiers.alt
+                    && !stroke.modifiers.platform =>
+            {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    buffer.insert(&text);
+                }
+            }
             _ => {
                 let altgr =
                     stroke.modifiers.control && stroke.modifiers.alt && stroke.key_char.is_some();
@@ -1257,6 +1486,9 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.disabled {
+            return;
+        }
         self.vertical = None;
         window.prevent_default();
         cx.stop_propagation();
@@ -1372,6 +1604,9 @@ impl EntityInputHandler for Editor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.disabled {
+            return;
+        }
         self.vertical = None;
         let range = range.map(|range| self.buffer.range_from_utf16(&range));
         self.buffer.replace(range, text);
@@ -1391,6 +1626,9 @@ impl EntityInputHandler for Editor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.disabled {
+            return;
+        }
         self.vertical = None;
         let range = range.map(|range| self.buffer.range_from_utf16(&range));
         let caret = selection.map(|inner| TextBuffer::utf16_range_in(text, &inner));
@@ -1456,6 +1694,9 @@ impl Render for Editor {
             .id("editor")
             .when(!self.fit_content, |this| this.w_full())
             .when(self.fit_content, |this| this.max_w_full().min_w(px(0.)))
+            .when(self.single_line_scroll.is_some(), |input| {
+                input.overflow_hidden()
+            })
             .track_focus(&self.focus)
             .cursor(CursorStyle::IBeam)
             .on_key_down(cx.listener(Self::on_key))
@@ -1467,9 +1708,17 @@ impl Render for Editor {
                     RIGHT_CLICK.with(|click| *click.borrow_mut() = Some((editor, event.position)));
                 }),
             )
+            .when_some(self.scroll_box.as_ref(), |input, (max, handle, _)| {
+                input.max_h(*max).overflow_y_scroll().track_scroll(handle)
+            })
             .child(EditorElement {
                 editor: cx.entity(),
             })
+            .children(
+                self.scroll_box.as_ref().map(|(_, handle, seen)| {
+                    caret_follow(cx.entity(), handle.clone(), seen.clone())
+                }),
+            )
     }
 }
 
@@ -1670,6 +1919,11 @@ fn active_code_font() -> SharedString {
 fn shape(editor: &Editor, width: Option<Pixels>, window: &Window) -> Vec<(Line, usize)> {
     use crate::markup_preview::{self as mp, LineKind};
     let system = window.text_system();
+    let width = if editor.single_line_scroll.is_some() {
+        None
+    } else {
+        width
+    };
     let mut lines = Vec::new();
     let mut offset = 0;
     let text = editor.buffer.text();
@@ -1891,10 +2145,37 @@ impl Element for EditorElement {
                     _ => None,
                 });
                 let lines = shape(editor, width, window);
-                let height: Pixels = lines
+                let mut height: Pixels = lines
                     .iter()
                     .map(|(line, _)| line.height(line_height))
                     .fold(px(0.), |sum, height| sum + height);
+                if editor.buffer.is_empty()
+                    && editor.enter_inserts_newline
+                    && !editor.ellipsis_placeholder
+                    && let Some(wrap_width) = width
+                {
+                    let hint = match editor.placeholder_message {
+                        Some(message) => SharedString::from(dc_intl::tr(message)),
+                        None => editor.placeholder.clone(),
+                    };
+                    if !hint.is_empty() {
+                        let mut font = editor.style.font.clone();
+                        if editor.style.placeholder_italic {
+                            font.style = gpui::FontStyle::Italic;
+                        }
+                        let runs = [run(hint.len(), &font, editor.style.placeholder.resolve(), false)];
+                        if let Ok(mut wrapped) = window.text_system().shape_text(
+                            hint,
+                            px(editor.style.size),
+                            &runs,
+                            Some(wrap_width),
+                            None,
+                        ) && let Some(line) = wrapped.pop()
+                        {
+                            height = height.max(line.size(line_height).height);
+                        }
+                    }
+                }
                 let measured: Size<Pixels> = size(width.unwrap_or(px(0.)), height.max(line_height));
                 measured
             }
@@ -1960,6 +2241,29 @@ impl Element for EditorElement {
             )
         };
         let signature = self.editor.read(cx).blink_signature();
+        let raw_bounds = bounds;
+        let lines = shape(self.editor.read(cx), Some(bounds.size.width), window);
+        // Keep the input method, hit tests and drawing at the same origin.
+        let bounds =
+            self.editor
+                .read(cx)
+                .scrolled_input_bounds(bounds, &lines, focus.is_focused(window));
+        // `text-align: end`: everything below is drawn from an origin moved right by the free width
+        // (leaving room for the 1px caret so an overflowing single-line clip does not hide it).
+        let bounds = if align_end && !multiline && bounds.origin.x == raw_bounds.origin.x {
+            let width = lines
+                .iter()
+                .map(|(line, _)| line.width(px(style.line_height)))
+                .fold(px(0.), Pixels::max);
+            let available = (raw_bounds.size.width - px(1.)).max(px(0.));
+            let shift = (available - width).max(px(0.));
+            Bounds::new(
+                raw_bounds.origin + point(shift, px(0.)),
+                size((raw_bounds.size.width - shift).max(px(0.)), raw_bounds.size.height),
+            )
+        } else {
+            bounds
+        };
         window.handle_input(
             &focus,
             ElementInputHandler::new(bounds, self.editor.clone()),
@@ -1976,22 +2280,6 @@ impl Element for EditorElement {
                 window.invalidate_character_coordinates();
             }
         }
-
-        let lines = shape(self.editor.read(cx), Some(bounds.size.width), window);
-        // `text-align: end`: everything below is drawn from an origin moved right by the free width.
-        let bounds = if align_end && !multiline {
-            let width = lines
-                .iter()
-                .map(|(line, _)| line.width(px(style.line_height)))
-                .fold(px(0.), Pixels::max);
-            let shift = (bounds.size.width - width).max(px(0.));
-            Bounds::new(
-                bounds.origin + point(shift, px(0.)),
-                size(bounds.size.width - shift, bounds.size.height),
-            )
-        } else {
-            bounds
-        };
         {
             let mut laid = laid.borrow_mut();
             laid.lines = lines;
@@ -2090,13 +2378,13 @@ impl Element for EditorElement {
                     &runs,
                     None,
                 );
-                if ellipsis && shaped.width > bounds.size.width {
+                if ellipsis && shaped.width > raw_bounds.size.width {
                     let (text, runs) = window
                         .text_system()
                         .line_wrapper(placeholder_font, px(style.size))
                         .truncate_line(
                             placeholder,
-                            bounds.size.width,
+                            raw_bounds.size.width,
                             "…",
                             &runs,
                             gpui::TruncateFrom::End,
@@ -2106,9 +2394,15 @@ impl Element for EditorElement {
                         .shape_line(text, px(style.size), &runs, None);
                 }
                 // A box too narrow even for the ellipsis shows no hint (the official clips it).
-                if !ellipsis || shaped.width <= bounds.size.width {
+                if !ellipsis || shaped.width <= raw_bounds.size.width {
+                    let origin = if align_end {
+                        let shift = (raw_bounds.size.width - shaped.width).max(px(0.));
+                        raw_bounds.origin + point(shift, px(0.))
+                    } else {
+                        bounds.origin
+                    };
                     let _ = shaped.paint(
-                        bounds.origin,
+                        origin,
                         px(style.line_height),
                         TextAlign::Left,
                         None,
@@ -2141,6 +2435,23 @@ impl Element for EditorElement {
     }
 }
 
+/// A soft wrap has two caret positions. For a spelling mark the first
+/// glyph belongs only to the next row, just as it does in a selection.
+fn squiggle_segments(
+    line: &Line,
+    range: Range<usize>,
+    height: Pixels,
+) -> impl Iterator<Item = (Pixels, Pixels, Pixels)> {
+    let shift = match line {
+        Line::Plain(_, shift) => *shift,
+        Line::Rich(_) => px(0.),
+    };
+    line.rects(range.start, range.end, height)
+        .into_iter()
+        .filter(|rect| rect.size.width > px(0.))
+        .map(move |rect| (rect.top() + shift, rect.left(), rect.right()))
+}
+
 /// The red wave under each misspelled range, row by row (a word that wraps gets a piece on each row). The wave sits one
 /// pixel under the baseline, as Blink places it; the baseline rounds like gpui's own line painting.
 fn paint_squiggles(
@@ -2168,35 +2479,12 @@ fn paint_squiggles(
         let (line, start) = &laid.lines[index];
         let (from, to) = (mark.start - start, mark.end - start);
         // (row top, x start, x end) pieces, joined while they stay on one row.
-        let mut pieces: Vec<(Pixels, Pixels, Pixels)> = Vec::new();
         let (ascent, descent) = match line {
             Line::Plain(line, _) => {
-                let Some(word) = line.text.get(from..to) else {
-                    continue;
-                };
                 let layout = &line.unwrapped_layout;
-                for (at, c) in word.char_indices() {
-                    let first = from + at;
-                    let Some(position) = line.position_for_index(first, height) else {
-                        continue;
-                    };
-                    let width =
-                        layout.x_for_index(first + c.len_utf8()) - layout.x_for_index(first);
-                    match pieces.last_mut() {
-                        Some(piece) if piece.0 == position.y => piece.2 = position.x + width,
-                        _ => pieces.push((position.y, position.x, position.x + width)),
-                    }
-                }
                 (layout.ascent.round(), layout.descent.round())
             }
             Line::Rich(_) => {
-                for rect in line.rects(from, to, height) {
-                    pieces.push((
-                        rect.origin.y,
-                        rect.origin.x,
-                        rect.origin.x + rect.size.width,
-                    ));
-                }
                 let system = window.text_system();
                 let font = system.resolve_font(&style.font);
                 (
@@ -2206,7 +2494,7 @@ fn paint_squiggles(
             }
         };
         let padding_top = ((height - ascent - descent) / 2.).floor();
-        for (row, x0, x1) in pieces {
+        for (row, x0, x1) in squiggle_segments(line, from..to, height) {
             let top = origin.y + tops[index] + row + padding_top + ascent + px(1.);
             let mut path = PathBuilder::stroke(px(SQUIGGLE_THICKNESS));
             let mut x = origin.x + x0;
@@ -2492,6 +2780,441 @@ mod navigation_tests {
     }
 
     #[gpui::test]
+    fn a_scrolling_name_stays_on_one_line_and_follows_the_caret(cx: &mut gpui::TestAppContext) {
+        let window = cx.open_window(size(px(140.), px(90.)), |_, cx| {
+            let mut editor = Editor::new(style(), cx);
+            editor.set_scrolling_single_line();
+            editor.set_text("WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW");
+            editor
+        });
+        for caret in [32, 0, 16, 32] {
+            window
+                .update(cx, |editor, window, cx| {
+                    window.focus(&editor.focus_handle(cx), cx);
+                    editor.buffer.set_caret(caret);
+                    cx.notify();
+                })
+                .unwrap();
+            cx.run_until_parked();
+            window
+                .update(cx, |editor, _, _| {
+                    let laid = editor.laid.borrow();
+                    let bounds = laid.bounds.unwrap();
+                    let at = laid.position(caret).unwrap();
+                    assert_eq!(at.y, px(0.));
+                    let x = bounds.origin.x + at.x;
+                    assert!(x >= px(0.) && x < px(140.), "caret at {x:?}");
+                    assert_eq!(laid.index_at(at), caret);
+                    assert_eq!(bounds.origin.x < px(0.), caret != 0);
+                })
+                .unwrap();
+        }
+    }
+
+    #[gpui::test]
+    fn a_text_area_grows_to_its_limit_then_scrolls_to_the_caret(cx: &mut gpui::TestAppContext) {
+        let window = cx.open_window(size(px(140.), px(300.)), |_, cx| {
+            let mut editor = Editor::new(style(), cx);
+            editor.set_max_height(px(60.));
+            editor
+        });
+        let text = "one two three four five six seven eight nine ten eleven twelve thirteen";
+        for (text, caret) in [("one", 3), (text, text.len()), (text, 0)] {
+            window
+                .update(cx, |editor, window, cx| {
+                    window.focus(&editor.focus.clone(), cx);
+                    editor.set_text(text);
+                    editor.buffer.set_caret(caret);
+                    cx.notify();
+                })
+                .unwrap();
+            // The frame that lays the text out asks for the one that scrolls to it.
+            for _ in 0..3 {
+                window.update(cx, |_, window, _| window.refresh()).unwrap();
+                cx.run_until_parked();
+            }
+            window
+                .update(cx, |editor, _, _| {
+                    let view = editor.scroll_box.as_ref().unwrap().1.bounds();
+                    let line = editor.caret_line().unwrap();
+                    assert!(line.top >= view.top(), "{text}: {line:?} in {view:?}");
+                    assert!(line.top + line.height <= view.bottom());
+                    let tall = editor.laid.borrow().bounds.unwrap().size.height;
+                    assert!(view.size.height <= px(60.), "{view:?}");
+                    assert_eq!(tall > px(60.), text.len() > 3);
+                })
+                .unwrap();
+        }
+    }
+
+    #[gpui::test]
+    fn single_line_sanitizes_prefilled_newlines_before_first_paint(cx: &mut gpui::TestAppContext) {
+        let window = cx.open_window(size(px(120.), px(100.)), |_, cx| {
+            let mut editor = Editor::new(style(), cx);
+            editor.set_text("hello\r\nworld and more text to overflow");
+            editor.set_scrolling_single_line();
+            editor
+        });
+        window
+            .update(cx, |editor, window, cx| {
+                window.focus(&editor.focus_handle(cx), cx);
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |editor, _, _| {
+                assert_eq!(editor.text(), "hello world and more text to overflow");
+                let laid = editor.laid.borrow();
+                assert_eq!(laid.lines.len(), 1);
+                let bounds = laid.bounds.unwrap();
+                assert_eq!(bounds.size.height, px(style().line_height));
+                assert!(bounds.origin.x < px(0.), "expected horizontal pan: {bounds:?}");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn unfocused_prefilled_text_area_starts_scrolled_at_the_top(cx: &mut gpui::TestAppContext) {
+        let long = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen";
+        let window = cx.open_window(size(px(140.), px(300.)), |_, cx| {
+            let mut editor = Editor::new(style(), cx);
+            editor.set_max_height(px(60.));
+            editor.set_text(long);
+            editor
+        });
+        for _ in 0..3 {
+            window.update(cx, |_, window, _| window.refresh()).unwrap();
+            cx.run_until_parked();
+        }
+        window
+            .update(cx, |editor, _, _| {
+                let offset = editor.scroll_box.as_ref().unwrap().1.offset();
+                assert_eq!(offset.y, px(0.), "unfocused textarea must stay at top");
+            })
+            .unwrap();
+        window
+            .update(cx, |editor, window, cx| {
+                window.focus(&editor.focus_handle(cx), cx);
+                cx.notify();
+            })
+            .unwrap();
+        for _ in 0..3 {
+            window.update(cx, |_, window, _| window.refresh()).unwrap();
+            cx.run_until_parked();
+        }
+        window
+            .update(cx, |editor, _, _| {
+                let offset = editor.scroll_box.as_ref().unwrap().1.offset();
+                assert!(offset.y < px(0.), "focused textarea should scroll to caret: {offset:?}");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn empty_multiline_text_area_reserves_height_for_wrapping_placeholder(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let window = cx.open_window(size(px(140.), px(300.)), |_, cx| {
+            let mut editor = Editor::new(style(), cx);
+            editor.set_enter_inserts_newline(true);
+            editor.set_max_height(px(80.));
+            editor.set_placeholder(
+                "Describe your server so members know what this community is about".to_owned(),
+            );
+            editor
+        });
+        cx.run_until_parked();
+        window
+            .update(cx, |editor, _, _| {
+                let bounds = editor.laid.borrow().bounds.unwrap();
+                assert!(
+                    bounds.size.height > px(style().line_height),
+                    "wrapping placeholder height should exceed one line: {bounds:?}"
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn right_aligned_scrolling_single_line_tracks_ime_and_pans_overflow(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let window = cx.open_window(size(px(100.), px(40.)), |_, cx| {
+            let mut editor = Editor::new(style(), cx);
+            editor.set_scrolling_single_line();
+            editor.set_align_end(true);
+            editor.set_text("45\u{b0}");
+            editor
+        });
+        window
+            .update(cx, |editor, window, cx| {
+                window.focus(&editor.focus_handle(cx), cx);
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |editor, _, _| {
+                let laid = editor.laid.borrow();
+                let bounds = laid.bounds.unwrap();
+                let caret = editor.buffer.caret();
+                assert!(bounds.origin.x > px(0.), "short end-aligned text must shift right: {bounds:?}");
+                assert_eq!(IME_SPOT.with(|spot| spot.get()), Some((bounds.origin, caret)));
+                let at = laid.position(caret).unwrap();
+                let caret_x = bounds.origin.x + at.x;
+                assert!(caret_x <= px(100.), "right-aligned caret must stay inside clip box: {caret_x:?}");
+            })
+            .unwrap();
+
+        window
+            .update(cx, |editor, _, cx| {
+                editor.set_text("123456789012345678901234567890");
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |editor, _, _| {
+                let laid = editor.laid.borrow();
+                let bounds = laid.bounds.unwrap();
+                let at = laid.position(editor.buffer.caret()).unwrap();
+                let caret_x = bounds.origin.x + at.x;
+                assert!(bounds.origin.x < px(0.), "overflowing end-aligned text must pan left: {bounds:?}");
+                assert!(caret_x >= px(0.) && caret_x < px(100.), "panned caret at {caret_x:?}");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn masked_scrolling_single_line_flattens_paste_pans_and_submits_on_enter(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let submitted: std::rc::Rc<std::cell::RefCell<Vec<String>>> = Default::default();
+        let submitted_clone = submitted.clone();
+        let window = cx.open_window(size(px(100.), px(40.)), |_, cx| {
+            let mut editor = Editor::new(style(), cx);
+            editor.set_scrolling_single_line();
+            editor.set_masked(true);
+            editor.set_keeps_text(true);
+            let sub = cx.subscribe(&cx.entity(), move |_, _, ev: &EditorEvent, _| {
+                if let EditorEvent::Submit(text) = ev {
+                    submitted_clone.borrow_mut().push(text.clone());
+                }
+            });
+            sub.detach();
+            editor
+        });
+        window
+            .update(cx, |editor, window, cx| {
+                window.focus(&editor.focus_handle(cx), cx);
+                editor.replace_text_in_range(
+                    None,
+                    "hunter2\nvery_long_secret_password_value",
+                    window,
+                    cx,
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |editor, window, cx| {
+                assert_eq!(editor.text(), "hunter2 very_long_secret_password_value");
+                let laid = editor.laid.borrow();
+                let bounds = laid.bounds.unwrap();
+                let at = laid.position(editor.buffer.caret()).unwrap();
+                let caret_x = bounds.origin.x + at.x;
+                assert_eq!(bounds.size.height, px(style().line_height));
+                assert!(bounds.origin.x < px(0.), "masked long secret must pan horizontally: {bounds:?}");
+                assert!(caret_x >= px(0.) && caret_x < px(100.), "masked caret at {caret_x:?}");
+                drop(laid);
+                editor.on_key(
+                    &KeyDownEvent {
+                        keystroke: gpui::Keystroke::parse("enter").unwrap(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    },
+                    window,
+                    cx,
+                );
+            })
+            .unwrap();
+        assert_eq!(*submitted.borrow(), vec![String::new()]);
+        assert_eq!(
+            window
+                .read_with(cx, |editor, _| editor.text().to_owned())
+                .unwrap(),
+            "hunter2 very_long_secret_password_value"
+        );
+        // Without `keeps_text`, Enter emits the full unmasked secret and clears the field.
+        window
+            .update(cx, |editor, window, cx| {
+                editor.set_keeps_text(false);
+                editor.on_key(
+                    &KeyDownEvent {
+                        keystroke: gpui::Keystroke::parse("enter").unwrap(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    },
+                    window,
+                    cx,
+                );
+            })
+            .unwrap();
+        assert_eq!(
+            *submitted.borrow(),
+            vec![
+                String::new(),
+                "hunter2 very_long_secret_password_value".to_owned()
+            ]
+        );
+        assert_eq!(
+            window
+                .read_with(cx, |editor, _| editor.text().to_owned())
+                .unwrap(),
+            ""
+        );
+    }
+
+    #[gpui::test]
+    fn spelling_marks_follow_reflow_instead_of_the_caret_at_the_previous_row_end(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let window = cx.open_window(size(px(360.), px(300.)), |_, cx| Editor::new(style(), cx));
+        let text = "örnek çalışma yöntemi değişince sözcükler taşınıyor";
+        window
+            .update(cx, |editor, window, _| {
+                editor.set_text(text);
+                let height = px(22.);
+                let mut wraps = 0;
+                for width in [580., 145., 97., 210., 580.] {
+                    let lines = shape(editor, Some(px(width)), window);
+                    let [(line @ Line::Plain(wrapped, _), 0)] = lines.as_slice() else {
+                        panic!("expected a single plain paragraph");
+                    };
+                    let layout = &wrapped.unwrapped_layout;
+                    for (row, boundary) in wrapped.wrap_boundaries.iter().enumerate() {
+                        let start = layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix].index;
+                        let ch = text[start..].chars().next().unwrap();
+                        if ch.is_whitespace() {
+                            continue;
+                        }
+                        let end = start + ch.len_utf8();
+                        let pieces: Vec<_> = squiggle_segments(line, start..end, height).collect();
+                        assert_eq!(pieces.len(), 1);
+                        assert_eq!(pieces[0].0, height * (row + 1) as f32);
+                        assert_eq!(pieces[0].1, px(0.));
+                        assert!(pieces[0].2 > px(0.));
+                        wraps += 1;
+                    }
+                    let full: Vec<_> = squiggle_segments(line, 0..text.len(), height).collect();
+                    assert_eq!(full.len(), wrapped.wrap_boundaries.len() + 1);
+                    assert!(
+                        full.iter()
+                            .all(|&(_, left, right)| left == px(0.) && right > left)
+                    );
+                    assert_eq!(
+                        squiggle_segments(line, text.len()..text.len(), height).count(),
+                        0
+                    );
+                }
+                assert!(wraps >= 3);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn long_inline_code_wraps_in_the_field_and_grows_it(cx: &mut gpui::TestAppContext) {
+        crate::markup_preview::set_enabled(true);
+        let window = cx.open_window(size(px(180.), px(600.)), |_, cx| {
+            let mut editor = Editor::new(style(), cx);
+            editor.set_markdown_preview(true);
+            editor
+        });
+        // The third breaks at the code's spaces, which hang past the row's end, so its rows are not held to the width.
+        let cases = [
+            (format!("`{}`", "a".repeat(120)), true),
+            (format!("`{}`{}", "a".repeat(40), "b".repeat(80)), true),
+            (format!("say `{}` ok", "c d ".repeat(30)), false),
+        ];
+        for (text, unbroken) in cases {
+            window
+                .update(cx, |editor, _, cx| {
+                    editor.set_text(&text);
+                    cx.notify();
+                })
+                .unwrap();
+            cx.run_until_parked();
+            window
+                .update(cx, |editor, window, cx| {
+                    let laid = editor.laid.borrow();
+                    let bounds = laid.bounds.expect("the field was laid out");
+                    let line_height = laid.line_height();
+                    let [(line, 0)] = laid.lines.as_slice() else {
+                        panic!("one paragraph");
+                    };
+                    assert!(
+                        matches!(line, Line::Rich(_)),
+                        "{text}: code makes a rich line"
+                    );
+                    let rows = (line.height(line_height) / line_height).round() as usize;
+                    assert!(rows >= 3, "{text}: {rows} rows");
+                    assert!(
+                        !unbroken || line.width(line_height) <= bounds.size.width,
+                        "{text}: {:?} wider than {:?}",
+                        line.width(line_height),
+                        bounds.size.width
+                    );
+                    // The field grows by one line per row.
+                    assert_eq!(bounds.size.height, line_height * rows as f32, "{text}");
+                    // The caret at the end sits on the last row, within the field.
+                    let end = laid.position(text.len()).unwrap();
+                    assert_eq!(end.y, line_height * (rows - 1) as f32, "{text}");
+                    assert!(end.x <= bounds.size.width, "{text}");
+                    // Selecting everything paints one box per row, each inside the field.
+                    let boxes = laid.selection_bounds(0..text.len());
+                    assert_eq!(boxes.len(), rows, "{text}");
+                    for rect in &boxes {
+                        assert!(
+                            !unbroken || rect.origin.x + rect.size.width <= bounds.size.width,
+                            "{text}"
+                        );
+                    }
+                    // A press on the last row's start lands on that row.
+                    let row_start = laid.index_at(point(px(0.), end.y + line_height / 2.));
+                    assert_eq!(laid.position(row_start).unwrap().y, end.y, "{text}");
+                    drop(laid);
+                    // Up from the end goes to the row above; down comes back to the end.
+                    fn press(
+                        editor: &mut Editor,
+                        key: &'static str,
+                        window: &mut Window,
+                        cx: &mut Context<Editor>,
+                    ) {
+                        editor.on_key(
+                            &KeyDownEvent {
+                                keystroke: gpui::Keystroke::parse(key).unwrap(),
+                                is_held: false,
+                                prefer_character_input: false,
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                    editor.buffer.set_caret(text.len());
+                    press(editor, "up", window, cx);
+                    let caret = editor.buffer.caret();
+                    let above = editor.laid.borrow().position(caret).unwrap();
+                    assert_eq!(above.y, end.y - line_height, "{text}");
+                    assert!(caret < text.len(), "{text}");
+                    press(editor, "down", window, cx);
+                    assert_eq!(editor.buffer.caret(), text.len(), "{text}");
+                })
+                .unwrap();
+        }
+    }
+
+    #[gpui::test]
     fn vertical_keys_keep_column_selection_and_wrapped_row(cx: &mut gpui::TestAppContext) {
         let window = cx.open_window(size(px(180.), px(200.)), |_, cx| Editor::new(style(), cx));
         cx.run_until_parked();
@@ -2596,6 +3319,55 @@ mod navigation_tests {
     }
 
     #[gpui::test]
+    fn a_disabled_editor_keeps_its_text_and_takes_no_input(cx: &mut gpui::TestAppContext) {
+        let window = cx.add_window(|_, cx| Editor::new(style(), cx));
+        let editor = window.root(cx).unwrap();
+        let events: std::rc::Rc<std::cell::RefCell<Vec<&'static str>>> = Default::default();
+        let recorded = events.clone();
+        let _sub = window
+            .update(cx, |_, _, cx| {
+                cx.subscribe(&editor, move |_, _, event, _| match event {
+                    EditorEvent::Submit(_) => recorded.borrow_mut().push("submit"),
+                    EditorEvent::Edited => recorded.borrow_mut().push("edited"),
+                    EditorEvent::Cancel => recorded.borrow_mut().push("cancel"),
+                })
+            })
+            .unwrap();
+        window
+            .update(cx, |editor, window, cx| {
+                editor.set_text("draft");
+                editor.set_disabled(true);
+                let key = |key: &str, character: Option<&str>| KeyDownEvent {
+                    keystroke: gpui::Keystroke {
+                        modifiers: gpui::Modifiers::default(),
+                        key: key.to_owned(),
+                        key_char: character.map(str::to_owned),
+                    },
+                    is_held: false,
+                    prefer_character_input: true,
+                };
+                editor.on_key(&key("a", Some("a")), window, cx);
+                editor.on_key(&key("backspace", None), window, cx);
+                editor.on_key(&key("enter", None), window, cx);
+                editor.replace_text_in_range(None, "typed", window, cx);
+                editor.insert(":smile:", cx);
+                editor.replace_range(0..5, "x", cx);
+                editor.submit(cx);
+                assert_eq!(editor.text(), "draft");
+                // A press neither focuses the field nor moves the caret.
+                editor.on_mouse_down(&MouseDownEvent::default(), window, cx);
+                assert!(!editor.focus.is_focused(window));
+                // Swapping drafts still works, and input comes back with the permission.
+                editor.set_text("other draft");
+                editor.set_disabled(false);
+                editor.insert("!", cx);
+                assert_eq!(editor.text(), "other draft!");
+            })
+            .unwrap();
+        assert_eq!(*events.borrow(), vec!["edited"]);
+    }
+
+    #[gpui::test]
     fn fallback_typing_without_text_input_emits_edited_by_default(cx: &mut gpui::TestAppContext) {
         let window = cx.add_window(|_, cx| {
             let mut editor = Editor::new(style(), cx);
@@ -2635,6 +3407,52 @@ mod navigation_tests {
             })
             .unwrap();
         assert_eq!(*events.borrow(), vec!["edited"]);
+    }
+
+    #[gpui::test]
+    fn a_search_field_reports_delete_and_undo_and_can_keep_its_query(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let window = cx.add_window(|_, cx| {
+            let mut editor = Editor::search(style(), cx);
+            editor.set_keeps_text(true);
+            editor.set_text("Iris!");
+            editor
+        });
+        let editor = window.root(cx).unwrap();
+        let events: std::rc::Rc<std::cell::RefCell<Vec<String>>> = Default::default();
+        let recorded = events.clone();
+        let _sub = window
+            .update(cx, |_, _, cx| {
+                cx.subscribe(&editor, move |this, _, event, _| {
+                    if matches!(event, EditorEvent::Edited) {
+                        recorded.borrow_mut().push(this.text().to_owned());
+                    }
+                })
+            })
+            .unwrap();
+        for key in ["backspace", "ctrl-z", "left", "delete", "enter"] {
+            window
+                .update(cx, |editor, window, cx| {
+                    editor.on_key(
+                        &KeyDownEvent {
+                            keystroke: gpui::Keystroke::parse(key).unwrap(),
+                            is_held: false,
+                            prefer_character_input: false,
+                        },
+                        window,
+                        cx,
+                    );
+                })
+                .unwrap();
+        }
+        assert_eq!(*events.borrow(), ["Iris", "Iris!", "Iris"]);
+        window
+            .update(cx, |editor, _, _| {
+                assert_eq!(editor.text(), "Iris");
+                assert!(editor.buffer.is_single_line());
+            })
+            .unwrap();
     }
 
     #[gpui::test]
@@ -2687,6 +3505,87 @@ mod navigation_tests {
         assert_eq!(
             *events.borrow(),
             vec!["1578977575617699973", "157897757561769997"]
+        );
+    }
+
+    #[gpui::test]
+    fn telex_clipboard_replacement_works_with_shift_insert_and_ctrl_v(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let steps: &[(usize, &str, bool)] = &[
+            (0, "tie", false),
+            (1, "ê", true),
+            (0, "ng", false),
+            (3, "ếng", true),
+            (0, " Vie", false),
+            (1, "ê", true),
+            (1, "ệ", true),
+            (0, "t Nam", false),
+        ];
+        for shortcut in ["shift-insert", "ctrl-v"] {
+            let window = cx.add_window(|_, cx| Editor::new(style(), cx));
+            for &(erase, text, via_clipboard) in steps {
+                if via_clipboard {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+                }
+                window
+                    .update(cx, |editor, window, cx| {
+                        for _ in 0..erase {
+                            editor.on_key(
+                                &KeyDownEvent {
+                                    keystroke: gpui::Keystroke::parse("backspace").unwrap(),
+                                    is_held: false,
+                                    prefer_character_input: false,
+                                },
+                                window,
+                                cx,
+                            );
+                        }
+                        if via_clipboard {
+                            editor.on_key(
+                                &KeyDownEvent {
+                                    keystroke: gpui::Keystroke::parse(shortcut).unwrap(),
+                                    is_held: false,
+                                    prefer_character_input: false,
+                                },
+                                window,
+                                cx,
+                            );
+                        } else {
+                            editor.replace_text_in_range(None, text, window, cx);
+                        }
+                    })
+                    .unwrap();
+            }
+            let result = window
+                .read_with(cx, |editor, _| editor.text().to_owned())
+                .unwrap();
+            assert_eq!(result, "tiếng Việt Nam", "paste shortcut {shortcut}");
+        }
+
+        // Plain Insert and Shift+Insert combined with another modifier must not paste.
+        let window = cx.add_window(|_, cx| Editor::new(style(), cx));
+        cx.write_to_clipboard(ClipboardItem::new_string("nope".to_owned()));
+        for shortcut in ["insert", "ctrl-shift-insert", "alt-shift-insert"] {
+            window
+                .update(cx, |editor, window, cx| {
+                    editor.on_key(
+                        &KeyDownEvent {
+                            keystroke: gpui::Keystroke::parse(shortcut).unwrap(),
+                            is_held: false,
+                            prefer_character_input: false,
+                        },
+                        window,
+                        cx,
+                    );
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            window
+                .read_with(cx, |editor, _| editor.text().to_owned())
+                .unwrap(),
+            ""
         );
     }
 
@@ -2773,11 +3672,9 @@ mod navigation_tests {
                     })
                     .clone();
                 div().size_full().child(
-                    deferred(
-                        div().size_full().child(
-                            AnyView::from(inner).cached(StyleRefinement::default().size_full()),
-                        ),
-                    )
+                    deferred(div().size_full().child(
+                        AnyView::from(inner).cached(StyleRefinement::default().size_full()),
+                    ))
                     .with_priority(1),
                 )
             }

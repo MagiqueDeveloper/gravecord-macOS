@@ -660,10 +660,44 @@ fn stored_list(key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Points the engine at the model folders, once per run.
-fn ensure_model_dirs() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| engine::set_model_dirs(model_dirs()));
+/// The bundled files are checked once. Showing the grid then needs no model
+/// parsing or interpreter. Older installations may only have manual models.
+fn bundled_model(path: &Path, bytes: u64, digest: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    path.metadata()
+        .is_ok_and(|info| info.is_file() && info.len() == bytes)
+        && std::fs::read(path).is_ok_and(|data| format!("{:x}", Sha256::digest(data)) == digest)
+}
+
+const BUNDLED: [(&str, u64, &str); 2] = [
+    (
+        engine::MODEL_LANDSCAPE,
+        249792,
+        "4aafe6223bb8dac6fac8ca8ed56852870a33051ef3f6238822d282a109962894",
+    ),
+    (
+        engine::MODEL_GENERAL,
+        249024,
+        "8d13b7fae74af625c641226813616a2117bd6bca19eb3b75574621fc08557f27",
+    ),
+];
+
+/// Register the user's folders first and the packaged fallback last.
+fn ensure_model_dirs() -> bool {
+    static READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *READY.get_or_init(|| {
+        let mut dirs = model_dirs();
+        let bundled = crate::find_assets().is_some_and(|root| {
+            let dir = root.join("models");
+            let known = BUNDLED
+                .iter()
+                .any(|&(file, size, sha)| bundled_model(&dir.join(file), size, sha));
+            dirs.push(dir);
+            known
+        });
+        engine::set_model_dirs(dirs);
+        bundled
+    })
 }
 
 impl Root {
@@ -741,8 +775,7 @@ impl Root {
 
     /// Whether the grid shows: `supports(VIDEO_BACKGROUND_FILTER)` (the model is here) and a camera exists.
     pub(in crate::ui) fn video_background_shown(&self) -> bool {
-        ensure_model_dirs();
-        engine::available()
+        (ensure_model_dirs() || engine::available())
             && (demo_camera()
                 || !self.voice.camera.devices.is_empty()
                 || !dc_voice::camera_devices().is_empty())
@@ -750,7 +783,7 @@ impl Root {
 
     /// `canUseCustomBackgrounds`: the `VIDEO_FILTER_ASSETS` perk.
     fn can_use_custom_backgrounds(&self) -> bool {
-        dc_state::premium::PremiumType::from_wire(self.premium_wire())
+        self.account_premium()
             .has(dc_state::premium::Feature::VideoFilterAssets)
     }
 
@@ -2013,37 +2046,44 @@ fn icon_content(glyph: &'static str, label: AnyElement) -> AnyElement {
 
 /// `newBadgeCutout`: the white NEW pill in a 3px ring of the page colour, 6px left of and 3px above the tile.
 fn new_badge() -> AnyElement {
-    deferred(
-        div()
-            .absolute()
-            .top(px(-3.))
-            .left(px(-6.))
-            .p(px(3.))
-            .rounded_full()
-            .bg(color("--background-base-low"))
-            .child(
-                div()
-                    .h(px(16.))
-                    .px(px(8.))
-                    .rounded_full()
-                    .bg(color("--white"))
-                    .flex()
-                    .items_center()
-                    .text_size(px(12.))
-                    .line_height(px(16.))
-                    .font_weight(FontWeight(600.))
-                    .text_color(gpui::black())
-                    .child(dc_intl::tr("NEW")),
-            ),
-    )
-    .with_priority(1)
-    .into_any_element()
+    // Deferred drawing escapes the modal's scroll mask and covers its footer.
+    div()
+        .absolute()
+        .top(px(-3.))
+        .left(px(-6.))
+        .p(px(3.))
+        .rounded_full()
+        .bg(color("--background-base-low"))
+        .child(
+            div()
+                .h(px(16.))
+                .px(px(8.))
+                .rounded_full()
+                .bg(color("--white"))
+                .flex()
+                .items_center()
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .font_weight(FontWeight(600.))
+                .text_color(gpui::black())
+                .child(dc_intl::tr("NEW")),
+        )
+        .into_any_element()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::net::Inert;
+
+    #[test]
+    fn packaged_models_match_the_mediapipe_release() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/models");
+        for (file, size, sha) in BUNDLED {
+            assert!(bundled_model(&root.join(file), size, sha), "{file}");
+            assert!(!bundled_model(&root.join(file), size, "bad"));
+        }
+    }
 
     fn asset(id: u64, hash: &str, last_used: Option<&str>) -> Asset {
         Asset {

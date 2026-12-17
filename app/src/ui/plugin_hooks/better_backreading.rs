@@ -84,6 +84,11 @@ fn current() -> Option<Settings> {
     crate::plugins::with(read_in)
 }
 
+/// Whether the plugin is on: an open may then fetch around a saved or unread message instead of the newest page.
+pub(in crate::ui) fn on() -> bool {
+    current().is_some()
+}
+
 fn ensure_account_loaded(rt: &mut Runtime, user_id: Option<Id>) {
     if rt.account_id == user_id {
         return;

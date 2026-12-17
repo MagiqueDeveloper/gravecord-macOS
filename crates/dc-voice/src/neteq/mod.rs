@@ -29,6 +29,7 @@ pub(crate) mod time_stretch;
 #[cfg(test)]
 mod bench;
 
+use crate::rtp::MAX_OPUS_PACKET;
 use decision::{DecisionLogic, Mode, NextPacket, Operation, PacketArrivedInfo, Status, is_expand};
 use opus2::{Channels, Decoder};
 use packet_buffer::{Insert, Packet, PacketBuffer};
@@ -257,7 +258,7 @@ impl NetEq {
         .map_err(|_| "Opus decoder initialization failed")?;
         let mut free_payloads = Vec::with_capacity(MAX_PACKETS_IN_BUFFER + 8);
         for _ in 0..(MAX_PACKETS_IN_BUFFER + 8) {
-            free_payloads.push(Vec::with_capacity(1275));
+            free_payloads.push(Vec::with_capacity(MAX_OPUS_PACKET));
         }
         Ok(Self {
             channels,
@@ -315,7 +316,7 @@ impl NetEq {
         let mut buf = self
             .free_payloads
             .pop()
-            .unwrap_or_else(|| Vec::with_capacity(1275));
+            .unwrap_or_else(|| Vec::with_capacity(MAX_OPUS_PACKET));
         buf.clear();
         buf.extend_from_slice(data);
         buf
@@ -373,7 +374,7 @@ impl NetEq {
 
     /// `NetEqImpl::InsertPacket` for one Opus RTP payload.
     pub(crate) fn insert_packet(&mut self, sequence: u16, timestamp: u32, payload: &[u8]) {
-        if payload.is_empty() || payload.len() > 1275 {
+        if payload.is_empty() || payload.len() > MAX_OPUS_PACKET {
             return;
         }
         self.count_sequence(sequence);

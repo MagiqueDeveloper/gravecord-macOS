@@ -9,7 +9,7 @@ repository.workspace = true
 [features]
 # Offscreen frame capture for the parity harness. Pulls in gpui's test support, so it stays out of normal builds.
 # The call simulator (`callsim` harness steps, app/src/ui/callsim.rs) comes with it.
-capture = ["gpui/test-support", "gpui_platform/test-support", "dep:dc-callsim"]
+capture = ["gpui/test-support", "gpui_platform/test-support", "dep:dc-callsim", "windows/Win32_UI_Input_KeyboardAndMouse"]
 
 [dependencies]
 anyhow.workspace = true
@@ -82,12 +82,15 @@ flate2 = "1"
 # MoreCommands' /transform normal forms (already in the lock through other crates).
 unicode-normalization = "0.1"
 unicode-bidi = "0.3"
+# Line-break opportunities and grapheme clusters for composer rows that mix fonts (`editor_rich.rs`); the same
+# segmenter gpui wraps text with, already in the lock through it.
+icu_segmenter = { version = "2.3", default-features = false, features = ["compiled_data"] }
 wuff = "0.2"
 zstd.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
-windows = { version = "0.62", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications", "Win32_System_WinRT", "Win32_Foundation", "Win32_System_Com", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_StationsAndDesktops", "Win32_System_ProcessStatus", "Win32_System_Memory", "Win32_System_DataExchange", "Win32_System_SystemInformation", "Win32_System_Diagnostics_ToolHelp", "Win32_Security", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_Globalization", "Win32_Storage_FileSystem", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_System_Power"] }
+windows = { version = "0.62", features = ["Data_Xml_Dom", "Foundation", "Wdk_System_SystemServices", "Win32_Graphics_Dwm", "UI_Notifications", "Win32_System_WinRT", "Win32_Foundation", "Win32_System_Com", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_StationsAndDesktops", "Win32_System_ProcessStatus", "Win32_System_Memory", "Win32_System_DataExchange", "Win32_System_SystemInformation", "Win32_System_Diagnostics_ToolHelp", "Win32_Security", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_Globalization", "Win32_Storage_FileSystem", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_System_Power"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # GPUI uses a no-op text system on macOS without this feature.

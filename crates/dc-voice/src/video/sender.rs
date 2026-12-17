@@ -66,6 +66,92 @@ pub(crate) enum Gate {
 /// Frame intervals of queue the gate allows.
 const GATE_INTERVALS: u32 = 2;
 
+/// The bitrate estimate covers the path to the SFU. A single camera
+/// rendition can still overwhelm a viewer beyond it when another viewer
+/// requests full size. Only act on sustained requests for both missing
+/// packets and new keyframes. Joining a call, key rotation and ordinary
+/// loss repairs must not cut quality by themselves.
+#[derive(Default)]
+struct CameraRepairs {
+    previous: Option<(Instant, u64, u64, u64)>,
+    ceiling: Option<u32>,
+    bursts: u8,
+    retry_at: Option<Instant>,
+    grow_at: Option<Instant>,
+}
+
+impl CameraRepairs {
+    fn observe(&mut self, now: Instant, sent: u64, nacks: u64, plis: u64, budget: u32) {
+        let Some((at, before, nack_base, pli_base)) = self.previous else {
+            self.previous = Some((now, sent, nacks, plis));
+            return;
+        };
+        let elapsed = now.saturating_duration_since(at);
+        let packets = sent.saturating_sub(before);
+        let requested = nacks.saturating_sub(nack_base);
+        let refresh = plis.saturating_sub(pli_base);
+        // During recovery a small increase can fill a viewer's queue before
+        // another keyframe request. Back off as soon as a burst of repairs
+        // returns. Allow the outstanding repairs time to drain before a
+        // further reduction.
+        if let Some(limit) = self.ceiling
+            && self.retry_at.is_some_and(|deadline| now >= deadline)
+            && elapsed <= Duration::from_secs(3)
+            && packets > 0
+            && requested >= 2
+            && requested > packets / 40
+        {
+            self.previous = Some((now, sent, nacks, plis));
+            self.lower(now, limit - limit / 5);
+            return;
+        }
+        if elapsed < Duration::from_millis(500) {
+            return;
+        }
+        self.previous = Some((now, sent, nacks, plis));
+        if elapsed > Duration::from_secs(3) || packets == 0 {
+            self.bursts = 0;
+            return;
+        }
+        // NACKs may repeat. Count two successive bursts with requests for
+        // both repair packets and keyframes before introducing any limit.
+        if packets >= 16 && refresh >= 2 && requested >= packets.div_ceil(10) {
+            self.bursts += 1;
+            if self.bursts == 2 {
+                let target = budget.min(self.ceiling.unwrap_or(u32::MAX));
+                self.lower(
+                    now,
+                    if requested >= packets.div_ceil(3) {
+                        target / 2
+                    } else {
+                        target - target / 4
+                    },
+                );
+            }
+            return;
+        }
+        self.bursts = 0;
+        if let Some(ceiling) = self.ceiling
+            && self.grow_at.is_some_and(|deadline| now >= deadline)
+            && requested == 0
+            && refresh == 0
+        {
+            // Smaller steps let the viewer signal congestion before all
+            // senders sharing its downlink make another large increase.
+            let next = ceiling.saturating_add((ceiling / 50).max(5_000));
+            self.ceiling = (next < budget).then_some(next);
+            self.grow_at = Some(now + Duration::from_secs(1));
+        }
+    }
+
+    fn lower(&mut self, now: Instant, ceiling: u32) {
+        self.ceiling = Some(ceiling);
+        self.bursts = 0;
+        self.retry_at = Some(now + Duration::from_secs(2));
+        self.grow_at = Some(now + Duration::from_secs(20));
+    }
+}
+
 pub(crate) struct VideoSender {
     video_ssrc: u32,
     rtx_ssrc: u32,
@@ -133,6 +219,11 @@ pub(crate) struct VideoSender {
     nacks: u64,
     plis: u64,
     last_timestamp: u32,
+    /// The latest accepted picture on this SSRC and its local queue time.
+    last_picture: Option<(u32, Instant)>,
+    /// Add this many ticks to this capture's 90 kHz clock. Recompute it only
+    /// for the first accepted picture after replacing the capture worker.
+    capture_offset: Option<u32>,
     /// What became of the viewers' keyframe requests and repair requests, for the log.
     pub keyframes: KeyframeTally,
     /// The congestion window's pushback, when the source can drop pictures for it.
@@ -145,6 +236,10 @@ pub(crate) struct VideoSender {
     cwnd_counter: u32,
     /// The encoder rate last handed out by [`Self::tick_rate`].
     reported_encoder: Option<u32>,
+    /// Remote camera quality caps the sending budget. Do not change estimates of
+    /// the path capacity or the bitrate of other sources on this connection.
+    camera_limit: u32,
+    camera_repairs: CameraRepairs,
 }
 
 /// The keyframe side of a sender, for the log: requests taken, answered and held back, and why.
@@ -292,6 +387,8 @@ impl VideoSender {
             nacks: 0,
             plis: 0,
             last_timestamp: 0,
+            last_picture: None,
+            capture_offset: Some(0),
             keyframes: KeyframeTally::default(),
             cwnd: crate::bwe::CongestionWindow::default(),
             cwnd_enabled: false,
@@ -299,6 +396,8 @@ impl VideoSender {
             #[cfg(test)]
             cwnd_counter: 0,
             reported_encoder: None,
+            camera_limit: u32::MAX,
+            camera_repairs: CameraRepairs::default(),
         };
         sender.rate.set_start(start);
         sender
@@ -324,13 +423,11 @@ impl VideoSender {
         self.alr.set_target(start);
     }
 
-    /// No transport-wide feedback in time: as before the estimator, the target goes to the top and only the
-    /// loss-based control (receiver reports, REMB) moves it.
-    fn enter_fallback(&mut self) {
+    /// Without transport-wide feedback, receiver reports and REMB still apply.
+    fn enter_fallback(&mut self, now: Instant) {
         tracing::debug!("no transport-wide feedback; loss-based control only");
         self.fallback = true;
-        self.rate.clear_delay_based();
-        self.rate.set_start(self.maximum);
+        self.rate.enter_fallback(now);
         self.prober = Prober::default();
     }
 
@@ -349,6 +446,15 @@ impl VideoSender {
         self.probes.enable_periodic_alr_probing(screen);
         self.pacer
             .set_pacing(if screen { SCREEN_PACING } else { CAMERA_PACING });
+    }
+
+    /// Apply the requested camera quality on the next rate tick, even
+    /// if the transport estimate is unchanged or has not arrived yet.
+    pub(crate) fn set_camera_limit(&mut self, limit: u32) {
+        if self.camera_limit != limit {
+            self.camera_limit = limit;
+            self.reported_encoder = Some(0);
+        }
     }
 
     /// The source's pictures a second, for the encoder's share of the target.
@@ -390,6 +496,7 @@ impl VideoSender {
         self.rate.reconfigure(minimum, maximum);
         self.delay.set_minimum(minimum);
         self.clear();
+        self.capture_offset = None;
         if self.started.is_some() {
             let allocated = self
                 .probes
@@ -575,10 +682,31 @@ impl VideoSender {
         self.rate.target
     }
 
+    /// Use the receiver's camera budget for the entire video stream, including
+    /// headers and retransmissions. The transport estimate can stay higher
+    /// for another receiver or for a return to full size.
+    fn media_rate(&self) -> u32 {
+        self.rate
+            .target
+            .min(self.camera_limit)
+            .min(self.camera_repairs.ceiling.unwrap_or(u32::MAX))
+    }
+
+    fn update_camera_repairs(&mut self, now: Instant) {
+        if self.camera_limit != u32::MAX {
+            let budget = self.camera_limit.min(self.rate.target);
+            self.camera_repairs
+                .observe(now, self.packets_sent, self.nacks, self.plis, budget);
+            if let Some(ceiling) = &mut self.camera_repairs.ceiling {
+                *ceiling = (*ceiling).max(self.minimum);
+            }
+        }
+    }
+
     /// The encoder's rate: the target less the packets' overhead, and less the share of pictures the congestion window
     /// drops, so each picture keeps its size.
     pub fn encoder_bitrate(&self) -> u32 {
-        let target = self.rate.target;
+        let target = self.media_rate();
         let target = self
             .cwnd_drop
             .map_or(target, |interval| target - target / interval.max(1));
@@ -594,7 +722,7 @@ impl VideoSender {
             Gate::Intervals(intervals) => {
                 let allowance =
                     (Duration::from_secs(u64::from(intervals)) / self.fps).max(QUEUE_ALLOWANCE_MIN);
-                self.pacer.accepts(now, self.rate.target, allowance)
+                self.pacer.accepts(now, self.media_rate(), allowance)
             }
         }
     }
@@ -652,6 +780,19 @@ impl VideoSender {
         keyframe: bool,
         now: Instant,
     ) -> Result<bool, &'static str> {
+        // Each capture worker timestamps from its own start. A live source
+        // change keeps the SSRC and sequence numbers, so restarting the RTP
+        // timestamp at zero here makes a viewer treat new pictures as old.
+        // Bridge only the switch gap with elapsed time, then keep the new
+        // capture's frame spacing (including gaps and normal u32 rollover).
+        let offset = self.capture_offset.unwrap_or_else(|| {
+            let Some((previous, at)) = self.last_picture else {
+                return 0;
+            };
+            let gap = dc_media::rtp_ticks(now.saturating_duration_since(at)).max(1);
+            previous.wrapping_add(gap).wrapping_sub(timestamp)
+        });
+        let timestamp = timestamp.wrapping_add(offset);
         let mut sequence = self.sequence;
         let packets = packetize_codec(
             self.codec,
@@ -666,11 +807,14 @@ impl VideoSender {
             self.dropped += 1;
             return Ok(false);
         }
+        // A packetization failure or pacer refusal did not start a new timeline.
+        self.capture_offset = Some(offset);
+        self.last_picture = Some((timestamp, now));
         self.sequence = sequence;
         if self.started.is_none() {
             self.start_estimation(now);
         }
-        self.pacer.queue(packets, now, self.rate.target);
+        self.pacer.queue(packets, now, self.media_rate());
         self.probe_failed = false;
         if self.probing {
             self.prober.incoming(self.pacer.largest(), now);
@@ -724,10 +868,11 @@ impl VideoSender {
         transport: &mut Transport,
         mut send: impl FnMut(&[u8]) -> Result<(), &'static str>,
     ) -> Result<(), &'static str> {
+        let budget = self.media_rate();
         // A probe cluster lasts some 15 ms; repairs wait for its end rather than share the link with it.
         while self.probe_due().is_none()
             && self.history.has_pending()
-            && self.pacer.allow_repair(now, self.rate.target)
+            && self.pacer.allow_repair(now, budget)
         {
             let Some(packet) = self.history.repair(
                 self.rtx_ssrc,
@@ -743,8 +888,7 @@ impl VideoSender {
             send(&wire)?;
             self.packets_sent += 1;
             self.bytes_sent += wire.len() as u64;
-            self.pacer
-                .charge_repair(now, packet.payload.len(), self.rate.target);
+            self.pacer.charge_repair(now, packet.payload.len(), budget);
             self.repairs += 1;
         }
         if let Some(due) = self.probe_due() {
@@ -760,7 +904,7 @@ impl VideoSender {
                 return Ok(());
             }
         }
-        let batch = self.pacer.next_batch(now, self.rate.target);
+        let batch = self.pacer.next_batch(now, budget);
         for packet in batch {
             let wire = transport.seal(&packet.header, &packet.payload, now)?;
             self.alr.sent(wire.len(), now);
@@ -786,7 +930,7 @@ impl VideoSender {
         };
         let recommended = self.prober.recommended_min_probe_size() as usize;
         transport.sent.probe = Some(tag);
-        let target = self.rate.target;
+        let target = self.media_rate();
         let mut sent = 0;
         // `GetPendingPacket`: a cluster starts with a small padding packet, for a cleaner start of its measurement.
         if self.prober.starting() {
@@ -870,6 +1014,11 @@ impl VideoSender {
         self.rembs += u64::from(feedback.bitrate.is_some());
         self.plis += u64::from(feedback.keyframe);
         self.nacks += feedback.nacks.len() as u64;
+        // A viewer behind a congested link has already waited a round trip
+        // for these repairs. Apply a new pacing limit before sending them.
+        if !feedback.nacks.is_empty() && self.camera_repairs.ceiling.is_some() {
+            self.update_camera_repairs(now);
+        }
         self.rate.observe(feedback.loss, feedback.bitrate);
         for packets in transport_packets {
             if let Some(newest) = packets
@@ -910,7 +1059,7 @@ impl VideoSender {
             }
             if let Some(estimate) = update.estimate {
                 if update.probe {
-                    self.rate.set_send_bitrate(estimate);
+                    self.rate.set_send_bitrate(estimate, now);
                 } else {
                     self.rate.delay_based(estimate);
                 }
@@ -981,9 +1130,10 @@ impl VideoSender {
                 .started
                 .is_some_and(|started| now.saturating_duration_since(started) >= FEEDBACK_WAIT)
         {
-            self.enter_fallback();
+            self.enter_fallback(now);
         }
         let moved = self.rate.tick(now).is_some();
+        self.update_camera_repairs(now);
         if self.probing && self.started.is_some() {
             // No periodic probe in the region before feedback shows the far end measures it.
             let alr_start = self.alr.start().filter(|_| self.feedback_seen);
@@ -1010,6 +1160,7 @@ impl VideoSender {
         self.pacer.clear();
         self.history.clear();
         self.keyframe_queued = None;
+        self.keyframe_left = None;
     }
 
     /// The pacer made no progress for half a second.
@@ -1033,6 +1184,138 @@ impl VideoSender {
 mod tests {
     use super::*;
     use crate::rtp::{H264_PAYLOAD_TYPE, H264_RTX_PAYLOAD_TYPE, Mode};
+
+    #[test]
+    fn camera_repair_storm_limits_media_and_recovers_without_moving_the_network_estimate() {
+        let start = Instant::now();
+        let mut now = start;
+        let mut sender = VideoSender::new(8, 9, 150_000, 2_500_000, 2_500_000);
+        sender.set_camera_limit(2_500_000);
+        let baseline = sender.bitrate();
+        sender.update_camera_repairs(now);
+        let mut tick = |s: &mut VideoSender, nacks, plis| {
+            now += Duration::from_secs(1);
+            s.nacks += nacks;
+            s.plis += plis;
+            s.packets_sent += 240;
+            s.update_camera_repairs(now);
+        };
+        for (nacks, plis) in [
+            (0, 5),
+            (0, 6),
+            (240, 0),
+            (240, 1),
+            (100, 5),
+            (0, 0),
+            (100, 5),
+        ] {
+            tick(&mut sender, nacks, plis);
+            assert_eq!(sender.media_rate(), baseline);
+        }
+        tick(&mut sender, 115, 4);
+        assert_eq!(sender.bitrate(), baseline);
+        assert_eq!(sender.media_rate(), baseline / 2);
+        for _ in 0..19 {
+            tick(&mut sender, 0, 0);
+        }
+        assert_eq!(sender.media_rate(), baseline / 2);
+        tick(&mut sender, 0, 0);
+        assert!(sender.media_rate() > baseline / 2 && sender.media_rate() < baseline);
+        for _ in 0..40 {
+            tick(&mut sender, 0, 0);
+        }
+        assert_eq!(sender.media_rate(), baseline);
+        for _ in 0..30 {
+            tick(&mut sender, 200, 5);
+        }
+        assert_eq!(sender.media_rate(), sender.minimum);
+        sender.set_camera_limit(250_000);
+        for _ in 0..80 {
+            tick(&mut sender, 0, 0);
+        }
+        assert_eq!(sender.media_rate(), 250_000);
+    }
+
+    #[test]
+    fn a_probe_that_triggers_repairs_backs_off_without_waiting_for_another_keyframe() {
+        let now = Instant::now();
+        let mut control = CameraRepairs::default();
+        control.observe(now, 0, 0, 0, 2_500_000);
+        control.observe(now + Duration::from_millis(500), 124, 91, 2, 2_500_000);
+        assert_eq!(control.ceiling, None);
+        control.observe(now + Duration::from_secs(1), 250, 180, 4, 2_500_000);
+        assert_eq!(control.ceiling, Some(1_250_000));
+        for t in 2..=21 {
+            control.observe(now + Duration::from_secs(t), t * 250, 180, 4, 2_500_000);
+        }
+        assert_eq!(control.ceiling, Some(1_275_000));
+        control.observe(now + Duration::from_millis(21_100), 5275, 188, 4, 2_500_000);
+        assert_eq!(control.ceiling, Some(1_020_000));
+        control.observe(now + Duration::from_millis(21_150), 5290, 201, 4, 2_500_000);
+        assert_eq!(control.ceiling, Some(1_020_000));
+    }
+
+    #[test]
+    fn recurring_camera_losses_reduce_pacing_before_the_next_encoder_tick() {
+        let now = Instant::now();
+        let mut sender = VideoSender::new(8, 9, 150_000, 2_500_000, 2_500_000);
+        sender.set_camera_limit(2_500_000);
+        sender.camera_repairs.lower(now, 1_250_000);
+        let ready = now + Duration::from_secs(3);
+        sender.update_camera_repairs(ready);
+        sender.packets_sent += 40;
+        for (i, budget) in [1_250_000, 1_000_000, 1_000_000].into_iter().enumerate() {
+            let nack = Feedback {
+                nacks: vec![i as u16],
+                ..Feedback::default()
+            };
+            sender.feedback_resolved(&nack, &[], ready + Duration::from_millis(10 * i as u64));
+            assert_eq!(sender.media_rate(), budget);
+            assert_eq!(sender.bitrate(), 2_500_000);
+        }
+    }
+
+    #[test]
+    fn no_camera_repair_limit_for_screen_shares_or_sparse_samples() {
+        let mut now = Instant::now();
+        for camera in [false, true] {
+            let mut sender = VideoSender::new(8, 9, 150_000, 2_500_000, 2_500_000);
+            if camera {
+                sender.set_camera_limit(2_500_000);
+            } else {
+                sender.set_screen_share(true);
+            }
+            sender.update_camera_repairs(now);
+            for _ in 0..15 {
+                now += Duration::from_secs(1);
+                sender.packets_sent += if camera { 8 } else { 240 };
+                sender.nacks += 200;
+                sender.plis += 4;
+                sender.update_camera_repairs(now);
+                assert_eq!(sender.media_rate(), sender.bitrate());
+            }
+        }
+    }
+
+    #[test]
+    fn a_camera_limit_applies_while_the_path_estimate_stays_the_same() {
+        let mut sender = VideoSender::new(8, 9, 150_000, 1_000_000, 2_500_000);
+        let now = Instant::now();
+        let full = sender.encoder_bitrate();
+        let target = sender.bitrate();
+        assert!(full > 150_000);
+        sender.set_camera_limit(150_000);
+        let capped = payload_bitrate(150_000, sender.fps);
+        assert_eq!(sender.media_rate(), 150_000);
+        assert_eq!(sender.tick_rate(now), Some(capped));
+        assert!(capped < 150_000);
+        sender.set_camera_limit(150_000);
+        assert_eq!(sender.tick_rate(now), None);
+        assert_eq!(sender.bitrate(), target);
+        sender.set_camera_limit(2_500_000);
+        assert_eq!(sender.tick_rate(now), Some(full));
+        assert_eq!(sender.media_rate(), target);
+    }
 
     #[test]
     fn a_late_transport_ack_clears_the_loss_before_the_rate_update() {
@@ -1167,6 +1450,26 @@ mod tests {
         assert!(sender.feedback(&pli, &mut wire, left + Duration::from_millis(600)));
     }
 
+    #[test]
+    fn loss_only_fallback_respects_a_receiver_limit_between_rate_ticks() {
+        let mut wire = Transport::new(Mode::Aes256GcmRtpSize, &[5u8; 32]);
+        let mut sender = VideoSender::new(10, 11, 500_000, CALL_START_BITRATE, 9_000_000);
+        sender.set_screen_share(true);
+        let first = Instant::now();
+        sender
+            .offer_plain(&[0, 0, 0, 1, 0x65, 1, 2, 3], 0, true, first)
+            .unwrap();
+        sender.tick_rate(first + Duration::from_millis(1900));
+        let report = Feedback {
+            bitrate: Some(4_200_000),
+            ..Feedback::default()
+        };
+        sender.feedback(&report, &mut wire, first + Duration::from_millis(1950));
+        sender.tick_rate(first + FEEDBACK_WAIT);
+        assert!(sender.estimation(None).fallback);
+        assert_eq!(sender.bitrate(), 3_780_000);
+    }
+
     /// No transport-wide feedback two seconds after the first picture: the target goes to the top, and feedback that
     /// comes later brings the estimator back.
     #[test]
@@ -1232,6 +1535,78 @@ mod tests {
         );
         assert_eq!(sender.cwnd.outstanding(), wire.sent.in_flight());
         assert_eq!(sender.cwnd.outstanding(), bytes_sent);
+    }
+
+    /// Return the timestamp from each RTP header that actually left the pacer.
+    fn send_test_picture(
+        sender: &mut VideoSender,
+        wire: &mut Transport,
+        now: Instant,
+        timestamp: u32,
+    ) -> u32 {
+        let data = [0, 0, 0, 1, 0x65, 0x44, 0x55, 0x66];
+        assert!(sender.offer_plain(&data, timestamp, true, now).unwrap());
+        let mut sent = Vec::new();
+        sender
+            .flush(now + Duration::from_millis(2), wire, |packet| {
+                sent.push(u32::from_be_bytes(packet[4..8].try_into().unwrap()));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(sent.len(), 1);
+        sent[0]
+    }
+
+    #[test]
+    fn live_source_switch_keeps_the_rtp_clock_and_the_new_capture_cadence() {
+        let mut sender = VideoSender::new(10, 11, 500_000, CALL_START_BITRATE, 9_000_000);
+        sender.set_screen_share(true);
+        sender.set_probing(false);
+        let mut wire = Transport::new(Mode::Aes256GcmRtpSize, &[2; 32]);
+        let start = Instant::now();
+        let last = 280 * 90_000;
+        assert_eq!(send_test_picture(&mut sender, &mut wire, start, last), last);
+
+        // The replacement worker has a new time origin. A 120 ms capture gap
+        // advances the same SSRC by 10,800 ticks, even when its first frame is late.
+        sender.reconfigure_limits(500_000, 9_000_000, 60, start + Duration::from_millis(5));
+        let switched = start + Duration::from_millis(120);
+        let first = send_test_picture(&mut sender, &mut wire, switched, 3600);
+        assert_eq!(first, last + 10_800);
+        // A jittery delivery time must not replace the source's 60 fps clock.
+        let next_at = switched + Duration::from_millis(37);
+        let second = send_test_picture(&mut sender, &mut wire, next_at, 5100);
+        assert_eq!(second.wrapping_sub(first), 1500);
+        // A pacer clear without a new capture must leave the translation intact.
+        sender.clear();
+        let third_at = next_at + Duration::from_millis(80);
+        let third = send_test_picture(&mut sender, &mut wire, third_at, 8100);
+        assert_eq!(third.wrapping_sub(second), 3000);
+        for (index, fps) in [30, 60, 60, 30].into_iter().enumerate() {
+            let at = third_at + Duration::from_millis(80 * (index as u64 + 1));
+            sender.reconfigure_limits(500_000, 9_000_000, fps, at);
+            let stamp = send_test_picture(&mut sender, &mut wire, at, 0);
+            assert_eq!(stamp, third + 7200 * (index as u32 + 1));
+        }
+    }
+
+    #[test]
+    fn live_source_switch_allows_rtp_wrap_and_coalesced_restarts() {
+        let mut sender = VideoSender::new(10, 11, 500_000, CALL_START_BITRATE, 9_000_000);
+        sender.set_screen_share(true);
+        sender.set_probing(false);
+        let mut wire = Transport::new(Mode::Aes256GcmRtpSize, &[2; 32]);
+        let start = Instant::now();
+        sender.reconfigure_limits(500_000, 9_000_000, 60, start);
+        let old = u32::MAX - 899;
+        assert_eq!(send_test_picture(&mut sender, &mut wire, start, old), old);
+        sender.reconfigure_limits(500_000, 9_000_000, 60, start + Duration::from_millis(10));
+        sender.reconfigure_limits(500_000, 9_000_000, 60, start + Duration::from_millis(15));
+        let at = start + Duration::from_millis(20);
+        let first = send_test_picture(&mut sender, &mut wire, at, u32::MAX - 299);
+        assert_eq!(first, 900);
+        let next = send_test_picture(&mut sender, &mut wire, at + Duration::from_millis(16), 1200);
+        assert_eq!(next, 2400);
     }
 
     #[test]

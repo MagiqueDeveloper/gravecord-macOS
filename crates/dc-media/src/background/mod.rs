@@ -6,9 +6,9 @@
 //! `selfie_segmentation_landscape.tflite`, 256x144; MediaPipe, Apache-2.0), smooths the mask and mixes. Here the same
 //! model runs on [`tflite`]'s CPU interpreter and the same smoothing and mixing run in [`composite`].
 //!
-//! The model is not bundled (nothing from the official build is). It is looked up
-//! by file name in the folders [`set_model_dirs`] names; without it [`available`] is false, the app hides the
-//! choice as the official client does when its engine lacks the filter, and frames pass through untouched.
+//! The app ships Google's unmodified MediaPipe models under `app/assets/models`. Manual model folders take
+//! priority. A worker loads only the model it needs. If neither shape can load, the grid is hidden and frames
+//! pass through unchanged.
 //!
 //! Capture never waits for the model (the graph's `FlowLimiterCalculator`): each frame hands its downscaled copy to a
 //! worker thread, replacing one not yet taken, and is mixed with the newest mask the worker has finished. Until the
@@ -57,9 +57,7 @@ impl PartialEq for Background {
 struct Setting {
     background: Mutex<Background>,
     generation: AtomicU64,
-    dirs: Mutex<Vec<PathBuf>>,
-    /// The outcome of the one load since the folders were set: `Some(None)` is a load that found nothing usable.
-    models: Mutex<Option<Option<Arc<Models>>>>,
+    models: Mutex<Models>,
 }
 
 fn setting() -> &'static Setting {
@@ -67,8 +65,7 @@ fn setting() -> &'static Setting {
     SETTING.get_or_init(|| Setting {
         background: Mutex::new(Background::None),
         generation: AtomicU64::new(0),
-        dirs: Mutex::new(Vec::new()),
-        models: Mutex::new(None),
+        models: Mutex::new(Models::default()),
     })
 }
 
@@ -88,16 +85,14 @@ pub fn background() -> Background {
     lock(&setting().background).clone()
 }
 
-/// The folders searched for the model files, first match wins.
+/// Register manual locations and the packaged fallback in priority order.
 pub fn set_model_dirs(dirs: Vec<PathBuf>) {
-    let setting = setting();
-    *lock(&setting.dirs) = dirs;
-    *lock(&setting.models) = None;
+    *lock(&setting().models) = Models::new(dirs);
 }
 
-/// The model files found, if any.
+/// The first file found for each shape, before validation.
 pub fn model_paths() -> Vec<PathBuf> {
-    let dirs = lock(&setting().dirs).clone();
+    let dirs = lock(&setting().models).dirs.clone();
     [MODEL_LANDSCAPE, MODEL_GENERAL]
         .iter()
         .filter_map(|name| {
@@ -108,68 +103,94 @@ pub fn model_paths() -> Vec<PathBuf> {
         .collect()
 }
 
-/// The loaded models: the landscape one for wide frames, the general one for the rest; either may stand in.
+/// Remember a failed lookup so an unavailable filter never reads files on every frame.
+/// A camera interpreter owns the weights. The last one releases them when it stops.
+#[derive(Default)]
+enum Slot {
+    #[default]
+    Unchecked,
+    Missing,
+    Ready(std::sync::Weak<tflite::Model>),
+}
+
+impl Slot {
+    fn resolve(&mut self, dirs: &[PathBuf], name: &str) -> Option<Arc<tflite::Model>> {
+        match self {
+            Self::Missing => return None,
+            Self::Ready(model) => {
+                if let Some(model) = model.upgrade() {
+                    return Some(model);
+                }
+            }
+            Self::Unchecked => {}
+        }
+        for path in dirs
+            .iter()
+            .map(|dir| dir.join(name))
+            .filter(|p| p.is_file())
+        {
+            // A broken override must not hide a good copy later in the search path.
+            let loaded = std::fs::read(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| {
+                    std::panic::catch_unwind(|| tflite::Model::parse(&bytes))
+                        .map_err(|_| "invalid segmentation model".to_owned())?
+                        .map_err(|e| e.0)
+                });
+            match loaded {
+                Ok(model) => {
+                    let model = Arc::new(model);
+                    *self = Self::Ready(Arc::downgrade(&model));
+                    return Some(model);
+                }
+                Err(error) => {
+                    tracing::warn!("segmentation model {} refused: {error}", path.display())
+                }
+            }
+        }
+        *self = Self::Missing;
+        None
+    }
+}
+
+/// Load just the model for this camera's shape. Either can stand in for the other.
+#[derive(Default)]
 pub struct Models {
-    general: Option<Arc<tflite::Model>>,
-    landscape: Option<Arc<tflite::Model>>,
+    dirs: Vec<PathBuf>,
+    general: Slot,
+    landscape: Slot,
 }
 
 impl Models {
-    fn load(dirs: &[PathBuf]) -> Option<Self> {
-        let read = |name: &str| -> Option<Arc<tflite::Model>> {
-            let path = dirs
-                .iter()
-                .map(|dir| dir.join(name))
-                .find(|path| path.is_file())?;
-            match std::fs::read(&path)
-                .map_err(|e| e.to_string())
-                .and_then(|bytes| tflite::Model::parse(&bytes).map_err(|e| e.0))
-            {
-                Ok(model) => Some(Arc::new(model)),
-                Err(error) => {
-                    tracing::warn!("segmentation model {} refused: {error}", path.display());
-                    None
-                }
-            }
-        };
-        let models = Self {
-            general: read(MODEL_GENERAL),
-            landscape: read(MODEL_LANDSCAPE),
-        };
-        (models.general.is_some() || models.landscape.is_some()).then_some(models)
+    fn new(dirs: Vec<PathBuf>) -> Self {
+        Self {
+            dirs,
+            ..Self::default()
+        }
     }
 
-    /// The model the official graph's `model_selection` would pick for a frame of this shape.
-    fn pick(&self, width: usize, height: usize) -> Option<Arc<tflite::Model>> {
-        let wide = width as f32 >= height as f32 * 1.5;
-        let (first, second) = if wide {
-            (&self.landscape, &self.general)
+    fn pick(&mut self, width: usize, height: usize) -> Option<Arc<tflite::Model>> {
+        if width as f32 >= height as f32 * 1.5 {
+            self.landscape
+                .resolve(&self.dirs, MODEL_LANDSCAPE)
+                .or_else(|| self.general.resolve(&self.dirs, MODEL_GENERAL))
         } else {
-            (&self.general, &self.landscape)
-        };
-        first.as_ref().or(second.as_ref()).cloned()
+            self.general
+                .resolve(&self.dirs, MODEL_GENERAL)
+                .or_else(|| self.landscape.resolve(&self.dirs, MODEL_LANDSCAPE))
+        }
+    }
+
+    fn available(&mut self) -> bool {
+        matches!(self.landscape, Slot::Ready(_))
+            || matches!(self.general, Slot::Ready(_))
+            || self.pick(16, 9).is_some()
     }
 }
 
-fn models() -> Option<Arc<Models>> {
-    let setting = setting();
-    let mut slot = lock(&setting.models);
-    if let Some(loaded) = slot.as_ref() {
-        return loaded.clone();
-    }
-    let dirs = lock(&setting.dirs).clone();
-    // A file that is not what its name says must not take the application down: a parser fault is a failed load.
-    let loaded = std::panic::catch_unwind(|| Models::load(&dirs))
-        .ok()
-        .flatten()
-        .map(Arc::new);
-    *slot = Some(loaded.clone());
-    loaded
-}
-
-/// Whether the segmentation model is present and loads: the engine's `supports(VIDEO_BACKGROUND_FILTER)`.
+/// Whether a model could be loaded from the configured folders.
 pub fn available() -> bool {
-    models().is_some()
+    lock(&setting().models).available()
 }
 
 /// Turns a model input (RGB 0..1 at the model's size) into a mask at the model's output size.
@@ -218,7 +239,7 @@ impl Worker {
         let thread = std::thread::Builder::new()
             .name("dc-media-segment".into())
             .spawn(move || {
-                let mut previous: Option<Vec<f32>> = None;
+                let mut previous: Option<Arc<Mask>> = None;
                 let scale = output.0 as f32 / frame.0.max(1) as f32;
                 loop {
                     let job = {
@@ -254,12 +275,13 @@ impl Worker {
                     if let Some(previous) = &previous {
                         composite::smooth_with_previous(
                             &mut mask.values,
-                            previous,
+                            &previous.values,
                             composite::SMOOTHING_RATIO,
                         );
                     }
-                    previous = Some(mask.values.clone());
-                    *lock(&worker.latest) = Some(Arc::new(mask));
+                    let mask = Arc::new(mask);
+                    previous = Some(mask.clone());
+                    *lock(&worker.latest) = Some(mask);
                     worker.finished.fetch_add(1, Ordering::AcqRel);
                 }
             })
@@ -287,7 +309,12 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Release);
+        // Change the stop condition under the waiter's lock so a wake cannot be lost between the check and wait.
+        {
+            let mut pending = lock(&self.shared.pending);
+            self.shared.stop.store(true, Ordering::Release);
+            *pending = None;
+        }
         self.shared.wake.notify_all();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -295,17 +322,22 @@ impl Drop for Worker {
     }
 }
 
+/// Keep only the buffers for the active effect. A cached fitted photo is one
+/// full RGBA frame, in addition to any storage the blur or player needs.
+#[derive(Default)]
+enum Scratch {
+    #[default]
+    Empty,
+    Blur(BlurBuffers, Vec<u8>),
+    Image(Arc<Picture>, Vec<u8>),
+    Waiting(Vec<u8>),
+}
+
 /// Applies the chosen background to one camera's frames. Owned by the camera pipeline.
 pub struct Processor {
     worker: Option<Worker>,
     frame: (usize, usize),
-    input: Vec<f32>,
-    blur: BlurBuffers,
-    behind: Vec<u8>,
-    /// The cover-fitted picture and what it was made from.
-    image: Option<(Arc<Picture>, usize, usize, Vec<u8>)>,
-    /// The clip frame in use, at the frame's size.
-    shown: Option<Arc<Vec<u8>>>,
+    scratch: Scratch,
     /// A stand-in segmenter for tests.
     segment: Option<MakeSegmenter>,
 }
@@ -321,11 +353,7 @@ impl Processor {
         Self {
             worker: None,
             frame: (0, 0),
-            input: Vec::new(),
-            blur: BlurBuffers::default(),
-            behind: Vec::new(),
-            image: None,
-            shown: None,
+            scratch: Scratch::Empty,
             segment: None,
         }
     }
@@ -343,17 +371,20 @@ impl Processor {
             return true;
         }
         self.worker = None;
+        self.scratch = Scratch::Empty;
         self.frame = (width, height);
         let made = match self.segment.as_mut() {
             Some(make) => Some(make()),
-            None => models().and_then(|models| {
-                let model = models.pick(width, height)?;
-                let (ih, iw) = model.input_size();
-                let (oh, ow) = model.output_size();
-                let mut interpreter = tflite::Interpreter::new(model);
-                let segment: Segment = Box::new(move |rgb| interpreter.run(rgb).to_vec());
-                Some((segment, (iw, ih), (ow, oh)))
-            }),
+            None => {
+                let model = lock(&setting().models).pick(width, height);
+                model.map(|model| {
+                    let (ih, iw) = model.input_size();
+                    let (oh, ow) = model.output_size();
+                    let mut interpreter = tflite::Interpreter::new(model);
+                    let segment: Segment = Box::new(move |rgb| interpreter.run(rgb).to_vec());
+                    (segment, (iw, ih), (ow, oh))
+                })
+            }
         };
         match made {
             Some((segment, input, output)) => {
@@ -390,6 +421,7 @@ impl Processor {
             || height == 0
         {
             self.worker = None;
+            self.scratch = Scratch::Empty;
             return false;
         }
         if !self.ensure_worker(width, height) {
@@ -403,31 +435,38 @@ impl Processor {
             return false;
         }
         let (iw, ih) = worker.input;
-        composite::model_input(rgba, width, height, iw, ih, &mut self.input);
-        worker.submit(std::mem::take(&mut self.input));
+        let mut input = Vec::new();
+        composite::model_input(rgba, width, height, iw, ih, &mut input);
+        worker.submit(input);
         let mask = worker
             .latest()
             .unwrap_or_else(|| Arc::new(Mask::background(1, 1)));
         let frame = &mut rgba[..width * height * 4];
+        let animated;
         let behind: &[u8] = match background {
             Background::None => return false,
             Background::Blur => {
+                if !matches!(self.scratch, Scratch::Blur(..)) {
+                    self.scratch = Scratch::Blur(BlurBuffers::default(), Vec::new());
+                }
+                let Scratch::Blur(buffers, pixels) = &mut self.scratch else {
+                    unreachable!()
+                };
                 composite::blur(
                     frame,
                     width,
                     height,
                     &mask,
                     composite::BLUR_ITERATIONS,
-                    &mut self.blur,
-                    &mut self.behind,
+                    buffers,
+                    pixels,
                 );
-                &self.behind
+                pixels
             }
             Background::Image(picture) => {
-                let fresh = self.image.as_ref().is_some_and(|(source, w, h, _)| {
-                    Arc::ptr_eq(source, picture) && (*w, *h) == (width, height)
-                });
-                if !fresh {
+                // A change of frame dimensions also resets scratch in ensure_worker.
+                if !matches!(&self.scratch, Scratch::Image(source, _) if Arc::ptr_eq(source, picture))
+                {
                     let rgba_source = picture.to_rgba().unwrap_or_default();
                     let fitted = composite::cover(
                         &rgba_source,
@@ -436,40 +475,33 @@ impl Processor {
                         width,
                         height,
                     );
-                    self.image = Some((picture.clone(), width, height, fitted));
+                    self.scratch = Scratch::Image(picture.clone(), fitted);
                 }
-                match &self.image {
-                    Some((_, _, _, fitted)) => fitted,
-                    None => return false,
-                }
+                let Scratch::Image(_, pixels) = &self.scratch else {
+                    unreachable!()
+                };
+                pixels
             }
             Background::Animated(animation) => {
                 animation.want(width, height);
-                let Some((_, size, pixels)) = animation.current() else {
-                    // Until the first frame is decoded the room is black, never the unprocessed camera.
-                    self.behind.clear();
-                    self.behind.resize(width * height * 4, 0);
-                    composite::light_wrap(
-                        frame,
-                        width,
-                        height,
-                        &self.behind,
-                        &mask,
-                        composite::CONFIDENCE_THRESHOLD,
-                    );
-                    return true;
-                };
-                if size == (width, height) {
-                    self.shown = Some(pixels);
+                if let Some((_, size, pixels)) = animation.current() {
+                    self.scratch = Scratch::Empty;
+                    // Borrow this frame only until it has been composited.
+                    animated = if size == (width, height) {
+                        pixels
+                    } else {
+                        Arc::new(composite::cover(&pixels, size.0, size.1, width, height))
+                    };
+                    &animated
                 } else {
-                    // The first frames, decoded before the player knew this size.
-                    self.shown = Some(Arc::new(composite::cover(
-                        &pixels, size.0, size.1, width, height,
-                    )));
-                }
-                match &self.shown {
-                    Some(pixels) => pixels,
-                    None => return false,
+                    // No decoded frame yet. Keep the room black.
+                    if !matches!(self.scratch, Scratch::Waiting(_)) {
+                        self.scratch = Scratch::Waiting(vec![0; width * height * 4]);
+                    }
+                    let Scratch::Waiting(black) = &self.scratch else {
+                        unreachable!()
+                    };
+                    black
                 }
             }
         };
@@ -670,6 +702,67 @@ mod tests {
         assert_eq!(background(), Background::Blur);
         set_background(Background::None);
         assert_eq!(background(), Background::None);
+    }
+
+    #[test]
+    fn models_only_live_while_in_use_and_reload_for_the_next_camera() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../app/assets/models");
+        let mut models = Models::new(vec![path]);
+        let wide = models.pick(1280, 720).unwrap();
+        assert_eq!(wide.input_size(), (144, 256));
+        assert!(matches!(models.general, Slot::Unchecked));
+        assert!(Arc::ptr_eq(&wide, &models.pick(1920, 1080).unwrap()));
+        let weak = Arc::downgrade(&wide);
+        drop(wide);
+        assert!(weak.upgrade().is_none());
+        assert!(models.available());
+        assert_eq!(models.pick(640, 480).unwrap().input_size(), (256, 256));
+        assert_eq!(models.pick(1920, 1080).unwrap().input_size(), (144, 256));
+    }
+
+    #[test]
+    fn invalid_override_falls_back_and_either_shape_can_stand_in() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../app/assets/models");
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temporary =
+            std::env::temp_dir().join(format!("dc-models-{}-{unique}", std::process::id()));
+        std::fs::create_dir(&temporary).unwrap();
+        std::fs::write(temporary.join(MODEL_LANDSCAPE), b"broken").unwrap();
+        std::fs::copy(root.join(MODEL_GENERAL), temporary.join(MODEL_GENERAL)).unwrap();
+        let mut models = Models::new(vec![temporary.clone(), root]);
+        assert_eq!(models.pick(1920, 1080).unwrap().input_size(), (144, 256));
+        let mut manual = Models::new(vec![temporary.clone()]);
+        assert_eq!(manual.pick(1920, 1080).unwrap().input_size(), (256, 256));
+        std::fs::remove_file(temporary.join(MODEL_LANDSCAPE)).unwrap();
+        std::fs::remove_file(temporary.join(MODEL_GENERAL)).unwrap();
+        std::fs::remove_dir(temporary).unwrap();
+    }
+
+    #[test]
+    fn switching_effects_releases_previous_frames_and_none_stops_the_worker() {
+        let mut processor = halves();
+        let image = picture([0, 0, 255], 32, 18);
+        let mut pixels = frame([120, 90, 80]);
+        assert!(processor.apply_with(&Background::Image(image.clone()), &mut pixels, W, H));
+        assert!(
+            matches!(&processor.scratch, Scratch::Image(_, pixels) if pixels.len() == W * H * 4)
+        );
+        assert_eq!(Arc::strong_count(&image), 2);
+        assert!(processor.apply_with(&Background::Blur, &mut pixels, W, H));
+        assert!(
+            matches!(&processor.scratch, Scratch::Blur(_, pixels) if pixels.len() == W * H * 4)
+        );
+        assert_eq!(Arc::strong_count(&image), 1);
+        assert!(!processor.apply_with(&Background::None, &mut pixels, W, H));
+        assert!(processor.worker.is_none());
+        assert!(matches!(processor.scratch, Scratch::Empty));
+        assert!(processor.apply_with(&Background::Image(image.clone()), &mut pixels, W, H));
+        let mut small = vec![0; W * H];
+        assert!(processor.apply_with(&Background::Image(image), &mut small, W / 2, H / 2));
+        assert!(matches!(&processor.scratch, Scratch::Image(_, pixels) if pixels.len() == W * H));
     }
 
     #[test]

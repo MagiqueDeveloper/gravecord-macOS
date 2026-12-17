@@ -26,7 +26,11 @@ use tracing::{debug, warn};
 /// A sound file this long or longer is not a UI sound; decoding stops there.
 const MAX_SECONDS: usize = 30;
 /// An audio attachment is decoded up to this long (module 153440 plays any length; the clip is held in memory).
-const ATTACHMENT_MAX_SECONDS: usize = 600;
+pub const ATTACHMENT_MAX_SECONDS: usize = 600;
+/// The read-ahead buffer of a streamed decode. An MP4 demuxer skipping a box (the media data, on its way to the index)
+/// seeks most of the way and reads the box's last bytes, up to twice this many, instead of seeking past it all; a
+/// caller streaming a file that is still arriving has those bytes in before the index is wanted.
+pub const STREAM_READ_AHEAD: usize = 64 * 1024;
 
 /// `outputChannel` (module 257645).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,6 +196,209 @@ fn decode_with<B: AsRef<[u8]> + Send + Sync + 'static>(
         channels,
         samples,
     })
+}
+
+/// A file that may still be arriving, as symphonia's media source: its reads wait for the bytes.
+struct Streamed<R> {
+    inner: R,
+    len: Option<u64>,
+}
+
+impl<R: std::io::Read> std::io::Read for Streamed<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+impl<R: std::io::Seek> std::io::Seek for Streamed<R> {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(to)
+    }
+}
+
+impl<R: std::io::Read + std::io::Seek + Send + Sync> symphonia::core::io::MediaSource for Streamed<R> {
+    fn is_seekable(&self) -> bool {
+        true
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        self.len
+    }
+}
+
+/// Mixes interleaved frames down to mono and resamples them linearly to 48 kHz as they come, as [`render`] does to a
+/// whole sound.
+struct MonoResampler {
+    rate: u32,
+    /// Where the next output sample falls, in source frames after `carry`.
+    position: f64,
+    /// The last frame of the previous block, which the next block's first output may lean on.
+    carry: Option<f32>,
+    block: Vec<f32>,
+}
+
+impl MonoResampler {
+    fn new(rate: u32) -> Self {
+        Self {
+            rate,
+            position: 0.,
+            carry: None,
+            block: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, interleaved: &[f32], channels: usize, out: &mut Vec<f32>) {
+        let channels = channels.max(1);
+        self.block.clear();
+        self.block.extend(self.carry);
+        self.block.extend(
+            interleaved
+                .chunks_exact(channels)
+                .map(|frame| frame.iter().sum::<f32>() / channels as f32),
+        );
+        if self.block.len() < 2 {
+            self.carry = self.block.last().copied();
+            return;
+        }
+        let step = f64::from(self.rate) / 48_000.;
+        let last = self.block.len() - 1;
+        while self.position < last as f64 {
+            let first = self.position.floor() as usize;
+            let fraction = (self.position - first as f64) as f32;
+            let (a, b) = (self.block[first], self.block[first + 1]);
+            out.push((a + (b - a) * fraction).clamp(-1.0, 1.0));
+            self.position += step;
+        }
+        self.position -= last as f64;
+        self.carry = Some(self.block[last]);
+    }
+}
+
+/// Decodes the sound of a file that may still be arriving (`reader`'s reads wait for its bytes) to mono 48 kHz samples,
+/// handing them to `sink` packet by packet as they are decoded, up to the attachment limit. `sink` returning `false`
+/// stops the decoding. `len` is the length the demuxer scans for top-level boxes: the whole file, or just through an
+/// MP4's index when that comes before the media data, so opening it never reads the media data's end. Once samples
+/// came out, a demuxer error ends the sound where it is (reading past a shortened `len` ends that way).
+pub fn decode_stream<R>(
+    reader: R,
+    len: Option<u64>,
+    sink: impl FnMut(&[f32]) -> bool,
+) -> Result<(), &'static str>
+where
+    R: std::io::Read + std::io::Seek + Send + Sync + 'static,
+{
+    decode_source(Box::new(Streamed { inner: reader, len }), sink)
+}
+
+/// Read interleaved audio in file order. In particular, seeking to
+/// Matroska's cues at the end would stall playback of the opening frames
+/// until the last byte arrived. The VOD player seeks in the decoded clip.
+pub fn decode_sequential<R: std::io::Read + Send + Sync + 'static>(
+    reader: R,
+    sink: impl FnMut(&[f32]) -> bool,
+) -> Result<(), &'static str> {
+    decode_source(
+        Box::new(symphonia::core::io::ReadOnlySource::new(reader)),
+        sink,
+    )
+}
+
+fn decode_source(
+    source: Box<dyn symphonia::core::io::MediaSource>,
+    mut sink: impl FnMut(&[f32]) -> bool,
+) -> Result<(), &'static str> {
+    let source = MediaSourceStream::new(
+        source,
+        symphonia::core::io::MediaSourceStreamOptions {
+            buffer_len: STREAM_READ_AHEAD,
+        },
+    );
+    let probed = symphonia::default::get_probe()
+        .format(
+            &Hint::new(),
+            source,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|_| "Not a sound file")?;
+    let mut format = probed.format;
+    let track = format
+        .tracks()
+        .iter()
+        .find(|track| track.codec_params.codec != CODEC_TYPE_NULL)
+        .ok_or("The file has no audio track")?;
+    let track_id = track.id;
+    let limit = ATTACHMENT_MAX_SECONDS * 48_000;
+    let mut written = 0usize;
+    let mut out = Vec::new();
+    if track.codec_params.codec == symphonia::core::codecs::CODEC_TYPE_OPUS {
+        const CHANNELS: usize = 2;
+        let mut decoder = opus2::Decoder::new(48_000, opus2::Channels::Stereo)
+            .map_err(|_| "The Opus decoder is unavailable")?;
+        let mut frame = vec![0f32; 5760 * CHANNELS];
+        let mut mono = MonoResampler::new(48_000);
+        loop {
+            let packet = match format.next_packet() {
+                Ok(packet) => packet,
+                Err(DecodeError::IoError(_)) | Err(DecodeError::ResetRequired) => break,
+                Err(_) if written > 0 => break,
+                Err(_) => return Err("The sound file is damaged"),
+            };
+            if packet.track_id() != track_id {
+                continue;
+            }
+            if let Ok(count) = decoder.decode_float(&packet.data, &mut frame, false) {
+                out.clear();
+                mono.push(&frame[..count * CHANNELS], CHANNELS, &mut out);
+                written += out.len();
+                if !sink(&out) || written > limit {
+                    break;
+                }
+            }
+        }
+        return Ok(());
+    }
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .map_err(|_| "The sound file's codec is unavailable")?;
+    let mut mono: Option<MonoResampler> = None;
+    let mut converted: Option<SampleBuffer<f32>> = None;
+    loop {
+        let packet = match format.next_packet() {
+            Ok(packet) => packet,
+            Err(DecodeError::IoError(_)) | Err(DecodeError::ResetRequired) => break,
+            Err(_) if written > 0 => break,
+            Err(_) => return Err("The sound file is damaged"),
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        let buffer = match decoder.decode(&packet) {
+            Ok(buffer) => buffer,
+            // A bad frame is skipped, as players do.
+            Err(DecodeError::DecodeError(_)) => continue,
+            Err(_) => return Err("The sound file is damaged"),
+        };
+        let spec = *buffer.spec();
+        let fits = converted
+            .as_ref()
+            .is_some_and(|held| held.capacity() >= buffer.capacity() * spec.channels.count());
+        if !fits {
+            converted = Some(SampleBuffer::<f32>::new(buffer.capacity() as u64, spec));
+        }
+        let Some(interleaved) = converted.as_mut() else {
+            continue;
+        };
+        interleaved.copy_interleaved_ref(buffer);
+        let resampler = mono.get_or_insert_with(|| MonoResampler::new(spec.rate));
+        out.clear();
+        resampler.push(interleaved.samples(), spec.channels.count(), &mut out);
+        written += out.len();
+        if !sink(&out) || written > limit {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// A sound being played or about to be: `stop()` ends it, and one that never started never will.
@@ -571,6 +778,25 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_streaming_resampler_mixes_to_mono_and_keeps_the_rate() {
+        let mut same = super::MonoResampler::new(48_000);
+        let mut out = Vec::new();
+        // Stereo frames (1, 0) mix to 0.5; blocks join without a seam.
+        for _ in 0..10 {
+            same.push(&[1.0, 0.0].repeat(480), 2, &mut out);
+        }
+        assert!((out.len() as i64 - 4800).abs() <= 1, "{}", out.len());
+        assert!(out.iter().all(|sample| (sample - 0.5).abs() < 1e-6));
+        let mut down = super::MonoResampler::new(44_100);
+        let mut resampled = Vec::new();
+        for _ in 0..100 {
+            down.push(&[0.25; 441], 1, &mut resampled);
+        }
+        // One second of 44.1 kHz is one second of 48 kHz.
+        assert!((resampled.len() as i64 - 48_000).abs() <= 2, "{}", resampled.len());
+    }
+
     use super::*;
 
     /// Silent MPEG-1 Layer III frames: 44.1 kHz, 128 kbit/s, no CRC, no padding (417 bytes each). A header, then a

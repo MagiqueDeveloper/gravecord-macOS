@@ -88,7 +88,7 @@ impl Root {
             return;
         };
         open.select_open = false;
-        if open.guild == guild {
+        if open.guild == guild || open.saving.is_some() {
             cx.notify();
             return;
         }
@@ -98,12 +98,20 @@ impl Root {
             open.pending = back;
         }
         open.guild = guild;
-        open.bio_edit = super::BioEdit::default();
+        open.bio_edit = super::InlineEdit::default();
+        open.name_edit = super::InlineEdit::default();
         let kept_widgets = std::mem::take(&mut open.saved.widgets);
         open.saved = super::Saved::default();
         open.saved.widgets = kept_widgets;
         open.avatar_image = None;
-        open.banner_image = None;
+        open.banner_image = open
+            .pending
+            .banner
+            .as_ref()
+            .and_then(Option::as_ref)
+            .and_then(|picked| crate::ui::unread_dms::decode_data_image(&picked.image_uri));
+        open.banner_menu_open = false;
+        open.avatar_menu_open = false;
         open.picker = None;
         open.banner_color = None;
         open.styles = None;
@@ -114,8 +122,9 @@ impl Root {
         open.widget_confirm_remove = None;
         open.error = None;
         let shown = match (&open.pending.global_name, &open.pending.nickname, guild) {
-            (_, Some(Some(pending)), Some(_)) => pending.clone(),
-            (Some(Some(pending)), _, None) => pending.clone(),
+            (_, Some(pending), Some(_)) | (Some(pending), _, None) => {
+                pending.clone().unwrap_or_default()
+            }
             (_, _, Some(_)) => nick.unwrap_or_else(|| me.display_name().to_owned()),
             _ => me.display_name().to_owned(),
         };
@@ -127,7 +136,7 @@ impl Root {
         pronouns.update(cx, |editor, _| editor.set_text(&pronouns_text));
         let route = super::profile_route(me.id, guild);
         let _ = self.requests.send(Request::Fetch {
-            key: format!("{}profile", super::FETCH_PREFIX),
+            key: open.profile_fetch.start(),
             route,
         });
         cx.notify();

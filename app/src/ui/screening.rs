@@ -1,15 +1,22 @@
 //! Pending-member composer and member verification: 678655, 93895, 408213; P.T. screening DOM captures.
-use super::{Root, color, icon};
+use super::{Root, color, editor_style, icon};
+use crate::editor::{Editor, EditorEvent};
 use crate::ui::motion::Posed as _;
 use crate::{net::Request, parity::Parity};
 use dc_state::Id;
-use gpui::{AnyElement, Context, FontWeight, IntoElement, ScrollHandle, div, prelude::*, px};
+use gpui::{
+    AnyElement, Context, Entity, Focusable, FontWeight, IntoElement, ScrollHandle, Subscription,
+    div, prelude::*, px,
+};
 use serde_json::{Value, json};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) struct Screening {
     guild: Id,
+    name: Option<String>,
+    application: bool,
+    inputs: BTreeMap<usize, (Entity<Editor>, Subscription)>,
     form: Option<Value>,
     accepted: BTreeSet<usize>,
     /// Answers to the other field types, by field index: a string for TEXT_INPUT and PARAGRAPH, the chosen index
@@ -38,9 +45,32 @@ fn answered(
             .get(&index)
             .and_then(Value::as_str)
             .is_some_and(|text| !text.trim().is_empty()),
-        Some("MULTIPLE_CHOICE") => responses.get(&index).is_some_and(Value::is_u64),
+        Some("MULTIPLE_CHOICE") => responses
+            .get(&index)
+            .and_then(Value::as_u64)
+            .is_some_and(|i| {
+                field["values"]
+                    .as_array()
+                    .is_some_and(|choices| i < choices.len() as u64)
+            }),
         _ => false,
     }
+}
+
+fn valid_form(form: &Value) -> bool {
+    !form["version"].is_null() && form["form_fields"].is_array()
+}
+
+fn verification_route(guild: Id, with_guild: bool, code: Option<&str>) -> String {
+    let mut route = format!("/guilds/{guild}/member-verification?with_guild={with_guild}");
+    if let Some(code) = code
+        .and_then(|key| key.split('?').next())
+        .filter(|code| !code.is_empty())
+    {
+        route.push_str("&invite_code=");
+        route.extend(url::form_urlencoded::byte_serialize(code.as_bytes()));
+    }
+    route
 }
 
 fn submission(
@@ -48,6 +78,9 @@ fn submission(
     accepted: &BTreeSet<usize>,
     responses: &BTreeMap<usize, Value>,
 ) -> Option<Value> {
+    if !valid_form(form) {
+        return None;
+    }
     let fields = form["form_fields"].as_array()?;
     if !fields
         .iter()
@@ -246,8 +279,26 @@ impl Root {
 
     pub(super) fn open_screening(&mut self, cx: &mut Context<Self>) {
         let Some(guild) = self.guild else { return };
+        self.open_guild_form(guild, None, None, false, None, cx);
+    }
+
+    /// A non-member has no current server to select. Keep the guild and
+    /// invite on this form and leave the current chat where it is.
+    pub(super) fn open_guild_form(
+        &mut self,
+        guild: Id,
+        name: Option<String>,
+        code: Option<&str>,
+        application: bool,
+        supplied: Option<&Value>,
+        cx: &mut Context<Self>,
+    ) {
+        let with_guild = self.stores.guild(guild).is_none() || self.is_lurking_guild(guild);
         self.screening = Some(Screening {
             guild,
+            name,
+            application,
+            inputs: BTreeMap::new(),
             form: None,
             accepted: BTreeSet::new(),
             responses: BTreeMap::new(),
@@ -256,20 +307,22 @@ impl Root {
             error: None,
             measure_scroll: Cell::new(true),
         });
-        for (prefix, route) in [
-            (
-                "screening-form",
-                format!("/guilds/{guild}/member-verification?with_guild=false"),
-            ),
-            ("screening-preview", format!("/guilds/{guild}/preview")),
-        ] {
+        if let Some(form) = supplied.filter(|f| valid_form(f)) {
+            self.install_screening_fields(guild, form, cx);
+        } else {
             let _ = self.requests.send(Request::Rest {
-                key: Some(format!("{prefix}:{guild}")),
+                key: Some(format!("screening-form:{guild}")),
                 method: reqwest::Method::GET,
-                route,
+                route: verification_route(guild, with_guild, code),
                 body: None,
             });
         }
+        let _ = self.requests.send(Request::Rest {
+            key: Some(format!("screening-preview:{guild}")),
+            method: reqwest::Method::GET,
+            route: format!("/guilds/{guild}/preview"),
+            body: None,
+        });
         let prof_key = super::message_header::profile_key(guild);
         if !self.fetched.contains_key(&prof_key) && self.requested.insert(prof_key.clone()) {
             let _ = self.requests.send(Request::Fetch {
@@ -281,6 +334,81 @@ impl Root {
         cx.notify();
     }
 
+    /// Modules 453016 and 601047 cap short and long answers at 150 and
+    /// 1000 UTF-16 units. Answers stay local until the Submit click.
+    fn install_screening_fields(&mut self, guild: Id, form: &Value, cx: &mut Context<Self>) {
+        let Some(open) = self
+            .screening
+            .as_mut()
+            .filter(|open| open.guild == guild && open.form.is_none())
+        else {
+            return;
+        };
+        if !valid_form(form) {
+            open.error = Some(dc_intl::t("R0RpRX").to_owned());
+            return;
+        }
+        if let Some(name) = form["guild"]["name"].as_str() {
+            open.name = Some(name.to_owned());
+        }
+        open.application |= form["guild"]["features"]
+            .as_array()
+            .is_some_and(|features| {
+                features
+                    .iter()
+                    .any(|feature| feature == "MEMBER_VERIFICATION_MANUAL_APPROVAL")
+            });
+        for (index, field) in form["form_fields"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let paragraph = match field["field_type"].as_str() {
+                Some("TEXT_INPUT") => false,
+                Some("PARAGRAPH") => true,
+                _ => continue,
+            };
+            let editor = cx.new(|cx| {
+                let mut ed = Editor::new(editor_style(), cx);
+                ed.set_keeps_text(true);
+                ed.set_reports_all_edits(true);
+                ed.set_max_utf16(if paragraph { 1000 } else { 150 });
+                if paragraph {
+                    ed.set_enter_inserts_newline(true);
+                } else {
+                    ed.set_scrolling_single_line();
+                }
+                if let Some(hint) = field["placeholder"].as_str() {
+                    ed.set_placeholder(hint.to_owned());
+                }
+                ed
+            });
+            let subscription =
+                cx.subscribe(&editor, move |this, editor, event: &EditorEvent, cx| {
+                    if matches!(event, EditorEvent::Edited)
+                        && let Some(form) = this.screening.as_mut()
+                        && form.guild == guild
+                        && form
+                            .inputs
+                            .get(&index)
+                            .is_some_and(|(input, _)| input == &editor)
+                    {
+                        let text = editor.read(cx).text();
+                        if text.is_empty() {
+                            form.responses.remove(&index);
+                        } else {
+                            form.responses.insert(index, json!(text));
+                        }
+                        cx.notify();
+                    }
+                });
+            open.inputs.insert(index, (editor, subscription));
+        }
+        open.form = Some(form.clone());
+        open.measure_scroll.set(true);
+    }
+
     pub(super) fn screening_fetched(
         &mut self,
         key: &str,
@@ -290,42 +418,50 @@ impl Root {
         if !key.starts_with("screening-") {
             return false;
         }
-        let mut profile_to_prefetch = None;
+        let Some(guild) = key.rsplit(':').next().and_then(|id| id.parse::<Id>().ok()) else {
+            return true;
+        };
+        let ok = report["ok"].as_bool() == Some(true);
         if key.starts_with("screening-preview:") {
-            // A failed preview is not a preview: the card keeps what the guild list already knows.
-            if report["ok"].as_bool() == Some(true) {
+            if ok {
                 self.fetched.insert(key.to_owned(), report.clone());
             }
-        } else if let Some(open) = self.screening.as_mut()
-            && key.rsplit(':').next().and_then(|id| id.parse::<Id>().ok()) == Some(open.guild)
-        {
-            let guild = open.guild;
-            open.sending = false;
-            if report["ok"].as_bool() == Some(true) {
-                if key.starts_with("screening-submit:") {
-                    self.screening = None;
-                } else {
-                    if key.starts_with("screening-form:") && report["body"]["profile"].is_object() {
-                        self.fetched.insert(
-                            super::message_header::profile_key(guild),
-                            report["body"]["profile"].clone(),
-                        );
-                        profile_to_prefetch = Some(guild);
-                    }
-                    open.form = Some(report["body"].clone());
-                    open.measure_scroll.set(true);
+        } else if key.starts_with("screening-submit:") && ok {
+            // Only a response to the explicit PUT can finish this local form.
+            let request = &report["body"];
+            let remembered = self.remember_application(guild, request);
+            if self
+                .screening
+                .as_ref()
+                .is_some_and(|form| form.guild == guild && form.sending)
+            {
+                let name = self.screening.take().and_then(|form| form.name);
+                if remembered
+                    && request["application_status"] == dc_state::guild_join_requests::SUBMITTED
+                {
+                    self.show_application_status(guild, name, cx);
                 }
-            } else {
+            }
+        } else if let Some(open) = self.screening.as_mut().filter(|open| open.guild == guild) {
+            if !ok {
+                open.sending = false;
                 open.error = Some(
                     report["body"]["message"]
                         .as_str()
-                        .unwrap_or("Something went wrong")
+                        .unwrap_or_else(|| dc_intl::t("R0RpRX"))
                         .to_owned(),
                 );
+            } else if key.starts_with("screening-form:") {
+                let form = &report["body"];
+                if form["profile"].is_object() {
+                    self.fetched.insert(
+                        super::message_header::profile_key(guild),
+                        form["profile"].clone(),
+                    );
+                    self.request_guild_profile_images(guild);
+                }
+                self.install_screening_fields(guild, form, cx);
             }
-        }
-        if let Some(guild) = profile_to_prefetch {
-            self.request_guild_profile_images(guild);
         }
         cx.notify();
         true
@@ -393,6 +529,22 @@ impl Root {
             return true;
         };
         if report["ok"].as_bool() != Some(true) {
+            if let Some(modal) = self
+                .join_request_modal
+                .as_mut()
+                .filter(|m| m.guild_id == Some(guild) && m.submitting)
+            {
+                modal.submitting = false;
+                self.put_app_toast(
+                    report["body"]["message"]
+                        .as_str()
+                        .unwrap_or_else(|| dc_intl::t("R0RpRX"))
+                        .to_owned(),
+                    false,
+                    cx,
+                );
+                cx.notify();
+            }
             // A refused removal leaves the old request: Reapply does not go on to the form.
             if kind == "remove" && self.reapply_after_remove == Some(guild) {
                 self.reapply_after_remove = None;
@@ -408,10 +560,20 @@ impl Root {
             "USER_GUILD_JOIN_REQUEST_UPDATE",
             &serde_json::json!({"guildId": guild.to_string(), "request": request}),
         );
-        if kind == "remove"
-            && self.reapply_after_remove.take() == Some(guild)
-            && self.guild == Some(guild)
+        let removed_for_reapply = kind == "remove" && self.reapply_after_remove == Some(guild);
+        if removed_for_reapply {
+            self.reapply_after_remove = None;
+        }
+        if (kind == "reset" || removed_for_reapply)
+            && self
+                .join_request_modal
+                .as_ref()
+                .is_some_and(|m| m.guild_id == Some(guild) && m.submitting)
         {
+            let name = self.join_request_modal.take().and_then(|m| m.guild_name);
+            let code = self.onboarding_prompts.invite_keys.get(&guild).cloned();
+            self.open_guild_form(guild, name, code.as_deref(), true, None, cx);
+        } else if removed_for_reapply && self.guild == Some(guild) {
             self.open_screening(cx);
         }
         cx.notify();
@@ -582,6 +744,124 @@ impl Root {
             .into_any_element()
     }
 
+    fn screening_answer(
+        &self,
+        open: &Screening,
+        index: usize,
+        field: &Value,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let guild = open.guild;
+        if let Some((editor, _)) = open.inputs.get(&index) {
+            let long = field["field_type"] == "PARAGRAPH";
+            let editor = editor.clone();
+            let focus = editor.read(cx).focus_handle(cx);
+            return Some(
+                div()
+                    .id(("screening-text", index))
+                    .w_full()
+                    .min_h(px(if long { 92. } else { 42. }))
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .px(px(12.))
+                    .py(px(9.))
+                    .cursor_text()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(color("--input-border-default"))
+                    .bg(color("--input-background-default"))
+                    .on_click(move |_, window, cx| window.focus(&focus, cx))
+                    .when(!long, |this| this.min_w(px(0.)).overflow_hidden())
+                    .child(editor)
+                    .into_any_element(),
+            );
+        }
+        if field["field_type"] != "MULTIPLE_CHOICE" {
+            return None;
+        }
+        let selected = open.responses.get(&index).and_then(Value::as_u64);
+        let choices =
+            field["values"]
+                .as_array()?
+                .iter()
+                .enumerate()
+                .filter_map(|(option, value)| {
+                    let label = value.as_str()?.to_owned();
+                    let checked = selected == Some(option as u64);
+                    Some(
+                        div()
+                            .id(gpui::SharedString::from(format!(
+                                "screening-choice-{index}-{option}"
+                            )))
+                            .w_full()
+                            .min_h(px(42.))
+                            .px(px(12.))
+                            .py(px(10.))
+                            .rounded(px(8.))
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .bg(color(if checked {
+                                "--background-mod-strong"
+                            } else {
+                                "--background-mod-subtle"
+                            }))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(color("--background-mod-normal")))
+                            .child(
+                                div()
+                                    .size(px(18.))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .border_2()
+                                    .border_color(color(if checked {
+                                        "--text-brand"
+                                    } else {
+                                        "--text-muted"
+                                    }))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(checked, |d| {
+                                        d.child(
+                                            div()
+                                                .size(px(10.))
+                                                .rounded_full()
+                                                .bg(color("--text-brand")),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .text_size(px(15.))
+                                    .line_height(px(20.))
+                                    .child(label),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(open) = this
+                                    .screening
+                                    .as_mut()
+                                    .filter(|open| open.guild == guild && !open.sending)
+                                {
+                                    open.responses.insert(index, json!(option));
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                });
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .children(choices)
+                .into_any_element(),
+        )
+    }
+
     pub(super) fn screening_layer(
         &self,
         window: &gpui::Window,
@@ -592,7 +872,57 @@ impl Root {
             window.request_animation_frame();
         }
         let guild = open.guild;
-        let card = self.invite_preview_sized(guild, None, None, None, 280., cx);
+        let guild_name = open
+            .name
+            .as_deref()
+            .or_else(|| self.stores.guild(guild).map(|g| g.name.as_str()))
+            .or_else(|| {
+                self.fetched
+                    .get(&format!("screening-preview:{guild}"))
+                    .and_then(|r| r["body"]["name"].as_str())
+            })
+            .unwrap_or_default();
+        let card = self
+            .invite_preview_sized(guild, None, open.name.clone(), None, 280., cx)
+            .or_else(|| {
+                if guild_name.is_empty() {
+                    return None;
+                }
+                let description = open
+                    .form
+                    .as_ref()
+                    .and_then(|form| form["description"].as_str())
+                    .unwrap_or_default();
+                Some(
+                    div()
+                        .w_full()
+                        .max_w(px(280.))
+                        .p(px(20.))
+                        .rounded(px(12.))
+                        .bg(color("--background-surface-high"))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(20.))
+                                .line_height(px(24.))
+                                .font_weight(FontWeight(600.))
+                                .text_color(color("--text-strong"))
+                                .child(guild_name.to_owned()),
+                        )
+                        .when(!description.trim().is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .text_size(px(14.))
+                                    .line_height(px(18.))
+                                    .text_color(color("--text-default"))
+                                    .child(description.to_owned()),
+                            )
+                        })
+                        .into_any_element(),
+                )
+            });
         let brand_rgb = self
             .fetched
             .get(&super::message_header::profile_key(guild))
@@ -643,13 +973,13 @@ impl Root {
             )
         };
         let known = self.stores.guild(guild);
-        let manual_approval = known.is_some_and(|g| {
-            g.features
-                .iter()
-                .any(|f| f == "MEMBER_VERIFICATION_MANUAL_APPROVAL")
-        });
+        let manual_approval = open.application
+            || known.is_some_and(|g| {
+                g.features
+                    .iter()
+                    .any(|f| f == "MEMBER_VERIFICATION_MANUAL_APPROVAL")
+            });
         let (heading, subtitle) = if manual_approval {
-            let guild_name = known.map(|g| g.name.as_str()).unwrap_or_default();
             (
                 dc_intl::t!("cgX47Z", guildName = guild_name),
                 dc_intl::t("3smSPP").to_owned(),
@@ -663,9 +993,13 @@ impl Root {
         let form = open.form.as_ref();
         let fields = form.and_then(|form| form["form_fields"].as_array());
         let enabled = !open.sending
-            && form
-                .and_then(|form| submission(form, &open.accepted, &open.responses))
-                .is_some();
+            && form.is_some_and(valid_form)
+            && fields.is_some_and(|fields| {
+                fields
+                    .iter()
+                    .enumerate()
+                    .all(|(index, field)| answered(field, index, &open.accepted, &open.responses))
+            });
         let questions = fields
             .into_iter()
             .flatten()
@@ -673,6 +1007,7 @@ impl Root {
             .map(|(index, field)| {
                 let terms = field["field_type"] == "TERMS";
                 let checked = open.accepted.contains(&index);
+                let response = self.screening_answer(open, index, field, cx);
                 let values: Vec<&str> = field["values"]
                     .as_array()
                     .into_iter()
@@ -716,7 +1051,7 @@ impl Root {
                             )
                     });
                 div()
-                    .mt(px(40.))
+                    .mt(px(if manual_approval { 24. } else { 40. }))
                     .p(px(1.))
                     .text_size(px(16.))
                     .line_height(px(20.))
@@ -732,14 +1067,17 @@ impl Root {
                                 field["label"].as_str().unwrap_or_default().to_owned()
                             }),
                     )
-                    .child(
-                        div()
-                            .px(px(17.))
-                            .py(px(10.))
-                            .rounded(px(8.))
-                            .bg(color("--background-mod-subtle"))
-                            .children(rows),
-                    )
+                    .children(response)
+                    .when(terms, |row| {
+                        row.child(
+                            div()
+                                .px(px(17.))
+                                .py(px(10.))
+                                .rounded(px(8.))
+                                .bg(color("--background-mod-subtle"))
+                                .children(rows),
+                        )
+                    })
                     .when(terms, |row| {
                         row.child(
                             div()
@@ -883,6 +1221,7 @@ impl Root {
                     return;
                 }
                 if let Some(open) = this.screening.as_mut()
+                    && open.guild == guild
                     && !open.sending
                     && let Some(body) = open
                         .form
@@ -973,7 +1312,7 @@ impl Root {
                             .shadow(vec![super::shadow_high()])
                             .flex()
                             .on_click(|_, _, cx| cx.stop_propagation())
-                            .child(left_column)
+                            .when(modal_w >= 680., |panel| panel.child(left_column))
                             .child(right_column)
                             .child(
                                 div()
@@ -1044,6 +1383,22 @@ mod tests {
         assert_eq!(sent["form_fields"][0]["response"], true);
         assert_eq!(sent["form_fields"][1]["values"][0], "Rule two");
     }
+    #[test]
+    fn a_non_member_fetches_the_actual_guild_and_its_invite_without_the_event_query() {
+        assert_eq!(
+            verification_route(42, true, Some("hi&there?event=987")),
+            "/guilds/42/member-verification?with_guild=true&invite_code=hi%26there"
+        );
+        assert_eq!(
+            verification_route(7, false, None),
+            "/guilds/7/member-verification?with_guild=false"
+        );
+        let invalid = json!({"form_fields": [], "version": null});
+        assert!(submission(&invalid, &BTreeSet::new(), &BTreeMap::new()).is_none());
+        let form = json!({"form_fields":[{"field_type":"MULTIPLE_CHOICE","values":["A"],"required":true}], "version":1});
+        assert!(submission(&form, &BTreeSet::new(), &BTreeMap::from([(0, json!(1))])).is_none());
+    }
+
     #[test]
     fn every_field_type_follows_the_official_answer_rule() {
         let none = BTreeMap::new();

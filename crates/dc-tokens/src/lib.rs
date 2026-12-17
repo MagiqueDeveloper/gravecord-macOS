@@ -76,14 +76,38 @@ pub fn emoji_by_name(name: &str) -> Option<&'static emoji_data::Emoji> {
     emoji_data::EMOJIS.get(usize::from(emoji_data::NAMES[index].1))
 }
 
-/// The asset file of a unicode emoji. Variation selectors are not part of the file names.
-pub fn emoji_file(text: &str) -> Option<&'static str> {
+/// Drawn as text, never as a picture (`V` of module 673375).
+const TEXT_ONLY_EMOJI: [&str; 6] = [
+    "\u{2122}",
+    "\u{2122}\u{fe0f}",
+    "\u{a9}",
+    "\u{a9}\u{fe0f}",
+    "\u{ae}",
+    "\u{ae}\u{fe0f}",
+];
+
+/// The asset file name of a unicode emoji (`getURL` of module 673375): without a zero width joiner the first
+/// variation selector is dropped, a joined sequence is looked up as it is, and the code points are joined as lower
+/// case hex with `-`. ™, © and ® have none.
+fn emoji_asset_key(text: &str) -> Option<String> {
+    if TEXT_ONLY_EMOJI.contains(&text) {
+        return None;
+    }
+    let text = if text.contains('\u{200d}') {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        std::borrow::Cow::Owned(text.replacen('\u{fe0f}', "", 1))
+    };
     let codepoints: Vec<String> = text
         .chars()
-        .filter(|character| *character != '\u{fe0f}')
-        .map(|character| format!("{:x}", character as u32))
+        .map(|character| format!("{:x}", u32::from(character)))
         .collect();
-    let key = codepoints.join("-");
+    Some(codepoints.join("-"))
+}
+
+/// The asset file of a unicode emoji, by `emoji_asset_key`.
+pub fn emoji_file(text: &str) -> Option<&'static str> {
+    let key = emoji_asset_key(text)?;
     let index = emoji::EMOJI_FILES
         .binary_search_by(|(known, _)| (*known).cmp(key.as_str()))
         .ok()?;
@@ -122,7 +146,9 @@ pub fn emoji_prefix(text: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Theme, UNKNOWN_TOKEN, emoji_file, emoji_prefix, first_unknown, unknown};
+    use super::{
+        Theme, UNKNOWN_TOKEN, emoji_asset_key, emoji_file, emoji_prefix, first_unknown, unknown,
+    };
 
     /// The release path of `color` for a name no palette has: transparent, and warned about only the first time.
     #[test]
@@ -186,8 +212,135 @@ mod tests {
     }
 
     #[test]
-    fn variation_selectors_are_ignored() {
+    fn a_lone_emoji_drops_its_first_variation_selector() {
         assert_eq!(emoji_file("\u{2764}\u{fe0f}"), emoji_file("\u{2764}"));
+        assert_eq!(emoji_asset_key("\u{2764}\u{fe0f}").as_deref(), Some("2764"));
+        assert_eq!(
+            emoji_asset_key("\u{2764}\u{fe0f}\u{fe0f}").as_deref(),
+            Some("2764-fe0f")
+        );
+    }
+
+    /// Every emoji of the data table, each skin tone variant included, has a picture except the text-only ones.
+    #[test]
+    fn every_emoji_of_the_table_has_an_asset() {
+        let mut text_only = Vec::new();
+        let mut missing = Vec::new();
+        for emoji in super::emoji_data::EMOJIS {
+            if super::TEXT_ONLY_EMOJI.contains(&emoji.surrogates) {
+                text_only.push(emoji.names[0]);
+                assert_eq!(emoji_file(emoji.surrogates), None, "{}", emoji.names[0]);
+            } else if emoji_file(emoji.surrogates).is_none() {
+                missing.push((emoji.names[0], emoji_asset_key(emoji.surrogates)));
+            }
+        }
+        assert_eq!(missing, Vec::new());
+        text_only.sort_unstable();
+        assert_eq!(text_only, ["copyright", "registered", "tm"]);
+    }
+
+    #[test]
+    fn joined_sequences_keep_their_variation_selectors() {
+        let cases = [
+            // face_in_clouds
+            (
+                "\u{1f636}\u{200d}\u{1f32b}\u{fe0f}",
+                "1f636-200d-1f32b-fe0f",
+                "e154bbc7b0f83454.svg",
+            ),
+            // heart_on_fire
+            (
+                "\u{2764}\u{fe0f}\u{200d}\u{1f525}",
+                "2764-fe0f-200d-1f525",
+                "20e498f90ddfc95f.svg",
+            ),
+            // rainbow_flag
+            (
+                "\u{1f3f3}\u{fe0f}\u{200d}\u{1f308}",
+                "1f3f3-fe0f-200d-1f308",
+                "43c4377ffbafe2da.svg",
+            ),
+            // transgender_flag
+            (
+                "\u{1f3f3}\u{fe0f}\u{200d}\u{26a7}\u{fe0f}",
+                "1f3f3-fe0f-200d-26a7-fe0f",
+                "cee21e3523daa7c0.svg",
+            ),
+            // eye_in_speech_bubble, as the data table writes it
+            (
+                "\u{1f441}\u{200d}\u{1f5e8}",
+                "1f441-200d-1f5e8",
+                "339a006319d83b7f.svg",
+            ),
+            // one: no joiner, so the selector goes
+            ("1\u{fe0f}\u{20e3}", "31-20e3", "83f7cb2c2f4230cd.svg"),
+            // man_technologist_tone3
+            (
+                "\u{1f468}\u{1f3fd}\u{200d}\u{1f4bb}",
+                "1f468-1f3fd-200d-1f4bb",
+                "003b20501e13a062.svg",
+            ),
+            // woman_lifting_weights_tone2
+            (
+                "\u{1f3cb}\u{1f3fc}\u{200d}\u{2640}\u{fe0f}",
+                "1f3cb-1f3fc-200d-2640-fe0f",
+                "159127b418011d7f.svg",
+            ),
+            // handshake_tone1_tone2
+            (
+                "\u{1faf1}\u{1f3fb}\u{200d}\u{1faf2}\u{1f3fc}",
+                "1faf1-1f3fb-200d-1faf2-1f3fc",
+                "a4d2bd3be958c201.svg",
+            ),
+            // people_holding_hands_tone1_tone2
+            (
+                "\u{1f9d1}\u{1f3fb}\u{200d}\u{1f91d}\u{200d}\u{1f9d1}\u{1f3fc}",
+                "1f9d1-1f3fb-200d-1f91d-200d-1f9d1-1f3fc",
+                "d615dc174bd1b5e3.svg",
+            ),
+        ];
+        for (text, key, file) in cases {
+            assert_eq!(emoji_asset_key(text).as_deref(), Some(key));
+            assert_eq!(emoji_file(text), Some(file), "{key}");
+        }
+        // A joined sequence is looked up verbatim: the fully qualified eye in speech bubble has no file of its own.
+        assert_eq!(
+            emoji_asset_key("\u{1f441}\u{fe0f}\u{200d}\u{1f5e8}\u{fe0f}").as_deref(),
+            Some("1f441-fe0f-200d-1f5e8-fe0f")
+        );
+        assert_eq!(
+            emoji_file("\u{1f441}\u{fe0f}\u{200d}\u{1f5e8}\u{fe0f}"),
+            None
+        );
+        // Without its trailing selector face_in_clouds is not in the table either.
+        assert_eq!(emoji_file("\u{1f636}\u{200d}\u{1f32b}"), None);
+    }
+
+    #[test]
+    fn trade_mark_copyright_and_registered_are_text() {
+        for text in super::TEXT_ONLY_EMOJI {
+            assert_eq!(emoji_file(text), None, "{text}");
+            assert_eq!(emoji_prefix(text), None, "{text}");
+        }
+    }
+
+    /// The asset modules the bundle numbers in exponent form (`358e3`) are in the table.
+    #[test]
+    fn round_module_ids_are_in_the_table() {
+        assert_eq!(
+            emoji_file("\u{1f44a}\u{1f3ff}"),
+            Some("0354c14d9ada71d5.svg")
+        );
+        assert_eq!(
+            emoji_file("\u{1faf0}\u{1f3fd}"),
+            Some("28ae0f2f2420b1f2.svg")
+        );
+    }
+
+    #[test]
+    fn emoji_prefix_takes_a_whole_joined_sequence() {
+        let clouds = "\u{1f636}\u{200d}\u{1f32b}\u{fe0f}";
+        assert_eq!(emoji_prefix(&format!("{clouds} hi")), Some(clouds.len()));
     }
 
     #[test]

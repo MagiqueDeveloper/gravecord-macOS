@@ -364,7 +364,7 @@ fn new_editor(
 ) -> (Entity<Editor>, Subscription) {
     let editor = cx.new(|cx| {
         let mut editor = Editor::new(editor_style(), cx);
-        editor.set_single_line(true);
+        editor.set_scrolling_single_line();
         editor.set_keeps_text(true);
         editor.set_placeholder(placeholder.to_owned());
         editor
@@ -780,7 +780,13 @@ impl Root {
                                 .border_color(color("--input-border-active")),
                         )
                     })
-                    .child(div().flex_1().min_w(px(0.)).child(editor.clone())),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .child(editor.clone()),
+                    ),
             )
             .children(error.map(|message| {
                 div()

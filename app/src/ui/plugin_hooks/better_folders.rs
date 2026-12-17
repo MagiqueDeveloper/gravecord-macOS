@@ -50,7 +50,7 @@ fn flag(key: &str) -> bool {
 
 /// Whether the column is used at all (the Sidebar switch).
 fn sidebar() -> bool {
-    on() && flag("sidebar")
+    on() && flag("sidebar") && crate::ui::horizontal_rail().is_none()
 }
 
 /// `shouldShowFolderIconAndBackground` in the column.
@@ -102,7 +102,7 @@ impl Root {
     }
 
     /// The open folders the column lists, in the rail's order (`getExpandedFolderIds`: open and not empty).
-    fn better_folders_open(&self) -> Vec<&Folder> {
+    fn better_folders_open(&self) -> impl Iterator<Item = &Folder> {
         self.stores
             .folders
             .roots()
@@ -115,7 +115,6 @@ impl Root {
                 }
                 _ => None,
             })
-            .collect()
     }
 
     /// Once a frame: the `CHANNEL_SELECT` rules when the open server changed.
@@ -185,23 +184,20 @@ impl Root {
         DRAWN.with(Cell::get)
     }
 
-    /// The rail, with the column beside it while a folder is open.
-    pub(in crate::ui) fn better_folders_beside(
-        &self,
-        rail: AnyElement,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    /// Sample the animated width before the page chooses a split, so the
+    /// navigation, message layout and panel all use the same frame.
+    pub(in crate::ui) fn measure_better_folders(&self) {
         if !sidebar() {
             DRAWN.with(|drawn| drawn.set(0.));
-            return rail;
+            return;
         }
-        let open = self.better_folders_open();
-        let visible = !open.is_empty();
+        let mut open = self.better_folders_open().peekable();
+        let visible = open.peek().is_some();
         if visible {
             SHOWN.with(|shown| {
                 let mut shown = shown.borrow_mut();
                 shown.clear();
-                shown.extend(open.iter().map(|folder| folder.id));
+                shown.extend(open.map(|folder| folder.id));
             });
         }
         let width = if flag("sidebarAnim") {
@@ -218,21 +214,28 @@ impl Root {
         DRAWN.with(|drawn| drawn.set(width));
         if width <= 0. {
             SHOWN.with(|shown| shown.borrow_mut().clear());
+        }
+    }
+
+    /// The rail, with the column beside it while a folder is open.
+    pub(in crate::ui) fn better_folders_beside(
+        &self,
+        rail: AnyElement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let width = Self::better_folders_width();
+        if width <= 0. {
             return rail;
         }
         crate::plugins::note(ID);
         // While it slides shut the column keeps the folders it showed.
-        let folders: Vec<&Folder> = if visible {
-            open
-        } else {
-            SHOWN.with(|shown| {
-                shown
-                    .borrow()
-                    .iter()
-                    .filter_map(|id| self.stores.folders.folder(*id))
-                    .collect()
-            })
-        };
+        let folders: Vec<&Folder> = SHOWN.with(|shown| {
+            shown
+                .borrow()
+                .iter()
+                .filter_map(|id| self.stores.folders.folder(*id))
+                .collect()
+        });
         let mode =
             crate::plugins::with(|state| state.value(ID, "showFolderIcon").as_i64().unwrap_or(1));
         let with_icon = shows_folder_icon(mode, folders.len());

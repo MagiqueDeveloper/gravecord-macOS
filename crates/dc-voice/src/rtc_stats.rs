@@ -5,11 +5,52 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+/// Remote viewer video subscription state from incoming voice Op 15 (`MediaSinkWants`),
+/// matching `hasActiveRemoteWants()` (module 921747) and `getLastNonZeroRemoteVideoSinkWantsTime()`
+/// (modules 495867, 753181, 822209).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RemoteWantsState {
+    /// True when at least one remote viewer actively requests a non-zero video stream/pixel count.
+    pub active: bool,
+    /// When remote video sink wants most recently changed to a non-zero state.
+    pub last_non_zero_at: Option<Instant>,
+}
+
+/// Tracks [`RemoteWantsState`] across incoming voice Op 15 (`MediaSinkWants`) updates.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RemoteWantsTracker {
+    last_payload: Option<serde_json::Value>,
+    state: RemoteWantsState,
+}
+
+impl RemoteWantsTracker {
+    pub(crate) fn observe(&mut self, data: &serde_json::Value, now: Instant) {
+        let active = crate::signal::has_active_remote_wants(data);
+        let changed = self.last_payload.as_ref() != Some(data);
+        self.last_payload = Some(data.clone());
+        self.state.active = active;
+        if active && changed {
+            self.state.last_non_zero_at = Some(now);
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.last_payload = None;
+        self.state = RemoteWantsState::default();
+    }
+
+    pub(crate) fn state(&self) -> RemoteWantsState {
+        self.state
+    }
+}
 
 /// Complete call + active Go Live stream telemetry snapshot.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RtcStatsSnapshot {
     pub connected: bool,
+    pub remote_video_wants: RemoteWantsState,
     pub transport: TransportStats,
     pub outbound: OutboundStats,
     pub camera: Option<CameraStats>,
@@ -108,6 +149,12 @@ pub struct OutboundVideoStats {
     pub height: u32,
     pub fps_encoded: u32,
     pub frames_encoded: u64,
+    /// Source pictures delivered on target cadence (for distinguishing slow/still sources from encode lag).
+    pub frames_delivered: u64,
+    /// Cumulative microseconds spent encoding on a synchronous capture-encode thread (camera).
+    pub encode_busy_us: u64,
+    /// Producer timestamp when `frames_encoded` and `frames_delivered` were read together.
+    pub sampled_at: Option<Instant>,
     pub frames_dropped: u64,
     pub key_frames_encoded: u64,
     pub qp_sum: u64,
@@ -215,6 +262,7 @@ pub struct StreamStats {
     pub sending: bool,
     pub connected: bool,
     pub paused: bool,
+    pub remote_video_wants: RemoteWantsState,
     pub outbound_loss_rate: Option<f32>,
     pub soundshare_failed: bool,
     pub screenshare: Option<ScreenshareStats>,
@@ -318,5 +366,46 @@ mod tests {
         assert_eq!(safe.transport.local_address, None);
         assert_eq!(safe.transport.ping_ms, Some(24));
         assert_eq!(safe.streams[0].transport.local_address, None);
+    }
+
+    #[test]
+    fn remote_wants_tracker_tracks_active_state_and_non_zero_changes() {
+        use serde_json::json;
+        use std::time::Duration;
+
+        let t0 = Instant::now();
+        let mut tracker = RemoteWantsTracker::default();
+        assert_eq!(tracker.state(), RemoteWantsState::default());
+
+        // "any"-only payload does not count as active remote wants.
+        tracker.observe(&json!({"any": 100}), t0);
+        assert!(!tracker.state().active);
+        assert_eq!(tracker.state().last_non_zero_at, None);
+
+        // Viewer subscribes to SSRC 1002 -> active, timestamp recorded.
+        let t1 = t0 + Duration::from_secs(5);
+        tracker.observe(&json!({"1002": 100}), t1);
+        assert!(tracker.state().active);
+        assert_eq!(tracker.state().last_non_zero_at, Some(t1));
+
+        // Identical duplicate Op 15 does not push the 20s settle timestamp forward.
+        let t2 = t0 + Duration::from_secs(12);
+        tracker.observe(&json!({"1002": 100}), t2);
+        assert!(tracker.state().active);
+        assert_eq!(tracker.state().last_non_zero_at, Some(t1));
+
+        // Viewer hides video -> inactive.
+        let t3 = t0 + Duration::from_secs(15);
+        tracker.observe(&json!({"1002": 0}), t3);
+        assert!(!tracker.state().active);
+
+        // Viewer unhides video -> active again with a fresh timestamp.
+        let t4 = t0 + Duration::from_secs(30);
+        tracker.observe(&json!({"1002": 100}), t4);
+        assert!(tracker.state().active);
+        assert_eq!(tracker.state().last_non_zero_at, Some(t4));
+
+        tracker.reset();
+        assert_eq!(tracker.state(), RemoteWantsState::default());
     }
 }

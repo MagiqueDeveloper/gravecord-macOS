@@ -16,6 +16,9 @@ pub(super) struct State {
     pub seen: Option<(u64, u64, f32, f32)>,
     /// The pending range request (289287 `updateSubscription`, debounced by 50 ms); dropping it cancels it.
     pub due: Option<gpui::Task<()>>,
+    /// Capture only (`members sim`): the stand-in gateway that answers this guild's member list subscriptions.
+    #[cfg(feature = "capture")]
+    pub sim: Option<dc_state::member_list_sim::MemberListSim>,
 }
 
 /// The member list's row height in the official range maths (289287 `rowHeight: 42`).

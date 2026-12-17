@@ -23,7 +23,7 @@ pub(in crate::ui) fn show_panel() -> Option<bool> {
     crate::plugins::with(read_in)
 }
 
-pub(in crate::ui) fn tooltip_text(stores: &dc_state::Stores, viewer_ids: &[Id]) -> Option<String> {
+fn tooltip_text(stores: &dc_state::Stores, viewer_ids: &[Id]) -> Option<String> {
     show_panel()?;
     if viewer_ids.is_empty() {
         return Some("No spectators".to_owned());
@@ -52,6 +52,26 @@ pub(in crate::ui) fn tooltip_text(stores: &dc_state::Stores, viewer_ids: &[Id]) 
 }
 
 impl Root {
+    pub(in crate::ui) fn whos_watching_icon(
+        &self,
+        viewers: Option<&[Id]>,
+        picture: impl IntoElement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use super::super::tooltip::{Body, Side, Tip};
+        if let Some(text) = viewers.and_then(|ids| tooltip_text(&self.stores, ids)) {
+            self.with_tip(
+                "whos-watching-icon-tip",
+                Tip::body(Body::Text(text.into()), Side::Top),
+                picture,
+                cx,
+            )
+            .into_any_element()
+        } else {
+            picture.into_any_element()
+        }
+    }
+
     pub(in crate::ui) fn whos_watching_panel(
         &self,
         viewer_ids: &[Id],
@@ -71,32 +91,46 @@ impl Root {
         );
         let avatars: Vec<AnyElement> = viewer_ids
             .iter()
+            .filter_map(|uid| self.stores.users.get(uid))
             .take(12)
-            .enumerate()
-            .filter_map(|(ix, &uid)| {
-                let user = self.stores.users.get(&uid)?;
+            .map(|user| {
+                let uid = user.id;
                 let (key, url) = avatar_source(user);
                 let image = self.images.get(&key).cloned();
                 if image.is_none() {
                     self.want_image(key, url, cx);
                 }
-                Some(
-                    div()
-                        .id(SharedString::from(format!("whos-watching-avatar-{ix}")))
-                        .size(px(20.))
-                        .rounded_full()
-                        .overflow_hidden()
-                        .bg(color("--background-mod-normal"))
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_full_profile(uid, window, cx);
-                        }))
-                        .children(image.map(|image| img(image).size(px(20.)).rounded_full()))
-                        .into_any_element(),
-                )
+                div()
+                    .id(SharedString::from(format!("whos-watching-avatar-{uid}")))
+                    .size(px(20.))
+                    .rounded_full()
+                    .overflow_hidden()
+                    .bg(color("--background-mod-normal"))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_full_profile(uid, window, cx);
+                    }))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(match image {
+                        Some(image) => img(image).size(px(20.)).rounded_full().into_any_element(),
+                        None => div()
+                            .text_size(px(11.))
+                            .text_color(color("--text-default"))
+                            .child(
+                                user.display_name()
+                                    .chars()
+                                    .next()
+                                    .unwrap_or('?')
+                                    .to_string(),
+                            )
+                            .into_any_element(),
+                    })
+                    .into_any_element()
             })
             .collect();
-        let overflow = viewer_ids.len().saturating_sub(12);
+        let overflow = viewer_ids.len().saturating_sub(avatars.len());
         Some(
             div()
                 .ml(px(-1.))

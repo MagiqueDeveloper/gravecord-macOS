@@ -74,6 +74,10 @@ struct Source {
     payload_type: u8,
     assembler: Assembler,
     window: Window,
+    /// A locally hidden camera must not request retransmissions or keyframes.
+    hidden: bool,
+    /// Alternative renditions belong to the same camera, never the Go Live path.
+    layers: Vec<crate::signal::AnnouncedStream>,
     /// The decoder or the depacketizer lost the reference chain; only a keyframe restarts the picture.
     awaiting: bool,
     /// Keyframe requests and freeze resyncs are held while frames cannot be decrypted by DAVE.
@@ -108,6 +112,8 @@ impl Source {
             payload_type: rtp::H264_PAYLOAD_TYPE,
             assembler: Assembler::default(),
             window: Window::default(),
+            hidden: false,
+            layers: Vec::new(),
             // A decoder cannot start from a delta picture.
             awaiting: true,
             decrypt_held: false,
@@ -181,7 +187,7 @@ impl Source {
         {
             self.last_resync = Some(now);
             self.resyncs += 1;
-            self.window = Window::default();
+            self.window.restart();
             self.assembler = Assembler::new(self.assembler.codec());
             // Ask again at once rather than at the next interval.
             self.last_pli = None;
@@ -198,13 +204,25 @@ impl Source {
 
 /// What the receiving side did so far, summed over its video sources, for the tally line of the log.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ReceiveTally {
+pub struct ReceiveTally {
     pub video_bytes: u64,
     pub nacks: u64,
     pub plis: u64,
     /// Holes filled by a retransmission, and holes given up on.
     pub repaired: u64,
     pub expired: u64,
+    /// Retransmissions (RFC 4588) bound to a source, retransmissions on an SSRC no source announced as its RTX
+    /// SSRC, retransmissions of a packet the window no longer waits for (already there, given up on, older than
+    /// the window, or of the codec the source switched away from), and video packets dropped for a payload type
+    /// outside the codec table.
+    pub rtx_received: u64,
+    pub rtx_unknown_ssrc: u64,
+    pub rtx_outside_window: u64,
+    pub unknown_payload_type: u64,
+    /// Retransmissions of a hole the window had already given up on (counted in `rtx_outside_window` too), and
+    /// original video packets on an SSRC no source announced.
+    pub rtx_late: u64,
+    pub video_unknown_ssrc: u64,
     pub window_resets: u64,
     /// Transport-wide feedback messages built, and packets reported again after a message called them missing.
     pub feedback_reports: u64,
@@ -237,6 +255,20 @@ impl ReceiveTally {
             plis: self.plis.saturating_sub(earlier.plis),
             repaired: self.repaired.saturating_sub(earlier.repaired),
             expired: self.expired.saturating_sub(earlier.expired),
+            rtx_received: self.rtx_received.saturating_sub(earlier.rtx_received),
+            rtx_unknown_ssrc: self
+                .rtx_unknown_ssrc
+                .saturating_sub(earlier.rtx_unknown_ssrc),
+            rtx_outside_window: self
+                .rtx_outside_window
+                .saturating_sub(earlier.rtx_outside_window),
+            unknown_payload_type: self
+                .unknown_payload_type
+                .saturating_sub(earlier.unknown_payload_type),
+            rtx_late: self.rtx_late.saturating_sub(earlier.rtx_late),
+            video_unknown_ssrc: self
+                .video_unknown_ssrc
+                .saturating_sub(earlier.video_unknown_ssrc),
             window_resets: self.window_resets.saturating_sub(earlier.window_resets),
             feedback_reports: self
                 .feedback_reports
@@ -325,6 +357,9 @@ struct Stats {
     received: u32,
     expected_prior: u32,
     received_prior: u32,
+    /// Previous three one-second audio samples (expected, received). Independent of the
+    /// RR cursor, so late packets can fill a gap across report boundaries.
+    audio_window: [(u32, u32); 3],
     /// Where arrival times are counted from, and the last relative transit time in clock units.
     epoch: Option<Instant>,
     transit: Option<u32>,
@@ -348,6 +383,7 @@ impl Stats {
             received: 0,
             expected_prior: 0,
             received_prior: 0,
+            audio_window: [(0, 0); 3],
             epoch: None,
             transit: None,
             last_timestamp: None,
@@ -381,6 +417,7 @@ impl Stats {
                     self.received = 1;
                     self.expected_prior = 0;
                     self.received_prior = 0;
+                    self.audio_window.fill((0, 0));
                     self.transit = None;
                     self.last_timestamp = None;
                     true
@@ -419,6 +456,30 @@ impl Stats {
 
     fn jitter_ms(&self) -> f32 {
         (self.jitter >> 4) as f32 * 1000.0 / self.clock.max(1) as f32
+    }
+
+    fn audio_interval(&mut self, now: Instant) -> (u64, u64) {
+        let Some(highest) = self.highest else {
+            return (0, 0);
+        };
+        let total = highest.wrapping_sub(self.base).wrapping_add(1);
+        let sample = (total, self.received);
+        let (expected, received) = self.audio_window[0];
+        if self
+            .last_arrival
+            .is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(3))
+        {
+            self.audio_window.fill(sample);
+            return (0, 0);
+        }
+        self.audio_window.rotate_left(1);
+        self.audio_window[2] = sample;
+        let expected = total.wrapping_sub(expected);
+        let received = self.received.wrapping_sub(received);
+        (
+            u64::from(expected),
+            u64::from(expected.saturating_sub(received)),
+        )
     }
 
     /// The block for the interval since the last one, or `None` before the first packet.
@@ -473,6 +534,8 @@ pub(crate) struct Receivers {
     paused: bool,
     /// Last observed DAVE `(epochs, protocol)` so epoch transitions release held keyframe requests once.
     dave_key_state: Option<(u16, u16)>,
+    /// The last SSRC a retransmission came on that no source announced, so each new one is logged once.
+    unknown_rtx_ssrc: u32,
     /// Transport-wide feedback as it was before the back window (`TransportFeedback::drop_late`).
     #[cfg(test)]
     pub drop_late_feedback: bool,
@@ -496,6 +559,7 @@ impl Receivers {
             handed: ReceiveTally::default(),
             paused: false,
             dave_key_state: None,
+            unknown_rtx_ssrc: 0,
             #[cfg(test)]
             drop_late_feedback: false,
         }
@@ -524,8 +588,146 @@ impl Receivers {
         Ok(())
     }
 
+    /// Keep all active camera renditions for the next preference change.
+    /// Only one is bound to the receiver. Repeated announcements for a
+    /// working layer must not reset its reorder window or decoder.
+    pub(crate) fn announce_camera(
+        &mut self,
+        remote: &crate::signal::RemoteVideo,
+        mut forget: impl FnMut(u64),
+    ) -> Result<(), &'static str> {
+        use crate::signal::AnnouncedStream;
+        let user = remote.user;
+        let mut layers = Vec::<AnnouncedStream>::new();
+        for mut layer in remote
+            .streams
+            .iter()
+            .copied()
+            .filter(|l| l.active && l.ssrc != 0)
+        {
+            if layer.rtx_ssrc == 0 {
+                layer.rtx_ssrc = layer.ssrc.wrapping_add(1);
+            }
+            layers.push(layer);
+        }
+        if remote.streams.is_empty()
+            && let Some((ssrc, rtx_ssrc)) = remote.video
+        {
+            layers.push(AnnouncedStream {
+                ssrc,
+                rtx_ssrc,
+                quality: 100,
+                active: true,
+            });
+        }
+        let Some(largest) = layers.iter().max_by_key(|l| l.quality).copied() else {
+            self.remove(user);
+            forget(user);
+            return Ok(());
+        };
+
+        // Validate the entire offer, including alternate renditions, before
+        // replacing any state. Otherwise switching focus could rebind a
+        // different participant's video packets to this camera.
+        for (i, layer) in layers.iter().enumerate() {
+            let claims = |id| id == layer.ssrc || id == layer.rtx_ssrc;
+            let overlap = |l: &AnnouncedStream| claims(l.ssrc) || claims(l.rtx_ssrc);
+            if layer.rtx_ssrc == 0
+                || layer.ssrc == layer.rtx_ssrc
+                || claims(remote.audio_ssrc)
+                || layers[..i].iter().any(overlap)
+                || self.sources.iter().any(|s| {
+                    s.user != user
+                        && (claims(s.ssrc) || claims(s.rtx) || s.layers.iter().any(overlap))
+                })
+            {
+                return Err("Invalid camera layer assignment");
+            }
+        }
+        let current = self.source_of(user).map(|s| s.0);
+        let initial = layers
+            .iter()
+            .copied()
+            .find(|l| Some(l.ssrc) == current)
+            .unwrap_or(largest);
+        self.announce(user, initial.ssrc, initial.rtx_ssrc)?;
+        if current.is_some_and(|old| old != initial.ssrc) {
+            forget(user);
+        }
+        let source = self
+            .sources
+            .iter_mut()
+            .find(|s| s.user == user)
+            .expect("camera just announced");
+        source.layers = if layers.len() > 1 { layers } else { Vec::new() };
+        Ok(())
+    }
+
+    pub(crate) fn camera_wants(
+        &self,
+        prefs: &super::camera_wants::Preferences,
+    ) -> super::camera_wants::Wants {
+        let mut wants = prefs.wants(self.camera_sources());
+        for source in &self.sources {
+            wants.select_layer(source.ssrc, &source.layers);
+        }
+        wants
+    }
+
+    /// The media wildcard also covers speech. Pause only advertised camera
+    /// SSRCs, including every simulcast layer, while the view is hidden.
+    pub(crate) fn offscreen_camera_wants(&self) -> super::camera_wants::Wants {
+        let mut wants = super::camera_wants::Wants {
+            any: 100,
+            ..Default::default()
+        };
+        for source in &self.sources {
+            wants.overrides.insert(source.ssrc, 0);
+            for layer in &source.layers {
+                wants.overrides.insert(layer.ssrc, 0);
+            }
+        }
+        wants
+    }
+
+    /// One accepted source per user, excluding audio and RTX.
+    pub(crate) fn camera_sources(&self) -> impl Iterator<Item = (u64, u32)> + Clone + '_ {
+        self.sources.iter().map(|s| (s.user, s.ssrc))
+    }
+
+    /// The video and RTX SSRC bound to `user`, with the codec and media payload type its packets last came with.
+    pub fn source_of(&self, user: u64) -> Option<(u32, u32, Option<VideoCodec>, u8)> {
+        self.sources
+            .iter()
+            .find(|s| s.user == user)
+            .map(|s| (s.ssrc, s.rtx, s.codec, s.payload_type))
+    }
+
+    /// A video packet whose payload type is outside the codec table, dropped before it reached a source.
+    pub fn refuse_payload_type(&mut self) {
+        self.handed.unknown_payload_type += 1;
+    }
+
     pub fn remove(&mut self, user: u64) {
         self.sources.retain(|s| s.user != user);
+    }
+
+    /// Drops buffered RTP packets and partial access units across all sources on a Stage v0 -> v1
+    /// encryption switch while preserving SSRC/layer bindings and reception statistics. Clears any
+    /// decrypt hold and arms immediate keyframe requests so old unencrypted packets cannot stall PLI.
+    pub fn reset_buffers(&mut self) {
+        for source in &mut self.sources {
+            source.window = Window::default();
+            source.assembler = Assembler::new(source.codec.unwrap_or(VideoCodec::H264));
+            source.awaiting = true;
+            source.decrypt_held = false;
+            source.last_undecryptable = None;
+            source.last_pli = None;
+            source.awaiting_since = None;
+            source.freeze_warned = false;
+            source.last_resync = None;
+        }
+        self.dave_key_state = None;
     }
 
     /// Queues one authenticated video or video-RTX RTP packet accepted by `self.codecs`. Unknown SSRCs are dropped.
@@ -535,12 +737,27 @@ impl Receivers {
                 (true, codec, rtp.payload_type, rtp.ssrc, rtp.sequence)
             } else if let Some(codec) = self.codecs.lookup_rtx(rtp.payload_type) {
                 // RFC 4588: the original sequence number leads the payload.
+                let Some(source) = self.sources.iter().find(|s| s.rtx == rtp.ssrc) else {
+                    self.handed.rtx_unknown_ssrc += 1;
+                    if std::mem::replace(&mut self.unknown_rtx_ssrc, rtp.ssrc) != rtp.ssrc {
+                        let owner = self
+                            .sources
+                            .iter()
+                            .find(|s| s.ssrc == rtp.ssrc.wrapping_sub(1));
+                        tracing::debug!(
+                            ssrc = rtp.ssrc,
+                            payload_type = rtp.payload_type,
+                            video_ssrc_before = owner.map_or(0, |s| s.ssrc),
+                            announced_rtx_ssrc = owner.map_or(0, |s| s.rtx),
+                            "retransmission on an SSRC no source announced"
+                        );
+                    }
+                    return;
+                };
                 if rtp.payload.len() < 3 {
                     return;
                 }
-                let Some(source) = self.sources.iter().find(|s| s.rtx == rtp.ssrc) else {
-                    return;
-                };
+                self.handed.rtx_received += 1;
                 let sequence = u16::from_be_bytes([rtp.payload[0], rtp.payload[1]]);
                 rtp.payload.drain(..2);
                 let media_pt = self
@@ -549,11 +766,27 @@ impl Receivers {
                     .map_or(rtp::H264_PAYLOAD_TYPE, |e| e.payload_type);
                 (false, codec, media_pt, source.ssrc, sequence)
             } else {
+                self.handed.unknown_payload_type += 1;
                 return;
             };
         let Some(source) = self.sources.iter_mut().find(|s| s.ssrc == ssrc) else {
+            if original {
+                self.handed.video_unknown_ssrc += 1;
+            }
             return;
         };
+        if source.hidden {
+            return;
+        }
+        if source.codec.is_some_and(|known| known != codec) && source.window.is_behind(sequence) {
+            // A straggler of the codec the sender switched away from (the sequence carries on across a switch):
+            // switching back for it would throw the new codec's window away.
+            source.window.stale_packets += 1;
+            if !original {
+                self.handed.rtx_outside_window += 1;
+            }
+            return;
+        }
         if source.codec != Some(codec) {
             let switched = source.codec.is_some();
             if switched {
@@ -578,10 +811,17 @@ impl Receivers {
             source.stats.observe(sequence, rtp.timestamp, now);
         }
         source.bytes_received += rtp.payload.len() as u64;
-        if source
+        let (stale, late) = (source.window.stale_packets, source.window.late_packets);
+        let reset = source
             .window
-            .push(sequence, rtp.timestamp, rtp.marker, &rtp.payload, now)
-        {
+            .push(sequence, rtp.timestamp, rtp.marker, &rtp.payload, now);
+        if !original && source.window.stale_packets > stale {
+            self.handed.rtx_outside_window += 1;
+        }
+        if !original && source.window.late_packets > late {
+            self.handed.rtx_late += 1;
+        }
+        if reset {
             // A bound or sequence restart forced the window to give up on the chain.
             source.assembler = Assembler::new(codec);
             if !std::mem::replace(&mut source.awaiting, true) {
@@ -619,6 +859,19 @@ impl Receivers {
                 }
             }
         }
+    }
+
+    /// Sample once per second. Weight speakers by packets, not by the number of
+    /// SSRCs. A duplicate in one source must never cancel a gap in another.
+    pub(crate) fn sample_inbound_audio_loss(&mut self, now: Instant) -> Option<f32> {
+        let mut expected = 0;
+        let mut lost = 0;
+        for (_, stats) in &mut self.audio {
+            let (count, gaps) = stats.audio_interval(now);
+            expected += count;
+            lost += gaps;
+        }
+        (expected > 0).then(|| 100.0 * lost as f32 / expected as f32)
     }
 
     /// One authenticated Opus packet, for the receiver report.
@@ -691,6 +944,31 @@ impl Receivers {
         for source in &mut self.sources {
             source.awaiting = true;
             source.last_pli = None;
+        }
+    }
+
+    /// A deliberate gap in the camera subscription is not packet loss.
+    /// On resume start a fresh reorder window and request a keyframe at
+    /// once. Preserve the SSRC binding and every other user's playout.
+    pub(crate) fn apply_camera_wants(
+        &mut self,
+        wants: &super::camera_wants::Wants,
+        mut forget: impl FnMut(u64),
+    ) {
+        for source in &mut self.sources {
+            let selected = source.layers.iter().find(|l| wants.level(l.ssrc) != 0);
+            let (ssrc, rtx) = selected.map_or((source.ssrc, source.rtx), |l| (l.ssrc, l.rtx_ssrc));
+            let hidden = wants.level(ssrc) == 0;
+            let switched = ssrc != source.ssrc;
+            if switched || source.hidden != hidden {
+                let layers = std::mem::take(&mut source.layers);
+                *source = Source::new(ssrc, rtx, source.user);
+                source.layers = layers;
+                source.hidden = hidden;
+                if hidden || switched {
+                    forget(source.user);
+                }
+            }
         }
     }
 
@@ -767,6 +1045,9 @@ impl Receivers {
     pub fn feedback(&mut self, own_ssrc: u32, now: Instant) -> Vec<([u8; 8], Vec<u8>)> {
         let mut out = Vec::new();
         for source in &mut self.sources {
+            if source.hidden {
+                continue;
+            }
             if source.decrypt_held
                 && source
                     .last_undecryptable
@@ -840,6 +1121,12 @@ impl Receivers {
             decoder_lost: self.handed.decoder_lost,
             dave_unknown: self.handed.dave_unknown,
             decoder_restarts: self.handed.decoder_restarts,
+            rtx_received: self.handed.rtx_received,
+            rtx_unknown_ssrc: self.handed.rtx_unknown_ssrc,
+            rtx_outside_window: self.handed.rtx_outside_window,
+            unknown_payload_type: self.handed.unknown_payload_type,
+            video_unknown_ssrc: self.handed.video_unknown_ssrc,
+            rtx_late: self.handed.rtx_late,
             ..ReceiveTally::default()
         };
         if let Some(transport) = &self.transport {
@@ -918,7 +1205,7 @@ pub(crate) fn hand_over(
     }
     let mut offered = 0;
     for unit in ready {
-        if !dave.contains(unit.user) {
+        if !dave.admits(unit.user) {
             // The chain is broken for this user whatever comes next, but hold PLIs until DAVE knows them.
             receivers.handed.dave_unknown += 1;
             receivers.hold_keyframe_undecryptable(unit.user, now);
@@ -982,6 +1269,8 @@ struct Slot {
     send: mpsc::SyncSender<Job>,
     /// The decoder refused something and wants a keyframe.
     lost: Arc<AtomicBool>,
+    /// Set when the slot is dropped so an in-flight decode never delivers a pre-switch picture.
+    cancelled: Arc<AtomicBool>,
     playout: Playout,
     stats: Arc<DecoderStats>,
     thread: Option<JoinHandle<()>>,
@@ -989,6 +1278,7 @@ struct Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
         // Closing the channel ends the thread; it is not joined here so a slow hardware decoder cannot stall the
         // audio loop.
         let _ = self.thread.take();
@@ -1035,7 +1325,9 @@ pub(crate) struct Decoders {
     hub: VideoHub,
     kind: fn(u64) -> VideoSource,
     slots: HashMap<u64, Slot>,
-    failed: HashMap<u64, Instant>,
+    /// When a user's decoder last failed, and for which codec: a sender that switches codec after the failure (as
+    /// it does once the failed codec leaves Op 14) gets a decoder for the new codec at once.
+    failed: HashMap<u64, (VideoCodec, Instant)>,
     /// Non-H.264 codecs whose live decoder could not start; drained by the connection to update Op 14.
     unsupported: Vec<VideoCodec>,
 }
@@ -1075,10 +1367,9 @@ impl Decoders {
         }
         if !self.slots.contains_key(&user) {
             if self.slots.len() >= MAX_DECODERS
-                || self
-                    .failed
-                    .get(&user)
-                    .is_some_and(|at| now.saturating_duration_since(*at) < DECODER_RETRY)
+                || self.failed.get(&user).is_some_and(|(failed, at)| {
+                    *failed == codec && now.saturating_duration_since(*at) < DECODER_RETRY
+                })
             {
                 return Offer::Dropped;
             }
@@ -1087,7 +1378,7 @@ impl Decoders {
                     self.slots.insert(user, slot);
                 }
                 None => {
-                    self.failed.insert(user, now);
+                    self.failed.insert(user, (codec, now));
                     if codec != VideoCodec::H264 && !self.unsupported.contains(&codec) {
                         self.unsupported.push(codec);
                     }
@@ -1105,7 +1396,7 @@ impl Decoders {
             Err(mpsc::TrySendError::Full(_)) => Offer::Dropped,
             Err(mpsc::TrySendError::Disconnected(_)) => {
                 self.slots.remove(&user);
-                self.failed.insert(user, now);
+                self.failed.insert(user, (codec, now));
                 Offer::Dropped
             }
         }
@@ -1123,6 +1414,17 @@ impl Decoders {
     pub fn remove(&mut self, user: u64) {
         self.slots.remove(&user);
         self.failed.remove(&user);
+    }
+
+    /// Drops every active decoder slot and its queued frames (both channel and playout queue).
+    pub fn clear(&mut self) {
+        self.slots.clear();
+        self.failed.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_slots(&self) -> usize {
+        self.slots.len()
     }
 
     /// Users whose decoder has been given access units for [`DECODER_STALL`] without giving back a picture. Their
@@ -1176,6 +1478,8 @@ impl Decoders {
         let (send, receive) = mpsc::sync_channel::<Job>(DECODER_QUEUE);
         let lost = Arc::new(AtomicBool::new(false));
         let flag = lost.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&cancelled);
         let hub = self.hub.clone();
         let source = (self.kind)(user);
         let stats = Arc::new(DecoderStats::default());
@@ -1254,6 +1558,9 @@ impl Decoders {
                     let Some(job) = held.pop_front() else {
                         continue;
                     };
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
                     let decoding = std::time::Instant::now();
                     match codec {
                         VideoCodec::H264 => {
@@ -1294,6 +1601,9 @@ impl Decoders {
                                 decoder_stats
                                     .keyframes_decoded
                                     .fetch_add(1, Ordering::Relaxed);
+                            }
+                            if stop.load(Ordering::Acquire) {
+                                return;
                             }
                             hub.deliver(RemoteFrame {
                                 user,
@@ -1342,6 +1652,7 @@ impl Decoders {
             starved_since: None,
             send,
             lost,
+            cancelled,
             playout: Playout::default(),
             stats,
             thread: Some(thread),
@@ -1430,6 +1741,193 @@ mod tests {
         assert!(!receivers.accept(6, true), "unknown user");
     }
 
+    fn camera_announcement(
+        user: u64,
+        layers: &[(u32, u32, u32, bool)],
+    ) -> crate::signal::RemoteVideo {
+        let streams = layers
+            .iter()
+            .map(|&(ssrc, rtx, quality, active)| {
+                serde_json::json!({
+                    "ssrc":ssrc, "rtx_ssrc":rtx, "quality":quality, "active":active
+                })
+            })
+            .collect::<Vec<_>>();
+        crate::signal::remote_video(&serde_json::json!({
+            "user_id": user.to_string(), "audio_ssrc": 410, "streams":streams
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn hiding_a_call_keeps_voice_and_only_pauses_camera_layers() {
+        let mut receivers = Receivers::default();
+        let initial = receivers.offscreen_camera_wants();
+        assert_eq!(initial.any, 100);
+        assert!(initial.overrides.is_empty());
+        let announced = camera_announcement(42, &[(130, 134, 50, true), (150, 152, 100, true)]);
+        receivers
+            .announce_camera(&announced, |_| panic!("unexpected reset"))
+            .unwrap();
+        let hidden = receivers.offscreen_camera_wants();
+        assert_eq!(hidden.level(410), 100);
+        let wire = crate::signal::camera_sink_wants(&hidden);
+        let json: serde_json::Value = serde_json::from_str(&wire).unwrap();
+        assert_eq!(json["op"], 15);
+        assert_eq!(
+            json["d"],
+            serde_json::json!({"any": 100, "130": 0, "150": 0})
+        );
+        let mut resets = Vec::new();
+        receivers.apply_camera_wants(&hidden, |id| resets.push(id));
+        assert_eq!(resets, [42]);
+        // A second camera starts after the grace period.
+        receivers.announce(43, 180, 181).unwrap();
+        let hidden = receivers.offscreen_camera_wants();
+        assert_eq!(hidden.level(180), 0);
+        assert!(!hidden.overrides.contains_key(&181));
+        receivers.apply_camera_wants(&hidden, |id| resets.push(id));
+        receivers.apply_camera_wants(&hidden, |_| panic!("unchanged view"));
+        assert_eq!(resets, [42, 43]);
+        let mut prefs = super::super::camera_wants::Preferences::default();
+        prefs.disabled.insert(43);
+        let visible = receivers.camera_wants(&prefs);
+        assert_eq!(visible.level(180), 0);
+        assert_eq!(visible.level(150), 100);
+        receivers.apply_camera_wants(&visible, |_| panic!("same layer"));
+        assert!(receivers.accept(42, true));
+    }
+
+    #[test]
+    fn a_camera_uses_one_matching_layer_and_can_move_between_grid_focus_and_hidden() {
+        let mut receivers = Receivers::default();
+        let announced = camera_announcement(42, &[(130, 134, 50, true), (150, 152, 100, true)]);
+        let mut prefs = super::super::camera_wants::Preferences::default();
+        receivers
+            .announce_camera(&announced, |_| panic!("unexpected reset"))
+            .unwrap();
+        let wants = receivers.camera_wants(&prefs);
+        assert_eq!(wants.any, 100);
+        assert_eq!(
+            wants.overrides,
+            std::collections::BTreeMap::from([(130, 0)])
+        );
+        assert_eq!(receivers.source_of(42).unwrap().0, 150);
+        receivers.announce(43, 180, 181).unwrap();
+        let wants = receivers.camera_wants(&prefs);
+        assert_eq!(wants.any, 90);
+        assert_eq!(
+            wants.overrides,
+            std::collections::BTreeMap::from([(150, 0)])
+        );
+        let mut resets = Vec::new();
+        receivers.apply_camera_wants(&wants, |id| resets.push(id));
+        assert_eq!(resets, [42]);
+        let (ssrc, rtx, ..) = receivers.source_of(42).unwrap();
+        assert_eq!((ssrc, rtx), (130, 134));
+        assert!(receivers.accept(42, true));
+        receivers
+            .announce_camera(&announced, |_| panic!("refresh reset"))
+            .unwrap();
+        let again = receivers.camera_wants(&prefs);
+        assert_eq!(again, wants);
+        receivers.apply_camera_wants(&again, |_| panic!("unchanged layer"));
+        assert!(receivers.accept(42, false));
+        prefs.focus = Some(42);
+        let wants = receivers.camera_wants(&prefs);
+        assert_eq!(
+            wants.overrides,
+            std::collections::BTreeMap::from([(130, 0), (150, 100)])
+        );
+        receivers.apply_camera_wants(&wants, |id| resets.push(id));
+        assert_eq!(resets, [42, 42]);
+        let (ssrc, rtx, ..) = receivers.source_of(42).unwrap();
+        assert_eq!((ssrc, rtx), (150, 152));
+        assert!(!receivers.accept(42, false));
+        prefs.disabled.insert(42);
+        let wants = receivers.camera_wants(&prefs);
+        assert_eq!(
+            wants.overrides,
+            std::collections::BTreeMap::from([(130, 0), (150, 0)])
+        );
+        receivers.apply_camera_wants(&wants, |id| resets.push(id));
+        assert_eq!(resets, [42, 42, 42]);
+        assert_eq!(wants.level(180), 100);
+        assert!(!wants.overrides.contains_key(&410));
+        assert!(!wants.overrides.contains_key(&134));
+        assert!(!wants.overrides.contains_key(&152));
+        let low = camera_announcement(42, &[(130, 134, 50, true), (150, 152, 100, false)]);
+        receivers
+            .announce_camera(&low, |id| resets.push(id))
+            .unwrap();
+        assert_eq!(receivers.source_of(42).unwrap().0, 130);
+        assert_eq!(receivers.camera_wants(&prefs).level(130), 0);
+        let stopped = camera_announcement(42, &[(130, 134, 50, false)]);
+        receivers
+            .announce_camera(&stopped, |id| resets.push(id))
+            .unwrap();
+        assert!(receivers.source_of(42).is_none());
+        assert!(receivers.camera_wants(&prefs).overrides.is_empty());
+    }
+
+    #[test]
+    fn a_bad_alternate_cannot_replace_or_steal_an_existing_camera() {
+        let mut receivers = Receivers::default();
+        let camera = camera_announcement(42, &[(130, 134, 50, true), (150, 152, 100, true)]);
+        receivers.announce_camera(&camera, |_| {}).unwrap();
+        receivers.announce(43, 180, 181).unwrap();
+        for bad in [
+            camera_announcement(42, &[(130, 134, 50, true), (180, 190, 100, true)]),
+            camera_announcement(43, &[(185, 134, 50, true), (170, 171, 100, true)]),
+            camera_announcement(42, &[(130, 134, 50, true), (134, 135, 100, true)]),
+            camera_announcement(42, &[(410, 412, 100, true)]),
+        ] {
+            assert!(
+                receivers
+                    .announce_camera(&bad, |_| panic!("invalid assignment"))
+                    .is_err()
+            );
+            assert_eq!(receivers.source_of(42).unwrap().0, 150);
+            assert_eq!(receivers.source_of(43).unwrap().0, 180);
+        }
+    }
+
+    #[test]
+    fn a_hidden_camera_is_quiet_until_requested_again() {
+        let start = Instant::now();
+        let mut receivers = Receivers::default();
+        receivers.announce(5, 100, 101).unwrap();
+        receivers.announce(6, 110, 111).unwrap();
+        let mut disabled = super::super::camera_wants::Preferences::default();
+        disabled.disabled.insert(5);
+        let wants = disabled.wants(receivers.camera_sources());
+        let mut hidden = Vec::new();
+        receivers.apply_camera_wants(&wants, |user| hidden.push(user));
+        receivers.apply_camera_wants(&wants, |user| hidden.push(user));
+        assert_eq!(hidden, [5]);
+        let keyframes = |data: Vec<([u8; 8], Vec<u8>)>| {
+            data.into_iter()
+                .filter(|(header, _)| header[1] == 206 && header[0] & 31 == 1)
+                .count()
+        };
+        assert_eq!(keyframes(receivers.feedback(7, start)), 1);
+        assert!(receivers.accept(6, true));
+        assert_eq!(
+            keyframes(receivers.feedback(7, start + Duration::from_secs(1))),
+            0
+        );
+        disabled.disabled.clear();
+        let wants = disabled.wants(receivers.camera_sources());
+        receivers.apply_camera_wants(&wants, |_| panic!("neither camera is hidden"));
+        assert_eq!(
+            keyframes(receivers.feedback(7, start + Duration::from_secs(1))),
+            1
+        );
+        assert!(!receivers.accept(5, false));
+        assert!(receivers.accept(5, true));
+        assert!(receivers.accept(6, false));
+    }
+
     #[test]
     fn a_paused_receiver_asks_for_no_keyframe_and_asks_at_once_on_resume() {
         let start = Instant::now();
@@ -1456,6 +1954,43 @@ mod tests {
         assert!(!receivers.accept(5, false), "deltas wait for the keyframe");
         assert!(receivers.accept(5, true));
         assert!(receivers.accept(5, false));
+    }
+
+    #[test]
+    fn inbound_voice_loss_is_weighted_and_recovers_across_reports_and_sequence_wrap() {
+        let mut receivers = Receivers::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert_eq!(receivers.sample_inbound_audio_loss(start), None);
+        // 4 received out of 5, plus a duplicate in the healthy source.
+        for (ssrc, seq) in [(100, 65_535), (100, 1), (101, 40), (101, 41), (101, 41)] {
+            receivers.observe_audio(ssrc, seq, u32::from(seq) * 960, at(700));
+        }
+        receivers.feedback(9, at(905));
+        assert_eq!(receivers.sample_inbound_audio_loss(at(1000)), Some(20.0));
+        receivers.observe_audio(100, 0, 0, at(1120));
+        receivers.feedback(9, at(1950));
+        assert_eq!(receivers.sample_inbound_audio_loss(at(2000)), Some(0.0));
+        assert_eq!(receivers.sample_inbound_audio_loss(at(3000)), Some(0.0));
+        assert_eq!(receivers.sample_inbound_audio_loss(at(4000)), None);
+        assert_eq!(receivers.sample_inbound_audio_loss(at(5000)), None);
+        receivers.observe_audio(101, 42, 42 * 960, at(5800));
+        assert_eq!(receivers.sample_inbound_audio_loss(at(6000)), Some(0.0));
+    }
+
+    #[test]
+    fn inbound_voice_loss_resets_on_a_source_restart() {
+        let mut receivers = Receivers::default();
+        let at = Instant::now();
+        receivers.observe_audio(77, 20_000, 1440, at);
+        receivers.observe_audio(77, 20_003, 4320, at);
+        assert_eq!(receivers.sample_inbound_audio_loss(at), Some(50.));
+        for sec in 1..=2 {
+            receivers.sample_inbound_audio_loss(at + Duration::from_secs(sec));
+        }
+        let resumed = at + Duration::from_millis(2700);
+        receivers.observe_audio(77, 1, 960, resumed);
+        assert_eq!(receivers.sample_inbound_audio_loss(resumed), Some(0.));
     }
 
     #[test]
@@ -1728,6 +2263,94 @@ mod tests {
         let mut out = Vec::new();
         receivers.drain(now, &mut out);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn retransmissions_follow_an_rtx_ssrc_an_announcement_moves_and_the_tally_counts_the_rest() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut receivers = Receivers::default();
+        receivers.announce(5, 100, 101).unwrap();
+        receivers.push(rtp(101, 100, 1, false, &[0x7c, 0x85, 1]), at(0));
+        receivers.push(rtp(101, 100, 3, true, &[0x7c, 0x45, 3]), at(0));
+        assert!(
+            !receivers.feedback(7, at(20)).is_empty(),
+            "the hole is asked for"
+        );
+        // A later op 12 names another RTX SSRC for the same video SSRC.
+        receivers.announce(5, 100, 105).unwrap();
+        assert_eq!(
+            receivers.source_of(5).map(|(v, r, ..)| (v, r)),
+            Some((100, 105))
+        );
+        receivers.push(rtp(102, 101, 1, false, &[0, 2, 0x7c, 0x05, 2]), at(40));
+        assert_eq!(
+            receivers.tally().rtx_unknown_ssrc,
+            1,
+            "the old RTX SSRC is no longer bound"
+        );
+        receivers.push(rtp(102, 105, 1, false, &[0, 2, 0x7c, 0x05, 2]), at(50));
+        receivers.push(rtp(102, 105, 2, false, &[0, 2, 0x7c, 0x05, 2]), at(60));
+        // A payload type the gate refused, one that reached the receiver without a table entry, and media on an SSRC
+        // no op 12 named.
+        receivers.refuse_payload_type();
+        receivers.push(rtp(96, 100, 4, true, &[0x41, 1]), at(60));
+        receivers.push(rtp(101, 300, 1, true, &[0x41, 1]), at(60));
+        let tally = receivers.tally();
+        assert_eq!(
+            (
+                tally.repaired,
+                tally.rtx_received,
+                tally.rtx_outside_window,
+                tally.unknown_payload_type,
+                tally.video_unknown_ssrc,
+                tally.rtx_late
+            ),
+            (1, 2, 1, 2, 1, 0),
+            "the repair on the new RTX SSRC fills the hole; its duplicate is outside the window"
+        );
+        let mut out = Vec::new();
+        receivers.drain(at(60), &mut out);
+        assert_eq!(out.len(), 1, "the repaired picture is whole");
+        // Packet 4 never comes: the window gives up on it, and its retransmission then arrives late.
+        receivers.push(rtp(101, 100, 5, true, &[0x41, 5]), at(100));
+        receivers.drain(at(700), &mut out);
+        receivers.push(rtp(102, 105, 3, false, &[0, 4, 0x41, 4]), at(710));
+        let tally = receivers.tally();
+        assert_eq!(
+            (tally.rtx_received, tally.rtx_outside_window, tally.rtx_late),
+            (3, 2, 1),
+            "a retransmission of a hole given up on is late"
+        );
+    }
+
+    #[test]
+    fn a_failed_codec_does_not_hold_back_the_decoder_for_the_codec_the_sender_switches_to() {
+        use dc_media::synthetic::Generator;
+        let hub = VideoHub::new();
+        hub.set_sink(Some(Arc::new(|_| {})));
+        let mut decoders = Decoders::new(hub, VideoSource::Stream);
+        let now = Instant::now();
+        // The H.265 decoder could not open; the sender then switches to H.264 within a few hundred milliseconds.
+        decoders.failed.insert(1, (VideoCodec::H265, now));
+        let mut generator = Generator::new(160, 120, 15, 300_000).unwrap();
+        let frame = generator.next(false).unwrap().unwrap();
+        assert_eq!(
+            decoders.offer(1, VideoCodec::H265, frame.data.clone(), 0, now),
+            Offer::Dropped,
+            "the failed codec waits out its retry"
+        );
+        assert_eq!(
+            decoders.offer(
+                1,
+                VideoCodec::H264,
+                frame.data,
+                0,
+                now + Duration::from_millis(150)
+            ),
+            Offer::Queued,
+            "the new codec starts at once"
+        );
     }
 
     #[test]
@@ -2023,5 +2646,90 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].codec, VideoCodec::H264);
         assert_eq!(out[0].data, [0, 0, 0, 1, 0x65, 0x01]);
+        assert!(receivers.accept(5, true));
+
+        // Stragglers of the codec the sender left, an original and a retransmission, do not switch it back.
+        receivers.push(
+            rtp(av1.payload_type, 100, 2, true, &[0x18, 0x08, 0x11, 0x22]),
+            now + Duration::from_millis(70),
+        );
+        receivers.push(
+            rtp(
+                av1.rtx_payload_type,
+                101,
+                1,
+                true,
+                &[0, 2, 0x18, 0x08, 0x11, 0x22],
+            ),
+            now + Duration::from_millis(71),
+        );
+        assert_eq!(
+            receivers.video_sources_snapshot()[0].codec,
+            VideoCodec::H264
+        );
+        assert!(
+            receivers.accept(5, false),
+            "the H.264 chain goes on without waiting for another keyframe"
+        );
+        assert_eq!(receivers.tally().rtx_outside_window, 1);
+    }
+
+    #[test]
+    fn stage_switch_reset_drops_buffered_unencrypted_rtp_and_decoders_and_requests_pli_without_decrypt_hold() {
+        // Buffered unencrypted video RTP in Receivers and queued frames in Decoders must
+        // be dropped at the Stage v0 -> v1 switch, a PLI must be requested immediately, and old
+        // unencrypted packets must not trigger decrypt_held.
+        let now = Instant::now();
+        let is_pli = |(header, _): &([u8; 8], Vec<u8>)| header[1] == 206 && header[0] & 31 == 1;
+        let delivered = Arc::new(AtomicU64::new(0));
+        let delivered_sink = Arc::clone(&delivered);
+        let hub = VideoHub::new();
+        hub.set_sink(Some(Arc::new(move |_| {
+            delivered_sink.fetch_add(1, Ordering::Relaxed);
+        })));
+        let mut decoders = Decoders::new(hub, |_| VideoSource::Camera);
+        let mut receivers = Receivers::default();
+        receivers.announce(1, 100, 101).unwrap();
+
+        let (mut dave, _peer) = crate::dave::Dave::test_stage_upgrade_prepared_pair(9, 7);
+        assert!(dave.unencrypted());
+
+        // Queue an unencrypted frame into Decoders (held in the decoder slot/queue) and buffer an
+        // unencrypted RTP frame inside Receivers before Op 22 switches to v1.
+        let _ = decoders.offer(1, VideoCodec::H264, vec![0, 0, 0, 1, 0x65, 0x88], 3000, now);
+        assert_eq!(decoders.active_slots(), 1);
+        let mut unencrypted_pkt = rtp(101, 100, 1, true, &[0x65, 0x88, 0x99]);
+        unencrypted_pkt.timestamp = 6000;
+        receivers.push(unencrypted_pkt, now);
+
+        // Execute v0 -> v1 switch and run the switch clears.
+        assert_eq!(dave.execute(7), Ok(true));
+        assert_eq!(dave.protocol(), 1);
+        decoders.clear();
+        receivers.reset_buffers();
+        assert_eq!(decoders.active_slots(), 0);
+        assert!(
+            receivers.source_of(1).is_some(),
+            "reset_buffers must preserve SSRC bindings"
+        );
+
+        // First post-switch hand_over must see zero old unencrypted packets (no decrypt failure,
+        // no decrypt_held), and feedback must immediately emit a PLI for a fresh encrypted keyframe.
+        assert_eq!(hand_over(&mut receivers, &mut decoders, &mut dave, now), 0);
+        assert_eq!(
+            receivers.tally().dave_failures,
+            0,
+            "buffered pre-switch unencrypted RTP must not reach decrypt after switch"
+        );
+        assert!(
+            receivers.feedback(7, now).iter().any(is_pli),
+            "switch reset must emit PLI immediately without decrypt_held"
+        );
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(
+            delivered.load(Ordering::Relaxed),
+            0,
+            "cleared decoders must not deliver pre-switch unencrypted frames after switch"
+        );
     }
 }

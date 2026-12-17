@@ -173,6 +173,7 @@ where
                 .enable_all()
                 .build()
             else {
+                drop(start);
                 let _ = done.send(Err("Media runtime could not start"));
                 return;
             };

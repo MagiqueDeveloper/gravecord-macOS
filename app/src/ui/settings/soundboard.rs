@@ -45,8 +45,8 @@ impl Root {
     fn ensure_soundboard_server_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.voice.soundboard_server_search.is_none() {
             let field = cx.new(|cx| {
-                let mut ed = Editor::new(editor_style(), cx);
-                ed.set_single_line(true);
+                let mut ed = Editor::search(editor_style(), cx);
+                ed.set_keeps_text(true);
                 ed.set_placeholder(dc_intl::t("kMgj+e").to_owned());
                 ed
             });

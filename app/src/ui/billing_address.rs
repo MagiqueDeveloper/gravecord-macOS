@@ -581,7 +581,7 @@ impl Root {
         for (field, initial, placeholder) in to_create {
             let ed = cx.new(|cx| {
                 let mut editor = Editor::new(super::editor_style(), cx);
-                editor.set_single_line(true);
+                editor.set_scrolling_single_line();
                 editor.set_reports_all_edits(true);
                 if !initial.is_empty() {
                     editor.set_text(&initial);
@@ -858,7 +858,12 @@ impl Root {
                                         }))
                                     })
                                     .child(match editor {
-                                        Some(ed) => div().flex_1().min_w_0().child(ed).into_any_element(),
+                                        Some(ed) => div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .child(ed)
+                                            .into_any_element(),
                                         None => text(
                                             14.,
                                             18.,

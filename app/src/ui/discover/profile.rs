@@ -201,6 +201,8 @@ pub(in crate::ui) struct Popout {
 enum Cta {
     GoToServer,
     Join,
+    Apply,
+    Status,
 }
 
 impl Cta {
@@ -208,15 +210,24 @@ impl Cta {
         match self {
             Cta::GoToServer => "Go to Server",
             Cta::Join => "Join",
+            Cta::Apply => dc_intl::t("7XdMW2"),
+            Cta::Status => dc_intl::t("4yfIDk"),
         }
     }
 }
 
-/// Module 461888, for the cases this client can act on: a member goes to the server, a discoverable server is joined as
-/// a preview. Adopt Tag, View Application Status, Apply to Join and Accept have no flow here.
-fn cta_for(member: bool, profile: &Profile) -> Option<Cta> {
+/// 461888: recruitment can open without an invite only on a public
+/// recruiting profile (visibility 3 in module 280513).
+fn cta_for(member: bool, requested: bool, profile: &Profile) -> Option<Cta> {
     if member {
         Some(Cta::GoToServer)
+    } else if requested {
+        Some(Cta::Status)
+    } else if profile.visibility == 3
+        && profile.has("MEMBER_VERIFICATION_GATE_ENABLED")
+        && profile.has("MEMBER_VERIFICATION_MANUAL_APPROVAL")
+    {
+        Some(Cta::Apply)
     } else if profile.has("DISCOVERABLE") {
         Some(Cta::Join)
     } else {
@@ -870,7 +881,11 @@ impl Root {
     ) -> AnyElement {
         let guild = profile.id;
         let member = self.stores.guilds.iter().any(|known| known.id == guild);
-        let cta = cta_for(member, profile);
+        let cta = cta_for(
+            member && !self.is_lurking_guild(guild),
+            self.own_application(guild).is_some(),
+            profile,
+        );
         let games = self.profile_games(profile);
         let traits = self.profile_traits(profile, window);
         let badge = Self::profile_badge(profile);
@@ -962,7 +977,7 @@ impl Root {
                     .px(px(16.))
                     .mt(px(16.))
                     .pb(px(16.))
-                    .child(self.profile_cta(guild, cta, cx))
+                    .child(self.profile_cta(guild, profile.name.clone(), cta, cx))
             }))
             .when(cta.is_none(), |this| this.child(div().h(px(16.))))
             .children(upsell)
@@ -970,7 +985,13 @@ impl Root {
     }
 
     /// `button_F7qvhY` sm active: 266 by 32, white text on the connected green.
-    fn profile_cta(&self, guild: u64, cta: Cta, cx: &mut Context<Self>) -> AnyElement {
+    fn profile_cta(
+        &self,
+        guild: u64,
+        name: String,
+        cta: Cta,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         div()
             .id("discover-profile-cta")
             .parity("discover-profile-cta")
@@ -997,6 +1018,14 @@ impl Root {
                         this.discover.servers.popout = None;
                         this.discover.open = false;
                         this.select(guild, None);
+                    }
+                    Cta::Apply => {
+                        this.discover.servers.popout = None;
+                        this.open_guild_form(guild, Some(name.clone()), None, true, None, cx);
+                    }
+                    Cta::Status => {
+                        this.discover.servers.popout = None;
+                        this.show_application_status(guild, Some(name.clone()), cx);
                     }
                     Cta::Join => {
                         this.servers_join(guild, cx);
@@ -1109,9 +1138,22 @@ mod tests {
             features: vec!["DISCOVERABLE".into()],
             ..Profile::default()
         };
-        assert_eq!(cta_for(true, &discoverable), Some(Cta::GoToServer));
-        assert_eq!(cta_for(false, &discoverable), Some(Cta::Join));
-        assert_eq!(cta_for(false, &Profile::default()), None);
+        assert_eq!(cta_for(true, false, &discoverable), Some(Cta::GoToServer));
+        assert_eq!(cta_for(false, false, &discoverable), Some(Cta::Join));
+        assert_eq!(cta_for(false, false, &Profile::default()), None);
+        let mut gated = Profile {
+            visibility: 3,
+            features: vec![
+                "MEMBER_VERIFICATION_GATE_ENABLED".into(),
+                "MEMBER_VERIFICATION_MANUAL_APPROVAL".into(),
+            ],
+            ..Profile::default()
+        };
+        assert_eq!(cta_for(false, false, &gated), Some(Cta::Apply));
+        assert_eq!(cta_for(false, true, &gated), Some(Cta::Status));
+        assert_eq!(cta_for(true, true, &gated), Some(Cta::GoToServer));
+        gated.visibility = 2;
+        assert_eq!(cta_for(false, false, &gated), None);
     }
 
     #[test]

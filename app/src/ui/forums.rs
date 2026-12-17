@@ -37,9 +37,12 @@ pub(super) struct Forum {
     retry_at: Option<Instant>,
     scroll: ScrollHandle,
     new_post: Option<NewPost>,
-    /// The forum's ack when it was first shown: `ackMessageIdAtChannelSelect` (module 218461), the line past which
-    /// a post counts as new.
-    ack_at_select: Id,
+    /// `ForumActivePostStore.getCanAckThreads` (module 207777): set when a channel is selected, cleared once the
+    /// list acks the forum.
+    can_ack: bool,
+    /// Whether the list wanted to ack the forum when it was last drawn: the ack goes out only when this turns true,
+    /// as module 435470 `V3`'s effect runs when its condition changes.
+    ack_wanted: bool,
 }
 
 struct NewPost {
@@ -205,16 +208,40 @@ fn reaction_image_key(reaction: &dc_state::Reaction) -> String {
     }
 }
 
-/// Whether the post sidebar is docked at this window width: it floats over the chat when its maximum width,
-/// `width - 240 - 528 + 375` (`renderThreadSidebar`, module 289287), is at most its 450px minimum (module 743898).
-fn post_sidebar_fits(window_width: f32) -> bool {
-    window_width - 393. > 450.
+/// ChannelChat is measured by a ResizeObserver (456412). The available page
+/// has already lost both navigation columns and the theme gutters. Only the
+/// preferred post width uses window.innerWidth (964404).
+const POST_MIN: f32 = 450.;
+const POST_RESERVE: f32 = 240. + 528. - 375.; // renderThreadSidebar, 289287
+const POST_HANDLE: f32 = 8.;
+const POST_DIVIDER: f32 = 1.;
+
+fn post_sidebar_fits(page_width: f32) -> bool {
+    // Module 743898 floats a sidebar when maxWidth <= minWidth.
+    page_width - POST_RESERVE > POST_MIN
 }
 
-/// The post sidebar's width: the saved width or `(window.innerWidth - 240) / 2` (module 964404 `postSidebarWidth`),
-/// clamped between 450 and `width - 393` (module 812771); 520 at 1280, of which 8px are the gap before the panel.
-fn post_sidebar_width(window_width: f32) -> f32 {
-    ((window_width - 240.) / 2.).clamp(450., (window_width - 393.).max(450.))
+fn preferred_post_width(window_width: f32) -> f32 {
+    ((window_width - 240.) / 2.).max(POST_MIN)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct PostSplit {
+    list: f32,
+    pub(super) panel: f32,
+}
+
+fn post_split(split_view: bool, window_width: f32, page_width: f32) -> Option<PostSplit> {
+    if !post_beside_list(split_view, page_width) {
+        return None;
+    }
+    // 812771 clamps the panel, then adds the resize handle. At 1280
+    // with the standard 375px navigation this leaves a 384px forum list.
+    let panel = preferred_post_width(window_width).min(page_width - POST_RESERVE);
+    Some(PostSplit {
+        list: page_width - panel - POST_HANDLE - POST_DIVIDER,
+        panel,
+    })
 }
 
 /// A tag chip's outer width: the label plus `.pill_snX-u4`'s 1px border and 12px padding on both sides.
@@ -229,8 +256,8 @@ fn tag_chip_width(label_width: f32) -> f32 {
 const THREADS_SPLIT_VIEW: &str = "chat_threads_split_view";
 
 /// Whether an open post shows beside its forum's list: only with split view on and a docked sidebar.
-fn post_beside_list(split_view: bool, window_width: f32) -> bool {
-    split_view && post_sidebar_fits(window_width)
+fn post_beside_list(split_view: bool, page_width: f32) -> bool {
+    split_view && post_sidebar_fits(page_width)
 }
 
 /// `divider_BkGrJJ` between the sort button and the tags: 0.797 px in the capture (51/64).
@@ -298,12 +325,6 @@ fn unread_count_text(count: Option<u64>, messages: u64) -> String {
     }
 }
 
-/// `isNewForumThread` (module 218461): the post was never acked, is past the forum's ack at selection, and was
-/// created after the account joined the server. No ack at selection, or an unknown join, means nothing is new.
-fn is_new_post(post: Id, acked: Id, ack_at_select: Id, joined: Id) -> bool {
-    acked == 0 && ack_at_select != 0 && post > ack_at_select && joined != 0 && post > joined
-}
-
 /// The width a label takes at a size and weight, as the text system shapes it.
 fn measure_label(window: &mut Window, text: &str, size: f32, weight: f32) -> f32 {
     if text.is_empty() {
@@ -328,7 +349,65 @@ fn measure_label(window: &mut Window, text: &str, size: f32, weight: f32) -> f32
     )
 }
 
+/// Discord assigns the forum starter the same snowflake as the post.
+fn removed_forum_starter(event: &str, data: &Value) -> Option<Id> {
+    if event == "THREAD_DELETE" {
+        return data["id"].as_str()?.parse().ok();
+    }
+    let channel = data["channel_id"].as_str()?;
+    let includes_first = match event {
+        "MESSAGE_DELETE" => data["id"].as_str() == Some(channel),
+        "MESSAGE_DELETE_BULK" => data["ids"]
+            .as_array()?
+            .iter()
+            .any(|id| id.as_str() == Some(channel)),
+        _ => false,
+    };
+    if includes_first {
+        channel.parse().ok()
+    } else {
+        None
+    }
+}
+
 impl Root {
+    /// Keep the independent post preview in sync with message deletions.
+    pub(super) fn forget_forum_starter(
+        &mut self,
+        event: &str,
+        data: &Value,
+        cx: &mut Context<Self>,
+    ) {
+        if self.forums.is_empty()
+            || !matches!(
+                event,
+                "THREAD_DELETE" | "MESSAGE_DELETE" | "MESSAGE_DELETE_BULK"
+            )
+        {
+            return;
+        }
+        let Some(thread) = removed_forum_starter(event, data) else {
+            return;
+        };
+        for view in self.forums.values_mut() {
+            if view.posts.remove(&thread).is_some() {
+                cx.notify();
+            }
+        }
+    }
+
+    /// Forum previews can have the opener even when the thread's history
+    /// has never been requested. An arbitrary reply is not the opener.
+    pub(super) fn forum_starter_author(&self, forum: Id, thread: Id) -> Option<Id> {
+        self.stores
+            .messages
+            .get(&thread)
+            .and_then(|messages| messages.iter().find(|message| message.id == thread))
+            .or_else(|| self.forums.get(&forum)?.posts.get(&thread))
+            .filter(|message| message.channel_id == thread && message.id == thread)
+            .map(|message| message.author.id)
+    }
+
     /// The forum on screen: the open forum channel, or the forum of the open post (the list stays beside the post).
     pub(super) fn forum_id(&self) -> Option<Id> {
         let channel = self.channel?;
@@ -357,13 +436,17 @@ impl Root {
         self.forum_id().filter(|forum| self.channel != Some(*forum))
     }
 
+    pub(super) fn forum_post_layout(&self, window_width: f32) -> Option<PostSplit> {
+        self.open_post_forum()?;
+        let split_view = match self.forum_post_full_view {
+            Some(full) => !full,
+            None => self.threads_split_view(),
+        };
+        post_split(split_view, window_width, self.page_width_for(window_width))
+    }
+
     pub(super) fn forum_post_in_split_width(&self, window_width: f32) -> bool {
-        self.open_post_forum().is_some()
-            && match self.forum_post_full_view {
-                Some(true) => false,
-                Some(false) => post_sidebar_fits(window_width),
-                None => post_beside_list(self.threads_split_view(), window_width),
-            }
+        self.forum_post_layout(window_width).is_some()
     }
 
     pub(super) fn forum_post_in_split(&self, window: &Window) -> bool {
@@ -375,7 +458,7 @@ impl Root {
     }
 
     pub(super) fn forum_post_can_split(&self) -> bool {
-        post_sidebar_fits(self.viewport.0)
+        post_sidebar_fits(self.page_width_for(self.viewport.0))
     }
 
     pub(super) fn open_forum_post_full_view(&mut self, id: Id, cx: &mut Context<Self>) {
@@ -547,7 +630,7 @@ impl Root {
                             div()
                                 .flex_1()
                                 .min_w(px(0.))
-                                .child(div().h(px(32.)).child(form.title.clone()))
+                                .child(div().min_h(px(32.)).child(form.title.clone()))
                                 .child(div().min_h(px(80.)).child(form.body.clone())),
                         ),
                 )
@@ -671,7 +754,6 @@ impl Root {
 
     fn ensure_forum(&mut self, channel: &Channel, cx: &mut Context<Self>) {
         let id = channel.id;
-        let ack_at_select = self.stores.read_states.acked(id, 0);
         // `forum-fixture-empty` shows "Search or create a post..." to a member who may post, `pt-forum-bugs` plain
         // "Search" to one who may not.
         let can_post = !self.screening_pending()
@@ -683,6 +765,7 @@ impl Root {
                 style.line_height = 28.;
                 style.font.weight = FontWeight(600.);
                 let mut editor = Editor::new(style, cx);
+                editor.set_scrolling_single_line();
                 editor.set_reports_all_edits(true);
                 editor.set_placeholder(
                     if can_post {
@@ -755,7 +838,8 @@ impl Root {
                 retry_at: None,
                 scroll: ScrollHandle::new(),
                 new_post: None,
-                ack_at_select,
+                can_ack: true,
+                ack_wanted: false,
             });
             self.load_forum_page(id);
         }
@@ -821,6 +905,30 @@ impl Root {
             view.failed = false;
             view.retry_at = None;
         }
+        // `CHANNEL_SELECT` refreshes the list's posts, which lets it ack the forum again.
+        for view in self.forums.values_mut() {
+            view.can_ack = true;
+            view.ack_wanted = false;
+        }
+    }
+
+    pub(super) fn forum_can_ack(&self, forum: Id) -> bool {
+        self.forums.get(&forum).is_some_and(|view| view.can_ack)
+    }
+
+    pub(super) fn forum_acked(&mut self, forum: Id) {
+        if let Some(view) = self.forums.get_mut(&forum) {
+            view.can_ack = false;
+        }
+    }
+
+    /// Records whether the list wants to ack `forum` now; true only when it did not on the previous draw.
+    pub(super) fn forum_ack_turned_on(&mut self, forum: Id, wanted: bool) -> bool {
+        self.forums.get_mut(&forum).is_some_and(|view| {
+            let turned_on = wanted && !view.ack_wanted;
+            view.ack_wanted = wanted;
+            turned_on
+        })
     }
 
     fn reload_forum(&mut self, channel: Id) {
@@ -1083,18 +1191,18 @@ impl Root {
         let view = &self.forums[&channel.id];
         let message = view.posts.get(&thread.id);
         let unread = self.stores.is_unread(thread.id);
-        // `isNewForumThread` (module 218461): never acked, created after the forum's ack at selection and after the
-        // account joined the server.
-        let joined = self
-            .current_guild()
-            .map_or(0, dc_state::Guild::joined_snowflake);
+        // `isNewForumThread` (module 218461): never opened, past the forum's ack when it was selected, and created
+        // after the account joined the server.
+        let joined = self.current_guild().map_or(u64::MAX, |guild| {
+            dc_state::forum_counts::joined_or_now_ms(
+                guild,
+                chrono::Utc::now().timestamp_millis().max(0) as u64,
+            )
+        });
         let is_new = !thread.archived
-            && is_new_post(
-                thread.id,
-                self.stores.read_states.acked(thread.id, 0),
-                view.ack_at_select,
-                joined,
-            );
+            && self
+                .stores
+                .is_new_forum_thread(thread.id, channel.id, joined);
         let open = self.channel == Some(thread.id);
         let id = thread.id;
         let guild = self.guild;
@@ -1208,8 +1316,13 @@ impl Root {
                     })
             })
             .cursor_pointer()
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(Self::keep_input_for_background_tab))
             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-                if event.modifiers().shift {
+                let mods = event.modifiers();
+                if (mods.control || mods.platform) && this.background_tab(guild, Some(id), cx) {
+                    return;
+                }
+                if mods.shift {
                     this.open_forum_post_full_view(id, cx);
                 } else if let Some(guild) = guild {
                     this.select(guild, Some(id));
@@ -1701,8 +1814,16 @@ impl Root {
             .bg(color("--background-base-low"))
             .overflow_hidden()
             .cursor_pointer()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(Self::keep_input_for_background_tab),
+            )
             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-                if event.modifiers().shift {
+                let mods = event.modifiers();
+                if (mods.control || mods.platform) && this.background_tab(guild, Some(id), cx) {
+                    return;
+                }
+                if mods.shift {
                     this.open_forum_post_full_view(id, cx);
                 } else if let Some(guild) = guild {
                     this.select(guild, Some(id));
@@ -1950,10 +2071,7 @@ impl Root {
         cx.notify();
     }
 
-    /// Whether the post opens beside the list. The post sidebar (`PostSidebar`, module 812771) is not floating
-    /// unless its maximum width, `width - 240 - 528 + 375` (`renderThreadSidebar`, module 289287), is at most its
-    /// 450px minimum (module 743898); a floating sidebar overlays the chat, which is not built, so the whole chat view
-    /// stands in for it. The member list does not count: `getSection` (module 799704) answers `SIDEBAR_CHAT`
+    /// The member list does not count: `getSection` (module 799704) answers `SIDEBAR_CHAT`
     /// whenever a sidebar is open, so the member list is hidden beside an open post.
     /// "Open threads in split view" (`useThreadSidebar`, settings proto `text_and_images.use_thread_sidebar`, on by
     /// default). Off, `openThreadSidebarForViewing` (module 747926 `JA`) closes the sidebar and opens the thread as
@@ -1962,25 +2080,19 @@ impl Root {
         self.pref_on(THREADS_SPLIT_VIEW, true)
     }
 
-    fn forum_sidebar_width(window: &Window) -> f32 {
-        post_sidebar_width(f32::from(window.viewport_size().width))
-    }
-
     /// A forum's list beside its open post (`threadSidebarOpen_z_gUBg`): the 385px list column and the 512px post
     /// panel, 8px apart on the lowest surface. `None` when no post of a forum is open.
     pub(super) fn forum_split_view(
         &mut self,
+        split: PostSplit,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let forum = self.open_post_forum()?;
         let channel = self.forum_channel(forum)?.clone();
-        let sidebar = Self::forum_sidebar_width(window);
-        // The list is 384px wide inside its 385px column at 1280 (the layout tree of `pt-forum-post-open`).
-        let list_width =
-            f32::from(window.viewport_size().width) - self.combined_sidebar_width() - sidebar - 1.;
+        let list_width = split.list;
         let list = self.forum_column(channel, Some(list_width), window, cx);
-        let panel = self.forum_post_panel(forum, sidebar - 8., cx);
+        let panel = self.forum_post_panel(forum, split.panel, cx);
         Some(
             div()
                 .flex()
@@ -1997,14 +2109,14 @@ impl Root {
                 )
                 .child(
                     div()
-                        .w(px(1.))
+                        .w(px(POST_DIVIDER))
                         .flex_none()
                         .h_full()
                         .bg(color("--background-base-lowest")),
                 )
                 .child(
                     div()
-                        .w(px(8.))
+                        .w(px(POST_HANDLE))
                         .flex_none()
                         .h_full()
                         .bg(color("--background-base-lowest")),
@@ -2493,12 +2605,11 @@ impl Root {
     ) -> AnyElement {
         let show_members = self.show_members && split.is_none();
         let list_width = split.unwrap_or(
-            self.viewport.0
-                - self.combined_sidebar_width()
-                - if self.show_members { 265. } else { 0. },
+            self.page_width_for(self.viewport.0) - if self.show_members { 265. } else { 0. },
         );
         self.ensure_forum(&channel, cx);
         let id = channel.id;
+        self.ack_shown_forum(id);
         let view = &self.forums[&id];
         let gallery = view.gallery;
         let (_, card_width) = gallery_columns(list_width - 48.);
@@ -3406,6 +3517,26 @@ mod tests {
     }
 
     #[test]
+    fn only_a_removed_opener_or_thread_clears_a_forum_preview() {
+        let one = |id| removed_forum_starter("MESSAGE_DELETE", &json!({"channel_id":"83","id":id}));
+        let bulk = |ids: &[&str]| {
+            removed_forum_starter("MESSAGE_DELETE_BULK", &json!({"channel_id":"83","ids":ids}))
+        };
+        assert_eq!(one("84"), None);
+        assert_eq!(bulk(&["84", "86"]), None);
+        assert_eq!(one("83"), Some(83));
+        assert_eq!(bulk(&["87", "83"]), Some(83));
+        assert_eq!(
+            removed_forum_starter("THREAD_DELETE", &json!({"id":"83"})),
+            Some(83)
+        );
+        assert_eq!(
+            removed_forum_starter("MESSAGE_CREATE", &json!({"channel_id":"83","id":"83"})),
+            None
+        );
+    }
+
+    #[test]
     fn the_tag_list_keeps_the_chips_of_its_first_row() {
         // The measured row of pt-forum-bugs-current: three chips fit 348.9px, the All button follows the third.
         let widths = [101.1, 125.4, 86.0, 84.9, 122.5];
@@ -3435,15 +3566,72 @@ mod tests {
     }
 
     #[test]
-    fn the_post_sidebar_docks_above_843_px_and_takes_half_the_window() {
+    fn the_post_sidebar_docks_above_843_available_px_and_prefers_half_the_window() {
         assert!(post_sidebar_fits(1280.));
         assert!(post_sidebar_fits(844.));
         assert!(!post_sidebar_fits(843.));
-        assert_eq!(post_sidebar_width(1280.), 520.);
-        // Never narrower than 450, never wider than the room that leaves the chat its 393px.
-        assert_eq!(post_sidebar_width(900.), 450.);
-        assert_eq!(post_sidebar_width(1920.), 840.);
-        assert_eq!(post_sidebar_width(1000.), 450.);
+        assert_eq!(preferred_post_width(1280.), 520.);
+        // The preferred width is clamped to the page in post_split.
+        assert_eq!(preferred_post_width(900.), 450.);
+        assert_eq!(preferred_post_width(1920.), 840.);
+        assert_eq!(preferred_post_width(1000.), 450.);
+    }
+
+    #[test]
+    fn an_open_folder_uses_the_measured_forum_page_for_the_split() {
+        // The handle and divider sit outside the post. They count once.
+        assert_eq!(
+            post_split(true, 1280., 905.),
+            Some(PostSplit {
+                list: 384.,
+                panel: 512.
+            })
+        );
+        assert_eq!(post_split(true, 1280., 833.), None);
+        assert_eq!(
+            post_split(true, 1360., 913.),
+            Some(PostSplit {
+                list: 384.,
+                panel: 520.
+            })
+        );
+        assert_eq!(
+            post_split(true, 1707., 1260.),
+            Some(PostSplit {
+                list: 517.5,
+                panel: 733.5
+            })
+        );
+        assert_eq!(post_split(true, 1920., 843.), None);
+        assert_eq!(
+            post_split(true, 1920., 844.),
+            Some(PostSplit {
+                list: 384.,
+                panel: 451.
+            })
+        );
+        assert_eq!(post_split(false, 2560., 2113.), None);
+    }
+
+    #[test]
+    fn a_folder_slide_never_moves_post_controls_past_the_window() {
+        for window in [916_f32, 1220., 1280., 1360., 1707., 2560.] {
+            for navigation in [0., 72., 303., 375., 432.] {
+                for step in 0..=144 {
+                    let folder = step as f32 / 2.;
+                    for gutters in [0., 32.] {
+                        let page = window - navigation - folder - gutters;
+                        if let Some(split) = post_split(true, window, page) {
+                            assert!(split.panel >= POST_MIN);
+                            assert!(split.list >= 384.);
+                            assert_eq!(split.list + POST_DIVIDER + POST_HANDLE + split.panel, page);
+                        } else {
+                            assert!(page <= 843.);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -3453,15 +3641,6 @@ mod tests {
         assert_eq!(unread_count_text(Some(3), 9), "3");
         assert_eq!(unread_count_text(Some(30), 90), "25+");
         assert_eq!(unread_count_text(Some(30), 4), "4");
-    }
-    #[test]
-    fn a_post_is_new_past_the_forum_ack_and_the_join() {
-        assert!(is_new_post(300, 0, 200, 100));
-        assert!(!is_new_post(300, 250, 200, 100), "already acked");
-        assert!(!is_new_post(150, 0, 200, 100), "older than the forum's ack");
-        assert!(!is_new_post(300, 0, 0, 100), "no ack at selection");
-        assert!(!is_new_post(300, 0, 200, 400), "created before joining");
-        assert!(!is_new_post(300, 0, 200, 0), "join unknown");
     }
     #[test]
     fn a_post_shows_its_most_reacted_emoji() {

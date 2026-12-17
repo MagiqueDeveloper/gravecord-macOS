@@ -126,11 +126,11 @@ impl Root {
             return detected;
         };
         let me = self.stores.current_user.as_ref().map(|me| me.id);
-        let activities: Vec<Value> = me
+        let activities = me
             .and_then(|me| self.stores.presence.get(me, None))
-            .map(|presence| presence.activities.clone())
+            .map(|presence| presence.activities.as_slice())
             .unwrap_or_default();
-        application_for(tagging, game, &activities).or(detected)
+        application_for(tagging, game, activities).or(detected)
     }
 }
 

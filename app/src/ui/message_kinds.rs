@@ -38,8 +38,11 @@ fn icon_image(icon: LineIcon) -> Option<(&'static str, &'static str)> {
 pub(super) fn wanted(messages: &[Message]) -> Vec<(String, String)> {
     let mut images = Vec::new();
     for message in messages {
-        // AutoMod's raid card (module 117096 `iC`): its avatar and the one it plays while hovered.
-        if super::automod_alert::is_raid_card(message) {
+        // Both AutoMod card types share the official header and hover avatar.
+        if let Some(embed) = message_kinds::automod_embed(message) {
+            if embed.kind == "auto_moderation_message" {
+                images.push(super::avatar_source(&message.author));
+            }
             images
                 .extend(super::automod_alert::AVATARS.map(|url| (url.to_owned(), url.to_owned())));
             continue;
@@ -57,22 +60,27 @@ pub(super) fn wanted(messages: &[Message]) -> Vec<(String, String)> {
 }
 
 impl Root {
-    /// What `system_line` needs to know about the channel the list is showing.
-    fn line_context(&self) -> LineContext {
-        let thread = self.current_thread();
-        let in_forum_post = thread.as_ref().is_some_and(|thread| {
-            self.current_guild().is_some_and(|guild| {
+    /// Search results can be in a different thread or DM from the one in view.
+    fn line_context(&self, channel: dc_state::Id) -> LineContext {
+        let guild = self.stores.guild_of_channel(channel);
+        let thread = guild.and_then(|guild| guild.threads.iter().find(|t| t.id == channel));
+        let in_forum_post = thread.is_some_and(|thread| {
+            guild.is_some_and(|guild| {
                 guild
                     .channels
                     .iter()
-                    .any(|channel| channel.id == thread.parent_id && channel.is_forum())
+                    .any(|c| c.id == thread.parent_id && c.is_forum())
             })
         });
         LineContext {
-            guild_name: self.current_guild().map(|guild| guild.name.clone()),
+            guild_name: guild.map(|guild| guild.name.clone()),
             in_thread: thread.is_some(),
-            // `ChannelTypes.GROUP_DM`.
-            in_group_dm: self.current_dm().is_some_and(|dm| dm.kind == 3),
+            in_group_dm: guild.is_none()
+                && self
+                    .stores
+                    .private_channels
+                    .iter()
+                    .any(|dm| dm.id == channel && dm.kind == 3),
             in_forum_post,
             me: self.stores.current_user.as_ref().map_or(0, |user| user.id),
         }
@@ -237,7 +245,7 @@ impl Root {
         if let Some(card) = card {
             return Some(card);
         }
-        let line = message_kinds::system_line(message, &self.line_context())?;
+        let line = message_kinds::system_line(message, &self.line_context(message.channel_id))?;
         // `.mentioned` (524434): the warning tint with a 2px warning bar, as on an ordinary message that mentions
         // this account (the poll-result line names its author).
         let mentioned = self.mentions_me(message);
@@ -247,16 +255,10 @@ impl Root {
                     div()
                         .relative()
                         .when(mentioned, |this| {
-                            this.bg(color("--message-mentioned-background-default"))
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .left_0()
-                                        .top_0()
-                                        .bottom_0()
-                                        .w(px(2.))
-                                        .bg(color("--icon-feedback-warning")),
-                                )
+                            this.bg(super::message_background(
+                                "--message-mentioned-background-default",
+                            ))
+                            .child(super::message_marker("--icon-feedback-warning", false))
                         })
                         .pl(px(72.))
                         .pr(px(24.))

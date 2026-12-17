@@ -270,6 +270,10 @@ impl Root {
                 PastedSource::Nothing => {}
             }
         }
+        // A read-only composer swallows the paste: nothing is attached and nothing is uploaded.
+        if self.new_thread.is_none() && self.composer_disabled() {
+            return true;
+        }
         let files = clipboard_files(item);
         if files.is_empty() {
             return false;

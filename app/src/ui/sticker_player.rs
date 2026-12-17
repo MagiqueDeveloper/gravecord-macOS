@@ -214,6 +214,32 @@ impl Clip {
         self.frames.values().map(|frame| frame.bytes).sum()
     }
 
+    fn shown(&self) -> Option<(&usize, &Frame)> {
+        self.frames
+            .range(..=self.playhead)
+            .next_back()
+            .or_else(|| self.frames.iter().next_back())
+    }
+
+    /// Keep the actual image on blur, including when a job finishes after blur.
+    /// A held clip neither advances nor needs a queue of future frames.
+    fn trim_held(&mut self, retired: &mut Vec<Arc<RenderImage>>) -> usize {
+        if self.play != Some(Play::Hold) || self.frames.len() <= 1 {
+            return 0;
+        }
+        let keep = *self.shown().expect("nonempty clip").0;
+        let before = self.frames.len();
+        self.frames.retain(|index, frame| {
+            if *index == keep {
+                true
+            } else {
+                retired.push(frame.image.clone());
+                false
+            }
+        });
+        before - self.frames.len()
+    }
+
     /// How many frames a clip at `playhead` is from showing `index`, going forward round the loop.
     fn ahead(&self, index: usize, playhead: usize) -> usize {
         let count = self
@@ -352,10 +378,13 @@ impl Cache {
             clip.playhead = 0;
             return advance;
         }
-        if art.is_none() && !self.unavailable.contains(&id) && self.asked.insert(id) {
+        // The caller already requests the still picture. An unfocused window
+        // must never decode a loop just to evict it and request it again.
+        let running = play == Play::Run;
+        if running && art.is_none() && !self.unavailable.contains(&id) && self.asked.insert(id) {
             advance.fetch = true;
         }
-        let mut can_start = self.jobs < MAX_JOBS;
+        let mut can_start = running && self.jobs < MAX_JOBS;
         match &art {
             Some(ArtKind::Lottie(source)) if clip.timeline.is_none() => {
                 let fps = f64::from(source.frame_rate());
@@ -365,7 +394,13 @@ impl Cache {
                 });
             }
             Some(ArtKind::Raster(bytes))
-                if clip.timeline.is_none() && !clip.decoding && !clip.failed && can_start =>
+                if can_start
+                    && !clip.decoding
+                    && !clip.failed
+                    && clip
+                        .timeline
+                        .as_ref()
+                        .is_none_or(|t| clip.frames.len() < t.frame_count()) =>
             {
                 clip.decoding = true;
                 clip.raster = true;
@@ -378,7 +413,7 @@ impl Cache {
             _ => {}
         }
         clip.set_play(play, now);
-        let Some(timeline) = clip.timeline.clone() else {
+        let Some(timeline) = clip.timeline.as_ref() else {
             return advance;
         };
         let elapsed = match (play, frozen) {
@@ -391,11 +426,7 @@ impl Cache {
         // The frame itself, else the nearest one behind it (a late frame is skipped, as module 445972 skips them).
         // While the clip is still filling in, the frame already shown is held rather than the still picture, so a
         // sticker whose frames arrive slower than they play does not blink between the two.
-        let shown = clip
-            .frames
-            .range(..=playhead)
-            .next_back()
-            .or_else(|| clip.frames.iter().next_back());
+        let shown = clip.shown();
         advance.shown = shown.map(|(index, _)| (*index, playhead, count));
         advance.image = shown.map(|(_, frame)| frame.image.clone());
         #[cfg(feature = "capture")]
@@ -429,6 +460,7 @@ impl Cache {
                 .next_change(elapsed)
                 .map(|ms| Duration::from_secs_f64(ms / 1000.));
         }
+        self.evicted += clip.trim_held(&mut self.retired) as u64;
         advance
     }
 
@@ -447,10 +479,15 @@ impl Cache {
                     let timing = self.timings.entry(key.1).or_default();
                     timing.0 += 1;
                     timing.1 += frame.micros;
-                    clip.frames.insert(index, frame);
+                    if let Some(old) = clip.frames.insert(index, frame) {
+                        self.retired.push(old.image);
+                    }
                 }
                 None => clip.failed = true,
             }
+        }
+        if let Some(clip) = self.clips.get_mut(&key) {
+            self.evicted += clip.trim_held(&mut self.retired) as u64;
         }
         self.enforce_budget();
     }
@@ -481,9 +518,12 @@ impl Cache {
                     plays: decoded.plays,
                 });
                 for (index, frame) in decoded.frames.into_iter().enumerate() {
-                    clip.frames.insert(index, frame);
+                    if let Some(old) = clip.frames.insert(index, frame) {
+                        self.retired.push(old.image);
+                    }
                 }
                 self.rendered += clip.frames.len() as u64;
+                self.evicted += clip.trim_held(&mut self.retired) as u64;
             }
             None => clip.failed = true,
         }
@@ -502,6 +542,10 @@ impl Cache {
         // (tier, distance ahead of the playhead, clip, frame or `None` for a whole decoded clip, bytes)
         let mut units: Vec<Unit> = Vec::new();
         for (key, clip) in &self.clips {
+            if clip.pass == pass && clip.play == Some(Play::Hold) {
+                // Only the displayed frame remains. Dropping it would flash the still.
+                continue;
+            }
             let tier = if clip.pass != pass {
                 0
             } else if clip.play != Some(Play::Run) {
@@ -1402,6 +1446,121 @@ mod tests {
         cache.advance(7, Format::Lottie, 32, Play::Reset, back);
         assert_eq!(cache.clips[&(7, 32)].playhead, 0);
         assert_eq!(cache.clips[&(7, 32)].held_ms, 0.);
+    }
+
+    #[test]
+    fn unfocused_stickers_use_the_still_until_they_can_play() {
+        let mut cache = Cache::default();
+        let now = Instant::now();
+        for _ in 0..10 {
+            let idle = cache.advance(9, Format::Apng, 160, Play::Hold, now);
+            assert!(!idle.fetch && idle.job.is_none() && idle.wake.is_none());
+        }
+        assert!(cache.advance(9, Format::Apng, 160, Play::Run, now).fetch);
+        let (mut cache, _) = lottie_cache();
+        let idle = cache.advance(7, Format::Lottie, 32, Play::Hold, now);
+        assert!(idle.job.is_none() && idle.wake.is_none());
+    }
+
+    #[test]
+    fn a_held_raster_keeps_its_picture_without_decoding_over_and_over() {
+        let mut cache = Cache::default();
+        let now = Instant::now();
+        let key = (4, 160);
+        cache.arts.insert(
+            4,
+            Art {
+                kind: ArtKind::Raster(Arc::new(vec![])),
+                bytes: 1,
+                pass: 0,
+                seen: now,
+            },
+        );
+        let decoded = || Decoded {
+            frames: (0..3).map(|_| frame(16)).collect(),
+            delays: vec![100.; 3],
+            plays: 0,
+        };
+        let start = cache.advance(4, Format::Gif, 160, Play::Run, now);
+        assert!(matches!(start.job, Some(Job::Decode { .. })));
+        cache.accept_decoded(key, Some(decoded()));
+        let later = now + Duration::from_millis(180);
+        let paused = cache
+            .advance(4, Format::Gif, 160, Play::Hold, later)
+            .image
+            .unwrap();
+        assert!(Arc::ptr_eq(&paused, &cache.clips[&key].frames[&1].image));
+        assert_eq!(cache.total_bytes(), 16 * 16 * 4);
+        assert_eq!(cache.retired.len(), 2);
+        let back = later + Duration::from_secs(20);
+        for _ in 0..10 {
+            let held = cache.advance(4, Format::Gif, 160, Play::Hold, back);
+            assert!(held.job.is_none() && held.wake.is_none() && !held.fetch);
+            assert!(Arc::ptr_eq(&paused, &held.image.unwrap()));
+        }
+        let resumed = cache.advance(4, Format::Gif, 160, Play::Run, back);
+        assert!(Arc::ptr_eq(&paused, &resumed.image.unwrap()));
+        assert!(matches!(resumed.job, Some(Job::Decode { .. })));
+        let next = back + Duration::from_millis(55);
+        let waiting = cache.advance(4, Format::Gif, 160, Play::Run, next);
+        assert!(waiting.job.is_none());
+        assert!(Arc::ptr_eq(&paused, &waiting.image.unwrap()));
+        cache.accept_decoded(key, Some(decoded()));
+        assert!(
+            cache
+                .retired
+                .iter()
+                .any(|image| Arc::ptr_eq(&paused, image))
+        );
+        let resumed = cache.advance(4, Format::Gif, 160, Play::Run, next);
+        assert!(resumed.job.is_none());
+        assert_eq!(resumed.shown, Some((2, 2, 3)));
+    }
+
+    #[test]
+    fn a_job_finishing_after_blur_keeps_only_one_frame_even_under_pressure() {
+        let mut cache = Cache::default();
+        let now = Instant::now();
+        for id in 1..=3 {
+            cache.arts.insert(
+                id,
+                Art {
+                    kind: ArtKind::Raster(Arc::new(vec![])),
+                    bytes: 1,
+                    pass: 0,
+                    seen: now,
+                },
+            );
+            assert!(
+                cache
+                    .advance(id, Format::Apng, 160, Play::Run, now)
+                    .job
+                    .is_some()
+            );
+            cache.advance(id, Format::Apng, 160, Play::Hold, now);
+        }
+        for id in 1..=3 {
+            cache.accept_decoded(
+                (id, 160),
+                Some(Decoded {
+                    frames: (0..3)
+                        .map(|_| Frame {
+                            bytes: TOTAL_BUDGET / 2,
+                            ..frame(16)
+                        })
+                        .collect(),
+                    delays: vec![50.; 3],
+                    plays: 0,
+                }),
+            );
+        }
+        assert_eq!(cache.jobs, 0);
+        for id in 1..=3 {
+            let held = cache.advance(id, Format::Apng, 160, Play::Hold, now);
+            assert!(held.image.is_some() && held.job.is_none());
+            assert_eq!(cache.clips[&(id, 160)].frames.len(), 1);
+        }
+        assert_eq!(cache.retired.len(), 6);
     }
 
     #[test]

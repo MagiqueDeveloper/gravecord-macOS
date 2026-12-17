@@ -4,7 +4,7 @@
 //! Dispatch shapes are the ones the app's stores read (`dc-state` `VoiceState::from_value`, `calls.rs`,
 //! `dc-voice` `streams::parse_dispatch`), which follow modules 225123, 470710 and 652896 of the pinned build. Their
 //! order and the delays between them are assumptions (no voice traffic is in `design/snapshot/TRAFFIC`).
-use crate::server::{ConnReport, Feedback, Ticket, VoiceServer};
+use crate::server::{CapturedMediaPacket, ConnReport, Feedback, Ticket, VoiceServer};
 use crate::stats::{Board, Summary};
 use dc_voice::streams::{Role, StreamJoin, StreamKey};
 use serde_json::{Value, json};
@@ -47,6 +47,15 @@ struct StreamRecord {
     paused: bool,
     /// The stream has as many viewers as it may: a new watch of ours ends with `STREAM_DELETE` `stream_full`.
     full: bool,
+}
+
+/// The ceiling of the pinned build: 9 Mb/s above 720p30, 3.5 Mb/s at or below.
+fn stream_bitrate(height: u32, fps: u32) -> u32 {
+    if height <= 720 && fps <= 30 {
+        3_500_000
+    } else {
+        9_000_000
+    }
 }
 
 /// One headless participant.
@@ -198,6 +207,23 @@ impl Sim {
         self.inner.peer_camera(name, on)
     }
 
+    /// Simulate the call window being entirely covered, including any popout.
+    pub fn peer_video_hidden(&self, name: &str, hidden: bool) {
+        if let Some(peer) = self.inner.lock().peers.get(name) {
+            peer.controls.set_video_decode_paused(hidden);
+        }
+    }
+
+    /// Use a local camera preference on a simulated participant.
+    pub fn peer_disabled_cameras(&self, name: &str, hidden: &[u64]) -> String {
+        let world = self.inner.lock();
+        let Some(peer) = world.peers.get(name) else {
+            return format!("no participant {name}");
+        };
+        peer.controls.set_disabled_cameras(hidden.iter().copied());
+        format!("{name}: hiding {} cameras", hidden.len())
+    }
+
     /// `content` is motion, static or text.
     pub fn peer_stream_start(
         &self,
@@ -208,6 +234,26 @@ impl Sim {
         content: dc_media::sim::Content,
     ) -> String {
         Inner::peer_stream_start(&self.inner, name, width, height, fps, content)
+    }
+
+    /// Replace the capture on an existing share without moving the viewer or the RTP stream.
+    pub fn peer_stream_reconfigure(&self, name: &str, width: u32, height: u32, fps: u32) -> bool {
+        let controls = self
+            .inner
+            .lock()
+            .peers
+            .get(name)
+            .and_then(|peer| peer.own.as_ref().map(|(_, controls)| controls.clone()));
+        let Some(controls) = controls else {
+            return false;
+        };
+        controls.reconfigure(dc_voice::StreamSource::Synthetic {
+            width,
+            height,
+            fps,
+            bitrate: stream_bitrate(height, fps),
+        });
+        true
     }
 
     pub fn peer_stream_stop(&self, name: &str) -> String {
@@ -319,6 +365,53 @@ impl Sim {
         self.inner.stream_move(owner)
     }
 
+    /// The viewers of `owner`'s stream become `viewers` by dispatch alone: `STREAM_UPDATE` with those `viewer_ids`
+    /// reaches our client, and nobody connects to the stream.
+    pub fn stream_viewers(&self, owner: u64, viewers: Vec<u64>) -> String {
+        let found = {
+            let mut world = self.inner.lock();
+            world
+                .streams
+                .iter_mut()
+                .find(|(_, stream)| stream.owner == owner)
+                .map(|(key, stream)| {
+                    stream.viewers = viewers.clone();
+                    (*key, stream.paused)
+                })
+        };
+        match found {
+            Some((key, paused)) => {
+                let count = viewers.len();
+                self.inner.stream_update(key, viewers, paused);
+                format!("STREAM_UPDATE with {count} viewer(s)")
+            }
+            None => "no such stream".to_owned(),
+        }
+    }
+
+    /// The stream server moves the retransmissions of `name`'s Go Live video to a new SSRC and tells the viewers
+    /// with an op 12 (`VoiceServer::move_rtx`).
+    pub fn stream_move_rtx(&self, name: &str) -> String {
+        match self.inner.stream_server.move_rtx(name) {
+            Some(ssrc) => format!("{name}'s retransmissions moved to {ssrc}"),
+            None => format!("{name} sends no stream video"),
+        }
+    }
+
+    /// Nothing `name`'s Go Live socket sends reaches the stream server any more, while the server's reports still reach
+    /// it (`VoiceServer::deafen_uplink`).
+    pub fn stream_deafen_uplink(&self, name: &str) -> String {
+        let count = self.inner.stream_server.deafen_uplink(name, true);
+        format!("{count} stream uplink(s) of {name} went deaf")
+    }
+
+    /// No socket of `name`'s current Go Live connection is heard any more, a fresh one included
+    /// (`VoiceServer::deafen_connection`).
+    pub fn stream_deafen_connection(&self, name: &str) -> String {
+        let count = self.inner.stream_server.deafen_connection(name, true);
+        format!("{count} stream connection(s) of {name} went deaf")
+    }
+
     /// The stream server drops our connections to its streams with `code`, and nothing is dispatched: a transient
     /// loss the client has to recover from by itself.
     pub fn stream_drop(&self, code: u16) -> String {
@@ -384,6 +477,64 @@ impl Sim {
                 .map(|line| format!("stream server {line}")),
         );
         lines
+    }
+
+    /// Forces the next call DAVE transition ID to `next_id` and omits its Op 22 execution.
+    pub fn skip_next_call_transition(&self, next_id: u16) {
+        self.inner
+            .call_server
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .skip_next_transition(next_id);
+    }
+
+    /// Forces the next stream DAVE transition ID to `next_id` and omits its Op 22 execution.
+    pub fn skip_next_stream_transition(&self, next_id: u16) {
+        self.inner.stream_server.skip_next_transition(next_id);
+    }
+
+    /// Sets the DAVE protocol version announced in Op 4 for the call server (0 = unencrypted Stage).
+    pub fn set_call_dave_version(&self, version: u16) {
+        self.inner.call_server().set_dave_version(version);
+    }
+
+    /// Sets the DAVE protocol version announced in Op 4 for Go Live streams (0 = unencrypted Stage).
+    pub fn set_stream_dave_version(&self, version: u16) {
+        self.inner.stream_server.set_dave_version(version);
+    }
+
+    /// Upgrades active call connections from DAVE v0 to v1 (`Op 25` + `Op 24`).
+    pub fn upgrade_call_to_dave_v1(&self) -> usize {
+        self.inner.call_server().upgrade_to_dave_v1()
+    }
+
+    /// Upgrades active stream connections from DAVE v0 to v1 (`Op 25` + `Op 24`).
+    pub fn upgrade_stream_to_dave_v1(&self) -> usize {
+        self.inner.stream_server.upgrade_to_dave_v1()
+    }
+
+    pub fn call_dave_executed_count(&self) -> usize {
+        self.inner.call_server().dave_executed_count()
+    }
+
+    pub fn stream_dave_executed_count(&self) -> usize {
+        self.inner.stream_server.dave_executed_count()
+    }
+
+    pub fn start_call_media_capture(&self) {
+        self.inner.call_server().start_media_capture();
+    }
+
+    pub fn start_stream_media_capture(&self) {
+        self.inner.stream_server.start_media_capture();
+    }
+
+    pub fn captured_call_media(&self) -> Vec<CapturedMediaPacket> {
+        self.inner.call_server().captured_media()
+    }
+
+    pub fn captured_stream_media(&self) -> Vec<CapturedMediaPacket> {
+        self.inner.stream_server.captured_media()
     }
 }
 
@@ -1222,12 +1373,7 @@ impl Inner {
             channel_id: rtc - 1,
             label: name.to_owned(),
         });
-        // The ceiling of the pinned build: 9 Mb/s above 720p30, 3.5 Mb/s at or below.
-        let bitrate = if height <= 720 && fps <= 30 {
-            3_500_000
-        } else {
-            9_000_000
-        };
+        let bitrate = stream_bitrate(height, fps);
         let join = StreamJoin {
             key,
             role: Role::Send,
@@ -1624,7 +1770,7 @@ impl Inner {
                 line(
                     &mut out,
                     format!(
-                        "  {} ({}): video in kb/s {:?} out {:?}; plis from {} to {}; nacks from {} to {}; twcc to {} from {}; rr to {}; remb to {} last {} kb/s; up {:?} down {:?}",
+                        "  {} ({}): video in kb/s {:?} out {:?}; plis from {} to {}; nacks from {} to {}; twcc to {} from {}; rr to {}; remb to {} last {} kb/s; up {:?} down {:?}; audio down {:?}; camera request {:?}",
                         report.label,
                         if report.stream { "stream" } else { "call" },
                         kbps(&report.series.video_in),
@@ -1639,7 +1785,9 @@ impl Inner {
                         report.rembs_to,
                         report.last_remb_bps / 1000,
                         report.up,
-                        report.down
+                        report.down,
+                        report.audio_down,
+                        report.requested_level
                     ),
                 );
             }

@@ -319,6 +319,7 @@ impl Root {
             let ed = self.view_as_role.search.get_or_insert_with(|| {
                 cx.new(|cx| {
                     let mut e = Editor::new(super::editor_style(), cx);
+                    e.set_scrolling_single_line();
                     e.set_placeholder(dc_intl::t("Sojqsr").to_owned());
                     e
                 })
@@ -705,7 +706,7 @@ impl Root {
                         .flex()
                         .items_center()
                         .gap(px(6.))
-                        .child(div().flex_1().min_w_0().child(ed))
+                        .child(div().flex_1().min_w_0().overflow_hidden().child(ed))
                         .child(icon("search", 14., "--icon-subtle"))
                 }))
                 .child(list)

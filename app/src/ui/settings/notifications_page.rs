@@ -168,6 +168,9 @@ impl Root {
 
     /// The value of one of this page's switches.
     pub(in crate::ui) fn notification_switch_value(&self, key: &str) -> Option<bool> {
+        if key == "focus_mode" {
+            return Some(self.stores.notification_quiet_mode());
+        }
         let name = email_category(key)?;
         Some(
             self.settings_extra

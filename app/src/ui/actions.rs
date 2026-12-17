@@ -63,8 +63,7 @@ impl Root {
         });
     }
 
-    /// `ef.frequently`: reaction emoji names by frecency, with this session's reactions tracked on top.
-    pub(super) fn frequent_reactions(&self) -> Vec<String> {
+    pub(super) fn reaction_frecency(&self) -> Frecency {
         let mut frecency = Frecency::new(Kind::Reaction);
         let stored = self
             .fetched
@@ -98,8 +97,13 @@ impl Root {
         for (name, at) in &self.reactions_used {
             frecency.track(name, *at);
         }
+        frecency
+    }
+
+    /// `ef.frequently`: reaction emoji names by frecency, with this session's reactions tracked on top.
+    pub(super) fn frequent_reactions(&self) -> Vec<String> {
         // `lookupKey`: a unicode emoji by name, or a custom emoji this client knows.
-        frecency.frequently(now, |key| {
+        self.reaction_frecency().frequently(now_ms(), |key| {
             dc_tokens::emoji_by_name(key).is_some()
                 || key
                     .parse::<u64>()

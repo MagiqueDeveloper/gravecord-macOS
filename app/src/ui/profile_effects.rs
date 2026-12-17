@@ -6,6 +6,8 @@
 //! * the clock starts when every layer image is ready, 500 ms below zero (`delayIntro`), and a layer is on screen
 //!   between its `start` and `start + duration`, repeating after its `loopDelay` when it loops
 //!   (`EffectLayer::local_time`); every run of a layer starts its image from the first frame;
+//! * the DM sidebar owns one pass per recipient and opening. Animated layers wait for their last decoded frame
+//!   before disappearing, even when decoding runs behind the product's layer clock;
 //! * the box is `inset: 0` over the profile with `overflow: hidden` and `pointer-events: none`, at the middle layer
 //!   of the profile (above the banner, body and avatar, below the buttons on the banner); each image is as wide as
 //!   the box, at `top: y - bannerAdjustment` and `left: x`; the effect fades to 35% over 0.6 s while the pointer is
@@ -80,6 +82,7 @@ pub(super) struct Surface {
     pub use_thumbnail: bool,
     /// `delayIntro`.
     pub delay_intro: bool,
+    dm_user: Option<Id>,
 }
 
 impl Surface {
@@ -94,6 +97,14 @@ impl Surface {
             shop_preview: false,
             use_thumbnail: false,
             delay_intro: true,
+            dm_user: None,
+        }
+    }
+
+    pub fn dm_profile(width: f32, hovering: bool, user: Id) -> Self {
+        Self {
+            dm_user: Some(user),
+            ..Self::profile(width, hovering)
         }
     }
 
@@ -110,6 +121,7 @@ impl Surface {
             shop_preview: true,
             use_thumbnail: true,
             delay_intro: true,
+            dm_user: None,
         }
     }
 
@@ -509,9 +521,53 @@ struct Slot {
     pass: u64,
 }
 
+/// The DM sidebar plays one complete pass of each layer per opening.
+/// A SKU may be shared by several people. Give each opening independent
+/// decoder keys and never use a hover or a focus change as its identity.
+struct DmIntro {
+    user: Id,
+    opening: u64,
+    completed: HashSet<usize>,
+    paused_at: Option<Instant>,
+}
+
+impl DmIntro {
+    fn new(user: Id, opening: u64) -> Self {
+        Self {
+            user,
+            opening,
+            completed: HashSet::new(),
+            paused_at: None,
+        }
+    }
+
+    fn tile(&self, layer: usize) -> String {
+        format!("dm-intro:{}:{layer}", self.opening)
+    }
+
+    fn needs(&self, index: usize, layer: &EffectLayer, time: f64) -> bool {
+        !self.completed.contains(&index) && time >= layer.start_ms - LOOKAHEAD_MS
+    }
+
+    /// Shift the common start time by time spent in the background. The
+    /// decoder holds its next frame during the same interval.
+    fn time(&mut self, start: &mut Option<Instant>, now: Instant, paused: bool) -> Instant {
+        if paused {
+            return *self.paused_at.get_or_insert(now);
+        }
+        if let Some(at) = self.paused_at.take()
+            && let Some(start) = start
+        {
+            *start += now.saturating_duration_since(at);
+        }
+        now
+    }
+}
+
 #[derive(Default)]
 struct Instance {
     pass: u64,
+    dm: Option<DmIntro>,
     sku: Id,
     /// Which of the randomised sources every layer uses (`b` of module 971217).
     pick: usize,
@@ -566,7 +622,118 @@ pub(super) struct Cache {
     seed: u64,
 }
 
+/// A persistent profile may include a separate resting image. Start its
+/// download with the animation so finishing the last layer need not
+/// expose the undecorated card for a frame.
+#[derive(Default)]
+enum RestingFrame {
+    #[default]
+    None,
+    Loading,
+    Ready(Arc<Clip>),
+}
+
+impl RestingFrame {
+    fn hold_last_layer(&self, remaining: usize) -> bool {
+        remaining == 1 && matches!(self, Self::Loading)
+    }
+}
+
+type DecodeJob = (ClipKey, Arc<Vec<u8>>, usize);
+
 impl Cache {
+    /// Returning the actual source chosen here matters when a 300 px
+    /// popout and the DM reference the same file. A clip owned by the
+    /// popout must not end the DM's separate decoder at the layer deadline.
+    fn selected_clip(&mut self, key: &ClipKey, single_pass: bool) -> Option<Arc<Clip>> {
+        let slot = self.clips.get_mut(key)?;
+        if single_pass && slot.clip.frames.len() > 1 {
+            return None;
+        }
+        slot.pass = self.pass;
+        Some(slot.clip.clone())
+    }
+
+    /// A second surface may still be using the same cached texture.
+    /// In particular the first frame doubles as a still or resting image.
+    /// Release it with the clip, never while another card can reuse it.
+    fn unused_textures(&mut self, mut candidates: Vec<Arc<RenderImage>>) -> Vec<Arc<RenderImage>> {
+        if candidates.is_empty() {
+            return candidates;
+        }
+        let mut kept: HashSet<_> = self
+            .clips
+            .values()
+            .filter_map(|slot| slot.clip.frames.first())
+            .chain(
+                self.instances
+                    .values()
+                    .flat_map(|instance| instance.shown.values().map(|(_, frame)| frame)),
+            )
+            .map(Arc::as_ptr)
+            .collect();
+        candidates.retain(|image| kept.insert(Arc::as_ptr(image)));
+        self.retired_textures += candidates.len() as u64;
+        candidates
+    }
+
+    fn queue_clip(
+        &mut self,
+        clip_key: ClipKey,
+        bytes: Arc<Vec<u8>>,
+        per_clip_budget: usize,
+    ) -> Option<DecodeJob> {
+        if self.decoding.contains_key(&clip_key) {
+            return None;
+        }
+        let available = DECODED_BUDGET
+            .saturating_sub(self.decoded_bytes())
+            .min(per_clip_budget);
+        let estimate = sniff(&bytes)
+            .map(|info| {
+                let used = decode_width(info, clip_key.1, available.max(64 * 1024));
+                let height =
+                    (f64::from(used) * f64::from(info.height) / f64::from(info.width)) as usize;
+                info.frames as usize * used as usize * height * 4
+            })
+            .unwrap_or(0);
+        if available >= 64 * 1024 && self.decoded_bytes() + estimate <= DECODED_BUDGET {
+            self.decoding.insert(clip_key.clone(), estimate);
+            Some((clip_key, bytes, available))
+        } else {
+            None
+        }
+    }
+
+    fn preload_resting_frame(
+        &mut self,
+        key: ClipKey,
+        art: &mut Vec<String>,
+        jobs: &mut Vec<DecodeJob>,
+    ) -> RestingFrame {
+        if let Some(slot) = self.clips.get_mut(&key) {
+            slot.pass = self.pass;
+            return RestingFrame::Ready(slot.clip.clone());
+        }
+        if self.failed.contains(&key.0) {
+            return RestingFrame::None;
+        }
+        if let Some((bytes, used)) = self.encoded.get_mut(&key.0) {
+            *used = self.pass;
+            let bytes = bytes.clone();
+            if let Some(job) = self.queue_clip(key.clone(), bytes, CLIP_BUDGET) {
+                jobs.push(job);
+            }
+            if !self.decoding.contains_key(&key) {
+                // A full decode budget must never pin a finished layer.
+                return RestingFrame::None;
+            }
+        } else if self.requested.insert(key.0.clone()) {
+            art.push(key.0);
+        }
+        RestingFrame::Loading
+    }
+
     pub(super) fn decoded_bytes(&self) -> usize {
         self.clips
             .values()
@@ -726,7 +893,7 @@ impl Root {
         let reduced = crate::ui::motion::reduced() || self.profile_effects.borrow().force_reduced;
         let now = Instant::now();
         let mut retired = Vec::new();
-        let mut decode_jobs: Vec<(ClipKey, Arc<Vec<u8>>, usize)> = Vec::new();
+        let mut decode_jobs: Vec<DecodeJob> = Vec::new();
         let mut needs_art: Vec<String> = Vec::new();
         let mut warm_streams: Vec<(String, Arc<gpui::Image>, (u32, u32))> = Vec::new();
         let painted = 'paint: {
@@ -738,13 +905,22 @@ impl Root {
                     route: dc_state::profile_effects::product_route(sku),
                 });
             }
-            let effect = cache.store.get(sku).cloned()?;
+            let mut effect = cache.store.get(sku).cloned()?;
             let pixel_width = ((surface.width * cache.scale.max(1.)).ceil() as u32).max(1);
             let pass = cache.pass;
             let frozen = cache.harness.as_ref().and_then(|over| over.frozen_ms);
             let (mut instance, fresh_instance) = match cache.instances.remove(key) {
-                Some(known) if known.sku == sku => (known, false),
-                _ => {
+                Some(known)
+                    if known.sku == sku
+                        && known.dm.as_ref().map(|dm| dm.user) == surface.dm_user =>
+                {
+                    (known, false)
+                }
+                old => {
+                    if let Some(old) = old {
+                        cache.released += 1;
+                        retired.extend(old.shown.into_values().map(|(_, frame)| frame));
+                    }
                     // Switching to a different profile effect resets any stale hover state so the
                     // newly opened profile starts crisp at full opacity unless actively hovered.
                     cache.hovered.remove(key);
@@ -752,6 +928,7 @@ impl Root {
                     (
                         Instance {
                             sku,
+                            dm: surface.dm_user.map(|user| DmIntro::new(user, cache.opened)),
                             pick: cache.random(effect.pick_range()),
                             ..Instance::default()
                         },
@@ -762,15 +939,51 @@ impl Root {
             instance.pass = pass;
             instance.frozen_ms = frozen;
             instance.view = super::motion::current_view();
-            let wanted_mode = mode(&effect, &surface, focused, reduced);
+            let mut wanted_mode = mode(&effect, &surface, focused, reduced);
             let visible_mode = mode(&effect, &surface, true, reduced);
-            if should_preserve_live_while_hidden(
-                always,
-                visible,
-                focused,
-                instance.mode,
-                visible_mode,
-            ) {
+            let mut suspended = false;
+            let mut play_now = now;
+            let single_pass = instance.dm.is_some() && frozen.is_none();
+            if single_pass && let Some(dm) = &mut instance.dm {
+                // Turning motion off ends the current presentation. It must
+                // not start over if the setting is toggled on the same card.
+                if reduced && instance.live_since.is_some() {
+                    dm.completed.extend(0..effect.layers.len());
+                }
+                if dm.completed.len() == effect.layers.len() && !reduced {
+                    // Only a persistent product with an explicit final
+                    // image leaves anything on the card after playback.
+                    wanted_mode = if effect.animation_type == AnimationType::Persistent
+                        && let Some(still) =
+                            effect.static_frame_src.as_ref().filter(|s| !s.is_empty())
+                    {
+                        effect.reduced_motion_src.clone_from(still);
+                        Mode::Still { thumbnail: false }
+                    } else {
+                        Mode::Hidden
+                    };
+                } else {
+                    // Do not remount an in-progress layer when a notification
+                    // temporarily takes focus from this window.
+                    suspended = !focused && !reduced && instance.mode == Some(Mode::Live);
+                    if suspended {
+                        wanted_mode = Mode::Live;
+                    }
+                    play_now = dm.time(&mut instance.live_since, now, suspended);
+                }
+                for layer in &mut effect.layers {
+                    layer.looping = false;
+                }
+            }
+            if !single_pass
+                && should_preserve_live_while_hidden(
+                    always,
+                    visible,
+                    focused,
+                    instance.mode,
+                    visible_mode,
+                )
+            {
                 for clip_key in &instance.clips {
                     if let Some(slot) = cache.clips.get_mut(clip_key) {
                         slot.pass = pass;
@@ -834,7 +1047,8 @@ impl Root {
                 .fade
                 .as_ref()
                 .is_some_and(|fade| fade.progress(now) < 1.);
-            instance.wake = fading.then_some(Duration::from_millis(16));
+            instance.wake =
+                (fading && wanted_mode != Mode::Hidden).then_some(Duration::from_millis(16));
 
             // The sources this render needs: one still, or the layers that are on or about to be (a layer that has
             // run to its end, or is more than `LOOKAHEAD_MS` from its start, is not held in memory).
@@ -844,7 +1058,7 @@ impl Root {
             let intro = if surface.delay_intro { INTRO_MS } else { 0.1 };
             let clock_ms = instance.frozen_ms.unwrap_or_else(|| {
                 instance.live_since.map_or(-intro, |start| {
-                    now.saturating_duration_since(start).as_secs_f64() * 1000. - intro
+                    play_now.saturating_duration_since(start).as_secs_f64() * 1000. - intro
                 })
             });
             let sources: Vec<(usize, String, u32)> = match wanted_mode {
@@ -865,7 +1079,12 @@ impl Root {
                     .layers
                     .iter()
                     .enumerate()
-                    .filter(|(_, layer)| layer_needed(layer, clock_ms))
+                    .filter(|(index, layer)| {
+                        if single_pass && let Some(dm) = &instance.dm {
+                            return dm.needs(*index, layer, clock_ms);
+                        }
+                        layer_needed(layer, clock_ms)
+                    })
                     .map(|(index, layer)| {
                         (index, layer.source(instance.pick).to_owned(), pixel_width)
                     })
@@ -876,20 +1095,45 @@ impl Root {
                 .map(|(_, url, width)| (url.clone(), *width))
                 .collect();
             instance.stream_urls.clear();
+            let resting = if single_pass
+                && wanted_mode == Mode::Live
+                && effect.animation_type == AnimationType::Persistent
+                && let Some(url) = effect
+                    .static_frame_src
+                    .as_ref()
+                    .filter(|url| !url.is_empty())
+            {
+                let key = (url.clone(), pixel_width);
+                instance.clips.push(key.clone());
+                cache.preload_resting_frame(key, &mut needs_art, &mut decode_jobs)
+            } else {
+                RestingFrame::None
+            };
             let per_clip_budget = (DECODED_BUDGET / sources.len().max(1)).min(CLIP_BUDGET);
             let allow_stream = wanted_mode == Mode::Live && instance.frozen_ms.is_none();
             let mut streamed: HashMap<usize, (Sniff, Arc<gpui::Image>)> = HashMap::new();
             let mut stream_ready: HashSet<usize> = HashSet::new();
-            let mut all_ready = wanted_mode != Mode::Hidden;
+            let mut single_frames = HashMap::new();
+            let mut clips = HashMap::new();
+            let mut notify_once = false;
+            let mut all_ready = wanted_mode != Mode::Hidden
+                && (!matches!(wanted_mode, Mode::Still { .. }) || !sources.is_empty());
             let mut any_ready = false;
             for (index, url, width) in &sources {
                 let clip_key = (url.clone(), *width);
-                if let Some(slot) = cache.clips.get_mut(&clip_key) {
-                    slot.pass = pass;
+                if let Some(clip) = cache.selected_clip(&clip_key, single_pass && allow_stream) {
+                    clips.insert(*index, clip);
                     any_ready = true;
                     continue;
                 }
                 if cache.failed.contains(url) {
+                    if single_pass
+                        && allow_stream
+                        && let Some(dm) = &mut instance.dm
+                    {
+                        notify_once |= dm.completed.insert(*index);
+                        continue;
+                    }
                     all_ready = false;
                     continue;
                 }
@@ -900,7 +1144,7 @@ impl Root {
                 if let Some(bytes) = known {
                     if allow_stream
                         && let Some(info) = sniff(&bytes)
-                        && should_stream_layer(info, *width, CLIP_BUDGET)
+                        && (single_pass || should_stream_layer(info, *width, CLIP_BUDGET))
                         && super::gif_tiles::animated(&bytes)
                         && let Some(fmt) = stream_format(&bytes)
                     {
@@ -916,6 +1160,40 @@ impl Root {
                             img_handle
                         };
                         let pixels = stream_pixels(info, *width);
+                        if single_pass && let Some(dm) = &mut instance.dm {
+                            let layer = &effect.layers[*index];
+                            let active = !suspended
+                                && instance.live_since.is_some()
+                                && clock_ms >= layer.start_ms;
+                            let tile_key = dm.tile(*index);
+                            let pass = self
+                                .gif_tiles
+                                .borrow_mut()
+                                .single_pass(&tile_key, &image, pixels, active);
+                            notify_once |= pass.notify;
+                            // The clock sets a lower bound, not a cutoff.
+                            // A slow decoder must reach its own last frame.
+                            if pass.failed
+                                || (pass.ended
+                                    && clock_ms >= layer.start_ms + layer.duration_ms
+                                    && !resting.hold_last_layer(
+                                        effect.layers.len().saturating_sub(dm.completed.len()),
+                                    ))
+                            {
+                                self.gif_tiles.borrow_mut().finish_single_pass(&tile_key);
+                                notify_once |= dm.completed.insert(*index);
+                                continue;
+                            }
+                            instance.stream_urls.push(url.clone());
+                            if let Some(frame) = pass.frame {
+                                single_frames.insert(*index, frame);
+                                stream_ready.insert(*index);
+                                any_ready = true;
+                            } else {
+                                all_ready = false;
+                            }
+                            continue;
+                        }
                         let run_index = stream_run_index(&effect.layers[*index], clock_ms);
                         let tile_key = format!("pe-stream:{key}:{sku}:{index}:{run_index}");
                         let has_frame = self
@@ -936,25 +1214,8 @@ impl Root {
                         continue;
                     }
                     all_ready = false;
-                    if !cache.decoding.contains_key(&clip_key) {
-                        let available = DECODED_BUDGET
-                            .saturating_sub(cache.decoded_bytes())
-                            .min(per_clip_budget);
-                        let estimate = sniff(&bytes)
-                            .map(|info| {
-                                let used = decode_width(info, *width, available.max(64 * 1024));
-                                let height = (f64::from(used) * f64::from(info.height)
-                                    / f64::from(info.width))
-                                    as usize;
-                                info.frames as usize * used as usize * height * 4
-                            })
-                            .unwrap_or(0);
-                        if available >= 64 * 1024
-                            && cache.decoded_bytes() + estimate <= DECODED_BUDGET
-                        {
-                            cache.decoding.insert(clip_key.clone(), estimate);
-                            decode_jobs.push((clip_key, bytes, available));
-                        }
+                    if let Some(job) = cache.queue_clip(clip_key, bytes, per_clip_budget) {
+                        decode_jobs.push(job);
                     }
                 } else {
                     all_ready = false;
@@ -978,9 +1239,9 @@ impl Root {
 
             // Once playback has started (or when a lookahead/failed layer is pending alongside ready layers),
             // keep painting the decoded layers instead of blanking out the entire profile effect.
-            let pending_initial = sources.iter().any(|(index, url, width)| {
+            let pending_initial = sources.iter().any(|(index, url, _)| {
                 !stream_ready.contains(index)
-                    && !cache.clips.contains_key(&(url.clone(), *width))
+                    && !clips.contains_key(index)
                     && !cache.failed.contains(url)
             });
             let ready = wanted_mode != Mode::Hidden
@@ -990,35 +1251,26 @@ impl Root {
                         && (instance.live_since.is_some() || !pending_initial)));
             let mut painted = None;
             if ready {
-                let clips: HashMap<usize, Arc<Clip>> = sources
-                    .iter()
-                    .filter_map(|(index, url, width)| {
-                        cache
-                            .clips
-                            .get(&(url.clone(), *width))
-                            .map(|slot| (*index, slot.clip.clone()))
-                    })
-                    .collect();
+                let still = |clip: &Clip| {
+                    let height = surface.width * clip.size.1 as f32 / clip.size.0 as f32;
+                    Painted {
+                        layers: vec![(
+                            0.,
+                            -surface.banner_adjustment,
+                            surface.width,
+                            height,
+                            PaintedLayer::Frame(clip.frames[0].clone()),
+                        )],
+                        opacity,
+                    }
+                };
                 match wanted_mode {
                     Mode::Hidden => {}
-                    Mode::Still { .. } => {
-                        let clip = &clips[&0];
-                        let height = surface.width * clip.size.1 as f32 / clip.size.0 as f32;
-                        painted = Some(Painted {
-                            layers: vec![(
-                                0.,
-                                -surface.banner_adjustment,
-                                surface.width,
-                                height,
-                                PaintedLayer::Frame(clip.frames[0].clone()),
-                            )],
-                            opacity,
-                        });
-                    }
+                    Mode::Still { .. } => painted = Some(still(&clips[&0])),
                     Mode::Live => {
-                        let start = *instance.live_since.get_or_insert(now);
+                        let start = *instance.live_since.get_or_insert(play_now);
                         let time_ms = instance.frozen_ms.unwrap_or_else(|| {
-                            now.saturating_duration_since(start).as_secs_f64() * 1000. - intro
+                            play_now.saturating_duration_since(start).as_secs_f64() * 1000. - intro
                         });
                         let mut layers = Vec::new();
                         let mut wake: Option<f64> = None;
@@ -1026,13 +1278,50 @@ impl Root {
                             |ms: f64| wake = Some(wake.map_or(ms, |old: f64| old.min(ms)));
                         let mut alive = HashSet::new();
                         for (index, layer) in effect.layers.iter().enumerate() {
+                            if single_pass && let Some(dm) = &mut instance.dm {
+                                if dm.completed.contains(&index) {
+                                    continue;
+                                }
+                                if time_ms >= layer.start_ms + layer.duration_ms
+                                    && clips.contains_key(&index)
+                                    && !resting.hold_last_layer(
+                                        effect.layers.len().saturating_sub(dm.completed.len()),
+                                    )
+                                {
+                                    notify_once |= dm.completed.insert(index);
+                                    continue;
+                                }
+                            }
                             if let Some(ms) = layer_toggle(layer, time_ms) {
                                 soonest(ms);
                             }
                             if time_ms < layer.start_ms - LOOKAHEAD_MS {
                                 soonest(layer.start_ms - LOOKAHEAD_MS - time_ms);
                             }
-                            let Some(local) = layer.local_time(time_ms) else {
+                            if let Some(frame) = single_frames.get(&index) {
+                                if time_ms >= layer.start_ms {
+                                    let size = frame.size(0);
+                                    let height = surface.width * size.height.0 as f32
+                                        / size.width.0.max(1) as f32;
+                                    layers.push((
+                                        layer.position.0 as f32,
+                                        layer.position.1 as f32 - surface.banner_adjustment,
+                                        surface.width,
+                                        height,
+                                        PaintedLayer::Frame(frame.clone()),
+                                    ));
+                                }
+                                continue;
+                            }
+                            let local = if single_pass
+                                && clips.contains_key(&index)
+                                && time_ms >= layer.start_ms
+                            {
+                                // A static layer can stay on screen until its replacement arrives.
+                                0.
+                            } else if let Some(time) = layer.local_time(time_ms) {
+                                time
+                            } else {
                                 continue;
                             };
                             if let Some((info, image)) = streamed.get(&index) {
@@ -1101,9 +1390,30 @@ impl Root {
                                 (a, b) => a.or(b),
                             };
                         }
-                        painted = Some(Painted { layers, opacity });
+                        // Use the ready still in this very paint. Waiting for
+                        // another render can leave the card blank until the
+                        // next mouse, message or timer event.
+                        painted = Some(match &resting {
+                            RestingFrame::Ready(clip)
+                                if instance.dm.as_ref().is_some_and(|dm| {
+                                    dm.completed.len() == effect.layers.len()
+                                }) =>
+                            {
+                                still(clip)
+                            }
+                            _ => Painted { layers, opacity },
+                        });
                     }
                 }
+            }
+            if suspended {
+                instance.wake = None;
+                if effect.animation_type == AnimationType::Intermittent {
+                    painted = None;
+                }
+            }
+            if notify_once {
+                cx.notify();
             }
             let wake = instance.wake;
             cache.instances.insert(key.to_owned(), instance);
@@ -1219,7 +1529,7 @@ impl Root {
     fn profile_effect_work(
         &self,
         art: Vec<String>,
-        decodes: Vec<(ClipKey, Arc<Vec<u8>>, usize)>,
+        decodes: Vec<DecodeJob>,
         retired: Vec<Arc<RenderImage>>,
         cx: &mut Context<Self>,
     ) {
@@ -1261,10 +1571,11 @@ impl Root {
             .detach();
         }
         if !retired.is_empty() {
-            self.profile_effects.borrow_mut().retired_textures += retired.len() as u64;
+            let effects = self.profile_effects.clone();
             // The window being drawn is back in the app's window map when deferred effects run.
             cx.defer(move |cx| {
-                for image in retired {
+                let unused = effects.borrow_mut().unused_textures(retired);
+                for image in unused {
                     cx.drop_image(image, None);
                 }
             });
@@ -1450,7 +1761,7 @@ impl Root {
             }
         }
         cache.stream_images.retain(|_, entry| entry.2 == current);
-        cache.retired_textures += images.len() as u64;
+        let images = cache.unused_textures(images);
         cache.pass += 1;
         drop(cache);
         for image in images {
@@ -1698,6 +2009,111 @@ mod tests {
             ..once
         };
         assert!(layer_needed(&looped, 1e9));
+    }
+
+    #[test]
+    fn a_dm_preloads_the_final_still_and_does_not_wait_for_a_failed_image() {
+        let mut cache = Cache::default();
+        let key = ("rest".to_owned(), 340);
+        let mut requests = Vec::new();
+        let mut jobs = Vec::new();
+        let resting = cache.preload_resting_frame(key.clone(), &mut requests, &mut jobs);
+        assert_eq!(requests, ["rest"]);
+        assert!(resting.hold_last_layer(1));
+        assert!(!resting.hold_last_layer(2));
+        let _ = cache.preload_resting_frame(key.clone(), &mut requests, &mut jobs);
+        assert_eq!(requests.len(), 1);
+        cache.failed.insert(key.0.clone());
+        let failed = cache.preload_resting_frame(key.clone(), &mut requests, &mut jobs);
+        assert!(!failed.hold_last_layer(1));
+        cache.failed.clear();
+        cache.pass = 9;
+        cache.clips.insert(
+            key.clone(),
+            Slot {
+                clip: Arc::new(clip(&[100.], 1)),
+                pass: 1,
+            },
+        );
+        let ready = cache.preload_resting_frame(key.clone(), &mut requests, &mut jobs);
+        assert!(!ready.hold_last_layer(1));
+        assert!(matches!(ready, RestingFrame::Ready(_)));
+        assert_eq!(cache.clips[&key].pass, cache.pass);
+        assert!(jobs.is_empty());
+    }
+
+    #[test]
+    fn a_popout_or_resting_frame_cannot_shorten_the_dm_decoder() {
+        let mut cache = Cache::default();
+        let key = ("same-file".to_owned(), 300);
+        let shared = Arc::new(clip(&[350., 700., 1050., 1400.], 0));
+        cache.clips.insert(
+            key.clone(),
+            Slot {
+                clip: shared.clone(),
+                pass: 0,
+            },
+        );
+        cache.pass += 1;
+        assert!(cache.selected_clip(&key, true).is_none());
+        assert_eq!(cache.clips[&key].pass, 0);
+        assert!(Arc::ptr_eq(
+            &cache.selected_clip(&key, false).unwrap(),
+            &shared
+        ));
+        assert_eq!(cache.clips[&key].pass, cache.pass);
+        cache.clips.get_mut(&key).unwrap().clip = Arc::new(clip(&[0.], 1));
+        assert!(cache.selected_clip(&key, true).is_some());
+    }
+
+    #[test]
+    fn the_still_stays_on_the_gpu_until_its_last_consumer_releases_it() {
+        let mut cache = Cache::default();
+        let clip = Arc::new(clip(&[0.], 1));
+        let still = clip.frames[0].clone();
+        cache
+            .clips
+            .insert(("art".into(), 300), Slot { clip, pass: 0 });
+        assert!(cache.unused_textures(vec![still.clone()]).is_empty());
+        cache.clips.clear();
+        let mut card = Instance::default();
+        card.shown.insert(0, (0, still.clone()));
+        cache.instances.insert("other".into(), card);
+        assert!(cache.unused_textures(vec![still.clone()]).is_empty());
+        cache.instances.clear();
+        assert_eq!(cache.unused_textures(vec![still.clone(), still]).len(), 1);
+        assert_eq!(cache.retired_textures, 1);
+    }
+
+    #[test]
+    fn dm_intro_uses_one_clock_and_keeps_delayed_layers_until_they_finish() {
+        let start = Instant::now();
+        let mut clock = Some(start);
+        let mut intro = DmIntro::new(7, 1);
+        assert_ne!(intro.tile(0), DmIntro::new(7, 2).tile(0));
+        assert_ne!(intro.tile(0), intro.tile(1));
+        let at = |secs| start + Duration::from_secs(secs);
+        assert_eq!(intro.time(&mut clock, at(1), true), at(1));
+        assert_eq!(intro.time(&mut clock, at(5), true), at(1));
+        assert_eq!(intro.time(&mut clock, at(6), false), at(6));
+        assert_eq!(clock, Some(at(5)));
+        assert_eq!(intro.time(&mut clock, at(7), false), at(7));
+        assert_eq!(clock, Some(at(5)));
+        let layer = EffectLayer {
+            start_ms: 5000.,
+            duration_ms: 400.,
+            looping: true,
+            ..Default::default()
+        };
+        assert!(!intro.needs(0, &layer, 0.));
+        assert!(intro.needs(0, &layer, 4999.));
+        assert!(intro.needs(0, &layer, 6400.));
+        intro.completed.insert(0);
+        assert!(!intro.needs(0, &layer, 8400.));
+        assert!(intro.needs(1, &layer, 8400.));
+        assert_eq!(Surface::dm_profile(340., false, 7).dm_user, Some(7));
+        assert_eq!(Surface::profile(340., false).dm_user, None);
+        assert_eq!(Surface::shop_preview(300., false, true).dm_user, None);
     }
 
     #[test]

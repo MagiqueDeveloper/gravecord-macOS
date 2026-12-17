@@ -168,13 +168,12 @@ impl MfCodecDecoder {
 
     /// Opens a live low-latency decoder (HEVC / AV1) with `MF_LOW_LATENCY = 1` and `CODECAPI_AVLowLatencyMode = true`.
     pub(super) fn open_live(
-        codec: VideoCodec,
+        config: &VodConfig,
         prefer_d3d11: bool,
         gpu_output: bool,
         adapter_luid: Option<u64>,
     ) -> Result<Self> {
-        let config = VodConfig::new(codec);
-        Self::open_inner(&config, prefer_d3d11, gpu_output, adapter_luid, true, true)
+        Self::open_inner(config, prefer_d3d11, gpu_output, adapter_luid, true, true)
     }
 
     pub(super) fn open_with_options(

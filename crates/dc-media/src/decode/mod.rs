@@ -1900,33 +1900,26 @@ impl LiveDecoder {
             VideoCodec::Hevc => {
                 #[cfg(windows)]
                 {
-                    let mut slot = slots::global()
-                        .register(d3d11::resolve_adapter_luid(adapter_luid), 0);
-                    let allow_hw = slot.try_acquire_hw();
-                    let dec = mf_codec::MfCodecDecoder::open_live(
-                        VideoCodec::Hevc,
-                        allow_hw,
-                        gpu_output && allow_hw,
-                        adapter_luid,
-                    )?;
-                    let uses_hw = dec.uses_d3d11();
-                    if allow_hw && !uses_hw {
-                        slot.disable_hw();
+                    if !mf_codec::probe_decoder(codec) {
+                        return Err(Error::unavailable("no Windows HEVC decoder installed"));
                     }
-                    let backend = dec.backend();
-                    let backend_name = if uses_hw { "MF HEVC/D3D11" } else { "MF HEVC" };
+                    // Some Windows HEVC transforms need MF_MT_FRAME_SIZE before
+                    // SetOutputType. Wait for the first keyframe's SPS before
+                    // reserving hardware or negotiating the input and output.
+                    let slot =
+                        slots::global().register(d3d11::resolve_adapter_luid(adapter_luid), 0);
                     Ok(Self {
-                        inner: Some(LiveInner::MfCodec(dec)),
+                        inner: None,
                         codec,
-                        backend,
-                        backend_name,
-                        prefer_d3d11: !allow_hw || uses_hw,
+                        backend: Backend::Software,
+                        backend_name: "MF HEVC (awaiting keyframe)",
+                        prefer_d3d11: true,
                         gpu_output,
                         adapter_luid,
                         hw_slot: Some(slot),
                         produced_frame: false,
                         needs_keyframe: true,
-                        dirty: false,
+                        dirty: true,
                         _thread: PhantomData,
                     })
                 }
@@ -1941,7 +1934,7 @@ impl LiveDecoder {
                     let allow_hw = slot.try_acquire_hw();
                     if allow_hw {
                         match mf_codec::MfCodecDecoder::open_live(
-                            VideoCodec::Av1,
+                            &VodConfig::new(VideoCodec::Av1),
                             true,
                             gpu_output,
                             adapter_luid,
@@ -2084,7 +2077,7 @@ impl LiveDecoder {
             return Err(DecodeError::NeedKeyframe);
         }
         #[cfg(windows)]
-        if keyframe {
+        let dimensions = if keyframe {
             let dims = match self.codec {
                 VideoCodec::Hevc => h264::nals(access_unit)
                     .find(|nal| hevc::nal_type(nal) == Some(hevc::NAL_SPS))
@@ -2092,17 +2085,32 @@ impl LiveDecoder {
                 VideoCodec::Av1 => av1_obu::frame_dimensions(access_unit),
                 _ => None,
             };
-            if let Some((w, h)) = dims
-                && let Some(slot) = self.hw_slot.as_mut()
-            {
-                slot.update_pixels(w, h);
+            if let Some((w, h)) = dims {
+                if u64::from(w) * u64::from(h) > MAX_PICTURE_PIXELS as u64 {
+                    return Err(DecodeError::Invalid);
+                }
+                if let Some(slot) = self.hw_slot.as_mut() {
+                    slot.update_pixels(w, h);
+                }
             }
-        }
+            dims
+        } else {
+            None
+        };
+        #[cfg(not(windows))]
+        let dimensions = None;
         if self.dirty {
-            match self.rebuild_non_h264() {
-                Ok(()) => self.dirty = false,
-                Err(_) => return Err(DecodeError::Failed),
+            if self.codec == VideoCodec::Hevc && dimensions.is_none() {
+                return Err(DecodeError::NeedKeyframe);
             }
+            if let Err(error) = self.rebuild_non_h264(dimensions) {
+                tracing::debug!(
+                    "live {} decoder could not open: {error}",
+                    self.codec.label()
+                );
+                return Err(DecodeError::Failed);
+            }
+            self.dirty = false;
         }
         match self.inner.as_mut() {
             #[cfg(windows)]
@@ -2170,7 +2178,9 @@ impl LiveDecoder {
         }
     }
 
-    fn rebuild_non_h264(&mut self) -> Result<()> {
+    fn rebuild_non_h264(&mut self, dimensions: Option<(u32, u32)>) -> Result<()> {
+        #[cfg(not(windows))]
+        let _ = dimensions;
         self.inner = None;
         #[cfg(windows)]
         if let Some(slot) = self.hw_slot.as_mut()
@@ -2186,8 +2196,13 @@ impl LiveDecoder {
                         .hw_slot
                         .as_mut()
                         .is_none_or(slots::SlotGuard::try_acquire_hw);
+                let mut config = VodConfig::new(VideoCodec::Hevc);
+                if let Some((width, height)) = dimensions {
+                    config.width = Some(width);
+                    config.height = Some(height);
+                }
                 let dec = mf_codec::MfCodecDecoder::open_live(
-                    VideoCodec::Hevc,
+                    &config,
                     allow_hw,
                     self.gpu_output && allow_hw,
                     self.adapter_luid,
@@ -2212,7 +2227,7 @@ impl LiveDecoder {
                         .as_mut()
                         .is_none_or(slots::SlotGuard::try_acquire_hw)
                     && let Ok(dec) = mf_codec::MfCodecDecoder::open_live(
-                        VideoCodec::Av1,
+                        &VodConfig::new(VideoCodec::Av1),
                         true,
                         self.gpu_output,
                         self.adapter_luid,

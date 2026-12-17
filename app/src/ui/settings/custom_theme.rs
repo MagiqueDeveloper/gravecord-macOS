@@ -573,7 +573,7 @@ impl Root {
             let text = text.to_owned();
             cx.new(|cx| {
                 let mut editor = Editor::new(editor_style(), cx);
-                editor.set_single_line(true);
+                editor.set_scrolling_single_line();
                 editor.set_max_utf16(limit);
                 // Deleting edits the value too, and Enter leaves the text where it is.
                 editor.set_reports_all_edits(true);
@@ -1163,7 +1163,7 @@ impl Root {
                 .rounded(px(4.))
                 .flex()
                 .items_center()
-                .child(div().w(px(40.)).child(editor))
+                .child(div().w(px(40.)).min_w(px(0.)).overflow_hidden().child(editor))
         };
         let several = custom.colors.len() > 1;
         // The colour strip above the square (`gradientBar_YWrQKs`): the colours as the gradient from 10% to 90%, a
@@ -1413,7 +1413,14 @@ impl Root {
                                                     .border_color(color("--border-subtle"))
                                                     .bg(rgba((rgb << 8) | 0xff)),
                                             )
-                                            .child(div().flex_1().pt(px(1.)).child(hex))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.))
+                                                    .overflow_hidden()
+                                                    .pt(px(1.))
+                                                    .child(hex),
+                                            )
                                             .child(
                                                 div()
                                                     .size(px(32.))

@@ -581,7 +581,20 @@ impl Root {
                             .text_color(color("--text-strong"))
                             .child(dc_intl::t("h3aGmv"))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.close_join_request_modal();
+                                if let Some(status) = this.join_request_modal.take()
+                                    && let Some(guild) = status.guild_id
+                                {
+                                    let code =
+                                        this.onboarding_prompts.invite_keys.get(&guild).cloned();
+                                    this.open_guild_form(
+                                        guild,
+                                        status.guild_name,
+                                        code.as_deref(),
+                                        true,
+                                        None,
+                                        cx,
+                                    );
+                                }
                                 cx.notify();
                             })),
                     )
@@ -695,14 +708,16 @@ impl Root {
                                 .text_color(color("--text-strong"))
                                 .child(dc_intl::t("I1LYVk"))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(gid) =
-                                        this.join_request_modal.as_ref().and_then(|m| m.guild_id)
+                                    if let Some(gid) = this
+                                        .join_request_modal
+                                        .as_ref()
+                                        .filter(|m| !m.submitting)
+                                        .and_then(|m| m.guild_id)
                                     {
                                         this.reapply(gid);
-                                    }
-                                    if let Some(m) = this.join_request_modal.as_mut() {
-                                        m.status = JoinRequestStatus::Incomplete;
-                                        m.rejection_reason = None;
+                                        if let Some(m) = this.join_request_modal.as_mut() {
+                                            m.submitting = true;
+                                        }
                                     }
                                     cx.notify();
                                 })),

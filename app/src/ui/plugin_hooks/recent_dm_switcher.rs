@@ -10,7 +10,6 @@ use gpui::{
     ParentElement, SharedString, StatefulInteractiveElement, Styled, deferred, div, img, px,
 };
 use serde_json::Value;
-use std::cell::RefCell;
 
 const ID: &str = "RecentDMSwitcher";
 
@@ -37,16 +36,30 @@ pub(super) struct Settings {
     pub toast_duration_ms: u64,
 }
 
-#[derive(Default)]
-struct CycleSession {
-    active: bool,
-    suppress_record: bool,
+/// The switch is a preview until Ctrl is released. Its owner is the
+/// window that started it, on the same page and signed in as the same user.
+pub(in crate::ui) struct CycleSession {
+    account: Id,
+    origin: crate::ui::history::Route,
     snapshot: Vec<Id>,
     index: usize,
 }
 
-thread_local! {
-    static SESSION: RefCell<CycleSession> = RefCell::new(CycleSession::default());
+impl CycleSession {
+    fn target(
+        &self,
+        account: Option<Id>,
+        route: crate::ui::history::Route,
+        is_dm: impl FnOnce(Id) -> bool,
+    ) -> Option<Id> {
+        if account != Some(self.account) || route != self.origin {
+            return None;
+        }
+        self.snapshot
+            .get(self.index)
+            .copied()
+            .filter(|id| is_dm(*id))
+    }
 }
 
 pub(super) fn read_in(state: &State) -> Option<Settings> {
@@ -99,6 +112,17 @@ pub(super) fn step_index(current_idx: usize, len: usize, forward: bool) -> usize
     }
 }
 
+/// From a server the first entry is already the most recent DM. In
+/// the sole open DM there is nothing to switch to, so leave Ctrl+Tab to
+/// the normal server shortcut.
+fn initial_choice(current: Option<Id>, snapshot: &[Id], forward: bool) -> Option<usize> {
+    let first = *snapshot.first()?;
+    if Some(first) != current {
+        return Some(if forward { 0 } else { snapshot.len() - 1 });
+    }
+    (snapshot.len() > 1).then(|| step_index(0, snapshot.len(), forward))
+}
+
 impl Root {
     fn is_dm_channel(&self, channel_id: Id) -> bool {
         self.stores
@@ -126,33 +150,27 @@ impl Root {
     }
 
     /// Records a newly opened DM / Group DM channel in RecentDMSwitcher history.
-    pub(in crate::ui) fn recent_dm_record(&self, channel_id: Option<Id>) {
+    pub(in crate::ui) fn recent_dm_record(&mut self, channel_id: Option<Id>) {
+        self.recent_dm_cycle = None;
         let Some(settings) = current() else {
             return;
         };
         let Some(cid) = channel_id.filter(|id| self.is_dm_channel(*id)) else {
             return;
         };
-        let suppressed = SESSION.with(|s| s.borrow().suppress_record);
-        if suppressed {
-            return;
-        }
         crate::plugins::note(ID);
         push_front(cid, settings.amount_of_users);
     }
 
-    fn commit_cycle(&mut self, channel_id: Id, limit: usize, cx: &mut Context<Self>) {
-        SESSION.with(|s| {
-            let mut sess = s.borrow_mut();
-            sess.active = false;
-            sess.suppress_record = true;
-            sess.snapshot.clear();
-            sess.index = 0;
-        });
-        push_front(channel_id, limit);
-        self.select_home(Some(channel_id));
-        SESSION.with(|s| s.borrow_mut().suppress_record = false);
-        cx.notify();
+    fn recent_dm_target(&self, session: &CycleSession) -> Option<Id> {
+        if self.modal_open() > 0 || self.is_recording_shortcut() {
+            return None;
+        }
+        session.target(
+            self.stores.current_user.as_ref().map(|user| user.id),
+            self.route(),
+            |id| self.is_dm_channel(id),
+        )
     }
 
     /// Intercepts Ctrl+Tab / Ctrl+Shift+Tab (and Escape while the switcher overlay is open).
@@ -162,12 +180,10 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(settings) = current() else {
-            SESSION.with(|s| *s.borrow_mut() = CycleSession::default());
+            self.recent_dm_cycle = None;
             return false;
         };
-        let active = SESSION.with(|s| s.borrow().active);
-        if active && keys.key == "escape" {
-            SESSION.with(|s| *s.borrow_mut() = CycleSession::default());
+        if keys.key == "escape" && self.recent_dm_cycle.take().is_some() {
             cx.notify();
             return true;
         }
@@ -178,87 +194,96 @@ impl Root {
         {
             return false;
         }
+        if self.modal_open() > 0 || self.is_recording_shortcut() {
+            self.recent_dm_cycle = None;
+            return false;
+        }
+        let Some(account) = self.stores.current_user.as_ref().map(|user| user.id) else {
+            self.recent_dm_cycle = None;
+            return false;
+        };
         crate::plugins::note(ID);
         let forward = !keys.modifiers.shift;
-        let current_dm = self.current_dm().map(|c| c.id);
-        let mut stored = history();
-        for ch in &self.stores.private_channels {
-            if matches!(ch.kind, 1 | 3) && !stored.contains(&ch.id) {
-                stored.push(ch.id);
+        let session = match self.recent_dm_cycle.take() {
+            Some(mut session) if self.recent_dm_target(&session).is_some() => {
+                session.index = step_index(session.index, session.snapshot.len(), forward);
+                session
             }
-        }
-        let next_target = SESSION.with(|cell| {
-            let mut sess = cell.borrow_mut();
-            if !sess.active {
-                sess.snapshot =
+            _ => {
+                let current_dm = self.current_dm().map(|c| c.id);
+                let mut stored = history();
+                for ch in &self.stores.private_channels {
+                    if matches!(ch.kind, 1 | 3) && !stored.contains(&ch.id) {
+                        stored.push(ch.id);
+                    }
+                }
+                let snapshot =
                     sanitize_snapshot(current_dm, &stored, settings.amount_of_users, |id| {
                         self.is_dm_channel(id)
                     });
-                if sess.snapshot.is_empty() {
-                    return None;
+                let Some(index) = initial_choice(current_dm, &snapshot, forward) else {
+                    return false;
+                };
+                CycleSession {
+                    account,
+                    origin: self.route(),
+                    snapshot,
+                    index,
                 }
-                sess.active = true;
-                sess.index = step_index(0, sess.snapshot.len(), forward);
-            } else if !sess.snapshot.is_empty() {
-                sess.index = step_index(sess.index, sess.snapshot.len(), forward);
             }
-            sess.snapshot.get(sess.index).copied()
-        });
-        let Some(target) = next_target else {
-            return true;
         };
-        match settings.visual_style {
-            VisualStyle::Off => {
-                self.commit_cycle(target, settings.amount_of_users, cx);
-            }
-            VisualStyle::Toast => {
-                let name = self.dm_display_title(target);
-                let _keep_ms = settings.toast_duration_ms;
-                self.show_success_toast(format!("DM: {name}"), cx);
-                cx.notify();
-            }
-            VisualStyle::Overlay => {
-                cx.notify();
-            }
+        let target = session.snapshot[session.index];
+        if settings.visual_style == VisualStyle::Off {
+            self.select_home(Some(target));
+            cx.notify();
+            return true;
         }
+        self.recent_dm_cycle = Some(session);
+        if settings.visual_style == VisualStyle::Toast {
+            let name = self.dm_display_title(target);
+            let _keep_ms = settings.toast_duration_ms;
+            self.show_success_toast(format!("DM: {name}"), cx);
+        }
+        cx.notify();
         true
     }
 
-    /// Commits the cycled DM when Ctrl is released.
+    /// A different route, a closed DM or disabling the plugin cancels the
+    /// preview. Releasing Ctrl cannot undo a more recent navigation.
     pub(in crate::ui) fn recent_dm_modifiers(
         &mut self,
         modifiers: Modifiers,
         cx: &mut Context<Self>,
     ) {
-        let target = SESSION.with(|cell| {
-            let sess = cell.borrow();
-            (sess.active && !modifiers.control)
-                .then(|| sess.snapshot.get(sess.index).copied())
-                .flatten()
-        });
-        let Some(target) = target else {
+        if modifiers.control {
+            return;
+        }
+        let Some(session) = self.recent_dm_cycle.take() else {
             return;
         };
-        let limit = current().map_or(20, |s| s.amount_of_users);
-        self.commit_cycle(target, limit, cx);
+        if current().is_some()
+            && let Some(channel) = self.recent_dm_target(&session)
+        {
+            self.select_home(Some(channel));
+        }
+        cx.notify();
     }
 
     /// Alt+Tab-style centered DM switcher overlay shown while cycling with `visualStyle = overlay`.
     pub(in crate::ui) fn recent_dm_switcher_layer(
-        &self,
+        &mut self,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let settings = current()?;
+        let session = self.recent_dm_cycle.as_ref()?;
+        let Some(settings) = current().filter(|_| self.recent_dm_target(session).is_some()) else {
+            self.recent_dm_cycle = None;
+            return None;
+        };
         if settings.visual_style != VisualStyle::Overlay {
             return None;
         }
-        let (active, snapshot, selected_idx) = SESSION.with(|cell| {
-            let s = cell.borrow();
-            (s.active, s.snapshot.clone(), s.index)
-        });
-        if !active || snapshot.is_empty() {
-            return None;
-        }
+        let snapshot = &session.snapshot;
+        let selected_idx = session.index;
         let row_len = if settings.overlay_mode == OverlayMode::Current {
             1
         } else {
@@ -408,7 +433,7 @@ impl Root {
             .child("Clear RDMS History")
             .on_click(cx.listener(|this, _, _, cx| {
                 clear();
-                SESSION.with(|s| *s.borrow_mut() = CycleSession::default());
+                this.recent_dm_cycle = None;
                 this.show_success_toast("Cleared RDMS history".to_owned(), cx);
                 cx.notify();
             }))
@@ -421,6 +446,47 @@ use gpui::prelude::FluentBuilder as _;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cycling_from_a_server_starts_at_the_most_recent_dm_and_skips_empty_cycles() {
+        assert_eq!(initial_choice(None, &[41, 42, 43], true), Some(0));
+        assert_eq!(initial_choice(None, &[41, 42, 43], false), Some(2));
+        assert_eq!(initial_choice(Some(41), &[41, 42, 43], true), Some(1));
+        assert_eq!(initial_choice(Some(41), &[41, 42, 43], false), Some(2));
+        assert_eq!(initial_choice(Some(41), &[41], true), None);
+        assert_eq!(initial_choice(None, &[], false), None);
+        assert_eq!(initial_choice(None, &[41], false), Some(0));
+    }
+
+    #[test]
+    fn a_pending_dm_switch_only_belongs_to_its_original_account_and_page() {
+        use crate::ui::history::Route;
+        let page = Route {
+            channel: Some(41),
+            ..Route::default()
+        };
+        let cycle = CycleSession {
+            account: 7,
+            origin: page,
+            snapshot: vec![41, 42],
+            index: 1,
+        };
+        let guild = Route {
+            guild: Some(12),
+            channel: Some(31),
+            ..Route::default()
+        };
+        let other_dm = Route {
+            channel: Some(43),
+            ..page
+        };
+        assert_eq!(cycle.target(Some(7), page, |id| id == 42), Some(42));
+        assert_eq!(cycle.target(Some(7), page, |_| false), None);
+        assert_eq!(cycle.target(Some(7), guild, |_| true), None);
+        assert_eq!(cycle.target(Some(7), other_dm, |_| true), None);
+        assert_eq!(cycle.target(Some(8), page, |_| true), None);
+        assert_eq!(cycle.target(None, page, |_| true), None);
+    }
 
     #[test]
     fn off_state_and_step_wrapping_follow_recent_dm_switcher() {

@@ -158,11 +158,19 @@ impl Entry {
         self.tick.duration.filter(|d| *d > 0.0)
     }
 
-    fn is_buffered(&self) -> bool {
-        self.tick.buffered
-            && self
-                .effective_duration()
-                .is_some_and(|d| d >= BUFFER_MIN_SECONDS)
+    fn buffered_fraction(&self) -> f32 {
+        if !self.tick.show_buffer || self.tick.buffered_end < BUFFER_MIN_SECONDS {
+            return 0.0;
+        }
+        self.effective_duration().map_or(0.0, |duration| {
+            (self.tick.buffered_end / duration).clamp(0.0, 1.0) as f32
+        })
+    }
+
+    fn awaiting_picture(&self) -> bool {
+        self.tick.playing
+            && self.tick.frame.is_none()
+            && matches!(self.tick.status, LoadStatus::Loading | LoadStatus::Ready)
     }
 
     fn display_dimensions(&self) -> (u32, u32) {
@@ -277,11 +285,7 @@ impl VideoHub {
             },
         };
         let duration = entry.effective_duration();
-        // The whole file is fetched before it plays, so everything after the playhead is buffered once it is read.
-        let buffered_seconds = match (&entry.tick.status, duration) {
-            (LoadStatus::Ready, Some(duration)) => (duration - entry.tick.position).max(0.0),
-            _ => 0.0,
-        };
+        let buffered_seconds = (entry.tick.buffered_end - entry.tick.position).max(0.0);
         // `MediaError` codes: 2 network, 3 decode, 4 source not supported.
         let error = match &entry.tick.status {
             LoadStatus::Failed(reason) => {
@@ -370,13 +374,26 @@ impl VideoHub {
     ) -> &mut Entry {
         self.sync_stored_volume();
         let epoch = self.epoch;
-        let canonical_src = super::shop::art_cache::canonical_url(src);
-        let preloaded = self.preloaded.get(src).cloned().or_else(|| {
-            self.entries
-                .values()
-                .find(|entry| super::shop::art_cache::canonical_url(&entry.src) == canonical_src)
-                .and_then(|entry| entry.player.live_bytes())
-        });
+        let current = self.entries.get(key);
+        let canonical = std::cell::OnceCell::new();
+        let same_file = |other: &str| {
+            src == other
+                || super::shop::art_cache::canonical_url(other)
+                    == *canonical.get_or_init(|| super::shop::art_cache::canonical_url(src))
+        };
+        let need_swap = current.is_some_and(|entry| !same_file(&entry.src));
+        // A normal draw ticks the existing player. Only look for reusable
+        // file bytes when a new player is actually needed.
+        let preloaded = if current.is_none() || need_swap {
+            self.preloaded.get(src).cloned().or_else(|| {
+                self.entries
+                    .values()
+                    .filter(|entry| same_file(&entry.src))
+                    .find_map(|entry| entry.player.live_bytes())
+            })
+        } else {
+            None
+        };
         let (volume, muted, gpu_adapter_luid) = (self.volume, self.muted, self.gpu_adapter_luid);
         if !self.entries.contains_key(key) {
             if auto_play {
@@ -396,10 +413,6 @@ impl VideoHub {
             );
             self.entries.insert(key.to_owned(), entry);
         }
-        let need_swap = self
-            .entries
-            .get(key)
-            .is_some_and(|entry| super::shop::art_cache::canonical_url(&entry.src) != canonical_src);
         if need_swap {
             if auto_play {
                 self.pause_others(key);
@@ -428,7 +441,9 @@ impl VideoHub {
             self.pending_retired.extend(old_images);
             self.pending_retired_surfaces.extend(old_surfaces);
         } else if let Some(entry) = self.entries.get_mut(key) {
-            entry.src = src.to_owned();
+            if entry.src != src {
+                src.clone_into(&mut entry.src);
+            }
             entry.player.set_gpu_adapter_luid(gpu_adapter_luid);
         }
         let entry = self
@@ -670,6 +685,11 @@ impl VideoHub {
         }
         if !entry.mouse_inside {
             return false;
+        }
+        // Keep Pause reachable over a slow poster, even after the normal
+        // idle timeout. Leaving the video still hides the bar immediately.
+        if entry.awaiting_picture() {
+            return true;
         }
         let timeout = if is_fullscreen {
             FULLSCREEN_HIDE_SECS
@@ -1514,6 +1534,7 @@ impl Root {
             tick_pos,
             tick_dur,
             tick_buffered,
+            transfer,
             tick_dims,
             tick_frame,
             tick_status,
@@ -1530,7 +1551,11 @@ impl Root {
             let entry = hub_mut.ensure_entry(&key, &spec.src, spec.aspect_size, spec.auto_play);
             let dims = entry.display_dimensions();
             let dur = entry.effective_duration();
-            let buffered = entry.is_buffered();
+            let buffered = entry.buffered_fraction();
+            let transfer = entry
+                .tick
+                .download
+                .filter(|p| entry.awaiting_picture() && *p > 0.0);
             let frame = entry.tick.frame.clone();
             let status = entry.tick.status.clone();
             let pos = entry.tick.position;
@@ -1559,6 +1584,7 @@ impl Root {
                 pos,
                 dur,
                 buffered,
+                transfer,
                 dims,
                 frame,
                 status,
@@ -2385,6 +2411,18 @@ impl Root {
                     .items_center()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(|_, _, cx| cx.stop_propagation())
+                    // A separate thin transfer line is useful for an end-indexed
+                    // file with no playable time yet. Do not cover its poster.
+                    .children(transfer.map(|fraction| {
+                        div()
+                            .parity("video-transfer")
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .h(px(2.0))
+                            .w(gpui::relative(fraction))
+                            .bg(rgba(0xffffffb0))
+                    }))
                     .child(div().flex_none().mr(px(8.0)).child(play_btn))
                     .children(clock_el)
                     .child(scrubber)
@@ -3439,6 +3477,36 @@ mod tests {
     use crate::video_vod::synthetic_mp4;
 
     #[test]
+    fn slow_video_keeps_pause_reachable_and_reports_partial_buffered_time() {
+        let mut hub = VideoHub::new();
+        let now = Instant::now();
+        let entry = hub.ensure_entry(
+            "slow",
+            "https://example.invalid/slow.mp4",
+            (320, 180),
+            false,
+        );
+        entry.tick.status = LoadStatus::Loading;
+        entry.tick.playing = true;
+        entry.has_clicked_play = true;
+        entry.mouse_inside = true;
+        entry.last_interaction = now;
+        entry.tick.duration = Some(8.0);
+        entry.tick.buffered_end = 4.0;
+        assert_eq!(entry.buffered_fraction(), 0.0);
+        entry.tick.show_buffer = true;
+        assert_eq!(entry.buffered_fraction(), 0.5);
+        entry.tick.buffered_end = 0.95;
+        assert_eq!(entry.buffered_fraction(), 0.0);
+        let past = now + Duration::from_secs(8);
+        let entry = hub.entries.get("slow").unwrap();
+        assert!(hub.controls_visible("slow", entry, false, past));
+        assert!(hub.controls_visible("slow", entry, true, past));
+        hub.entries.get_mut("slow").unwrap().mouse_inside = false;
+        assert!(!hub.controls_visible("slow", &hub.entries["slow"], false, past));
+    }
+
+    #[test]
     fn video_hub_toggles_play_controls_and_auto_hides_after_timeouts() {
         let mp4 = Arc::new(
             synthetic_mp4(64, 64, 10, &[[220, 40, 40], [40, 220, 40]], 1).expect("synthetic mp4"),
@@ -3459,7 +3527,21 @@ mod tests {
             let entry = hub.entries.get("k1").unwrap();
             // Visible right after start while inside.
             assert!(hub.controls_visible("k1", entry, false, t0 + Duration::from_secs(1)));
-            // Auto-hides after 3000 ms inline.
+            // A slow file can still be paused. Once a picture is shown the
+            // same controls auto-hide after 3000 ms inline.
+            if entry.awaiting_picture() {
+                assert!(hub.controls_visible("k1", entry, false, t0 + Duration::from_secs(4)));
+            }
+            let entry = hub.entries.get_mut("k1").unwrap();
+            for _ in 0..400 {
+                entry.tick = entry.player.tick();
+                if entry.tick.frame.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(entry.tick.frame.is_some());
+            let entry = hub.entries.get("k1").unwrap();
             assert!(!hub.controls_visible("k1", entry, false, t0 + Duration::from_secs(4)));
             // Fullscreen timeout is 1000 ms.
             assert!(!hub.controls_visible("k1", entry, true, t0 + Duration::from_millis(1200)));

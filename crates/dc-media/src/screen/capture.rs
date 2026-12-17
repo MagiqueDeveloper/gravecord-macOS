@@ -5,6 +5,9 @@
 #![allow(unsafe_code)]
 
 use super::SourceId;
+use super::duplication::{self, Acquired, Duplicator, Method, Pointer};
+use super::gdi;
+use super::worker::{ClosePolicy, SourceState, classify_source_state};
 use crate::picture::pack_plane;
 use crate::{Error, Layout, Picture, Result};
 use std::collections::VecDeque;
@@ -39,7 +42,7 @@ use windows::{
         },
         Foundation::{
             CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, GENERIC_ALL, HANDLE, HMODULE,
-            HWND, LUID, RECT, S_OK,
+            HWND, LPARAM, LUID, RECT, S_OK,
         },
         Graphics::{
             Direct3D::{
@@ -60,16 +63,17 @@ use windows::{
                     DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_RATIONAL,
                     DXGI_SAMPLE_DESC,
                 },
-                CreateDXGIFactory1, DXGI_ERROR_WAS_STILL_DRAWING, IDXGIDevice, IDXGIDevice3,
-                IDXGIFactory1, IDXGIResource1,
+                CreateDXGIFactory1, DXGI_ERROR_WAS_STILL_DRAWING, IDXGIAdapter, IDXGIAdapter1,
+                IDXGIDevice, IDXGIDevice3, IDXGIFactory1, IDXGIResource1,
             },
-            Gdi::{GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow},
+            Gdi::{
+                EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
+                MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
+            },
         },
         Media::MediaFoundation::{IMFDXGIDeviceManager, MFCreateDXGIDeviceManager},
         System::Com::CoIncrementMTAUsage,
-        System::Threading::{
-            CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects,
-        },
+        System::Threading::{CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects},
         System::WinRT::{
             CreateDispatcherQueueController, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT,
             Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess},
@@ -78,11 +82,10 @@ use windows::{
             RO_INIT_MULTITHREADED, RoInitialize,
         },
         UI::WindowsAndMessaging::{
-            DispatchMessageW, IsIconic, IsWindow, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
-            WM_QUIT,
+            DispatchMessageW, IsIconic, MSG, PM_REMOVE, PeekMessageW, TranslateMessage, WM_QUIT,
         },
     },
-    core::{IInspectable, IUnknown, Interface, PCSTR, PCWSTR},
+    core::{BOOL, IInspectable, IUnknown, Interface, PCSTR, PCWSTR},
 };
 
 const FRAME_POOL_LIMIT: usize = 2;
@@ -100,6 +103,59 @@ pub(crate) fn gpu_encode_enabled() -> bool {
     std::env::var("GRAVECORD_GPU_ENCODE")
         .map(|value| value.trim() != "0")
         .unwrap_or(true)
+}
+
+/// Test and QA seam controlling forced capture fallback conditions (`GRAVECORD_FORCE_CAPTURE_FALLBACK`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CapturePolicy {
+    pub deny_wgc: bool,
+    pub fail_duplication: bool,
+    pub fail_gdi: bool,
+    pub stale_wgc: bool,
+    #[cfg(test)]
+    pub simulate_wgc_silent: bool,
+    #[cfg(test)]
+    pub simulate_wgc_one_frame: bool,
+    #[cfg(test)]
+    pub simulate_wgc_refresh_fail: bool,
+    #[cfg(test)]
+    pub expected_window_identity: Option<gdi::WindowIdentity>,
+}
+
+impl CapturePolicy {
+    pub(crate) fn parse(value: &str) -> Self {
+        match value.trim() {
+            "deny_wgc" => Self {
+                deny_wgc: true,
+                ..Self::default()
+            },
+            "deny_wgc_dxgi" => Self {
+                deny_wgc: true,
+                fail_duplication: true,
+                ..Self::default()
+            },
+            "stale_wgc" => Self {
+                stale_wgc: true,
+                ..Self::default()
+            },
+            _ => Self::default(),
+        }
+    }
+
+    pub(crate) fn from_env() -> Self {
+        std::env::var("GRAVECORD_FORCE_CAPTURE_FALLBACK")
+            .map(|value| Self::parse(&value))
+            .unwrap_or_default()
+    }
+}
+
+/// Parameters shared by capture startup helpers.
+#[derive(Clone, Copy)]
+pub(crate) struct StartParams {
+    pub source: SourceId,
+    pub cursor: bool,
+    pub fps: u32,
+    pub policy: CapturePolicy,
 }
 
 #[inline]
@@ -295,7 +351,9 @@ impl StagingRingState {
     /// Waits until both slots are queued (`order.len() >= 2`) so a slot is never mapped on the same frame it was
     /// just submitted (1-frame pipeline delay, avoiding immediate `DXGI_ERROR_WAS_STILL_DRAWING` stalls).
     fn ready_candidate(&self) -> Option<usize> {
-        (self.order.len() >= 2).then(|| self.order.front().copied()).flatten()
+        (self.order.len() >= 2)
+            .then(|| self.order.front().copied())
+            .flatten()
     }
 
     /// Releases `slot` after `Unmap` (or on fatal map error).
@@ -436,7 +494,13 @@ impl WgcCloseQueue {
                         }
                     };
                     if !worker_cancel.load(Ordering::Acquire) {
-                        wait_for_close(&entry.wait, fence_event.as_ref(), worker_cancel_event.as_deref(), &worker_cancel, &waiter);
+                        wait_for_close(
+                            &entry.wait,
+                            fence_event.as_ref(),
+                            worker_cancel_event.as_deref(),
+                            &worker_cancel,
+                            &waiter,
+                        );
                     }
                     entry.frame.close_now();
                     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -721,7 +785,8 @@ struct CaptureShareSync {
     capture_context4: ID3D11DeviceContext4,
     ready_fence: ID3D11Fence,
     release_fence: ID3D11Fence,
-    next_ready: u64,
+    // A signal belongs to the fence, which can outlive the converter.
+    next_ready: Arc<AtomicU64>,
 }
 
 /// Local same-device GPU completion sync when a dedicated encode device is unavailable.
@@ -854,6 +919,7 @@ struct EncodeBridge {
     encode_context4: ID3D11DeviceContext4,
     encode_context: ID3D11DeviceContext,
     encode_device: ID3D11Device,
+    next_ready: Arc<AtomicU64>,
     next_release: u64,
 }
 
@@ -868,12 +934,16 @@ impl EncodeBridge {
         let cap_dev5: ID3D11Device5 = match capture_device.cast() {
             Ok(dev) => dev,
             Err(err) => {
-                tracing::debug!("separate encode device skipped (capture ID3D11Device5 unavailable): {err}");
+                tracing::debug!(
+                    "separate encode device skipped (capture ID3D11Device5 unavailable): {err}"
+                );
                 return None;
             }
         };
         if let Err(err) = capture_context.cast::<ID3D11DeviceContext4>() {
-            tracing::debug!("separate encode device skipped (capture ID3D11DeviceContext4 unavailable): {err}");
+            tracing::debug!(
+                "separate encode device skipped (capture ID3D11DeviceContext4 unavailable): {err}"
+            );
             return None;
         }
         let (encode_device, encode_context) = create_encode_device(adapter_luid)?;
@@ -885,7 +955,9 @@ impl EncodeBridge {
         unsafe {
             let mut cap_ready: Option<ID3D11Fence> = None;
             if let Err(err) = cap_dev5.CreateFence(0, D3D11_FENCE_FLAG_SHARED, &mut cap_ready) {
-                tracing::debug!("separate encode device skipped (shared ready fence failed): {err}");
+                tracing::debug!(
+                    "separate encode device skipped (shared ready fence failed): {err}"
+                );
                 return None;
             }
             let capture_ready_fence = cap_ready?;
@@ -896,7 +968,9 @@ impl EncodeBridge {
 
             let mut cap_release: Option<ID3D11Fence> = None;
             if let Err(err) = cap_dev5.CreateFence(0, D3D11_FENCE_FLAG_SHARED, &mut cap_release) {
-                tracing::debug!("separate encode device skipped (shared release fence failed): {err}");
+                tracing::debug!(
+                    "separate encode device skipped (shared release fence failed): {err}"
+                );
                 return None;
             }
             let capture_release_fence = cap_release?;
@@ -907,7 +981,9 @@ impl EncodeBridge {
 
             let mut enc_ready: Option<ID3D11Fence> = None;
             if let Err(err) = encode_device5.OpenSharedFence(ready_handle.raw(), &mut enc_ready) {
-                tracing::debug!("separate encode device skipped (OpenSharedFence ready failed): {err}");
+                tracing::debug!(
+                    "separate encode device skipped (OpenSharedFence ready failed): {err}"
+                );
                 return None;
             }
             let ready_fence = enc_ready?;
@@ -915,14 +991,18 @@ impl EncodeBridge {
             let mut enc_release: Option<ID3D11Fence> = None;
             if let Err(err) = encode_device5.OpenSharedFence(release_handle.raw(), &mut enc_release)
             {
-                tracing::debug!("separate encode device skipped (OpenSharedFence release failed): {err}");
+                tracing::debug!(
+                    "separate encode device skipped (OpenSharedFence release failed): {err}"
+                );
                 return None;
             }
             let release_fence = enc_release?;
 
             // Probe a tiny 16x16 shared NT NV12 surface before binding `IMFDXGIDeviceManager` to `encode_device`.
             if let Err(err) = create_shared_nv12_pair(capture_device, &encode_device1, 16, 16) {
-                tracing::debug!("separate encode device skipped (shared NT NV12 probe failed): {err}");
+                tracing::debug!(
+                    "separate encode device skipped (shared NT NV12 probe failed): {err}"
+                );
                 return None;
             }
 
@@ -941,6 +1021,7 @@ impl EncodeBridge {
                 encode_context4,
                 encode_context,
                 encode_device,
+                next_ready: Arc::new(AtomicU64::new(0)),
                 next_release: 0,
             })
         }
@@ -952,7 +1033,7 @@ impl EncodeBridge {
             capture_context4: capture_context.cast().ok()?,
             ready_fence: self.capture_ready_fence.clone(),
             release_fence: self.capture_release_fence.clone(),
-            next_ready: 0,
+            next_ready: Arc::clone(&self.next_ready),
         })
     }
 
@@ -967,7 +1048,8 @@ impl EncodeBridge {
         for (idx, slot) in self.local_pool.iter().enumerate() {
             // SAFETY: queries public COM refcount on encode-device-local NV12 texture.
             let idle_ref = unsafe { com_refcount(&slot.texture) } <= slot.idle_refcount;
-            let gpu_done = slot.done_value == 0 || completed == u64::MAX || completed >= slot.done_value;
+            let gpu_done =
+                slot.done_value == 0 || completed == u64::MAX || completed >= slot.done_value;
             if idle_ref && gpu_done {
                 return Some(idx);
             }
@@ -1081,10 +1163,10 @@ impl EncodeBridge {
         });
         if still_held {
             slot.release_pending.store(true, Ordering::Release);
-            let already_tracked = self
-                .pending_releases
-                .iter()
-                .any(|weak| weak.upgrade().is_some_and(|existing| Arc::ptr_eq(&existing, slot)));
+            let already_tracked = self.pending_releases.iter().any(|weak| {
+                weak.upgrade()
+                    .is_some_and(|existing| Arc::ptr_eq(&existing, slot))
+            });
             if !already_tracked {
                 self.pending_releases.push(Arc::downgrade(slot));
             }
@@ -1240,7 +1322,8 @@ unsafe fn create_shared_nv12_pair(
         let resource: IDXGIResource1 = capture_tex.cast()?;
         let raw_handle = resource.CreateSharedHandle(None, GENERIC_ALL.0, PCWSTR::null())?;
         let shared_handle = OwnedWinHandle::new(raw_handle).ok_or_else(e_fail)?;
-        let encode_tex: ID3D11Texture2D = encode_device1.OpenSharedResource1(shared_handle.raw())?;
+        let encode_tex: ID3D11Texture2D =
+            encode_device1.OpenSharedResource1(shared_handle.raw())?;
         Ok((capture_tex, encode_tex, shared_handle))
     }
 }
@@ -1274,8 +1357,21 @@ struct Nv12Slot {
 unsafe impl Send for Nv12Slot {}
 unsafe impl Sync for Nv12Slot {}
 
+/// Monotonic identifier assigned to every [`Capture`] instance so a stale [`GpuFrame`] from a torn-down D3D11
+/// device can never be passed to a replacement capture or encoder.
+fn next_capture_id() -> u64 {
+    static NEXT_CAPTURE_ID: AtomicU64 = AtomicU64::new(1);
+    NEXT_CAPTURE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Returns `true` only when a [`GpuFrame`] tagged with `gpu_capture_id` belongs to the active capture `capture_id`.
+pub(crate) fn gpu_frame_belongs_to_capture(gpu_capture_id: u64, capture_id: u64) -> bool {
+    gpu_capture_id == capture_id
+}
+
 /// Lease on one pooled GPU-resident `DXGI_FORMAT_NV12` texture slot.
 pub(crate) struct GpuFrame {
+    pub capture_id: u64,
     slot: Arc<Nv12Slot>,
     pub out_width: u32,
     pub out_height: u32,
@@ -1330,8 +1426,6 @@ impl Drop for Frame {
 
 /// `E_ACCESSDENIED`; Windows 11's "Screenshots and screen recording" privacy setting returns it.
 const ACCESS_DENIED: u32 = 0x8007_0005;
-/// Windows 11 blocks programmatic capture for applications the user has not allowed.
-const DENIED: &str = "Windows blocked screen capture for this app; allow it in Settings, Privacy & security, Screenshots and screen recording";
 /// How often a pending consent wait checks whether the share was cancelled.
 const CONSENT_POLL: Duration = Duration::from_millis(50);
 /// A consent prompt nobody answers must not hold a share forever.
@@ -2179,6 +2273,7 @@ enum Nv12Backend {
 
 /// GPU BGRA -> letterboxed `DXGI_FORMAT_NV12` converter and lazily allocated texture pool.
 pub(crate) struct GpuNv12Pipeline {
+    capture_id: u64,
     out_width: u32,
     out_height: u32,
     backend: Nv12Backend,
@@ -2218,6 +2313,7 @@ impl GpuNv12Pipeline {
         };
         let same_device_sync = SameDeviceSlotSync::new(device, context);
         Ok(Self {
+            capture_id: 0,
             out_width,
             out_height,
             backend,
@@ -2225,6 +2321,10 @@ impl GpuNv12Pipeline {
             share,
             same_device_sync,
         })
+    }
+
+    fn set_capture_id(&mut self, capture_id: u64) {
+        self.capture_id = capture_id;
     }
 
     fn create_slot(&self, device: &ID3D11Device) -> windows::core::Result<Arc<Nv12Slot>> {
@@ -2369,8 +2469,10 @@ impl GpuNv12Pipeline {
     /// afterward so the encode device never waits on an unsubmitted signal).
     unsafe fn signal_ready_for_encode(&mut self, frame: &GpuFrame) {
         if let Some(share) = self.share.as_mut() {
-            share.next_ready = share.next_ready.saturating_add(1);
-            let value = share.next_ready;
+            // The same ready fence is reused when converting on the GPU
+            // resumes. Reissuing an old value would satisfy Wait before the
+            // new texture had finished writing. The reader serializes Signal.
+            let value = share.next_ready.fetch_add(1, Ordering::Relaxed) + 1;
             // SAFETY: called under `reader` lock right after `VideoProcessorBlt` / HLSL draw, before `Flush()`.
             if unsafe { share.capture_context4.Signal(&share.ready_fence, value) }.is_ok() {
                 frame.slot.ready_value.store(value, Ordering::Release);
@@ -2437,6 +2539,7 @@ impl GpuNv12Pipeline {
         };
         res?;
         let frame = GpuFrame {
+            capture_id: self.capture_id,
             slot: Arc::clone(&self.slots[index]),
             out_width: self.out_width,
             out_height: self.out_height,
@@ -2520,7 +2623,10 @@ unsafe fn pack_mapped_nv12(
         return false;
     };
     let chroma_rows = h / 2;
-    let Some(total) = h.checked_add(chroma_rows).and_then(|r| stride.checked_mul(r)) else {
+    let Some(total) = h
+        .checked_add(chroma_rows)
+        .and_then(|r| stride.checked_mul(r))
+    else {
         return false;
     };
     // SAFETY: caller holds an active `D3D11_MAP_READ` mapping covering `total` bytes.
@@ -3001,11 +3107,7 @@ fn detect_hdr_for_source(source: SourceId) -> Option<f32> {
         let mut path_count = 0u32;
         let mut mode_count = 0u32;
         if unsafe {
-            GetDisplayConfigBufferSizes(
-                QDC_ONLY_ACTIVE_PATHS,
-                &mut path_count,
-                &mut mode_count,
-            )
+            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
         } != ERROR_SUCCESS
         {
             return None;
@@ -3117,11 +3219,106 @@ pub(crate) fn stale_step(since_fresh: Duration, taken: u32) -> Option<Stale> {
     })
 }
 
-type SharedReader = Arc<Mutex<Locked<(Reader, Box<dyn FnMut(Frame) + Send>)>>>;
+/// Request an opening picture sooner than a keepalive on a still
+/// desktop. Never retry faster than the normal interval after that.
+pub(crate) fn opening_window_step(elapsed: Duration, taken: u32) -> Option<Stale> {
+    if taken == 0 {
+        return (elapsed >= Duration::from_millis(750)).then_some(Stale::Repaint);
+    }
+    let delay =
+        Duration::from_secs(2).saturating_add(GRAPHICS_CAPTURE_STALE.saturating_mul(taken - 1));
+    (elapsed >= delay).then_some(Stale::Reset)
+}
+
+/// Maximum single-tick increment added to [`WgcSilentTimer`] so a laptop sleep / Modern Standby jump cannot
+/// instantaneously expire the 5-second opening-frame fallback window on wakeup.
+pub(crate) const WGC_SILENT_MAX_STEP: Duration = Duration::from_millis(250);
+
+/// Accumulates visible, unheld silence time before WGC delivers its first frame, capping each tick delta to
+/// [`WGC_SILENT_MAX_STEP`] so system sleep never immediately triggers fallback on resume.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct WgcSilentTimer {
+    elapsed: Duration,
+    last_tick: Option<Instant>,
+}
+
+impl WgcSilentTimer {
+    pub(crate) fn reset(&mut self) {
+        self.elapsed = Duration::ZERO;
+        self.last_tick = None;
+    }
+
+    pub(crate) fn advance(&mut self, now: Instant) -> Duration {
+        if let Some(prev) = self.last_tick {
+            let step = now.saturating_duration_since(prev).min(WGC_SILENT_MAX_STEP);
+            self.elapsed = self.elapsed.saturating_add(step);
+        }
+        self.last_tick = Some(now);
+        self.elapsed
+    }
+}
+
+/// Returns `true` when a running Windows Graphics Capture session should switch to the non-WGC fallback mid-stream.
+///
+/// Fires only before WGC has ever delivered a frame (`!ever_delivered`), after [`GRAPHICS_CAPTURE_STALE`] (5 s) of
+/// active silence while the source is alive, visible (neither minimized nor cloaked), and not held. A share that has
+/// ever delivered a frame through WGC is never switched (so still pictures, paused games, secondary monitors, and
+/// system sleep never downgrade healthy WGC), and non-WGC methods never switch back.
+pub(crate) fn should_fallback_from_wgc(
+    method: Method,
+    ever_delivered: bool,
+    silent_visible_elapsed: Duration,
+    source_alive: bool,
+    source_hidden: bool,
+    held: bool,
+) -> bool {
+    method == Method::GraphicsCapture
+        && !ever_delivered
+        && source_alive
+        && !source_hidden
+        && !held
+        && silent_visible_elapsed >= GRAPHICS_CAPTURE_STALE
+}
+
+/// Count reasons a frame could be missing. Read only on a stale source.
+/// No window handles, titles or image data go into the diagnostic.
+#[derive(Default)]
+struct ArrivalCounts {
+    callbacks: AtomicU64,
+    empty: AtomicU64,
+    skipped: AtomicU64,
+    busy: AtomicU64,
+    unavailable: AtomicU64,
+    errors: AtomicU64,
+    last_hresult: std::sync::atomic::AtomicI32,
+}
+
+type SharedReader = Arc<Mutex<Locked<(Reader, Option<Box<dyn FnMut(Frame) + Send>>)>>>;
+
+struct CaptureCallbacks<'a> {
+    want: Arc<dyn Fn() -> bool + Send + Sync>,
+    deliver: &'a mut Option<Box<dyn FnMut(Frame) + Send>>,
+    on_closed: Arc<dyn Fn() + Send + Sync>,
+}
+
+enum TrackedSource {
+    Window {
+        handle: u64,
+        /// Owning `(pid, tid)` recorded when the share opened, so a recycled `HWND` belonging to another thread or
+        /// process is treated as closed.
+        identity: gdi::WindowIdentity,
+    },
+    Display {
+        monitor: u64,
+        /// `MONITORINFOEXW::szDevice` (NUL-trimmed UTF-16) recorded at capture start so a display whose `HMONITOR`
+        /// changes after a mode switch is still recognized as present.
+        device_name: Option<Vec<u16>>,
+    },
+}
 
 pub(crate) struct Capture {
-    pool: Direct3D11CaptureFramePool,
-    reader: SharedReader,
+    id: u64,
+    reader: Option<SharedReader>,
     adapter_luid: Option<u64>,
     adapter_vendor: Option<u32>,
     /// Dedicated encode `ID3D11Device` + dual shared `ID3D11Fence`s (`None` when falling back to same-device).
@@ -3132,26 +3329,179 @@ pub(crate) struct Capture {
     /// Owned on the worker thread and dropped before `_mf_runtime` (`MFShutdown`).
     dxgi_manager: Option<IMFDXGIDeviceManager>,
     _mf_runtime: Option<crate::mfrt::Runtime>,
-    window: Option<u64>,
+    source: TrackedSource,
     hdr_capable: bool,
     closed_flag: Arc<AtomicBool>,
+    /// When `closed_flag` was first observed on the worker thread, to give a closing window time to finish
+    /// `DestroyWindow` before treating `Closed` as an unexpected capture failure.
+    closed_since: Option<Instant>,
     dispatcher_queue: Option<DispatcherQueueController>,
-    session: GraphicsCaptureSession,
-    item: GraphicsCaptureItem,
-    arrived: i64,
-    closed: i64,
+    backend: Backend,
+    /// `GraphicsCaptureSession::IsBorderRequired` read back after turning the border off; `None` where the session
+    /// has no such property or the source is duplicated.
+    border_required: Option<bool>,
     /// Keeps the capture thread out of Windows EcoQoS throttling for the lifetime of the share.
     _unthrottled: crate::throttle::Guard,
 }
 
+/// The system capture feeding a [`Capture`].
+enum Backend {
+    GraphicsCapture {
+        pool: Direct3D11CaptureFramePool,
+        session: GraphicsCaptureSession,
+        item: GraphicsCaptureItem,
+        arrived: Option<i64>,
+        closed: Option<i64>,
+        counts: Arc<ArrivalCounts>,
+    },
+    /// A thread acquiring desktop duplication frames until `stop` is set.
+    Duplication {
+        stop: Arc<AtomicBool>,
+        thread: Option<JoinHandle<()>>,
+    },
+    /// A thread capturing a display via GDI `BitBlt` until `stop` is set.
+    GdiDisplay {
+        stop: Arc<AtomicBool>,
+        thread: Option<JoinHandle<()>>,
+    },
+    /// A thread capturing a window directly via GDI `PrintWindow` / `BitBlt`.
+    WindowFallback {
+        stop: Arc<AtomicBool>,
+        thread: Option<JoinHandle<()>>,
+    },
+    /// Test-only stand-in for a WGC session on a hidden desktop (where DWM cannot open real WGC).
+    #[cfg(test)]
+    SimulatedWgc {
+        stop: Arc<AtomicBool>,
+        thread: Option<JoinHandle<()>>,
+        refresh_fail: bool,
+    },
+}
+
+/// A display duplication made before the capture starts, so a refusal can still fall back to Windows Graphics
+/// Capture.
+struct PreparedDuplication {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    monitor: HMONITOR,
+    device_name: Option<Vec<u16>>,
+    duplicator: Duplicator,
+}
+
+/// How long one duplication acquisition waits for a change before checking `stop` again.
+const DUPLICATION_WAIT_MS: u32 = 100;
+/// The pause between attempts to make a new duplication after one was lost.
+const DUPLICATION_RETRY: Duration = Duration::from_millis(100);
+/// How long a duplicated display may be missing from every adapter before the share ends.
+const DUPLICATION_OUTPUT_GONE: Duration = Duration::from_secs(2);
+/// How long a new duplication may stay without its first picture before the display is read once with GDI.
+const DUPLICATION_FIRST_PICTURE: Duration = Duration::from_millis(300);
+/// How often the display is read with GDI while duplication has still not handed over any picture.
+const DUPLICATION_STILL_REFRESH: Duration = Duration::from_secs(1);
+
 impl Capture {
-    /// Starts capturing `source`. `want` is asked before each frame is read back, so a frame the consumer would drop
-    /// costs no copy. `deliver` runs on a system thread-pool thread for each frame that was wanted. `cancel` abandons
-    /// a pending consent prompt.
+    /// Starts capturing `source` with the method [`duplication::method`] picks.
+    #[cfg(test)]
     pub(crate) fn start(
         source: SourceId,
         cursor: bool,
         fps: u32,
+        cancel: &AtomicBool,
+        want: impl Fn() -> bool + Send + Sync + 'static,
+        deliver: impl FnMut(Frame) + Send + 'static,
+        on_closed: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let capture = Self::prepare(source, cursor, fps, cancel, want, deliver, on_closed)?;
+        capture.begin_frames()?;
+        Ok(capture)
+    }
+
+    /// Set up consent, the chosen item, the frame pool and its D3D device, falling through the ordered capture
+    /// methods when WGC or DXGI is refused or unavailable.
+    #[cfg(test)]
+    pub(crate) fn prepare(
+        source: SourceId,
+        cursor: bool,
+        fps: u32,
+        cancel: &AtomicBool,
+        want: impl Fn() -> bool + Send + Sync + 'static,
+        deliver: impl FnMut(Frame) + Send + 'static,
+        on_closed: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let os_build = duplication::os_build();
+        let wgc_supported = GraphicsCaptureSession::IsSupported().unwrap_or(false);
+        let initial = duplication::method(os_build, source, wgc_supported);
+        Self::prepare_chain(
+            initial,
+            wgc_supported,
+            StartParams {
+                source,
+                cursor,
+                fps,
+                policy: CapturePolicy::from_env(),
+            },
+            cancel,
+            want,
+            deliver,
+            on_closed,
+        )
+    }
+
+    /// Prepares a share using `policy` (test seam for forced WGC refusal / DXGI failure).
+    pub(crate) fn prepare_with_policy(
+        params: StartParams,
+        cancel: &AtomicBool,
+        want: impl Fn() -> bool + Send + Sync + 'static,
+        deliver: impl FnMut(Frame) + Send + 'static,
+        on_closed: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let os_build = duplication::os_build();
+        let wgc_supported = GraphicsCaptureSession::IsSupported().unwrap_or(false);
+        #[cfg(test)]
+        let initial = if params.policy.simulate_wgc_silent || params.policy.simulate_wgc_one_frame {
+            Method::GraphicsCapture
+        } else {
+            duplication::method(os_build, params.source, wgc_supported)
+        };
+        #[cfg(not(test))]
+        let initial = duplication::method(os_build, params.source, wgc_supported);
+        Self::prepare_chain(
+            initial,
+            wgc_supported,
+            params,
+            cancel,
+            want,
+            deliver,
+            on_closed,
+        )
+    }
+
+    /// Prepare the selected source starting at `method`.
+    #[cfg(test)]
+    fn prepare_with(
+        method: Method,
+        params: StartParams,
+        cancel: &AtomicBool,
+        want: impl Fn() -> bool + Send + Sync + 'static,
+        deliver: impl FnMut(Frame) + Send + 'static,
+        on_closed: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let wgc_supported = GraphicsCaptureSession::IsSupported().unwrap_or(false);
+        Self::prepare_chain(
+            method,
+            wgc_supported,
+            params,
+            cancel,
+            want,
+            deliver,
+            on_closed,
+        )
+    }
+
+    fn prepare_chain(
+        initial: Method,
+        wgc_supported: bool,
+        params: StartParams,
         cancel: &AtomicBool,
         want: impl Fn() -> bool + Send + Sync + 'static,
         deliver: impl FnMut(Frame) + Send + 'static,
@@ -3168,6 +3518,680 @@ impl Capture {
             });
             let _ = RoInitialize(RO_INIT_MULTITHREADED);
         }
+        let want: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(want);
+        let on_closed: Arc<dyn Fn() + Send + Sync> = Arc::new(on_closed);
+        let mut deliver: Option<Box<dyn FnMut(Frame) + Send>> = Some(Box::new(deliver));
+        let expected_identity = match params.source {
+            SourceId::Window(handle) => {
+                let current = gdi::window_identity(HWND(handle as usize as _)).ok_or_else(|| {
+                    Error::unavailable(
+                        "Selected window is no longer available or cannot be captured",
+                    )
+                })?;
+                #[cfg(test)]
+                let identity = params.policy.expected_window_identity.unwrap_or(current);
+                #[cfg(not(test))]
+                let identity = current;
+                Some(identity)
+            }
+            SourceId::Display(_) => None,
+        };
+        Self::prepare_chain_with_identity(
+            initial,
+            wgc_supported,
+            params,
+            expected_identity,
+            None,
+            cancel,
+            CaptureCallbacks {
+                want,
+                deliver: &mut deliver,
+                on_closed,
+            },
+        )
+    }
+
+    fn prepare_chain_with_identity(
+        initial: Method,
+        wgc_supported: bool,
+        params: StartParams,
+        expected_identity: Option<gdi::WindowIdentity>,
+        expected_device_name: Option<&[u16]>,
+        cancel: &AtomicBool,
+        callbacks: CaptureCallbacks<'_>,
+    ) -> Result<Self> {
+        let os_build = duplication::os_build();
+        let chain = fallback_chain(initial, params.source, wgc_supported);
+        let initial_reason = initial_fallback_reason(initial, params.source, os_build);
+        run_fallback_chain(
+            &chain,
+            params.source,
+            os_build,
+            initial_reason,
+            cancel,
+            |method| match method {
+                Method::GraphicsCapture => {
+                    #[cfg(test)]
+                    if params.policy.simulate_wgc_silent || params.policy.simulate_wgc_one_frame {
+                        return Self::start_simulated_wgc(
+                            params,
+                            expected_identity,
+                            Arc::clone(&callbacks.want),
+                            callbacks.deliver,
+                            Arc::clone(&callbacks.on_closed),
+                        );
+                    }
+                    Self::start_graphics_capture_boxed(
+                        params,
+                        expected_identity,
+                        CONSENT_TIMEOUT,
+                        cancel,
+                        Arc::clone(&callbacks.want),
+                        callbacks.deliver,
+                        Arc::clone(&callbacks.on_closed),
+                    )
+                }
+                Method::Duplication => {
+                    if params.policy.fail_duplication {
+                        return Err(Error::unavailable(
+                            "desktop duplication disabled by fallback policy",
+                        ));
+                    }
+                    let prepared = prepare_duplication(params.source, expected_device_name)?;
+                    Self::start_duplication(
+                        prepared,
+                        params.cursor,
+                        params.fps,
+                        Arc::clone(&callbacks.want),
+                        callbacks.deliver,
+                        Arc::clone(&callbacks.on_closed),
+                    )
+                }
+                Method::GdiDisplay => Self::start_gdi_display(
+                    params,
+                    expected_device_name,
+                    Arc::clone(&callbacks.want),
+                    callbacks.deliver,
+                    Arc::clone(&callbacks.on_closed),
+                ),
+                Method::WindowFallback => Self::start_window_fallback(
+                    params,
+                    expected_identity,
+                    Arc::clone(&callbacks.want),
+                    callbacks.deliver,
+                    Arc::clone(&callbacks.on_closed),
+                ),
+            },
+        )
+    }
+
+    /// Unique identifier for this capture instance, tagged onto every [`GpuFrame`] it produces.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Stops frame callbacks/worker threads from delivering any further frames while leaving the D3D11 device alive
+    /// so the caller can drain and drop any queued [`GpuFrame`]s before [`Self::teardown`].
+    pub(crate) fn stop_delivery(&mut self) {
+        match &mut self.backend {
+            Backend::GraphicsCapture {
+                pool,
+                item,
+                arrived,
+                closed,
+                ..
+            } => {
+                if let Some(token) = arrived.take() {
+                    let _ = pool.RemoveFrameArrived(token);
+                }
+                if let Some(token) = closed.take() {
+                    let _ = item.RemoveClosed(token);
+                }
+            }
+            Backend::Duplication { stop, thread }
+            | Backend::GdiDisplay { stop, thread }
+            | Backend::WindowFallback { stop, thread } => {
+                stop.store(true, Ordering::Release);
+                if let Some(thread) = thread.take() {
+                    let _ = thread.join();
+                }
+            }
+            #[cfg(test)]
+            Backend::SimulatedWgc { stop, thread, .. } => {
+                stop.store(true, Ordering::Release);
+                if let Some(thread) = thread.take() {
+                    let _ = thread.join();
+                }
+            }
+        }
+        if let Some(shared) = self.reader.as_ref() {
+            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+            let Locked((reader, _)) = &mut *guard;
+            reader.stopped = true;
+        }
+    }
+
+    /// Tears down the active WGC session and switches this capture in place to the non-WGC fallback chain
+    /// (`Duplication -> GdiDisplay` for displays, `WindowFallback` for windows), never switching back to WGC.
+    ///
+    /// Callers MUST stop delivery, drain queued frames, and drop any encoder or GPU frames borrowing this capture's
+    /// D3D11 manager before calling.
+    pub(crate) fn replace_with_fallback(
+        &mut self,
+        params: StartParams,
+        reason: &'static str,
+        cancel: &AtomicBool,
+        want: impl Fn() -> bool + Send + Sync + 'static,
+        deliver: impl FnMut(Frame) + Send + 'static,
+        on_closed: impl Fn() + Send + Sync + 'static,
+    ) -> Result<()> {
+        let from_method = self.method();
+        let (expected_identity, expected_device_name, resolved_source) = match &self.source {
+            TrackedSource::Window { handle, identity } => {
+                if !window_exists_with_identity(*handle, *identity) {
+                    self.closed_flag.store(true, Ordering::Release);
+                    return Err(Error::unavailable(
+                        "Selected window was closed or replaced before fallback",
+                    ));
+                }
+                (Some(*identity), None, params.source)
+            }
+            TrackedSource::Display {
+                monitor,
+                device_name,
+            } => {
+                let device = device_name.clone();
+                let source = if let Some(active) = active_monitors() {
+                    let borrowed: Vec<(u64, &[u16])> = active
+                        .iter()
+                        .map(|(h, name)| (*h, name.as_slice()))
+                        .collect();
+                    let Some(resolved) =
+                        resolve_fallback_display_source(*monitor, device.as_deref(), &borrowed)
+                    else {
+                        self.closed_flag.store(true, Ordering::Release);
+                        return Err(Error::unavailable(
+                            "Selected display is no longer available",
+                        ));
+                    };
+                    resolved
+                } else {
+                    params.source
+                };
+                (None, device, source)
+            }
+        };
+        self.teardown();
+        let fallback_policy = CapturePolicy {
+            deny_wgc: true,
+            stale_wgc: false,
+            #[cfg(test)]
+            simulate_wgc_silent: false,
+            #[cfg(test)]
+            simulate_wgc_one_frame: false,
+            #[cfg(test)]
+            simulate_wgc_refresh_fail: false,
+            ..params.policy
+        };
+        let fallback_params = StartParams {
+            source: resolved_source,
+            policy: fallback_policy,
+            ..params
+        };
+        let initial = match resolved_source {
+            SourceId::Display(_) => Method::Duplication,
+            SourceId::Window(_) => Method::WindowFallback,
+        };
+        let want: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(want);
+        let on_closed: Arc<dyn Fn() + Send + Sync> = Arc::new(on_closed);
+        let mut deliver: Option<Box<dyn FnMut(Frame) + Send>> = Some(Box::new(deliver));
+        let replacement = Self::prepare_chain_with_identity(
+            initial,
+            false,
+            fallback_params,
+            expected_identity,
+            expected_device_name.as_deref(),
+            cancel,
+            CaptureCallbacks {
+                want,
+                deliver: &mut deliver,
+                on_closed,
+            },
+        )?;
+        replacement.begin_frames()?;
+        tracing::info!(
+            from = ?from_method,
+            to = ?replacement.method(),
+            source = source_label(resolved_source),
+            reason,
+            "switched screen capture method mid-stream"
+        );
+        *self = replacement;
+        Ok(())
+    }
+
+    /// Start WGC only once the callback can accept the opening frame.
+    /// DXGI duplication and GDI fallbacks start their own acquisition loops during setup.
+    pub(crate) fn begin_frames(&self) -> Result<()> {
+        if let Backend::GraphicsCapture { session, .. } = &self.backend {
+            session.StartCapture().map_err(|e| refusal(&e))?;
+        }
+        Ok(())
+    }
+
+    /// The method feeding this capture.
+    pub(crate) fn method(&self) -> Method {
+        match self.backend {
+            Backend::GraphicsCapture { .. } => Method::GraphicsCapture,
+            #[cfg(test)]
+            Backend::SimulatedWgc { .. } => Method::GraphicsCapture,
+            Backend::Duplication { .. } => Method::Duplication,
+            Backend::GdiDisplay { .. } => Method::GdiDisplay,
+            Backend::WindowFallback { .. } => Method::WindowFallback,
+        }
+    }
+
+    /// `IsBorderRequired` of the Windows Graphics Capture session after the border was turned off.
+    pub(crate) fn border_required(&self) -> Option<bool> {
+        self.border_required
+    }
+
+    fn start_duplication(
+        prepared: PreparedDuplication,
+        cursor: bool,
+        fps: u32,
+        want: Arc<dyn Fn() -> bool + Send + Sync>,
+        deliver: &mut Option<Box<dyn FnMut(Frame) + Send>>,
+        on_closed: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Self> {
+        let PreparedDuplication {
+            device,
+            context,
+            monitor,
+            device_name,
+            duplicator,
+        } = prepared;
+        let dxgi: IDXGIDevice = device.cast().map_err(|e| failed("dxgi device", &e))?;
+        let (adapter_luid, adapter_vendor) = adapter_identity(&dxgi);
+        // SAFETY: `dxgi` is a live DXGI device on the D3D11 device above.
+        let d3d: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }
+            .and_then(|inspectable| inspectable.cast())
+            .map_err(|e| failed("WinRT device", &e))?;
+        let close_sync = CaptureCloseSync::new(&device, &context);
+        let deliver_fn = deliver
+            .take()
+            .ok_or_else(|| Error::unavailable("capture callback unavailable"))?;
+        let reader: SharedReader = Arc::new(Mutex::new(Locked((
+            Reader {
+                device,
+                context,
+                d3d,
+                staging: None,
+                nv12_staging: None,
+                preview_vpe: None,
+                close_sync,
+                close_queue: WgcCloseQueue::start(POOL_BUFFERS as usize),
+                window: None,
+                last_size: SizeInt32::default(),
+                pool_format: DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                sdr_white_scrgb: 1.0,
+                tonemapper: None,
+                gpu_pipeline: None,
+                buffers: BufferPool::new(),
+                stopped: false,
+            },
+            Some(deliver_fn),
+        ))));
+        let closed_flag = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let reader_for_thread = reader.clone();
+            let closed = closed_flag.clone();
+            let stop = stop.clone();
+            let duplicator = Locked(duplicator);
+            let monitor = monitor.0 as usize;
+            let thread_device_name = device_name.clone();
+            match std::thread::Builder::new()
+                .name("screen-duplication".into())
+                .spawn(move || {
+                    let Locked(duplicator) = duplicator;
+                    run_duplication(
+                        &reader_for_thread,
+                        duplicator,
+                        (HMONITOR(monitor as _), thread_device_name),
+                        cursor,
+                        fps,
+                        &*want,
+                        &stop,
+                        &closed,
+                        &*on_closed,
+                    );
+                }) {
+                Ok(thread) => thread,
+                Err(e) => {
+                    *deliver = reader.lock().unwrap_or_else(|e| e.into_inner()).0.1.take();
+                    return Err(Error::unavailable(format!(
+                        "Screen capture could not be started: {e}"
+                    )));
+                }
+            }
+        };
+        Ok(Self {
+            id: next_capture_id(),
+            reader: Some(reader),
+            adapter_luid,
+            adapter_vendor,
+            encode_bridge: None,
+            local_staging_active: AtomicBool::new(false),
+            dxgi_manager: None,
+            _mf_runtime: None,
+            source: TrackedSource::Display {
+                monitor: monitor.0 as usize as u64,
+                device_name,
+            },
+            hdr_capable: false,
+            closed_flag,
+            closed_since: None,
+            dispatcher_queue: None,
+            backend: Backend::Duplication {
+                stop,
+                thread: Some(thread),
+            },
+            border_required: None,
+            _unthrottled: crate::throttle::Guard::acquire(),
+        })
+    }
+
+    fn start_gdi_display(
+        params: StartParams,
+        expected_device_name: Option<&[u16]>,
+        want: Arc<dyn Fn() -> bool + Send + Sync>,
+        deliver: &mut Option<Box<dyn FnMut(Frame) + Send>>,
+        on_closed: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Self> {
+        if params.policy.fail_gdi {
+            return Err(Error::unavailable(
+                "GDI display capture disabled by fallback policy",
+            ));
+        }
+        let SourceId::Display(handle) = params.source else {
+            return Err(Error::unavailable("GDI display capture requires a display"));
+        };
+        let initial_monitor = HMONITOR(handle as usize as _);
+        let monitor = if monitor_rect_matching_device(initial_monitor, expected_device_name)
+            .is_some()
+        {
+            initial_monitor
+        } else if let Some(resolved) =
+            find_monitor_by_device_name(initial_monitor, expected_device_name)
+            && monitor_rect_matching_device(resolved, expected_device_name).is_some()
+        {
+            resolved
+        } else {
+            return Err(Error::unavailable("Selected display is no longer available"));
+        };
+        let device_name = expected_device_name
+            .filter(|name| !name.is_empty())
+            .map(|name| name.to_vec())
+            .or_else(|| monitor_device_name(monitor));
+        let deliver_fn = deliver
+            .take()
+            .ok_or_else(|| Error::unavailable("capture callback unavailable"))?;
+        let closed_flag = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let desktop = gdi::ThreadDesktop::current();
+        let thread = {
+            let stop = Arc::clone(&stop);
+            let closed = Arc::clone(&closed_flag);
+            let config = GdiDisplayConfig {
+                monitor_raw: monitor.0 as usize,
+                device_name: device_name.clone(),
+                cursor: params.cursor,
+                fps: params.fps,
+                desktop,
+            };
+            std::thread::Builder::new()
+                .name("screen-gdi-display".into())
+                .spawn(move || {
+                    run_gdi_display(config, &*want, deliver_fn, &stop, &closed, &*on_closed);
+                })
+                .map_err(|e| {
+                    Error::unavailable(format!("Screen capture could not be started: {e}"))
+                })?
+        };
+        Ok(Self {
+            id: next_capture_id(),
+            reader: None,
+            adapter_luid: None,
+            adapter_vendor: None,
+            encode_bridge: None,
+            local_staging_active: AtomicBool::new(false),
+            dxgi_manager: None,
+            _mf_runtime: None,
+            source: TrackedSource::Display {
+                monitor: monitor.0 as usize as u64,
+                device_name,
+            },
+            hdr_capable: false,
+            closed_flag,
+            closed_since: None,
+            dispatcher_queue: None,
+            backend: Backend::GdiDisplay {
+                stop,
+                thread: Some(thread),
+            },
+            border_required: None,
+            _unthrottled: crate::throttle::Guard::acquire(),
+        })
+    }
+
+    fn start_window_fallback(
+        params: StartParams,
+        expected_identity: Option<gdi::WindowIdentity>,
+        want: Arc<dyn Fn() -> bool + Send + Sync>,
+        deliver: &mut Option<Box<dyn FnMut(Frame) + Send>>,
+        on_closed: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Self> {
+        let SourceId::Window(handle) = params.source else {
+            return Err(Error::unavailable("window fallback requires a window"));
+        };
+        let identity = match expected_identity {
+            Some(expected) => {
+                if !window_exists_with_identity(handle, expected) {
+                    return Err(Error::unavailable(
+                        "Selected window is no longer available or cannot be captured",
+                    ));
+                }
+                expected
+            }
+            None => gdi::window_identity(HWND(handle as usize as _)).ok_or_else(|| {
+                Error::unavailable(
+                    "Selected window is no longer available or cannot be captured",
+                )
+            })?,
+        };
+        if params.policy.fail_gdi {
+            return Err(Error::unavailable(
+                "GDI window capture disabled by fallback policy",
+            ));
+        }
+        let deliver_fn = deliver
+            .take()
+            .ok_or_else(|| Error::unavailable("capture callback unavailable"))?;
+        let closed_flag = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let desktop = gdi::ThreadDesktop::current();
+        let thread = {
+            let stop = Arc::clone(&stop);
+            let closed = Arc::clone(&closed_flag);
+            let config = WindowFallbackConfig {
+                hwnd_raw: handle,
+                identity,
+                cursor: params.cursor,
+                fps: params.fps,
+                desktop,
+            };
+            std::thread::Builder::new()
+                .name("screen-window-fallback".into())
+                .spawn(move || {
+                    run_window_fallback(config, &*want, deliver_fn, &stop, &closed, &*on_closed);
+                })
+                .map_err(|e| {
+                    Error::unavailable(format!("Screen capture could not be started: {e}"))
+                })?
+        };
+        Ok(Self {
+            id: next_capture_id(),
+            reader: None,
+            adapter_luid: None,
+            adapter_vendor: None,
+            encode_bridge: None,
+            local_staging_active: AtomicBool::new(false),
+            dxgi_manager: None,
+            _mf_runtime: None,
+            source: TrackedSource::Window { handle, identity },
+            hdr_capable: false,
+            closed_flag,
+            closed_since: None,
+            dispatcher_queue: None,
+            backend: Backend::WindowFallback {
+                stop,
+                thread: Some(thread),
+            },
+            border_required: None,
+            _unthrottled: crate::throttle::Guard::acquire(),
+        })
+    }
+
+    #[cfg(test)]
+    fn start_simulated_wgc(
+        params: StartParams,
+        expected_identity: Option<gdi::WindowIdentity>,
+        want: Arc<dyn Fn() -> bool + Send + Sync>,
+        deliver: &mut Option<Box<dyn FnMut(Frame) + Send>>,
+        on_closed: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Self> {
+        let SourceId::Window(handle) = params.source else {
+            return Err(Error::unavailable("simulated WGC requires a window"));
+        };
+        let identity = expected_identity
+            .or_else(|| gdi::window_identity(HWND(handle as usize as _)))
+            .ok_or_else(|| Error::unavailable("simulated WGC window missing"))?;
+        if !window_exists_with_identity(handle, identity) {
+            return Err(Error::unavailable("simulated WGC window missing"));
+        }
+        let mut deliver_fn = deliver
+            .take()
+            .ok_or_else(|| Error::unavailable("capture callback unavailable"))?;
+        let closed_flag = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let desktop = gdi::ThreadDesktop::current();
+        let send_one = params.policy.simulate_wgc_one_frame;
+        let thread = {
+            let stop = Arc::clone(&stop);
+            let closed = Arc::clone(&closed_flag);
+            std::thread::Builder::new()
+                .name("screen-sim-wgc".into())
+                .spawn(move || {
+                    let _desktop = desktop.attach();
+                    let mut sent = false;
+                    while !stop.load(Ordering::Acquire) {
+                        if !window_exists_with_identity(handle, identity) {
+                            closed.store(true, Ordering::Release);
+                            on_closed();
+                            break;
+                        }
+                        if send_one && !sent && want() {
+                            let (w, h) = (160u32, 120u32);
+                            let mut data = vec![0u8; (w * h * 4) as usize];
+                            for px in data.chunks_exact_mut(4) {
+                                px.copy_from_slice(&[20, 200, 40, 255]);
+                            }
+                            deliver_fn(Frame {
+                                width: w,
+                                height: h,
+                                data,
+                                at: Instant::now(),
+                                hdr: false,
+                                gpu: None,
+                                pool: None,
+                            });
+                            sent = true;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                })
+                .map_err(|e| Error::unavailable(format!("simulated WGC spawn failed: {e}")))?
+        };
+        Ok(Self {
+            id: next_capture_id(),
+            reader: None,
+            adapter_luid: None,
+            adapter_vendor: None,
+            encode_bridge: None,
+            local_staging_active: AtomicBool::new(false),
+            dxgi_manager: None,
+            _mf_runtime: None,
+            source: TrackedSource::Window { handle, identity },
+            hdr_capable: false,
+            closed_flag,
+            closed_since: None,
+            dispatcher_queue: None,
+            backend: Backend::SimulatedWgc {
+                stop,
+                thread: Some(thread),
+                refresh_fail: params.policy.simulate_wgc_refresh_fail,
+            },
+            border_required: None,
+            _unthrottled: crate::throttle::Guard::acquire(),
+        })
+    }
+
+    fn start_graphics_capture_with_policy(
+        params: StartParams,
+        consent_timeout: Duration,
+        cancel: &AtomicBool,
+        want: impl Fn() -> bool + Send + Sync + 'static,
+        deliver: impl FnMut(Frame) + Send + 'static,
+        on_closed: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let expected_identity = match params.source {
+            SourceId::Window(handle) => Some(
+                gdi::window_identity(HWND(handle as usize as _)).ok_or_else(|| {
+                    Error::unavailable(
+                        "Selected window is no longer available or cannot be captured",
+                    )
+                })?,
+            ),
+            SourceId::Display(_) => None,
+        };
+        let mut boxed: Option<Box<dyn FnMut(Frame) + Send>> = Some(Box::new(deliver));
+        Self::start_graphics_capture_boxed(
+            params,
+            expected_identity,
+            consent_timeout,
+            cancel,
+            Arc::new(want),
+            &mut boxed,
+            Arc::new(on_closed),
+        )
+    }
+
+    fn start_graphics_capture_boxed(
+        params: StartParams,
+        expected_identity: Option<gdi::WindowIdentity>,
+        consent_timeout: Duration,
+        cancel: &AtomicBool,
+        want: Arc<dyn Fn() -> bool + Send + Sync>,
+        deliver: &mut Option<Box<dyn FnMut(Frame) + Send>>,
+        on_closed: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Self> {
+        let StartParams {
+            source,
+            cursor,
+            fps,
+            policy,
+        } = params;
         // `GraphicsCaptureItem::Closed` is delivered via a DispatcherQueue bound to the creating thread. Creating one
         // here lets WinRT post closure notifications into this thread's message queue (pumped in `pump_events`).
         // SAFETY: plain stack options struct; a thread that already owns a DispatcherQueue returns an error ignored here.
@@ -3184,9 +4208,10 @@ impl Capture {
                 "Windows Graphics Capture is unavailable on this Windows build",
             ));
         }
+        let hides_border = duplication::hides_border(duplication::border_property_present());
         // Windows 11 keeps a per-application consent; an application that never asks is denied and the Settings page
         // lists no request. Asking here shows the system prompt once.
-        request_access(cancel)?;
+        request_access_with_policy(cancel, hides_border, policy, consent_timeout)?;
         let item = create_item(source)?;
         let mut size = item.Size().map_err(|e| refusal(&e))?;
         if size.Width <= 0 || size.Height <= 0 {
@@ -3227,10 +4252,7 @@ impl Capture {
                 ),
             ) {
                 (Ok(tm), Ok(hdr_pool)) => {
-                    tracing::info!(
-                        sdr_white,
-                        "enabled HDR scRGB capture with GPU tonemapping"
-                    );
+                    tracing::info!(sdr_white, "enabled HDR scRGB capture with GPU tonemapping");
                     pool_format = DirectXPixelFormat::R16G16B16A16Float;
                     sdr_white_scrgb = sdr_white;
                     tonemapper = Some(tm);
@@ -3261,12 +4283,38 @@ impl Capture {
         // Omit `SetMinUpdateInterval` at >= 60 fps so WGC delivers full VSync frames instead of quantizing 15.0 ms
         // against the 15.6 ms system timer / high-refresh VSync (which halved 60 fps captures to 31-39 fps).
         if let Some(interval) = min_update_interval_100ns(fps) {
-            let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: interval });
+            let _ =
+                session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: interval });
         }
-        // Hide the yellow border where the system allows it; older builds keep the default.
-        let _ = session.SetIsBorderRequired(false);
+        // The official client asks for borderless access and then turns the border off (`IGraphicsCaptureSession3`);
+        // a session without the property keeps the border.
+        let border_required = if hides_border {
+            let _ = session.SetIsBorderRequired(false);
+            session.IsBorderRequired().ok()
+        } else {
+            None
+        };
+        let tracked_source = match source {
+            SourceId::Window(handle) => {
+                let identity = expected_identity
+                    .or_else(|| gdi::window_identity(HWND(handle as usize as _)))
+                    .ok_or_else(|| {
+                        Error::unavailable(
+                            "Selected window is no longer available or cannot be captured",
+                        )
+                    })?;
+                TrackedSource::Window { handle, identity }
+            }
+            SourceId::Display(handle) => TrackedSource::Display {
+                monitor: handle,
+                device_name: monitor_device_name(HMONITOR(handle as usize as _)),
+            },
+        };
         let close_sync = CaptureCloseSync::new(&device, &context);
         let close_queue = WgcCloseQueue::start(POOL_BUFFERS as usize);
+        let deliver_fn = deliver
+            .take()
+            .ok_or_else(|| Error::unavailable("capture callback unavailable"))?;
         let reader: SharedReader = Arc::new(Mutex::new(Locked((
             Reader {
                 device,
@@ -3289,10 +4337,13 @@ impl Capture {
                 buffers: BufferPool::new(),
                 stopped: false,
             },
-            Box::new(deliver) as Box<dyn FnMut(Frame) + Send>,
+            Some(deliver_fn),
         ))));
+        let counts = Arc::new(ArrivalCounts::default());
+        let stale_wgc = policy.stale_wgc;
         let handler = {
             let reader = reader.clone();
+            let counts = Arc::clone(&counts);
             TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |pool, _| {
                 // Keep WinRT's free-threaded frame-arrival thread-pool thread out of Windows EcoQoS throttling
                 // while the app is unfocused (e.g. Alt-Tabbed to a game/fullscreen window during screen share).
@@ -3303,31 +4354,55 @@ impl Capture {
                 let Some(pool) = pool.as_ref() else {
                     return Ok(());
                 };
-                let Some(frame) =
+                counts.callbacks.fetch_add(1, Ordering::Relaxed);
+                let Some(mut frame) =
                     drain_latest(|| pool.TryGetNextFrame().ok().map(|f| ClosingFrame(Some(f))))
                 else {
+                    counts.empty.fetch_add(1, Ordering::Relaxed);
                     return Ok(());
                 };
+                if stale_wgc {
+                    frame.close_now();
+                    counts.skipped.fetch_add(1, Ordering::Relaxed);
+                    return Ok(());
+                }
                 if !want() {
+                    counts.skipped.fetch_add(1, Ordering::Relaxed);
                     return Ok(());
                 }
                 let at = Instant::now();
                 let Ok(mut guard) = reader.try_lock() else {
+                    counts.busy.fetch_add(1, Ordering::Relaxed);
                     return Ok(());
                 };
-                let Locked((reader, deliver)) = &mut *guard;
+                let Locked((reader, deliver_slot)) = &mut *guard;
                 if reader.stopped {
                     return Ok(());
                 }
-                if let Ok(Some(captured)) = read_frame(reader, pool, frame, at) {
-                    deliver(captured);
+                match read_frame(reader, pool, frame, at) {
+                    Ok(Some(captured)) => {
+                        if let Some(deliver) = deliver_slot.as_mut() {
+                            deliver(captured);
+                        }
+                    }
+                    Ok(None) => {
+                        counts.unavailable.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(error) => {
+                        counts.last_hresult.store(error.code().0, Ordering::Relaxed);
+                        counts.errors.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 Ok(())
             })
         };
-        let arrived = pool
-            .FrameArrived(&handler)
-            .map_err(|e| failed("frame events", &e))?;
+        let arrived = match pool.FrameArrived(&handler) {
+            Ok(token) => token,
+            Err(e) => {
+                *deliver = reader.lock().unwrap_or_else(|e| e.into_inner()).0.1.take();
+                return Err(failed("frame events", &e));
+            }
+        };
         let closed_flag = Arc::new(AtomicBool::new(false));
         let closed_signal = closed_flag.clone();
         let closed_handler =
@@ -3336,30 +4411,37 @@ impl Capture {
                 on_closed();
                 Ok(())
             });
-        let closed = item
-            .Closed(&closed_handler)
-            .map_err(|e| failed("close events", &e))?;
-        session.StartCapture().map_err(|e| refusal(&e))?;
+        let closed = match item.Closed(&closed_handler) {
+            Ok(token) => token,
+            Err(e) => {
+                let _ = pool.RemoveFrameArrived(arrived);
+                *deliver = reader.lock().unwrap_or_else(|e| e.into_inner()).0.1.take();
+                return Err(failed("close events", &e));
+            }
+        };
         Ok(Self {
-            pool,
-            reader,
+            id: next_capture_id(),
+            reader: Some(reader),
             adapter_luid,
             adapter_vendor,
             encode_bridge: None,
             local_staging_active: AtomicBool::new(false),
             dxgi_manager: None,
             _mf_runtime: None,
-            window: match source {
-                SourceId::Window(handle) => Some(handle),
-                SourceId::Display(_) => None,
-            },
+            source: tracked_source,
             hdr_capable,
             closed_flag,
+            closed_since: None,
             dispatcher_queue,
-            session,
-            item,
-            arrived,
-            closed,
+            backend: Backend::GraphicsCapture {
+                pool,
+                session,
+                item,
+                arrived: Some(arrived),
+                closed: Some(closed),
+                counts,
+            },
+            border_required,
             _unthrottled: crate::throttle::Guard::acquire(),
         })
     }
@@ -3393,9 +4475,10 @@ impl Capture {
         if let Some(manager) = self.dxgi_manager.as_ref() {
             return Some(manager.as_raw() as usize);
         }
+        let shared = self.reader.as_ref()?;
         let runtime = crate::mfrt::Runtime::open().ok()?;
         let (capture_device, capture_context) = {
-            let guard = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
             (guard.0.0.device.clone(), guard.0.0.context.clone())
         };
         let bridge = EncodeBridge::try_create(&capture_device, &capture_context, self.adapter_luid);
@@ -3434,7 +4517,10 @@ impl Capture {
     /// Switches capture delivery between zero-copy GPU `DXGI_FORMAT_NV12` (`Some((w, h))`) and CPU BGRA staging
     /// (`None`). Returns `true` when the requested mode is active.
     pub(crate) fn set_gpu_output(&self, size: Option<(u32, u32)>) -> bool {
-        let mut guard = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(shared) = self.reader.as_ref() else {
+            return size.is_none();
+        };
+        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
         let Locked((reader, _)) = &mut *guard;
         if reader.stopped {
             return false;
@@ -3457,7 +4543,8 @@ impl Capture {
                     height,
                     share,
                 ) {
-                    Ok(pipeline) => {
+                    Ok(mut pipeline) => {
+                        pipeline.set_capture_id(self.id);
                         reader.gpu_pipeline = Some(pipeline);
                         reader.staging = None;
                         reader.buffers.drain();
@@ -3482,23 +4569,32 @@ impl Capture {
 
     /// Synchronizes `gpu` across `ready_fence` on the dedicated encode device (copying into an encode-local NV12
     /// slot for strict WDDM intra-device Video Encode engine ordering) and returns the texture to hand to
-    /// `encode_d3d11_at`. In same-device fallback mode, returns `gpu.texture().clone()` directly.
-    pub(crate) fn prepare_encode_gpu(&mut self, gpu: &GpuFrame) -> ID3D11Texture2D {
-        if let Some(bridge) = self.encode_bridge.as_mut() {
+    /// `encode_d3d11_at`. Returns `None` if `gpu` belongs to a different (torn-down) [`Capture`] instance.
+    pub(crate) fn prepare_encode_gpu(&mut self, gpu: &GpuFrame) -> Option<ID3D11Texture2D> {
+        if !gpu_frame_belongs_to_capture(gpu.capture_id, self.id) {
+            return None;
+        }
+        Some(if let Some(bridge) = self.encode_bridge.as_mut() {
             bridge.stage_for_encode(gpu)
         } else {
             gpu.texture().clone()
-        }
+        })
     }
 
     /// Signals GPU completion tracking after handing `gpu` to `encode_d3d11_at` so `Nv12Slot` reuse waits on real GPU
     /// completion rather than COM refcounts alone.
     pub(crate) fn finish_encode_gpu(&mut self, gpu: &GpuFrame) {
+        if !gpu_frame_belongs_to_capture(gpu.capture_id, self.id) {
+            return;
+        }
         if let Some(bridge) = self.encode_bridge.as_mut() {
             bridge.mark_encoded(&gpu.slot);
             return;
         }
-        let mut guard = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(shared) = self.reader.as_ref() else {
+            return;
+        };
+        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
         let Locked((reader, _)) = &mut *guard;
         if reader.stopped {
             return;
@@ -3523,7 +4619,11 @@ impl Capture {
         if !self.local_staging_active.load(Ordering::Acquire) {
             return;
         }
-        let mut guard = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(shared) = self.reader.as_ref() else {
+            self.local_staging_active.store(false, Ordering::Release);
+            return;
+        };
+        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
         guard.0.0.nv12_staging = None;
         self.local_staging_active.store(false, Ordering::Release);
     }
@@ -3534,22 +4634,31 @@ impl Capture {
     /// maps the previous pending slot with `D3D11_MAP_FLAG_DO_NOT_WAIT`. Returns `Ok(false)` on priming or when the GPU
     /// is still copying (`DXGI_ERROR_WAS_STILL_DRAWING`), never blocking the CPU or holding `reader` across memcpy.
     pub(crate) fn read_nv12_frame_async(&self, gpu: &GpuFrame, out: &mut Vec<u8>) -> Result<bool> {
+        if !gpu_frame_belongs_to_capture(gpu.capture_id, self.id) {
+            return Err(Error::unavailable("stale GPU frame from previous capture"));
+        }
+        let Some(shared) = self.reader.as_ref() else {
+            return Err(Error::unavailable("GPU NV12 reader unavailable"));
+        };
         let (width, height) = (gpu.out_width, gpu.out_height);
         let packed_len = Layout::Nv12
             .len(width, height)
             .ok_or_else(|| Error::invalid("invalid NV12 dimensions"))?;
         let mapped_slot: Option<(usize, ID3D11Texture2D, D3D11_MAPPED_SUBRESOURCE)> = {
-            let mut guard = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
             let Locked((reader, _)) = &mut *guard;
             if reader.stopped {
                 return Err(Error::unavailable("screen capture has stopped"));
             }
-            let ring = Nv12StagingRing::ensure(&mut reader.nv12_staging, &reader.device, width, height)?;
+            let ring =
+                Nv12StagingRing::ensure(&mut reader.nv12_staging, &reader.device, width, height)?;
             self.local_staging_active.store(true, Ordering::Release);
             if let Some(write_idx) = ring.state.free_slot() {
                 // SAFETY: `gpu.texture()` and `ring.slots[write_idx]` belong to `reader.device`; serialized by `reader`.
                 unsafe {
-                    reader.context.CopyResource(&ring.slots[write_idx], gpu.texture());
+                    reader
+                        .context
+                        .CopyResource(&ring.slots[write_idx], gpu.texture());
                     reader.context.Flush();
                 }
                 ring.state.mark_queued(write_idx);
@@ -3604,7 +4713,7 @@ impl Capture {
             }
         }
         let _unmap = UnmapNv12 {
-            reader: &self.reader,
+            reader: shared,
             tex: mapped_tex,
             slot_idx: read_idx,
             width,
@@ -3620,7 +4729,13 @@ impl Capture {
 
     /// One-shot synchronous NV12 readback used ONLY for mid-stream GPU->CPU encoder failure fallback.
     pub(crate) fn read_nv12_frame(&self, gpu: &GpuFrame, out: &mut Vec<u8>) -> Result<()> {
-        let guard = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+        if !gpu_frame_belongs_to_capture(gpu.capture_id, self.id) {
+            return Err(Error::unavailable("stale GPU frame from previous capture"));
+        }
+        let Some(shared) = self.reader.as_ref() else {
+            return Err(Error::unavailable("GPU NV12 reader unavailable"));
+        };
+        let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
         let Locked((reader, _)) = &*guard;
         if reader.stopped {
             return Err(Error::unavailable("screen capture has stopped"));
@@ -3648,9 +4763,16 @@ impl Capture {
         max_w: u32,
         max_h: u32,
     ) -> Option<Picture> {
+        if !gpu_frame_belongs_to_capture(gpu.capture_id, self.id) {
+            return None;
+        }
+        let shared = self.reader.as_ref()?;
         let (pw, ph) = crate::convert::fit_size(src_w, src_h, max_w, max_h);
-        let vpe_step: std::result::Result<Option<(usize, ID3D11Texture2D, D3D11_MAPPED_SUBRESOURCE)>, ()> = {
-            let mut guard = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+        let vpe_step: std::result::Result<
+            Option<(usize, ID3D11Texture2D, D3D11_MAPPED_SUBRESOURCE)>,
+            (),
+        > = {
+            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
             let Locked((reader, _)) = &mut *guard;
             if reader.stopped {
                 return None;
@@ -3713,7 +4835,7 @@ impl Capture {
                     }
                 }
                 let _unmap = UnmapPreview {
-                    reader: &self.reader,
+                    reader: shared,
                     tex: mapped_tex,
                     slot_idx: read_idx,
                     src_size: (gpu.out_width, gpu.out_height),
@@ -3758,16 +4880,79 @@ impl Capture {
         }
     }
 
-    /// Whether the captured window or display is still alive. Minimizing keeps `IsWindow` true, so minimizing does not
-    /// trigger closure.
+    fn window_handle(&self) -> Option<u64> {
+        match self.source {
+            TrackedSource::Window { handle, .. } => Some(handle),
+            TrackedSource::Display { .. } => None,
+        }
+    }
+
+    /// Whether the capture session and underlying window are still active for refresh checks.
     pub(crate) fn is_source_alive(&self) -> bool {
         if self.closed_flag.load(Ordering::Acquire) {
             return false;
         }
-        if let Some(handle) = self.window {
-            return window_handle_exists(handle);
+        if let TrackedSource::Window { handle, identity } = self.source {
+            return window_exists_with_identity(handle, identity);
         }
         true
+    }
+
+    /// Whether a captured window is currently minimized or DWM-cloaked (always `false` for displays).
+    pub(crate) fn is_source_hidden(&self) -> bool {
+        self.window_handle()
+            .is_some_and(|handle| is_window_minimized_or_cloaked(HWND(handle as usize as _)))
+    }
+
+    /// Classifies whether capture is still running, waiting out teardown, closed normally, or ended unexpectedly
+    /// while the shared window or display still exists.
+    pub(crate) fn source_state(&mut self, stop_requested: bool) -> SourceState {
+        let closed_event = self.closed_flag.load(Ordering::Acquire);
+        let policy = match (&self.source, &self.backend) {
+            (TrackedSource::Window { .. }, _) => ClosePolicy {
+                close_confirms_gone: false,
+                poll_source_while_open: true,
+            },
+            (TrackedSource::Display { .. }, Backend::GraphicsCapture { .. }) => ClosePolicy {
+                close_confirms_gone: false,
+                poll_source_while_open: false,
+            },
+            (TrackedSource::Display { .. }, Backend::Duplication { .. })
+            | (TrackedSource::Display { .. }, Backend::GdiDisplay { .. })
+            | (TrackedSource::Display { .. }, Backend::WindowFallback { .. }) => ClosePolicy {
+                close_confirms_gone: true,
+                poll_source_while_open: false,
+            },
+            #[cfg(test)]
+            (TrackedSource::Display { .. }, Backend::SimulatedWgc { .. }) => ClosePolicy {
+                close_confirms_gone: false,
+                poll_source_while_open: false,
+            },
+        };
+        if stop_requested {
+            return classify_source_state(true, closed_event, false, policy, None);
+        }
+        let closed_elapsed = if closed_event {
+            let since = *self.closed_since.get_or_insert_with(Instant::now);
+            Some(since.elapsed())
+        } else {
+            None
+        };
+        let source_exists = match (&self.source, policy.close_confirms_gone, closed_event) {
+            (TrackedSource::Window { handle, identity }, _, _) => {
+                window_exists_with_identity(*handle, *identity)
+            }
+            (
+                TrackedSource::Display {
+                    monitor,
+                    device_name,
+                },
+                false,
+                true,
+            ) => display_handle_exists(*monitor, device_name.as_deref()),
+            (TrackedSource::Display { .. }, _, _) => true,
+        };
+        classify_source_state(false, closed_event, source_exists, policy, closed_elapsed)
     }
 
     /// Acts on a stale source (see [`stale_step`]). Returns `false` if the captured source is no longer alive.
@@ -3775,10 +4960,31 @@ impl Capture {
         if !self.is_source_alive() {
             return false;
         }
+        if let Backend::GraphicsCapture { counts, .. } = &self.backend {
+            let hidden = self
+                .window_handle()
+                .is_some_and(|h| is_window_minimized_or_cloaked(HWND(h as usize as _)));
+            tracing::debug!(
+                callbacks = counts.callbacks.load(Ordering::Relaxed),
+                empty = counts.empty.load(Ordering::Relaxed),
+                skipped = counts.skipped.load(Ordering::Relaxed),
+                busy = counts.busy.load(Ordering::Relaxed),
+                unavailable = counts.unavailable.load(Ordering::Relaxed),
+                errors = counts.errors.load(Ordering::Relaxed),
+                last_hresult = counts.last_hresult.load(Ordering::Relaxed),
+                hidden,
+                "WGC frame delivery totals"
+            );
+            // A minimized or cloaked window cannot yield a live picture.
+            // Keep the original capture item and let Windows resume it.
+            if hidden {
+                return true;
+            }
+        }
         match step {
             Stale::Repaint => {
                 // A display has nothing to repaint: a still desktop is simply still.
-                let Some(handle) = self.window else {
+                let Some(handle) = self.window_handle() else {
                     return true;
                 };
                 // SAFETY: a stale handle makes the call fail; nothing is read back.
@@ -3795,27 +5001,40 @@ impl Capture {
                 self.is_source_alive()
             }
             Stale::Reset => {
-                let Ok(size) = self.item.Size() else {
+                #[cfg(test)]
+                if let Backend::SimulatedWgc {
+                    refresh_fail: true, ..
+                } = &self.backend
+                {
+                    return false;
+                }
+                let Backend::GraphicsCapture { pool, item, .. } = &self.backend else {
+                    // A lost duplication is made again by its own thread.
+                    return self.is_source_alive();
+                };
+                let Ok(size) = item.Size() else {
                     return self.is_source_alive();
                 };
                 if size.Width <= 0 || size.Height <= 0 {
                     return self.is_source_alive();
                 }
-                let mut guard = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(shared) = self.reader.as_ref() else {
+                    return self.is_source_alive();
+                };
+                let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                 let Locked((reader, _)) = &mut *guard;
                 reader.close_queue.flush_sync(CLOSE_FLUSH_TIMEOUT);
                 if let Some(pipeline) = reader.gpu_pipeline.as_mut() {
                     pipeline.clear_input_views();
                 }
-                if self
-                    .pool
+                if pool
                     .Recreate(&reader.d3d, reader.pool_format, POOL_BUFFERS, size)
                     .is_ok()
                 {
                     reader.last_size = size;
                     true
                 } else {
-                    self.window.is_none() && self.is_source_alive()
+                    self.window_handle().is_none() && self.is_source_alive()
                 }
             }
         }
@@ -3823,21 +5042,107 @@ impl Capture {
 }
 
 /// Checks whether a Win32 window handle still exists. Stays `true` while the window is minimized.
+#[cfg(test)]
 pub(crate) fn window_handle_exists(handle: u64) -> bool {
     if handle == 0 {
         return false;
     }
     // SAFETY: `IsWindow` validates the HWND without dereferencing user memory.
-    unsafe { IsWindow(Some(HWND(handle as usize as _))).as_bool() }
+    unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(HWND(handle as usize as _))).as_bool() }
 }
 
-impl Drop for Capture {
-    fn drop(&mut self) {
-        let _ = self.pool.RemoveFrameArrived(self.arrived);
-        let _ = self.item.RemoveClosed(self.closed);
+/// Checks whether `handle` still refers to a live window owned by the same `(pid, tid)` recorded at capture start.
+pub(crate) fn window_exists_with_identity(handle: u64, expected: gdi::WindowIdentity) -> bool {
+    if handle == 0 {
+        return false;
+    }
+    let hwnd = HWND(handle as usize as _);
+    gdi::window_matches_identity(gdi::window_identity(hwnd), expected)
+}
+
+/// Checks whether a display is still among the active monitors. When the display's GDI device name (`\\.\DISPLAY1`)
+/// was recorded at capture start, matches by device name so a mode switch that replaces `HMONITOR` does not make a
+/// live display look gone.
+pub(crate) fn display_is_present(
+    original_handle: u64,
+    original_device: Option<&[u16]>,
+    active: &[(u64, &[u16])],
+) -> bool {
+    match original_device.filter(|name| !name.is_empty()) {
+        Some(expected) => active.iter().any(|(_, name)| *name == expected),
+        None => active.iter().any(|(handle, _)| *handle == original_handle),
+    }
+}
+
+fn monitor_device_name(monitor: HMONITOR) -> Option<Vec<u16>> {
+    if monitor.0.is_null() {
+        return None;
+    }
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    // SAFETY: `info` is a sized `MONITORINFOEXW` whose first member is `MONITORINFO`.
+    if !unsafe { GetMonitorInfoW(monitor, &mut info as *mut _ as *mut MONITORINFO) }.as_bool() {
+        return None;
+    }
+    let name = duplication::utf16_zstr(&info.szDevice);
+    (!name.is_empty()).then(|| name.to_vec())
+}
+
+fn active_monitors() -> Option<Vec<(u64, Vec<u16>)>> {
+    unsafe extern "system" fn collect(
+        monitor: HMONITOR,
+        _: HDC,
+        _: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        // SAFETY: `data` points to the `Vec<HMONITOR>` alive for the duration of `EnumDisplayMonitors`.
+        let list = unsafe { &mut *(data.0 as *mut Vec<HMONITOR>) };
+        list.push(monitor);
+        BOOL(1)
+    }
+    let mut monitors: Vec<HMONITOR> = Vec::new();
+    // SAFETY: the callback pushes only into `monitors`.
+    let ok = unsafe {
+        EnumDisplayMonitors(
+            None,
+            None,
+            Some(collect),
+            LPARAM(&mut monitors as *mut _ as isize),
+        )
+    };
+    if !ok.as_bool() {
+        return None;
+    }
+    let out = monitors
+        .into_iter()
+        .map(|monitor| {
+            let name = monitor_device_name(monitor).unwrap_or_default();
+            (monitor.0 as usize as u64, name)
+        })
+        .collect();
+    Some(out)
+}
+
+fn display_handle_exists(handle: u64, device_name: Option<&[u16]>) -> bool {
+    if handle == 0 {
+        return false;
+    }
+    if let Some(active) = active_monitors() {
+        let borrowed: Vec<(u64, &[u16])> = active
+            .iter()
+            .map(|(h, name)| (*h, name.as_slice()))
+            .collect();
+        return display_is_present(handle, device_name, &borrowed);
+    }
+    monitor_device_name(HMONITOR(handle as usize as _)).is_some()
+}
+
+impl Capture {
+    fn teardown(&mut self) {
+        self.stop_delivery();
         // Release any deferred WGC frames and cached input views on frame-pool textures before closing session/pool.
-        {
-            let mut guard = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(shared) = self.reader.as_ref() {
+            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
             let Locked((reader, _)) = &mut *guard;
             reader.stopped = true;
             reader.close_queue.flush_sync(CLOSE_FLUSH_TIMEOUT);
@@ -3845,10 +5150,12 @@ impl Drop for Capture {
                 pipeline.clear_input_views();
             }
         }
-        let _ = self.session.Close();
-        let _ = self.pool.Close();
-        {
-            let mut guard = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+        if let Backend::GraphicsCapture { pool, session, .. } = &self.backend {
+            let _ = session.Close();
+            let _ = pool.Close();
+        }
+        if let Some(shared) = self.reader.as_ref() {
+            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
             let Locked((reader, _)) = &mut *guard;
             reader.stopped = true;
             // SAFETY: `self.reader` serializes all immediate-context access and the session/pool are already closed.
@@ -3876,6 +5183,11 @@ impl Drop for Capture {
                 }
             }
             let _ = reader.d3d.Close();
+        } else {
+            self.dxgi_manager = None;
+            if let Some(mut bridge) = self.encode_bridge.take() {
+                bridge.trim();
+            }
         }
         self._mf_runtime = None;
         if let Some(queue) = self.dispatcher_queue.take() {
@@ -3895,6 +5207,12 @@ impl Drop for Capture {
                 }
             }
         }
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        self.teardown();
     }
 }
 
@@ -3919,7 +5237,7 @@ fn create_item(source: SourceId) -> Result<GraphicsCaptureItem> {
                 .CreateForMonitor::<GraphicsCaptureItem>(HMONITOR(handle as usize as _))
                 .map_err(|e| {
                     if e.code().0 as u32 == ACCESS_DENIED {
-                        Error::unavailable(DENIED)
+                        Error::WindowsCaptureDenied
                     } else {
                         Error::unavailable("Selected display is no longer available")
                     }
@@ -3928,7 +5246,7 @@ fn create_item(source: SourceId) -> Result<GraphicsCaptureItem> {
                 .CreateForWindow::<GraphicsCaptureItem>(HWND(handle as usize as _))
                 .map_err(|e| {
                     if e.code().0 as u32 == ACCESS_DENIED {
-                        Error::unavailable(DENIED)
+                        Error::WindowsCaptureDenied
                     } else {
                         Error::unavailable(
                             "Selected window is no longer available or cannot be captured",
@@ -3950,14 +5268,27 @@ fn adapter_identity(dxgi: &IDXGIDevice) -> (Option<u64>, Option<u32>) {
 }
 
 fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+    create_device_on(None)
+}
+
+/// Creates the capture device on `adapter`, or on the default hardware adapter.
+fn create_device_on(
+    adapter: Option<&IDXGIAdapter1>,
+) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+    let adapter: Option<IDXGIAdapter> = adapter.and_then(|adapter| adapter.cast().ok());
+    let adapter = adapter.as_ref();
     let try_create = |flags| {
         let mut device = None;
         let mut context = None;
         // SAFETY: the out-pointers refer to initialized locals.
         unsafe {
             D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
+                adapter,
+                if adapter.is_some() {
+                    D3D_DRIVER_TYPE_UNKNOWN
+                } else {
+                    D3D_DRIVER_TYPE_HARDWARE
+                },
                 HMODULE::default(),
                 flags,
                 None,
@@ -3972,7 +5303,9 @@ fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     let (device, context) =
         try_create(D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT)
             .or_else(|_| try_create(D3D11_CREATE_DEVICE_BGRA_SUPPORT))
-            .map_err(|_| Error::unavailable("The graphics driver could not start screen capture"))?;
+            .map_err(|_| {
+                Error::unavailable("The graphics driver could not start screen capture")
+            })?;
     match (device, context) {
         (Some(device), Some(context)) => {
             // Enable D3D11 multithread protection so capture and async Media Foundation encoders safely share the
@@ -4212,7 +5545,13 @@ fn read_frame(
                 let sdr_white_scrgb = reader.sdr_white_scrgb;
                 reader.tonemapper.as_mut().and_then(|tonemapper| {
                     tonemapper
-                        .tonemap_to_rt(&reader.device, &reader.context, &texture, crop, sdr_white_scrgb)
+                        .tonemap_to_rt(
+                            &reader.device,
+                            &reader.context,
+                            &texture,
+                            crop,
+                            sdr_white_scrgb,
+                        )
                         .ok()
                         .map(|rt| {
                             (
@@ -4233,8 +5572,13 @@ fn read_frame(
             if let Some((src_tex, src_size, src_crop)) = gpu_source
                 && let Some(pipeline) = reader.gpu_pipeline.as_mut()
             {
-                match pipeline.convert(&reader.device, &reader.context, &src_tex, src_size, src_crop)
-                {
+                match pipeline.convert(
+                    &reader.device,
+                    &reader.context,
+                    &src_tex,
+                    src_size,
+                    src_crop,
+                ) {
                     Ok(gpu_frame) => {
                         let close_wait = if let Some(ref gpu) = gpu_frame {
                             pipeline.signal_ready_for_encode(gpu);
@@ -4282,11 +5626,9 @@ fn read_frame(
         } else {
             desc.Format
         };
-        if reader
-            .staging
-            .as_ref()
-            .is_none_or(|(_, w, h, f)| *w != crop.width || *h != crop.height || *f != staging_format)
-        {
+        if reader.staging.as_ref().is_none_or(|(_, w, h, f)| {
+            *w != crop.width || *h != crop.height || *f != staging_format
+        }) {
             let staging_desc = D3D11_TEXTURE2D_DESC {
                 Width: crop.width,
                 Height: crop.height,
@@ -4362,56 +5704,1231 @@ fn read_frame(
     }
 }
 
-/// Asks Windows for programmatic and best-effort borderless capture consent, giving up at once when `cancel` is set.
-fn request_access(cancel: &AtomicBool) -> Result<()> {
-    let Ok(operation) =
-        GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Programmatic)
-    else {
-        // Builds without the consent API report their decision through the capture item instead.
-        return Ok(());
+/// Duplicates the display `source` on a device of the adapter that shows it.
+fn prepare_duplication(
+    source: SourceId,
+    expected_device_name: Option<&[u16]>,
+) -> Result<PreparedDuplication> {
+    let SourceId::Display(handle) = source else {
+        return Err(Error::unavailable("only a display can be duplicated"));
     };
-    let deadline = Instant::now() + CONSENT_TIMEOUT;
-    while operation.Status().is_ok_and(|status| status.0 == 0) {
-        if cancel.load(Ordering::Acquire) {
-            return Err(Error::unavailable("Screen sharing was cancelled"));
+    let monitor = HMONITOR(handle as usize as _);
+    let (adapter, output, desktop, device_name) =
+        duplication::find_output(monitor, expected_device_name)
+            .ok_or_else(|| Error::unavailable("Selected display is no longer available"))?;
+    let (device, context) = create_device_on(Some(&adapter))?;
+    let duplicator = Duplicator::new(&device, &output, desktop)
+        .map_err(|refused| Error::unavailable(format!("desktop duplication refused: {refused}")))?;
+    Ok(PreparedDuplication {
+        device,
+        context,
+        monitor,
+        device_name,
+        duplicator,
+    })
+}
+
+/// Acquires duplication frames of `monitor` until `stop` is set, handing each wanted one to the reader's callback.
+/// A picture that arrives while `want` says no is still copied, and goes out once `want` says yes, so the last change
+/// before the desktop goes still is never lost. Below 60 fps the loop waits out the frame interval after each
+/// delivered picture, as `SetMinUpdateInterval` makes Windows Graphics Capture do. A lost duplication (mode change,
+/// desktop switch, secure desktop) is made again; a display missing from every adapter for
+/// [`DUPLICATION_OUTPUT_GONE`] closes the capture.
+///
+/// Duplication reports changes, so a display where nothing moves can stay without a first picture for as long as it is
+/// still. Until the first one arrives the display is read with GDI, and viewers see it instead of nothing.
+#[allow(clippy::too_many_arguments)]
+fn run_duplication(
+    reader: &SharedReader,
+    duplicator: Duplicator,
+    target: (HMONITOR, Option<Vec<u16>>),
+    cursor: bool,
+    fps: u32,
+    want: &(dyn Fn() -> bool + Send + Sync),
+    stop: &AtomicBool,
+    closed: &AtomicBool,
+    on_closed: &(dyn Fn() + Send + Sync),
+) {
+    let (monitor, device_name) = target;
+    let _unthrottled = crate::throttle::Guard::acquire();
+    let pace = min_update_interval_100ns(fps)
+        .map(|interval| Duration::from_nanos(interval.unsigned_abs() * 100));
+    let mut duplicator = Some(duplicator);
+    let mut composed: Option<ID3D11Texture2D> = None;
+    let mut unsent: Option<Instant> = None;
+    let mut missing_since: Option<Instant> = None;
+    let mut still_due = Some(Instant::now() + DUPLICATION_FIRST_PICTURE);
+    while !stop.load(Ordering::Acquire) {
+        let Some(active) = duplicator.as_mut() else {
+            std::thread::sleep(DUPLICATION_RETRY);
+            let Some((_, output, desktop, _)) =
+                duplication::find_output(monitor, device_name.as_deref())
+            else {
+                if missing_since.get_or_insert_with(Instant::now).elapsed()
+                    >= DUPLICATION_OUTPUT_GONE
+                {
+                    closed.store(true, Ordering::Release);
+                    on_closed();
+                    break;
+                }
+                continue;
+            };
+            missing_since = None;
+            let device = {
+                let guard = reader.lock().unwrap_or_else(|e| e.into_inner());
+                guard.0.0.device.clone()
+            };
+            duplicator = Duplicator::new(&device, &output, desktop).ok();
+            continue;
+        };
+        let wait = if unsent.is_some() {
+            DUPLICATION_WAIT_MS.min(10)
+        } else {
+            DUPLICATION_WAIT_MS
+        };
+        let mut acquired = match active.acquire(wait) {
+            Acquired::Timeout => None,
+            Acquired::Lost => {
+                duplicator = None;
+                continue;
+            }
+            Acquired::Frame { texture, .. } => {
+                still_due = None;
+                Some(texture)
+            }
+        };
+        let mut still = None;
+        if acquired.is_none() && unsent.is_none() {
+            if still_due.is_none_or(|due| Instant::now() < due) {
+                continue;
+            }
+            still_due = Some(Instant::now() + DUPLICATION_STILL_REFRESH);
+            match gdi::capture_display_bitblt(monitor, false, &mut None) {
+                Ok(picture) => still = Some(picture),
+                Err(err) => {
+                    tracing::debug!("the still display could not be read: {err}");
+                    continue;
+                }
+            }
         }
-        if Instant::now() >= deadline {
-            // Nobody answered; let the capture item give its own verdict.
-            return Ok(());
+        let wanted = want();
+        let mut guard = reader.lock().unwrap_or_else(|e| e.into_inner());
+        let Locked((state, deliver_slot)) = &mut *guard;
+        if state.stopped {
+            drop(acquired);
+            active.release();
+            break;
         }
-        std::thread::sleep(CONSENT_POLL);
-    }
-    match operation.GetResults() {
-        // Only a decision the user made is trusted: an unpackaged executable reports NotDeclaredByApp even where
-        // capture is already allowed, and that decision still belongs to the capture item.
-        Ok(status)
-            if status == AppCapabilityAccessStatus::DeniedByUser
-                || status == AppCapabilityAccessStatus::DeniedBySystem =>
+        if let Some(texture) = acquired.take() {
+            // SAFETY: the reader lock serializes the immediate context; `texture` is the frame `active` holds.
+            match unsafe { copy_desktop(state, &mut composed, active, texture) } {
+                Ok(()) => unsent = Some(Instant::now()),
+                Err(err) => {
+                    tracing::debug!("desktop duplication frame dropped: {err}");
+                    continue;
+                }
+            }
+        } else if let Some((bgra, width, height)) = still {
+            // SAFETY: the reader lock serializes the immediate context; the picture is `width` x `height` BGRA.
+            match unsafe { upload_still(state, &mut composed, &bgra, width, height) } {
+                Ok(()) => unsent = Some(Instant::now()),
+                Err(err) => {
+                    tracing::debug!("the still display could not be used: {err}");
+                    continue;
+                }
+            }
+        }
+        if !wanted {
+            continue;
+        }
+        let (Some(at), Some(target)) = (unsent.take(), composed.as_ref()) else {
+            continue;
+        };
+        // SAFETY: `target` is not bound to the pipeline and the reader lock serializes its device's context.
+        if cursor && unsafe { duplication::draw_pointer(target, active.origin) } == Pointer::Failed
         {
-            return Err(Error::unavailable(DENIED));
+            tracing::debug!("the pointer could not be painted onto the duplicated display");
         }
-        _ => {}
+        // SAFETY: the reader lock serializes the immediate context; `target` was made on `state.device`.
+        match unsafe { read_composed(state, target, at) } {
+            Ok(Some(frame)) => {
+                if let Some(deliver) = deliver_slot.as_mut() {
+                    deliver(frame);
+                }
+            }
+            Ok(None) => {}
+            Err(err) => tracing::debug!("desktop duplication frame dropped: {err}"),
+        }
+        drop(guard);
+        if let Some(pace) = pace {
+            std::thread::sleep(pace.saturating_sub(at.elapsed()));
+        }
     }
-    if let Ok(borderless) =
-        GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless)
-    {
-        let border_deadline = Instant::now() + CONSENT_TIMEOUT.min(Duration::from_millis(250));
-        while borderless.Status().is_ok_and(|status| status.0 == 0) {
-            if cancel.load(Ordering::Acquire) {
-                return Err(Error::unavailable("Screen sharing was cancelled"));
-            }
-            if Instant::now() >= border_deadline {
-                break;
-            }
-            std::thread::sleep(CONSENT_POLL);
+    drop(duplicator);
+    drop(composed);
+}
+
+/// Copies the held desktop picture `desktop` into `composed` (made again when the size changes) and hands the
+/// picture back to DXGI.
+///
+/// # Safety
+/// The caller holds the reader lock, and `desktop` is the frame `duplicator` currently holds.
+unsafe fn copy_desktop(
+    reader: &mut Reader,
+    composed: &mut Option<ID3D11Texture2D>,
+    duplicator: &mut Duplicator,
+    desktop: ID3D11Texture2D,
+) -> windows::core::Result<()> {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: every texture belongs to `reader.device`; the caller serializes the immediate context.
+    unsafe {
+        desktop.GetDesc(&mut desc);
+        if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM || desc.Width == 0 || desc.Height == 0 {
+            drop(desktop);
+            duplicator.release();
+            return Err(e_fail());
         }
+        let target = match fit_composed(reader, composed, desc.Width, desc.Height) {
+            Ok(target) => target,
+            Err(err) => {
+                drop(desktop);
+                duplicator.release();
+                return Err(err);
+            }
+        };
+        reader.context.CopyResource(&target, &desktop);
+        reader.context.Flush();
+        drop(desktop);
+        duplicator.release();
+        Ok(())
+    }
+}
+
+/// The `composed` texture at `width` x `height`, made again when the size changed.
+///
+/// # Safety
+/// The caller holds the reader lock, and `composed` belongs to `reader.device`.
+unsafe fn fit_composed(
+    reader: &mut Reader,
+    composed: &mut Option<ID3D11Texture2D>,
+    width: u32,
+    height: u32,
+) -> windows::core::Result<ID3D11Texture2D> {
+    if let Some(texture) = composed.as_ref() {
+        let mut current = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: read-only descriptor query.
+        unsafe { texture.GetDesc(&mut current) };
+        if current.Width == width && current.Height == height {
+            return Ok(texture.clone());
+        }
+    }
+    if let Some(pipeline) = reader.gpu_pipeline.as_mut() {
+        pipeline.clear_input_views();
+    }
+    *composed = None;
+    let texture = duplication::composed_texture(&reader.device, width, height)?;
+    *composed = Some(texture.clone());
+    reader.last_size = SizeInt32 {
+        Width: width as i32,
+        Height: height as i32,
+    };
+    Ok(texture)
+}
+
+/// Puts a tightly packed BGRA picture of the display into `composed`.
+///
+/// # Safety
+/// The caller holds the reader lock, and `composed` belongs to `reader.device`.
+unsafe fn upload_still(
+    reader: &mut Reader,
+    composed: &mut Option<ID3D11Texture2D>,
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+) -> windows::core::Result<()> {
+    if width == 0 || height == 0 || bgra.len() < width as usize * height as usize * 4 {
+        return Err(e_fail());
+    }
+    // SAFETY: `bgra` holds `height` rows of `width * 4` bytes, checked above; the caller serializes the context.
+    unsafe {
+        let target = fit_composed(reader, composed, width, height)?;
+        reader
+            .context
+            .UpdateSubresource(&target, 0, None, bgra.as_ptr().cast(), width * 4, 0);
+        reader.context.Flush();
     }
     Ok(())
 }
 
+/// Reads `composed` the way [`read_frame`] reads a Windows Graphics Capture frame: into an NV12 slot when the GPU
+/// pipeline is on, otherwise into tightly packed BGRA.
+///
+/// # Safety
+/// The caller holds the reader lock, and `composed` belongs to `reader.device`.
+unsafe fn read_composed(
+    reader: &mut Reader,
+    composed: &ID3D11Texture2D,
+    at: Instant,
+) -> windows::core::Result<Option<Frame>> {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: every texture belongs to `reader.device`; the caller serializes the immediate context.
+    unsafe {
+        composed.GetDesc(&mut desc);
+        let (width, height) = (desc.Width, desc.Height);
+        let crop = Crop {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        if let Some(pipeline) = reader.gpu_pipeline.as_mut() {
+            match pipeline.convert(
+                &reader.device,
+                &reader.context,
+                composed,
+                (width, height),
+                crop,
+            ) {
+                Ok(gpu) => {
+                    if let Some(gpu) = gpu.as_ref() {
+                        pipeline.signal_ready_for_encode(gpu);
+                    }
+                    reader.context.Flush();
+                    return Ok(gpu.map(|gpu| Frame {
+                        width,
+                        height,
+                        data: Vec::new(),
+                        at,
+                        hdr: false,
+                        gpu: Some(gpu),
+                        pool: None,
+                    }));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "GPU NV12 conversion failed ({err}); falling back to CPU readback"
+                    );
+                    reader.gpu_pipeline = None;
+                }
+            }
+        }
+        if reader.staging.as_ref().is_none_or(|(_, w, h, f)| {
+            *w != width || *h != height || *f != DXGI_FORMAT_B8G8R8A8_UNORM
+        }) {
+            let staging_desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut staging = None;
+            reader
+                .device
+                .CreateTexture2D(&staging_desc, None, Some(&mut staging))?;
+            reader.staging =
+                staging.map(|texture| (texture, width, height, DXGI_FORMAT_B8G8R8A8_UNORM));
+        }
+        let Some((staging, _, _, _)) = reader.staging.as_ref() else {
+            return Err(e_fail());
+        };
+        reader.context.CopyResource(staging, composed);
+        reader.context.Flush();
+        map_staging(reader, width, height, at, false)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConsentPoll {
+    Pending,
+    Completed(AppCapabilityAccessStatus),
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConsentOutcome {
+    Proceed,
+    TimedOut,
+}
+
+fn wait_consent_operation(
+    deadline: Instant,
+    cancel: &AtomicBool,
+    mut poll: impl FnMut() -> ConsentPoll,
+) -> Result<ConsentOutcome> {
+    loop {
+        match poll() {
+            ConsentPoll::Pending => {
+                if cancel.load(Ordering::Acquire) {
+                    return Err(Error::unavailable("Screen sharing was cancelled"));
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    return Ok(ConsentOutcome::TimedOut);
+                }
+                std::thread::sleep(CONSENT_POLL.min(deadline - now));
+            }
+            ConsentPoll::Completed(status)
+                if status == AppCapabilityAccessStatus::DeniedByUser
+                    || status == AppCapabilityAccessStatus::DeniedBySystem =>
+            {
+                return Err(Error::WindowsCaptureDenied);
+            }
+            ConsentPoll::Completed(_) | ConsentPoll::Unavailable => {
+                return Ok(ConsentOutcome::Proceed);
+            }
+        }
+    }
+}
+
+fn request_access_kind(
+    kind: GraphicsCaptureAccessKind,
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> Result<ConsentOutcome> {
+    let Ok(operation) = GraphicsCaptureAccess::RequestAccessAsync(kind) else {
+        // Builds without the consent API report their decision through the capture item instead.
+        return Ok(ConsentOutcome::Proceed);
+    };
+    wait_consent_operation(deadline, cancel, || {
+        if operation.Status().is_ok_and(|status| status.0 == 0) {
+            ConsentPoll::Pending
+        } else {
+            match operation.GetResults() {
+                Ok(status) => ConsentPoll::Completed(status),
+                Err(_) => ConsentPoll::Unavailable,
+            }
+        }
+    })
+}
+
+/// Asks Windows for programmatic capture consent and, when `borderless`, for borderless capture, bounded by
+/// `consent_timeout` total across both checks and giving up at once when `cancel` is set. Neither `Denied` nor a
+/// timeout is cached statically, so toggling Windows Settings takes effect without restarting the process.
+fn request_access_with_policy(
+    cancel: &AtomicBool,
+    borderless: bool,
+    policy: CapturePolicy,
+    consent_timeout: Duration,
+) -> Result<()> {
+    if policy.deny_wgc {
+        return Err(Error::WindowsCaptureDenied);
+    }
+    let deadline = Instant::now() + consent_timeout;
+    // Only a decision the user made is trusted: an unpackaged executable reports NotDeclaredByApp even where
+    // capture is already allowed, and that decision still belongs to the capture item.
+    if request_access_kind(GraphicsCaptureAccessKind::Programmatic, deadline, cancel)?
+        == ConsentOutcome::TimedOut
+    {
+        return Ok(());
+    }
+    if !borderless {
+        return Ok(());
+    }
+    // The official client waits for the borderless answer before it turns the border off; a border request still
+    // pending when the session starts leaves the border on. Re-query each time (matching `Programmatic`) so
+    // enabling the toggle in Windows Settings never stays stuck on a stale `Denied`.
+    allow_denied_borderless(request_access_kind(
+        GraphicsCaptureAccessKind::Borderless,
+        deadline,
+        cancel,
+    ))
+}
+
+/// A refused borderless request only means that Windows keeps drawing its border; the capture itself still works.
+fn allow_denied_borderless(answer: Result<ConsentOutcome>) -> Result<()> {
+    match answer {
+        Ok(_) | Err(Error::WindowsCaptureDenied) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Copies a cropped subresource from a BGRA D3D11 texture into a new CPU-readable staging texture, flushes the GPU
+/// command queue, and drops `texture` before returning so the caller can release the DXGI desktop frame first.
+///
+/// # Safety
+/// `texture` must belong to `device`, and `crop` must lie strictly inside `texture`'s dimensions.
+unsafe fn copy_crop_to_staging(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    texture: ID3D11Texture2D,
+    crop: Crop,
+) -> Result<ID3D11Texture2D> {
+    let staging_desc = D3D11_TEXTURE2D_DESC {
+        Width: crop.width,
+        Height: crop.height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_STAGING,
+        BindFlags: 0,
+        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+        MiscFlags: 0,
+    };
+    let mut staging = None;
+    // SAFETY: descriptor and out-pointer refer to initialized locals on `device`.
+    let created = unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging)) };
+    if let Err(e) = created {
+        drop(texture);
+        return Err(Error::unavailable(format!("staging texture failed: {e}")));
+    }
+    let Some(staging) = staging else {
+        drop(texture);
+        return Err(Error::unavailable("staging texture missing"));
+    };
+    let region = D3D11_BOX {
+        left: crop.x,
+        top: crop.y,
+        front: 0,
+        right: crop.x + crop.width,
+        bottom: crop.y + crop.height,
+        back: 1,
+    };
+    // SAFETY: `crop` was verified to fit within `texture`; `staging` is `crop.width x crop.height`.
+    // Flush before dropping `texture` so the GPU copy is submitted prior to `ReleaseFrame`.
+    unsafe {
+        context.CopySubresourceRegion(&staging, 0, 0, 0, 0, &texture, 0, Some(&region));
+        context.Flush();
+    }
+    drop(texture);
+    Ok(staging)
+}
+
+/// Maps a CPU-readable BGRA staging texture and copies tightly packed rows into a `Vec<u8>`.
+///
+/// # Safety
+/// `staging` must belong to `context`'s device and have dimensions `(width, height)` in `DXGI_FORMAT_B8G8R8A8_UNORM`.
+unsafe fn read_staging_to_bgra(
+    context: &ID3D11DeviceContext,
+    staging: &ID3D11Texture2D,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>> {
+    // SAFETY: `staging` is a valid staging texture owned by the caller on `context`'s device.
+    unsafe {
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        context
+            .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            .map_err(|e| Error::unavailable(format!("staging map failed: {e}")))?;
+        let row_bytes = width as usize * 4;
+        let needed = row_bytes * height as usize;
+        let mut out = Vec::with_capacity(needed);
+        let pitch = mapped.RowPitch as usize;
+        let src = mapped.pData.cast::<u8>();
+        if !src.is_null() && pitch >= row_bytes {
+            if pitch == row_bytes {
+                out.extend_from_slice(std::slice::from_raw_parts(src, needed));
+            } else {
+                for row in 0..height as usize {
+                    out.extend_from_slice(std::slice::from_raw_parts(
+                        src.add(row * pitch),
+                        row_bytes,
+                    ));
+                }
+            }
+        }
+        context.Unmap(staging, 0);
+        if out.len() != needed {
+            return Err(Error::unavailable("staging readback incomplete"));
+        }
+        Ok(out)
+    }
+}
+
+/// Ordered list of capture methods tried when starting a share.
+pub(crate) fn fallback_chain(
+    initial: Method,
+    source: SourceId,
+    wgc_supported: bool,
+) -> Vec<Method> {
+    match source {
+        SourceId::Display(_) => match initial {
+            Method::GraphicsCapture => vec![
+                Method::GraphicsCapture,
+                Method::Duplication,
+                Method::GdiDisplay,
+            ],
+            Method::Duplication if wgc_supported => vec![
+                Method::Duplication,
+                Method::GraphicsCapture,
+                Method::GdiDisplay,
+            ],
+            Method::Duplication => vec![Method::Duplication, Method::GdiDisplay],
+            Method::GdiDisplay => vec![Method::GdiDisplay],
+            Method::WindowFallback => vec![Method::Duplication, Method::GdiDisplay],
+        },
+        SourceId::Window(_) => match initial {
+            Method::GraphicsCapture => vec![Method::GraphicsCapture, Method::WindowFallback],
+            Method::WindowFallback | Method::Duplication | Method::GdiDisplay => {
+                vec![Method::WindowFallback]
+            }
+        },
+    }
+}
+
+fn initial_fallback_reason(
+    initial: Method,
+    source: SourceId,
+    os_build: u32,
+) -> Option<&'static str> {
+    match (source, initial) {
+        (SourceId::Window(_), Method::WindowFallback)
+            if os_build < duplication::GRAPHICS_CAPTURE_MIN_BUILD =>
+        {
+            Some("pre_win11_border")
+        }
+        (SourceId::Window(_), Method::WindowFallback) => Some("wgc_unsupported"),
+        (SourceId::Display(_), Method::Duplication)
+            if os_build < duplication::GRAPHICS_CAPTURE_MIN_BUILD =>
+        {
+            Some("pre_win11_border")
+        }
+        (SourceId::Display(_), Method::Duplication) => Some("wgc_unsupported"),
+        _ => None,
+    }
+}
+
+fn source_label(source: SourceId) -> &'static str {
+    match source {
+        SourceId::Display(_) => "display",
+        SourceId::Window(_) => "window",
+    }
+}
+
+/// Walks `chain` in order, falling through on WGC refusal or method init error, and returns
+/// [`Error::WindowsCaptureDenied`] only when every method failed and WGC was refused.
+pub(crate) fn run_fallback_chain<T>(
+    chain: &[Method],
+    source: SourceId,
+    os_build: u32,
+    initial_reason: Option<&'static str>,
+    cancel: &AtomicBool,
+    mut try_method: impl FnMut(Method) -> Result<T>,
+) -> Result<T> {
+    let source_kind = source_label(source);
+    let mut saw_access_denied = false;
+    let mut last_error: Option<Error> = None;
+    let mut reason = initial_reason;
+    for &method in chain {
+        match try_method(method) {
+            Ok(capture) => {
+                tracing::info!(
+                    method = ?method,
+                    source = source_kind,
+                    os_build,
+                    reason = reason.unwrap_or("primary"),
+                    "selected screen capture method"
+                );
+                return Ok(capture);
+            }
+            Err(Error::WindowsCaptureDenied) => {
+                saw_access_denied = true;
+                reason = Some("wgc_denied");
+                tracing::info!(
+                    failed_method = ?method,
+                    source = source_kind,
+                    reason = "wgc_denied",
+                    "capture method refused; trying fallback"
+                );
+            }
+            Err(err) => {
+                if cancel.load(Ordering::Acquire) {
+                    return Err(err);
+                }
+                let next_reason = match method {
+                    Method::GraphicsCapture => "wgc_init_error",
+                    Method::Duplication => "duplication_unavailable",
+                    Method::GdiDisplay => "gdi_display_unavailable",
+                    Method::WindowFallback => "window_fallback_unavailable",
+                };
+                reason = Some(next_reason);
+                tracing::info!(
+                    failed_method = ?method,
+                    source = source_kind,
+                    reason = next_reason,
+                    error = %err,
+                    "capture method unavailable; trying fallback"
+                );
+                last_error = Some(err);
+            }
+        }
+    }
+    if saw_access_denied {
+        Err(Error::WindowsCaptureDenied)
+    } else {
+        Err(last_error
+            .unwrap_or_else(|| Error::unavailable("Screen capture could not be started")))
+    }
+}
+
+/// Resolves the active `HMONITOR` handle for a display across mode switches that replace `HMONITOR` while keeping
+/// `MONITORINFOEXW::szDevice` (e.g. `\\.\DISPLAY1`).
+pub(crate) fn resolve_monitor_handle(
+    current: u64,
+    device_name: Option<&[u16]>,
+    active: &[(u64, &[u16])],
+) -> Option<u64> {
+    match device_name.filter(|name| !name.is_empty()) {
+        Some(expected) => active
+            .iter()
+            .find(|(_, name)| *name == expected)
+            .map(|(handle, _)| *handle),
+        None => active
+            .iter()
+            .find(|(handle, _)| *handle == current)
+            .map(|(handle, _)| *handle),
+    }
+}
+
+/// Resolves the replacement [`SourceId::Display`] when switching a display share from WGC to fallback after a mode
+/// switch that may have replaced `HMONITOR` while keeping `device_name`.
+pub(crate) fn resolve_fallback_display_source(
+    original_monitor: u64,
+    device_name: Option<&[u16]>,
+    active: &[(u64, &[u16])],
+) -> Option<SourceId> {
+    resolve_monitor_handle(original_monitor, device_name, active).map(SourceId::Display)
+}
+
+/// Returns `true` when `current_name` matches `expected_name` (or when no `expected_name` was recorded).
+pub(crate) fn monitor_matches_device_name(
+    current_name: Option<&[u16]>,
+    expected_name: Option<&[u16]>,
+) -> bool {
+    match expected_name.filter(|name| !name.is_empty()) {
+        Some(expected) => current_name == Some(expected),
+        None => true,
+    }
+}
+
+/// Queries `monitor`'s physical rectangle and verifies its `MONITORINFOEXW::szDevice` matches `expected_name` in one
+/// `GetMonitorInfoW` call, preventing capture from silently switching to another display if Windows reuses an
+/// unplugged monitor's `HMONITOR`.
+fn monitor_rect_matching_device(
+    monitor: HMONITOR,
+    expected_name: Option<&[u16]>,
+) -> Option<gdi::ScreenRect> {
+    if monitor.0.is_null() {
+        return None;
+    }
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    // SAFETY: `info` is a sized `MONITORINFOEXW` whose first member is `MONITORINFO`.
+    if !unsafe { GetMonitorInfoW(monitor, &mut info as *mut _ as *mut MONITORINFO) }.as_bool() {
+        return None;
+    }
+    let rect = gdi::ScreenRect::from_rect(info.monitorInfo.rcMonitor);
+    if rect.is_empty() {
+        return None;
+    }
+    let name = duplication::utf16_zstr(&info.szDevice);
+    let current_name = (!name.is_empty()).then_some(name);
+    monitor_matches_device_name(current_name, expected_name).then_some(rect)
+}
+
+fn find_monitor_by_device_name(
+    current: HMONITOR,
+    device_name: Option<&[u16]>,
+) -> Option<HMONITOR> {
+    let active = active_monitors()?;
+    let borrowed: Vec<(u64, &[u16])> = active
+        .iter()
+        .map(|(h, name)| (*h, name.as_slice()))
+        .collect();
+    let resolved = resolve_monitor_handle(current.0 as usize as u64, device_name, &borrowed)?;
+    Some(HMONITOR(resolved as usize as _))
+}
+
+fn sleep_interruptible(waiter: &crate::throttle::Waiter, duration: Duration, stop: &AtomicBool) {
+    if duration.is_zero() {
+        return;
+    }
+    let deadline = Instant::now() + duration;
+    while !stop.load(Ordering::Acquire) {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        waiter.sleep((deadline - now).min(Duration::from_millis(10)));
+    }
+}
+
+/// Backoff sleep after `consecutive_rejects` consecutive `!want()` rejections (1-based).
+///
+/// Keeps brief cadence early-wakes at 1-2 ms so 60 fps pacing stays tight, while a held / 0-viewer share settles to
+/// 15 ms (~66 Hz) instead of polling at 1000 Hz.
+pub(crate) fn not_wanted_backoff(consecutive_rejects: u32) -> Duration {
+    let ms = match consecutive_rejects {
+        0 | 1 => 1,
+        2 => 2,
+        3 => 4,
+        _ => 15,
+    };
+    Duration::from_millis(ms)
+}
+
+struct GdiDisplayConfig {
+    monitor_raw: usize,
+    device_name: Option<Vec<u16>>,
+    cursor: bool,
+    fps: u32,
+    desktop: gdi::ThreadDesktop,
+}
+
+fn run_gdi_display(
+    config: GdiDisplayConfig,
+    want: &(dyn Fn() -> bool + Send + Sync),
+    mut deliver: Box<dyn FnMut(Frame) + Send>,
+    stop: &AtomicBool,
+    closed: &AtomicBool,
+    on_closed: &(dyn Fn() + Send + Sync),
+) {
+    let _unthrottled = crate::throttle::Guard::acquire();
+    let waiter = crate::throttle::Waiter::new();
+    let _desktop = config.desktop.attach();
+    let mut monitor = HMONITOR(config.monitor_raw as _);
+    let interval = Duration::from_secs(1) / config.fps.clamp(1, 240);
+    let buffers = BufferPool::new();
+    let mut dib: Option<gdi::MemDib> = None;
+    let mut missing_since: Option<Instant> = None;
+    let mut not_wanted_streak = 0u32;
+    let mut frames = 0u64;
+    while !stop.load(Ordering::Acquire) {
+        let rect =
+            monitor_rect_matching_device(monitor, config.device_name.as_deref()).or_else(|| {
+                let next = find_monitor_by_device_name(monitor, config.device_name.as_deref())?;
+                let rect = monitor_rect_matching_device(next, config.device_name.as_deref())?;
+                monitor = next;
+                Some(rect)
+            });
+        let Some(rect) = rect else {
+            not_wanted_streak = 0;
+            if missing_since.get_or_insert_with(Instant::now).elapsed() >= DUPLICATION_OUTPUT_GONE {
+                closed.store(true, Ordering::Release);
+                on_closed();
+                break;
+            }
+            sleep_interruptible(&waiter, DUPLICATION_RETRY, stop);
+            continue;
+        };
+        missing_since = None;
+        if !want() {
+            not_wanted_streak = not_wanted_streak.saturating_add(1);
+            sleep_interruptible(&waiter, not_wanted_backoff(not_wanted_streak), stop);
+            continue;
+        }
+        not_wanted_streak = 0;
+        let at = Instant::now();
+        let needed = rect.width() as usize * rect.height() as usize * 4;
+        let mut bgra = buffers.take(needed);
+        match gdi::capture_display_bitblt_into(monitor, config.cursor, &mut dib, &mut bgra) {
+            Ok((width, height)) => {
+                frames += 1;
+                deliver(Frame {
+                    width,
+                    height,
+                    data: bgra,
+                    at,
+                    hdr: false,
+                    gpu: None,
+                    pool: Some(Arc::clone(&buffers)),
+                });
+            }
+            Err(_) => {
+                buffers.put(bgra);
+            }
+        }
+        sleep_interruptible(&waiter, interval.saturating_sub(at.elapsed()), stop);
+    }
+    drop(dib);
+    buffers.clear();
+    tracing::info!(
+        method = "gdi_display",
+        gdi_frames = frames,
+        "display fallback capture stopped"
+    );
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowSubMethod {
+    GdiPrintWindow,
+    GdiBitBlt,
+}
+
+impl WindowSubMethod {
+    fn label(self) -> &'static str {
+        match self {
+            Self::GdiPrintWindow => "gdi_printwindow",
+            Self::GdiBitBlt => "gdi_bitblt",
+        }
+    }
+}
+
+struct WindowFallbackConfig {
+    hwnd_raw: u64,
+    identity: gdi::WindowIdentity,
+    cursor: bool,
+    fps: u32,
+    desktop: gdi::ThreadDesktop,
+}
+
+/// Chooses between a `PrintWindow` frame and a fallback `BitBlt` attempt when `PrintWindow` returned all-black.
+///
+/// If `PrintWindow` is non-black it is used directly. If `PrintWindow` is all-black, `try_bitblt` is tried and used
+/// if it returns a non-black picture; otherwise the black `PrintWindow` picture is still delivered so a window that
+/// genuinely renders black (classic GDI `(0,0,0,0)` or opaque `(0,0,0,255)`) is shown as black.
+fn choose_gdi_window_frame(
+    pw_frame: (Vec<u8>, u32, u32),
+    try_bitblt: impl FnOnce() -> Option<(Vec<u8>, u32, u32)>,
+) -> (WindowSubMethod, Vec<u8>, u32, u32, Option<Vec<u8>>) {
+    let (pw_bgra, pw_w, pw_h) = pw_frame;
+    if !gdi::is_all_black_bgra(&pw_bgra, pw_w, pw_h) {
+        return (WindowSubMethod::GdiPrintWindow, pw_bgra, pw_w, pw_h, None);
+    }
+    if let Some((blt_bgra, blt_w, blt_h)) = try_bitblt() {
+        if !gdi::is_all_black_bgra(&blt_bgra, blt_w, blt_h) {
+            return (
+                WindowSubMethod::GdiBitBlt,
+                blt_bgra,
+                blt_w,
+                blt_h,
+                Some(pw_bgra),
+            );
+        }
+        return (
+            WindowSubMethod::GdiPrintWindow,
+            pw_bgra,
+            pw_w,
+            pw_h,
+            Some(blt_bgra),
+        );
+    }
+    (WindowSubMethod::GdiPrintWindow, pw_bgra, pw_w, pw_h, None)
+}
+
+/// How long a window that is black both ways waits before `BitBlt` is tried again.
+const BLACK_PROBE: Duration = Duration::from_millis(500);
+
+fn run_window_fallback(
+    config: WindowFallbackConfig,
+    want: &(dyn Fn() -> bool + Send + Sync),
+    mut deliver: Box<dyn FnMut(Frame) + Send>,
+    stop: &AtomicBool,
+    closed: &AtomicBool,
+    on_closed: &(dyn Fn() + Send + Sync),
+) {
+    let _unthrottled = crate::throttle::Guard::acquire();
+    let waiter = crate::throttle::Waiter::new();
+    let _desktop = config.desktop.attach();
+    let hwnd = HWND(config.hwnd_raw as usize as _);
+    let interval = Duration::from_secs(1) / config.fps.clamp(1, 240);
+    let buffers = BufferPool::new();
+    let mut print_worker: Option<gdi::PrintWindowWorker> = None;
+    let mut bitblt_dib: Option<gdi::MemDib> = None;
+    let mut active_sub: Option<WindowSubMethod> = None;
+    let mut printwindow_frames = 0u64;
+    let mut bitblt_frames = 0u64;
+    let mut switches = 0u64;
+    let mut not_wanted_streak = 0u32;
+    let mut next_black_probe: Option<Instant> = None;
+
+    fn record_sub(
+        active_sub: &mut Option<WindowSubMethod>,
+        switches: &mut u64,
+        next: WindowSubMethod,
+        reason: &'static str,
+    ) {
+        if *active_sub != Some(next) {
+            if let Some(prev) = *active_sub {
+                *switches += 1;
+                tracing::info!(
+                    from = prev.label(),
+                    to = next.label(),
+                    reason,
+                    "window fallback capture method switched"
+                );
+            } else {
+                tracing::info!(
+                    sub_method = next.label(),
+                    reason,
+                    "window fallback active sub-method"
+                );
+            }
+            *active_sub = Some(next);
+        }
+    }
+
+    while !stop.load(Ordering::Acquire) {
+        if !window_exists_with_identity(config.hwnd_raw, config.identity) {
+            closed.store(true, Ordering::Release);
+            on_closed();
+            break;
+        }
+        if is_window_minimized_or_cloaked(hwnd) {
+            not_wanted_streak = 0;
+            sleep_interruptible(&waiter, Duration::from_millis(30), stop);
+            continue;
+        }
+        if !gdi::window_display_affinity_allowed(hwnd) {
+            not_wanted_streak = 0;
+            sleep_interruptible(&waiter, interval.min(Duration::from_millis(50)), stop);
+            continue;
+        }
+        if !want() {
+            not_wanted_streak = not_wanted_streak.saturating_add(1);
+            sleep_interruptible(&waiter, not_wanted_backoff(not_wanted_streak), stop);
+            continue;
+        }
+        not_wanted_streak = 0;
+        let at = Instant::now();
+        let worker = print_worker.get_or_insert_with(gdi::PrintWindowWorker::new);
+        let pw_buf = buffers.take(0);
+        match worker.capture_into(
+            hwnd,
+            config.cursor,
+            gdi::PRINT_WINDOW_LIVE_TIMEOUT,
+            stop,
+            pw_buf,
+        ) {
+            Ok((bgra, width, height)) => {
+                if !window_exists_with_identity(config.hwnd_raw, config.identity) {
+                    buffers.put(bgra);
+                    closed.store(true, Ordering::Release);
+                    on_closed();
+                    break;
+                }
+                let mut probed = false;
+                let (chosen_sub, chosen_bgra, chosen_w, chosen_h, unused) =
+                    choose_gdi_window_frame((bgra, width, height), || {
+                        if next_black_probe.is_some_and(|next| at < next) {
+                            return None;
+                        }
+                        probed = true;
+                        let mut blt_buf = buffers.take(width as usize * height as usize * 4);
+                        match gdi::capture_window_bitblt_into(
+                            hwnd,
+                            config.cursor,
+                            &mut bitblt_dib,
+                            &mut blt_buf,
+                        ) {
+                            Ok((bw, bh)) => Some((blt_buf, bw, bh)),
+                            Err(_) => {
+                                buffers.put(blt_buf);
+                                None
+                            }
+                        }
+                    });
+                if probed {
+                    next_black_probe =
+                        (chosen_sub == WindowSubMethod::GdiPrintWindow).then(|| at + BLACK_PROBE);
+                }
+                if let Some(unused_buf) = unused {
+                    buffers.put(unused_buf);
+                }
+                if !window_exists_with_identity(config.hwnd_raw, config.identity) {
+                    buffers.put(chosen_bgra);
+                    closed.store(true, Ordering::Release);
+                    on_closed();
+                    break;
+                }
+                let reason = if chosen_sub == WindowSubMethod::GdiBitBlt {
+                    "printwindow_black"
+                } else {
+                    "primary"
+                };
+                record_sub(&mut active_sub, &mut switches, chosen_sub, reason);
+                match chosen_sub {
+                    WindowSubMethod::GdiBitBlt => bitblt_frames += 1,
+                    WindowSubMethod::GdiPrintWindow => printwindow_frames += 1,
+                }
+                deliver(Frame {
+                    width: chosen_w,
+                    height: chosen_h,
+                    data: chosen_bgra,
+                    at,
+                    hdr: false,
+                    gpu: None,
+                    pool: Some(Arc::clone(&buffers)),
+                });
+            }
+            Err(gdi::PrintWindowError::Cancelled) => {
+                break;
+            }
+            Err(gdi::PrintWindowError::DisplayAffinity) => {}
+            Err(pw_err) => {
+                let blt_reason = match pw_err {
+                    gdi::PrintWindowError::TimedOut => "printwindow_timeout",
+                    gdi::PrintWindowError::Hung => "printwindow_hung",
+                    _ => "printwindow_failed",
+                };
+                let mut blt_buf = buffers.take(0);
+                match gdi::capture_window_bitblt_into(
+                    hwnd,
+                    config.cursor,
+                    &mut bitblt_dib,
+                    &mut blt_buf,
+                ) {
+                    Ok((width, height)) => {
+                        if !window_exists_with_identity(config.hwnd_raw, config.identity) {
+                            buffers.put(blt_buf);
+                            closed.store(true, Ordering::Release);
+                            on_closed();
+                            break;
+                        }
+                        record_sub(
+                            &mut active_sub,
+                            &mut switches,
+                            WindowSubMethod::GdiBitBlt,
+                            blt_reason,
+                        );
+                        bitblt_frames += 1;
+                        deliver(Frame {
+                            width,
+                            height,
+                            data: blt_buf,
+                            at,
+                            hdr: false,
+                            gpu: None,
+                            pool: Some(Arc::clone(&buffers)),
+                        });
+                    }
+                    Err(_) => {
+                        buffers.put(blt_buf);
+                    }
+                }
+            }
+        }
+        sleep_interruptible(&waiter, interval.saturating_sub(at.elapsed()), stop);
+    }
+
+    drop(print_worker);
+    drop(bitblt_dib);
+    buffers.clear();
+    tracing::info!(
+        method = "window_fallback",
+        printwindow_frames,
+        bitblt_frames,
+        switches,
+        "window fallback capture stopped"
+    );
+}
+
+/// Captures one DXGI desktop duplication frame for a display without a pointer.
+pub(crate) fn capture_display_duplication_once(monitor: HMONITOR) -> Result<(Vec<u8>, u32, u32)> {
+    let (adapter, output, desktop, _) = duplication::find_output(monitor, None)
+        .ok_or_else(|| Error::unavailable("Selected display is no longer available"))?;
+    let (device, context) = create_device_on(Some(&adapter))?;
+    let mut duplicator = Duplicator::new(&device, &output, desktop)
+        .map_err(|refused| Error::unavailable(format!("desktop duplication refused: {refused}")))?;
+    for _ in 0..4 {
+        match duplicator.acquire(50) {
+            Acquired::Frame {
+                texture,
+                last_present_time,
+            } => {
+                if last_present_time == 0 {
+                    drop(texture);
+                    duplicator.release();
+                    continue;
+                }
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                // SAFETY: read-only descriptor query on live texture.
+                unsafe {
+                    texture.GetDesc(&raw mut desc);
+                }
+                if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM || desc.Width == 0 || desc.Height == 0
+                {
+                    drop(texture);
+                    duplicator.release();
+                    return Err(Error::unavailable("unsupported DXGI duplication format"));
+                }
+                let crop = Crop {
+                    x: 0,
+                    y: 0,
+                    width: desc.Width,
+                    height: desc.Height,
+                };
+                // SAFETY: `texture` belongs to `device` and `crop` covers the full texture.
+                // Flushes and drops `texture` before `duplicator.release()`.
+                let staging = unsafe { copy_crop_to_staging(&device, &context, texture, crop) };
+                duplicator.release();
+                let staging = staging?;
+                // SAFETY: `staging` was created on `device` with `(crop.width, crop.height)` BGRA.
+                let bgra = unsafe { read_staging_to_bgra(&context, &staging, crop.width, crop.height) }?;
+                return Ok((bgra, crop.width, crop.height));
+            }
+            Acquired::Timeout => continue,
+            Acquired::Lost => return Err(Error::unavailable("desktop duplication lost")),
+        }
+    }
+    Err(Error::unavailable("desktop duplication produced no frame"))
+}
+
+/// Captures one frame through Windows Graphics Capture with a bounded timeout, for thumbnail fallback.
+pub(crate) fn capture_wgc_once(
+    source: SourceId,
+    timeout: Duration,
+    policy: CapturePolicy,
+) -> Result<(Vec<u8>, u32, u32)> {
+    if duplication::os_build() < duplication::GRAPHICS_CAPTURE_MIN_BUILD {
+        return Err(Error::unavailable(
+            "Windows Graphics Capture skipped below Windows 11",
+        ));
+    }
+    // SAFETY: WinRT activation needs an initialized MTA on this thread.
+    unsafe {
+        static MTA: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        MTA.get_or_init(|| {
+            let _ = CoIncrementMTAUsage();
+        });
+        let _ = RoInitialize(RO_INIT_MULTITHREADED);
+    }
+    let (send, receive) = std::sync::mpsc::sync_channel::<Frame>(1);
+    let cancel = AtomicBool::new(false);
+    let captured = Arc::new(AtomicBool::new(false));
+    let want_flag = Arc::clone(&captured);
+    let capture = Capture::start_graphics_capture_with_policy(
+        StartParams {
+            source,
+            cursor: false,
+            fps: 30,
+            policy,
+        },
+        timeout,
+        &cancel,
+        move || !want_flag.load(Ordering::Acquire),
+        move |frame| {
+            if !captured.swap(true, Ordering::AcqRel) {
+                let _ = send.try_send(frame);
+            }
+        },
+        || {},
+    )?;
+    capture.begin_frames()?;
+    let mut frame = receive
+        .recv_timeout(timeout)
+        .map_err(|_| Error::unavailable("the source produced no picture"))?;
+    let result = (std::mem::take(&mut frame.data), frame.width, frame.height);
+    drop(frame);
+    drop(capture);
+    Ok(result)
+}
+
 fn refusal(error: &windows::core::Error) -> Error {
     if error.code().0 as u32 == ACCESS_DENIED {
-        Error::unavailable(DENIED)
+        Error::WindowsCaptureDenied
     } else {
         Error::unavailable(format!("Screen capture could not be started: {error}"))
     }
@@ -4434,6 +6951,1011 @@ fn min_update_interval_100ns(fps: u32) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_crop_to_staging_drops_source_texture_before_release_and_reads_crop() {
+        let Ok((device, context)) = create_device() else {
+            return;
+        };
+        let init: Vec<u8> = (0..16 * 16)
+            .flat_map(|i| [(i & 0xFF) as u8, 180, 40, 255])
+            .collect();
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: 16,
+            Height: 16,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: 0,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let sub = D3D11_SUBRESOURCE_DATA {
+            pSysMem: init.as_ptr().cast(),
+            SysMemPitch: 16 * 4,
+            SysMemSlicePitch: 0,
+        };
+        let mut texture = None;
+        // SAFETY: local descriptor and initialized slice outlive `CreateTexture2D`.
+        unsafe {
+            device
+                .CreateTexture2D(&desc, Some(&sub), Some(&mut texture))
+                .expect("CreateTexture2D");
+        }
+        let texture = texture.expect("source texture");
+        let base_refs = unsafe { com_refcount(&texture) };
+        let crop = Crop {
+            x: 4,
+            y: 4,
+            width: 8,
+            height: 8,
+        };
+        // SAFETY: `texture` belongs to `device` and `crop` fits within 16x16.
+        let staging =
+            unsafe { copy_crop_to_staging(&device, &context, texture.clone(), crop) }
+                .expect("copy_crop_to_staging");
+        // The clone handed into `copy_crop_to_staging` must already be dropped before any `ReleaseFrame`.
+        let after_refs = unsafe { com_refcount(&texture) };
+        assert_eq!(after_refs, base_refs);
+        // SAFETY: `staging` is 8x8 BGRA on `device`.
+        let bgra = unsafe { read_staging_to_bgra(&context, &staging, 8, 8) }.expect("readback");
+        assert_eq!(bgra.len(), 8 * 8 * 4);
+        assert_eq!(&bgra[..4], &[(4 * 16 + 4) as u8, 180, 40, 255]);
+    }
+
+    #[test]
+    fn window_fallback_stops_immediately_when_window_identity_mismatches() {
+        use windows::Win32::UI::WindowsAndMessaging::WS_EX_NOACTIVATE;
+
+        gdi::tests::on_hidden_desktop(|| {
+            let host = gdi::tests::PumpedWindowHost::spawn(vec![gdi::tests::TestWindowSpec {
+                x: 40,
+                y: 40,
+                w: 160,
+                h: 120,
+                rgb: (0, 220, 0),
+                ex_style: WS_EX_NOACTIVATE,
+            }]);
+            let hwnd = host.hwnds[0];
+            let real_id = gdi::window_identity(hwnd).expect("window identity");
+            let wrong_pid = gdi::WindowIdentity {
+                pid: real_id.pid.wrapping_add(1),
+                tid: real_id.tid,
+            };
+            let wrong_tid = gdi::WindowIdentity {
+                pid: real_id.pid,
+                tid: real_id.tid.wrapping_add(1),
+            };
+            let source = SourceId::Window(hwnd.0 as usize as u64);
+            let cancel = AtomicBool::new(false);
+
+            // Starting with a mismatched pid or tid (simulating a recycled HWND) must be rejected.
+            for wrong in [wrong_pid, wrong_tid] {
+                let res = Capture::prepare_with_policy(
+                    StartParams {
+                        source,
+                        cursor: false,
+                        fps: 30,
+                        policy: CapturePolicy {
+                            deny_wgc: true,
+                            fail_duplication: true,
+                            expected_window_identity: Some(wrong),
+                            ..CapturePolicy::default()
+                        },
+                    },
+                    &cancel,
+                    || true,
+                    |_| {},
+                    || {},
+                );
+                assert!(
+                    res.is_err(),
+                    "WindowFallback must reject mismatched identity {wrong:?}"
+                );
+            }
+
+            // Running `run_window_fallback` directly with a stale identity must deliver 0 frames and mark closed.
+            let stop = AtomicBool::new(false);
+            let closed = AtomicBool::new(false);
+            let delivered = Arc::new(AtomicU64::new(0));
+            let delivered_cb = Arc::clone(&delivered);
+            run_window_fallback(
+                WindowFallbackConfig {
+                    hwnd_raw: hwnd.0 as usize as u64,
+                    identity: wrong_pid,
+                    cursor: false,
+                    fps: 30,
+                    desktop: gdi::ThreadDesktop::current(),
+                },
+                &|| true,
+                Box::new(move |_| {
+                    delivered_cb.fetch_add(1, Ordering::AcqRel);
+                }),
+                &stop,
+                &closed,
+                &|| {},
+            );
+            assert!(closed.load(Ordering::Acquire));
+            assert_eq!(delivered.load(Ordering::Acquire), 0);
+        });
+    }
+
+    #[test]
+    fn stopping_window_fallback_while_print_window_hangs_returns_promptly() {
+        use std::sync::mpsc;
+        use windows::Win32::UI::WindowsAndMessaging::WS_EX_NOACTIVATE;
+
+        gdi::tests::on_hidden_desktop(|| {
+            let desk = gdi::ThreadDesktop::current();
+            let (ready_tx, ready_rx) = mpsc::channel::<usize>();
+            let release = Arc::new(AtomicBool::new(false));
+            let release_owner = Arc::clone(&release);
+
+            let owner = std::thread::spawn(move || {
+                let _desktop = desk.attach();
+                let win =
+                    gdi::tests::SolidTestWindow::new(20, 20, 120, 90, (40, 90, 200), WS_EX_NOACTIVATE);
+                win.pump();
+                let _ = ready_tx.send(win.hwnd.0 as usize);
+                while !release_owner.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                win.pump();
+                drop(win);
+            });
+
+            let hwnd = HWND(ready_rx.recv().expect("hung hwnd") as _);
+            let source = SourceId::Window(hwnd.0 as usize as u64);
+            let cancel = AtomicBool::new(false);
+            let capture = Capture::prepare_with_policy(
+                StartParams {
+                    source,
+                    cursor: false,
+                    fps: 30,
+                    policy: CapturePolicy {
+                        deny_wgc: true,
+                        fail_duplication: true,
+                        ..CapturePolicy::default()
+                    },
+                },
+                &cancel,
+                || true,
+                |_| {},
+                || {},
+            )
+            .expect("window fallback should start");
+            capture.begin_frames().expect("begin frames");
+
+            let wait_hang = Instant::now() + Duration::from_secs(2);
+            while !gdi::is_print_window_in_flight(hwnd) && Instant::now() < wait_hang {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                gdi::is_print_window_in_flight(hwnd),
+                "PrintWindow should be blocked on the hung window"
+            );
+
+            let stop_started = Instant::now();
+            drop(capture);
+            let stop_elapsed = stop_started.elapsed();
+            assert!(
+                stop_elapsed < Duration::from_millis(200),
+                "stopping while PrintWindow hangs must return promptly (~100 ms), took {stop_elapsed:?}"
+            );
+
+            release.store(true, Ordering::Release);
+            owner.join().expect("owner thread");
+            let cleanup_deadline = Instant::now() + Duration::from_secs(2);
+            while gdi::is_print_window_in_flight(hwnd) && Instant::now() < cleanup_deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!gdi::is_print_window_in_flight(hwnd));
+        });
+    }
+
+    #[test]
+    fn choose_gdi_window_frame_falls_back_to_bitblt_on_black_and_preserves_true_black() {
+        let black_gdi = vec![0u8; 4 * 4 * 4]; // classic GDI black has A == 0
+        let green: Vec<u8> = [0, 220, 0, 255].repeat(4 * 4);
+
+        // PrintWindow black + BitBlt non-black -> chooses BitBlt.
+        let (sub, data, w, h, unused) =
+            choose_gdi_window_frame((black_gdi.clone(), 4, 4), || Some((green.clone(), 4, 4)));
+        assert_eq!(sub, WindowSubMethod::GdiBitBlt);
+        assert_eq!((w, h), (4, 4));
+        assert_eq!(data, green);
+        assert!(unused.is_some());
+
+        // PrintWindow black + BitBlt also black (genuinely black window) -> still delivers black frame!
+        let (sub, data, w, h, unused) =
+            choose_gdi_window_frame((black_gdi.clone(), 4, 4), || Some((black_gdi.clone(), 4, 4)));
+        assert_eq!(sub, WindowSubMethod::GdiPrintWindow);
+        assert_eq!((w, h), (4, 4));
+        assert_eq!(data, black_gdi);
+        assert!(unused.is_some());
+
+        // PrintWindow black + BitBlt unavailable -> still delivers black frame!
+        let (sub, data, _, _, _) = choose_gdi_window_frame((black_gdi.clone(), 4, 4), || None);
+        assert_eq!(sub, WindowSubMethod::GdiPrintWindow);
+        assert_eq!(data, black_gdi);
+    }
+
+    #[test]
+    fn a_denied_borderless_request_keeps_the_capture() {
+        assert!(allow_denied_borderless(Err(Error::WindowsCaptureDenied)).is_ok());
+        assert!(allow_denied_borderless(Ok(ConsentOutcome::TimedOut)).is_ok());
+        assert!(allow_denied_borderless(Err(Error::unavailable("cancelled"))).is_err());
+    }
+
+    #[test]
+    fn window_fallback_delivers_genuinely_black_gdi_window_as_black() {
+        use windows::Win32::UI::WindowsAndMessaging::WS_EX_NOACTIVATE;
+
+        gdi::tests::on_hidden_desktop(|| {
+            let host = gdi::tests::PumpedWindowHost::spawn(vec![gdi::tests::TestWindowSpec {
+                x: 40,
+                y: 40,
+                w: 160,
+                h: 120,
+                rgb: (0, 0, 0),
+                ex_style: WS_EX_NOACTIVATE,
+            }]);
+            let source = SourceId::Window(host.hwnds[0].0 as usize as u64);
+            let cancel = AtomicBool::new(false);
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Frame>(2);
+            let capture = Capture::prepare_with_policy(
+                StartParams {
+                    source,
+                    cursor: false,
+                    fps: 30,
+                    policy: CapturePolicy {
+                        deny_wgc: true,
+                        fail_duplication: true,
+                        ..CapturePolicy::default()
+                    },
+                },
+                &cancel,
+                || true,
+                move |frame| {
+                    let _ = tx.try_send(frame);
+                },
+                || {},
+            )
+            .expect("window fallback should start");
+            capture.begin_frames().expect("begin frames");
+
+            let frame = rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("a genuinely black GDI window must deliver a black frame");
+            assert_eq!((frame.width, frame.height), (160, 120));
+            assert!(gdi::is_all_black_bgra(&frame.data, frame.width, frame.height));
+            drop(capture);
+        });
+    }
+
+    #[test]
+    fn gdi_display_resolves_replaced_monitor_handle_by_device_name() {
+        let display1: Vec<u16> = r"\\.\DISPLAY1".encode_utf16().collect();
+        let display2: Vec<u16> = r"\\.\DISPLAY2".encode_utf16().collect();
+        let active = vec![(300u64, display1.as_slice()), (100u64, display2.as_slice())];
+
+        // Mode switch replaced HMONITOR 100 -> 300 while keeping \\.\DISPLAY1.
+        assert_eq!(
+            resolve_monitor_handle(100, Some(&display1), &active),
+            Some(300)
+        );
+        assert_eq!(
+            resolve_fallback_display_source(100, Some(&display1), &active),
+            Some(SourceId::Display(300))
+        );
+        // If \\.\DISPLAY1 is unplugged, another display reusing handle 100 must NOT match.
+        let unplugged = vec![(100u64, display2.as_slice())];
+        assert_eq!(resolve_monitor_handle(100, Some(&display1), &unplugged), None);
+        assert_eq!(
+            resolve_fallback_display_source(100, Some(&display1), &unplugged),
+            None
+        );
+        // `monitor_matches_device_name` rejects a reused HMONITOR belonging to a different display.
+        assert!(monitor_matches_device_name(Some(&display1), Some(&display1)));
+        assert!(!monitor_matches_device_name(Some(&display2), Some(&display1)));
+        assert!(!monitor_matches_device_name(None, Some(&display1)));
+        assert!(monitor_matches_device_name(Some(&display2), None));
+        // Without a device name, falls back to exact handle matching.
+        assert_eq!(resolve_monitor_handle(100, None, &active), Some(100));
+        assert_eq!(resolve_monitor_handle(999, None, &active), None);
+    }
+
+    #[test]
+    fn monitor_rect_matching_device_rejects_mismatched_device_name_on_real_monitor() {
+        let Some(monitors) = active_monitors() else {
+            return;
+        };
+        let Some((handle, name)) = monitors.into_iter().find(|(_, n)| !n.is_empty()) else {
+            return;
+        };
+        let monitor = HMONITOR(handle as usize as _);
+        assert!(monitor_rect_matching_device(monitor, Some(&name)).is_some());
+        let wrong_name: Vec<u16> = r"\\.\DISPLAY999".encode_utf16().collect();
+        assert!(
+            monitor_rect_matching_device(monitor, Some(&wrong_name)).is_none(),
+            "reused HMONITOR with wrong device name must be rejected"
+        );
+    }
+
+    #[test]
+    fn not_wanted_backoff_caps_idle_polling_and_resumes_with_latest_window_frame() {
+        use windows::Win32::UI::WindowsAndMessaging::WS_EX_NOACTIVATE;
+
+        assert_eq!(not_wanted_backoff(1), Duration::from_millis(1));
+        assert_eq!(not_wanted_backoff(2), Duration::from_millis(2));
+        assert_eq!(not_wanted_backoff(3), Duration::from_millis(4));
+        assert_eq!(not_wanted_backoff(4), Duration::from_millis(15));
+        assert_eq!(not_wanted_backoff(100), Duration::from_millis(15));
+
+        gdi::tests::on_hidden_desktop(|| {
+            let host = gdi::tests::PumpedWindowHost::spawn(vec![gdi::tests::TestWindowSpec {
+                x: 40,
+                y: 40,
+                w: 160,
+                h: 120,
+                rgb: (30, 170, 220),
+                ex_style: WS_EX_NOACTIVATE,
+            }]);
+            let source = SourceId::Window(host.hwnds[0].0 as usize as u64);
+            let cancel = AtomicBool::new(false);
+            let allow = Arc::new(AtomicBool::new(false));
+            let polls = Arc::new(AtomicU64::new(0));
+            let allow_cb = Arc::clone(&allow);
+            let polls_cb = Arc::clone(&polls);
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Frame>(2);
+            let capture = Capture::prepare_with_policy(
+                StartParams {
+                    source,
+                    cursor: false,
+                    fps: 60,
+                    policy: CapturePolicy {
+                        deny_wgc: true,
+                        ..CapturePolicy::default()
+                    },
+                },
+                &cancel,
+                move || {
+                    polls_cb.fetch_add(1, Ordering::AcqRel);
+                    allow_cb.load(Ordering::Acquire)
+                },
+                move |frame| {
+                    let _ = tx.try_send(frame);
+                },
+                || {},
+            )
+            .expect("window fallback");
+            capture.begin_frames().expect("begin frames");
+
+            // While held (`want()` always false) for 200 ms, backoff (~15 ms) keeps polling well below 1000 Hz.
+            std::thread::sleep(Duration::from_millis(200));
+            let held_polls = polls.load(Ordering::Acquire);
+            assert!(
+                held_polls <= 40,
+                "held window fallback polled too frequently in 200 ms: {held_polls}"
+            );
+            assert!(
+                rx.try_recv().is_err(),
+                "no frames should be delivered while held"
+            );
+
+            // Once `want()` resumes, the latest live window frame is delivered promptly (no lost update).
+            allow.store(true, Ordering::Release);
+            let frame = rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("expected live frame once want() resumed");
+            assert_eq!((frame.width, frame.height), (160, 120));
+            let center = ((frame.height / 2) * frame.width + (frame.width / 2)) as usize * 4;
+            let (b, g, r) = (frame.data[center], frame.data[center + 1], frame.data[center + 2]);
+            assert!(
+                b > 180 && g > 130 && r < 60,
+                "expected cyan target frame after resume, got BGRA=({b},{g},{r})"
+            );
+            drop(capture);
+        });
+    }
+
+    #[test]
+    fn window_fallback_reuses_buffer_pool_and_reaches_60_fps_pacing() {
+        use windows::Win32::UI::WindowsAndMessaging::WS_EX_NOACTIVATE;
+
+        gdi::tests::on_hidden_desktop(|| {
+            let host = gdi::tests::PumpedWindowHost::spawn(vec![gdi::tests::TestWindowSpec {
+                x: 40,
+                y: 40,
+                w: 160,
+                h: 120,
+                rgb: (20, 180, 90),
+                ex_style: WS_EX_NOACTIVATE,
+            }]);
+            let source = SourceId::Window(host.hwnds[0].0 as usize as u64);
+            let cancel = AtomicBool::new(false);
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Frame>(4);
+            let capture = Capture::prepare_with_policy(
+                StartParams {
+                    source,
+                    cursor: false,
+                    fps: 60,
+                    policy: CapturePolicy {
+                        deny_wgc: true,
+                        fail_duplication: true,
+                        ..CapturePolicy::default()
+                    },
+                },
+                &cancel,
+                || true,
+                move |frame| {
+                    let _ = tx.try_send(frame);
+                },
+                || {},
+            )
+            .expect("60 fps window fallback");
+            capture.begin_frames().expect("begin frames");
+
+            // Warm up and collect frames over 500 ms, verifying pool reuse and near-60 fps delivery.
+            let first = rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("first 60 fps frame");
+            assert!(first.pool.is_some(), "fallback frames must use BufferPool");
+            let mut seen_ptrs = std::collections::HashSet::new();
+            seen_ptrs.insert(first.data.as_ptr() as usize);
+            drop(first);
+
+            let mut reused = false;
+            let mut count = 0u32;
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_millis(500) {
+                if let Ok(frame) = rx.recv_timeout(Duration::from_millis(50)) {
+                    assert!(frame.pool.is_some());
+                    if !seen_ptrs.insert(frame.data.as_ptr() as usize) {
+                        reused = true;
+                    }
+                    count += 1;
+                    drop(frame);
+                }
+            }
+            drop(capture);
+            assert!(
+                reused,
+                "expected BufferPool to recycle BGRA buffer pointers across frames"
+            );
+            assert!(
+                count >= 24,
+                "expected 60 fps window fallback to deliver near 60 fps (~30 frames in 500 ms), got {count}"
+            );
+        });
+    }
+
+    #[test]
+    fn gpu_frame_capture_id_isolates_foreign_device_frames() {
+        use windows::Win32::UI::WindowsAndMessaging::WS_EX_NOACTIVATE;
+
+        let Ok((device, context)) = create_device() else {
+            return;
+        };
+        let mut pipeline = GpuNv12Pipeline::new(&device, &context, 64, 64).expect("pipeline");
+        pipeline.set_capture_id(42);
+        let init = vec![128u8; 64 * 64 * 4];
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: 64,
+            Height: 64,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let sub = D3D11_SUBRESOURCE_DATA {
+            pSysMem: init.as_ptr().cast(),
+            SysMemPitch: 64 * 4,
+            SysMemSlicePitch: 0,
+        };
+        let mut src = None;
+        // SAFETY: local descriptor and initialized slice outlive `CreateTexture2D`.
+        unsafe {
+            device
+                .CreateTexture2D(&desc, Some(&sub), Some(&mut src))
+                .expect("CreateTexture2D");
+        }
+        let src = src.expect("src texture");
+        let crop = Crop {
+            x: 0,
+            y: 0,
+            width: 64,
+            height: 64,
+        };
+        // SAFETY: `src` belongs to `device` and `crop` covers 64x64.
+        let gpu = unsafe { pipeline.convert(&device, &context, &src, (64, 64), crop) }
+            .expect("convert")
+            .expect("gpu frame");
+        assert_eq!(gpu.capture_id, 42);
+        assert!(gpu_frame_belongs_to_capture(gpu.capture_id, 42));
+        assert!(!gpu_frame_belongs_to_capture(gpu.capture_id, 43));
+
+        // A live `Capture` with a different `id` must refuse the foreign `GpuFrame` on every GPU entry point.
+        gdi::tests::on_hidden_desktop(move || {
+            let host = gdi::tests::PumpedWindowHost::spawn(vec![gdi::tests::TestWindowSpec {
+                x: 20,
+                y: 20,
+                w: 80,
+                h: 60,
+                rgb: (10, 200, 10),
+                ex_style: WS_EX_NOACTIVATE,
+            }]);
+            let source = SourceId::Window(host.hwnds[0].0 as usize as u64);
+            let cancel = AtomicBool::new(false);
+            let mut capture = Capture::prepare_with_policy(
+                StartParams {
+                    source,
+                    cursor: false,
+                    fps: 15,
+                    policy: CapturePolicy {
+                        deny_wgc: true,
+                        fail_duplication: true,
+                        ..CapturePolicy::default()
+                    },
+                },
+                &cancel,
+                || false,
+                |_| {},
+                || {},
+            )
+            .expect("capture");
+            assert_ne!(capture.id(), gpu.capture_id);
+            assert!(capture.prepare_encode_gpu(&gpu).is_none());
+            let mut yuv = Vec::new();
+            assert!(capture.read_nv12_frame(&gpu, &mut yuv).is_err());
+            assert!(capture.read_nv12_frame_async(&gpu, &mut yuv).is_err());
+            assert!(capture.read_gpu_preview(&gpu, 64, 64, 32, 32).is_none());
+            capture.finish_encode_gpu(&gpu);
+            drop(capture);
+        });
+    }
+
+    #[test]
+    fn restoring_deliver_callback_on_late_setup_failure_preserves_fallback() {
+        let cancel = AtomicBool::new(false);
+        let display = SourceId::Display(1);
+        let delivered = Arc::new(AtomicU64::new(0));
+        let delivered_cb = Arc::clone(&delivered);
+        let mut deliver: Option<Box<dyn FnMut(Frame) + Send>> = Some(Box::new(move |_| {
+            delivered_cb.fetch_add(1, Ordering::AcqRel);
+        }));
+        let chain = fallback_chain(Method::GraphicsCapture, display, true);
+        let chosen = run_fallback_chain(&chain, display, 26_100, None, &cancel, |method| {
+            match method {
+                Method::GraphicsCapture => {
+                    // Simulate taking `deliver` and restoring it on late setup error (e.g. `FrameArrived`/`Closed`).
+                    let taken = deliver.take().expect("deliver present for first method");
+                    deliver = Some(taken);
+                    Err(Error::unavailable("late WGC setup error"))
+                }
+                Method::Duplication => {
+                    let mut cb = deliver
+                        .take()
+                        .ok_or_else(|| Error::unavailable("capture callback unavailable"))?;
+                    cb(Frame {
+                        width: 2,
+                        height: 2,
+                        data: vec![0; 16],
+                        at: Instant::now(),
+                        hdr: false,
+                        gpu: None,
+                        pool: None,
+                    });
+                    Ok(method)
+                }
+                _ => unreachable!(),
+            }
+        })
+        .expect("fallback method should still receive deliver callback");
+        assert_eq!(chosen, Method::Duplication);
+        assert_eq!(delivered.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn consent_wait_re_queries_after_denial_and_respects_short_timeout() {
+        let cancel = AtomicBool::new(false);
+        // Denial is not statically cached: a subsequent Allowed query succeeds.
+        let denied = wait_consent_operation(
+            Instant::now() + Duration::from_secs(1),
+            &cancel,
+            || ConsentPoll::Completed(AppCapabilityAccessStatus::DeniedByUser),
+        );
+        assert!(matches!(denied, Err(Error::WindowsCaptureDenied)));
+        let allowed = wait_consent_operation(
+            Instant::now() + Duration::from_secs(1),
+            &cancel,
+            || ConsentPoll::Completed(AppCapabilityAccessStatus::Allowed),
+        );
+        assert_eq!(allowed.unwrap(), ConsentOutcome::Proceed);
+
+        // Short timeout returns promptly instead of stalling for CONSENT_TIMEOUT (20 s / 40 s).
+        let started = Instant::now();
+        let timed_out = wait_consent_operation(
+            Instant::now() + Duration::from_millis(40),
+            &cancel,
+            || ConsentPoll::Pending,
+        );
+        assert_eq!(timed_out.unwrap(), ConsentOutcome::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "consent wait exceeded bounded timeout: {:?}",
+            started.elapsed()
+        );
+
+        // Cancel stops waiting immediately.
+        cancel.store(true, Ordering::Release);
+        let cancelled = wait_consent_operation(
+            Instant::now() + Duration::from_secs(10),
+            &cancel,
+            || ConsentPoll::Pending,
+        );
+        assert!(matches!(cancelled, Err(Error::Unavailable(_))));
+    }
+
+    #[test]
+    fn wgc_silent_timer_caps_sleep_jumps_and_resets_cleanly() {
+        let mut timer = WgcSilentTimer::default();
+        let t0 = Instant::now();
+        // First observation arms the timer at 0 elapsed.
+        assert_eq!(timer.advance(t0), Duration::ZERO);
+        // Normal 50 ms worker ticks accumulate faithfully.
+        assert_eq!(
+            timer.advance(t0 + Duration::from_millis(50)),
+            Duration::from_millis(50)
+        );
+        // A 60-second laptop sleep / Modern Standby jump counts as at most WGC_SILENT_MAX_STEP (250 ms),
+        // never instantaneously expiring the 5-second fallback threshold.
+        let after_sleep = timer.advance(t0 + Duration::from_secs(60));
+        assert_eq!(after_sleep, Duration::from_millis(50) + WGC_SILENT_MAX_STEP);
+        assert!(after_sleep < GRAPHICS_CAPTURE_STALE);
+
+        // Reset clears both elapsed and anchor.
+        timer.reset();
+        assert_eq!(
+            timer.advance(t0 + Duration::from_secs(120)),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn should_fallback_from_wgc_only_switches_when_never_delivered_for_five_seconds() {
+        let s = Duration::from_secs;
+        // Never delivered, alive, visible, unheld: waits the full 5 seconds then switches.
+        assert!(!should_fallback_from_wgc(
+            Method::GraphicsCapture,
+            false,
+            Duration::from_millis(4_999),
+            true,
+            false,
+            false,
+        ));
+        assert!(should_fallback_from_wgc(
+            Method::GraphicsCapture,
+            false,
+            s(5),
+            true,
+            false,
+            false,
+        ));
+        // A share that has ever delivered a frame through WGC is NEVER switched (still desktop, paused game,
+        // secondary monitor during fullscreen, or sleep).
+        assert!(!should_fallback_from_wgc(
+            Method::GraphicsCapture,
+            true,
+            s(60),
+            true,
+            false,
+            false,
+        ));
+        // A minimized or cloaked window is never switched while hidden.
+        assert!(!should_fallback_from_wgc(
+            Method::GraphicsCapture,
+            false,
+            s(10),
+            true,
+            true,
+            false,
+        ));
+        // A held share or closed source is not switched.
+        assert!(!should_fallback_from_wgc(
+            Method::GraphicsCapture,
+            false,
+            s(10),
+            true,
+            false,
+            true,
+        ));
+        assert!(!should_fallback_from_wgc(
+            Method::GraphicsCapture,
+            false,
+            s(10),
+            false,
+            false,
+            false,
+        ));
+        // Non-WGC backends never trigger a switch (no ping-pong).
+        for method in [Method::Duplication, Method::GdiDisplay, Method::WindowFallback] {
+            assert!(!should_fallback_from_wgc(
+                method,
+                false,
+                s(10),
+                true,
+                false,
+                false,
+            ));
+        }
+    }
+
+    #[test]
+    fn capture_policy_parses_fallback_seam_values() {
+        assert_eq!(CapturePolicy::parse(""), CapturePolicy::default());
+        assert_eq!(
+            CapturePolicy::parse("deny_wgc"),
+            CapturePolicy {
+                deny_wgc: true,
+                ..CapturePolicy::default()
+            }
+        );
+        assert_eq!(
+            CapturePolicy::parse("deny_wgc_dxgi"),
+            CapturePolicy {
+                deny_wgc: true,
+                fail_duplication: true,
+                ..CapturePolicy::default()
+            }
+        );
+        assert_eq!(
+            CapturePolicy::parse("stale_wgc"),
+            CapturePolicy {
+                stale_wgc: true,
+                ..CapturePolicy::default()
+            }
+        );
+    }
+
+    #[test]
+    fn display_fallback_chain_tries_wgc_then_duplication_then_gdi() {
+        let cancel = AtomicBool::new(false);
+        let display = SourceId::Display(1);
+        assert_eq!(
+            fallback_chain(Method::GraphicsCapture, display, true),
+            vec![Method::GraphicsCapture, Method::Duplication, Method::GdiDisplay]
+        );
+        assert_eq!(
+            fallback_chain(Method::Duplication, display, true),
+            vec![Method::Duplication, Method::GraphicsCapture, Method::GdiDisplay]
+        );
+
+        // WGC refused -> lands on Duplication.
+        let mut tried = Vec::new();
+        let chosen = run_fallback_chain(
+            &fallback_chain(Method::GraphicsCapture, display, true),
+            display,
+            26_100,
+            None,
+            &cancel,
+            |m| {
+                tried.push(m);
+                match m {
+                    Method::GraphicsCapture => Err(Error::WindowsCaptureDenied),
+                    Method::Duplication => Ok(m),
+                    _ => unreachable!(),
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(chosen, Method::Duplication);
+        assert_eq!(tried, vec![Method::GraphicsCapture, Method::Duplication]);
+
+        // WGC refused + Duplication fails -> lands on GdiDisplay.
+        tried.clear();
+        let chosen = run_fallback_chain(
+            &fallback_chain(Method::GraphicsCapture, display, true),
+            display,
+            26_100,
+            None,
+            &cancel,
+            |m| {
+                tried.push(m);
+                match m {
+                    Method::GraphicsCapture => Err(Error::WindowsCaptureDenied),
+                    Method::Duplication => Err(Error::unavailable("dxgi refused")),
+                    Method::GdiDisplay => Ok(m),
+                    _ => unreachable!(),
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(chosen, Method::GdiDisplay);
+        assert_eq!(
+            tried,
+            vec![Method::GraphicsCapture, Method::Duplication, Method::GdiDisplay]
+        );
+
+        // Every method fails after WGC refusal -> WindowsCaptureDenied.
+        let err = run_fallback_chain::<()>(
+            &fallback_chain(Method::GraphicsCapture, display, true),
+            display,
+            26_100,
+            None,
+            &cancel,
+            |m| match m {
+                Method::GraphicsCapture => Err(Error::WindowsCaptureDenied),
+                _ => Err(Error::unavailable("failed")),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::WindowsCaptureDenied), "{err:?}");
+
+        // Every method fails WITHOUT WGC refusal -> concrete Unavailable error, not WindowsCaptureDenied.
+        let err = run_fallback_chain::<()>(
+            &fallback_chain(Method::GraphicsCapture, display, true),
+            display,
+            26_100,
+            None,
+            &cancel,
+            |_| Err(Error::unavailable("hardware missing")),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Unavailable(_)), "{err:?}");
+    }
+
+    #[test]
+    fn window_fallback_chain_orders_wgc_then_fallback_and_starts_in_fallback_on_build_19045() {
+        let cancel = AtomicBool::new(false);
+        let window = SourceId::Window(1);
+
+        // Build 19045 starts directly in WindowFallback (never invokes WGC).
+        let win10_initial = duplication::method(19_045, window, true);
+        assert_eq!(win10_initial, Method::WindowFallback);
+        assert_eq!(
+            fallback_chain(win10_initial, window, true),
+            vec![Method::WindowFallback]
+        );
+
+        // Build 26100 tries WGC then WindowFallback.
+        let win11_initial = duplication::method(26_100, window, true);
+        assert_eq!(win11_initial, Method::GraphicsCapture);
+        let chain = fallback_chain(win11_initial, window, true);
+        assert_eq!(chain, vec![Method::GraphicsCapture, Method::WindowFallback]);
+
+        let mut tried = Vec::new();
+        let chosen = run_fallback_chain(&chain, window, 26_100, None, &cancel, |m| {
+            tried.push(m);
+            match m {
+                Method::GraphicsCapture => Err(Error::WindowsCaptureDenied),
+                Method::WindowFallback => Ok(m),
+                _ => unreachable!(),
+            }
+        })
+        .unwrap();
+        assert_eq!(chosen, Method::WindowFallback);
+        assert_eq!(tried, vec![Method::GraphicsCapture, Method::WindowFallback]);
+
+        // Both WGC refusal and WindowFallback failure -> WindowsCaptureDenied.
+        let err = run_fallback_chain::<()>(&chain, window, 26_100, None, &cancel, |m| match m {
+            Method::GraphicsCapture => Err(Error::WindowsCaptureDenied),
+            _ => Err(Error::unavailable("window fallback failed")),
+        })
+        .unwrap_err();
+        assert!(matches!(err, Error::WindowsCaptureDenied), "{err:?}");
+    }
+
+    #[test]
+    fn window_fallback_on_covered_window_delivers_target_color_and_never_uses_dxgi_crop() {
+        use windows::Win32::UI::WindowsAndMessaging::WS_EX_NOACTIVATE;
+
+        let _lock = gdi::gdi_test_lock();
+        gdi::tests::on_hidden_desktop(move || {
+            // Green target window covered by a red opaque window on top.
+            let host = gdi::tests::PumpedWindowHost::spawn(vec![
+                gdi::tests::TestWindowSpec {
+                    x: 40,
+                    y: 40,
+                    w: 160,
+                    h: 120,
+                    rgb: (0, 220, 0),
+                    ex_style: WS_EX_NOACTIVATE,
+                },
+                gdi::tests::TestWindowSpec {
+                    x: 40,
+                    y: 40,
+                    w: 160,
+                    h: 120,
+                    rgb: (220, 0, 0),
+                    ex_style: WS_EX_NOACTIVATE,
+                },
+            ]);
+            let source = SourceId::Window(host.hwnds[0].0 as usize as u64);
+            let cancel = AtomicBool::new(false);
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Frame>(2);
+            let capture = Capture::prepare_with_policy(
+                StartParams {
+                    source,
+                    cursor: false,
+                    fps: 30,
+                    policy: CapturePolicy {
+                        deny_wgc: true,
+                        fail_duplication: false,
+                        ..CapturePolicy::default()
+                    },
+                },
+                &cancel,
+                || true,
+                move |frame| {
+                    let _ = tx.try_send(frame);
+                },
+                || {},
+            )
+            .expect("window fallback should start when WGC is denied");
+            assert_eq!(capture.method(), Method::WindowFallback);
+            capture.begin_frames().expect("begin frames");
+
+            let frame = rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("expected live frame from window fallback");
+            assert_eq!((frame.width, frame.height), (160, 120));
+            assert!(frame.gpu.is_none());
+            let center = ((frame.height / 2) * frame.width + (frame.width / 2)) as usize * 4;
+            let (b, g, r) = (frame.data[center], frame.data[center + 1], frame.data[center + 2]);
+            assert!(
+                g > 180 && r < 40 && b < 40,
+                "expected green target pixels, got BGRA=({b},{g},{r})"
+            );
+            drop(capture);
+
+            // Disabling GDI on a window share fails even when `fail_duplication: false`, proving window fallback
+            // never falls back to cropped DXGI desktop duplication (and surfaces WindowsCaptureDenied after WGC denial).
+            let err = Capture::prepare_with_policy(
+                StartParams {
+                    source,
+                    cursor: false,
+                    fps: 30,
+                    policy: CapturePolicy {
+                        deny_wgc: true,
+                        fail_duplication: false,
+                        fail_gdi: true,
+                        ..CapturePolicy::default()
+                    },
+                },
+                &cancel,
+                || true,
+                |_| {},
+                || {},
+            )
+            .err()
+            .expect("window fallback must fail without GDI instead of using DXGI crop");
+            if duplication::os_build() >= duplication::GRAPHICS_CAPTURE_MIN_BUILD {
+                assert!(matches!(err, Error::WindowsCaptureDenied), "{err:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn capture_denial_is_distinct_from_an_unavailable_source() {
+        use windows::Win32::Foundation::{E_ACCESSDENIED, E_FAIL};
+        let denied = windows::core::Error::from_hresult(E_ACCESSDENIED);
+        let failed = windows::core::Error::from_hresult(E_FAIL);
+        assert!(matches!(refusal(&denied), Error::WindowsCaptureDenied));
+        assert!(matches!(refusal(&failed), Error::Unavailable(_)));
+    }
 
     #[test]
     fn a_window_capture_never_turns_cursor_capture_off() {
@@ -4581,6 +8103,18 @@ mod tests {
     }
 
     #[test]
+    fn a_window_with_no_first_picture_retries_early_then_at_the_normal_interval() {
+        let step = |ms, n| opening_window_step(Duration::from_millis(ms), n);
+        assert_eq!(step(749, 0), None);
+        assert_eq!(step(750, 0), Some(Stale::Repaint));
+        assert_eq!(step(1_999, 1), None);
+        assert_eq!(step(2_000, 1), Some(Stale::Reset));
+        assert_eq!(step(6_999, 2), None);
+        assert_eq!(step(7_000, 2), Some(Stale::Reset));
+        assert_eq!(step(12_000, 3), Some(Stale::Reset));
+    }
+
+    #[test]
     fn a_stale_source_is_repainted_after_five_seconds_then_reset_every_five() {
         let s = Duration::from_secs;
         assert_eq!(GRAPHICS_CAPTURE_STALE, s(5));
@@ -4667,6 +8201,233 @@ mod tests {
         }
     }
 
+    /// Use an offscreen window on the composited desktop. Other desktops
+    /// cannot create WGC sessions. Paint exactly once before capture begins.
+    #[test]
+    #[ignore = "requires WGC and a desktop, captures only the test's own window"]
+    fn a_still_window_keeps_its_opening_picture_until_delivery_begins() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GetSystemMetrics, LWA_ALPHA, SM_CXVIRTUALSCREEN,
+            SM_XVIRTUALSCREEN, SetLayeredWindowAttributes, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+        };
+        struct TestWindow(HWND);
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                // SAFETY: this thread owns the window and destroys it only once.
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+        // Keep the synthetic window outside every connected display, on the
+        // compositor's desktop. Do not take focus or cover a running app.
+        // SAFETY: read-only queries of virtual desktop dimensions.
+        let right =
+            unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+        // SAFETY: a system class with constant UTF-16 names. The owned
+        // window stays alive until the capture has been dropped.
+        let window = TestWindow(
+            unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+                    windows::core::w!("STATIC"),
+                    windows::core::w!("Gravecord capture test"),
+                    WS_POPUP | WS_VISIBLE,
+                    right + 128,
+                    16,
+                    400,
+                    300,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("test window"),
+        );
+        // DWM can skip ordinary GDI surfaces outside the virtual screen.
+        // A fully opaque layered window has a backing bitmap even there.
+        // Paint it once and leave it unchanged while the encoder starts.
+        use windows::Win32::Graphics::{
+            Dwm::DwmFlush,
+            Gdi::{GetDC, PatBlt, ReleaseDC, UpdateWindow, WHITENESS},
+        };
+        // SAFETY: only draw to our own window with its own device context,
+        // and release it here on the thread that acquired it.
+        unsafe {
+            SetLayeredWindowAttributes(window.0, Default::default(), 255, LWA_ALPHA)
+                .expect("opaque test bitmap");
+            let _ = UpdateWindow(window.0);
+            let dc = GetDC(Some(window.0));
+            assert!(!dc.0.is_null());
+            let painted = PatBlt(dc, 0, 0, 400, 300, WHITENESS);
+            let _ = ReleaseDC(Some(window.0), dc);
+            assert!(painted.as_bool());
+            DwmFlush().expect("present the synthetic window");
+        }
+        assert!(!is_window_minimized_or_cloaked(window.0));
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        let capture = Capture::prepare_with(
+            Method::GraphicsCapture,
+            StartParams {
+                source: SourceId::Window(window.0.0 as usize as u64),
+                cursor: false,
+                fps: 30,
+                policy: CapturePolicy::default(),
+            },
+            &AtomicBool::new(false),
+            || true,
+            move |frame| {
+                let light = frame
+                    .data
+                    .chunks_exact(4)
+                    .any(|px| px[0] > 128 && px[1] > 128 && px[2] > 128);
+                let _ = send.try_send((frame.width, frame.height, light));
+            },
+            || {},
+        )
+        .expect("prepare test window");
+        for _ in 0..15 {
+            capture.pump_events();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let Backend::GraphicsCapture { counts, .. } = &capture.backend else {
+            panic!("expected window capture")
+        };
+        assert_eq!(counts.callbacks.load(Ordering::Acquire), 0);
+        assert!(receive.try_recv().is_err());
+        capture.begin_frames().expect("start delivery");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            capture.pump_events();
+            if let Ok((w, h, light)) = receive.recv_timeout(Duration::from_millis(20)) {
+                assert!(w > 0 && h > 0 && w <= 400 && h <= 300 && light);
+                println!("window capture after warmup {w}x{h}");
+                return;
+            }
+        }
+        panic!(
+            "no opening picture, callbacks={}, unavailable={}, read errors={}",
+            counts.callbacks.load(Ordering::Relaxed),
+            counts.unavailable.load(Ordering::Relaxed),
+            counts.errors.load(Ordering::Relaxed)
+        );
+    }
+
+    fn primary_display() -> SourceId {
+        use windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTOPRIMARY;
+        // SAFETY: read-only monitor handle query returning the primary display.
+        let monitor = unsafe { MonitorFromWindow(HWND::default(), MONITOR_DEFAULTTOPRIMARY) };
+        SourceId::Display(monitor.0 as usize as u64)
+    }
+
+    /// The first frame of `method` on the primary display, with the capture that delivered it.
+    fn first_frame(method: Method, cursor: bool) -> (Capture, Frame) {
+        let (send, receive) = std::sync::mpsc::sync_channel::<Frame>(1);
+        let cancel = AtomicBool::new(false);
+        let capture = Capture::prepare_with(
+            method,
+            StartParams {
+                source: primary_display(),
+                cursor,
+                fps: 30,
+                policy: CapturePolicy::default(),
+            },
+            &cancel,
+            || true,
+            move |frame| {
+                let _ = send.try_send(frame);
+            },
+            || {},
+        )
+        .expect("prepare capture");
+        capture.begin_frames().expect("capture starts");
+        let frame = receive
+            .recv_timeout(Duration::from_secs(3))
+            .expect("a first frame");
+        (capture, frame)
+    }
+
+    /// A display duplicated through DXGI: no Windows Graphics Capture session, so no border, and a full-size picture
+    /// with the pointer painted in.
+    #[test]
+    #[ignore = "duplicates the primary display"]
+    fn a_duplicated_display_delivers_pictures_without_a_capture_session() {
+        let (capture, frame) = first_frame(Method::Duplication, true);
+        assert_eq!(capture.method(), Method::Duplication);
+        assert_eq!(capture.border_required(), None);
+        assert!(frame.width > 0 && frame.height > 0);
+        assert_eq!(
+            frame.data.len(),
+            frame.width as usize * frame.height as usize * 4
+        );
+        println!(
+            "DUPLICATION_OK {}x{} build={}",
+            frame.width,
+            frame.height,
+            duplication::os_build()
+        );
+    }
+
+    /// A duplicated display also feeds the zero-copy NV12 path the hardware encoder reads.
+    #[test]
+    #[ignore = "duplicates the primary display"]
+    fn a_duplicated_display_converts_to_nv12_on_the_gpu() {
+        let (send, receive) = std::sync::mpsc::sync_channel::<Frame>(4);
+        let cancel = AtomicBool::new(false);
+        let capture = Capture::prepare_with(
+            Method::Duplication,
+            StartParams {
+                source: primary_display(),
+                cursor: true,
+                fps: 30,
+                policy: CapturePolicy::default(),
+            },
+            &cancel,
+            || true,
+            move |frame| {
+                let _ = send.try_send(frame);
+            },
+            || {},
+        )
+        .expect("prepare capture");
+        capture.begin_frames().expect("capture starts");
+        assert_eq!(capture.method(), Method::Duplication);
+        assert!(capture.set_gpu_output(Some((1280, 720))));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut gpu = None;
+        while gpu.is_none() && Instant::now() < deadline {
+            if let Ok(frame) = receive.recv_timeout(Duration::from_millis(500))
+                && frame.gpu.is_some()
+            {
+                gpu = Some(frame);
+            }
+        }
+        let frame = gpu.expect("an NV12 frame");
+        let mut nv12 = Vec::new();
+        capture
+            .read_nv12_frame(frame.gpu.as_ref().expect("gpu frame"), &mut nv12)
+            .expect("NV12 readback");
+        assert_eq!(nv12.len(), 1280 * 720 * 3 / 2);
+        drop(frame);
+        println!("DUPLICATION_NV12_OK");
+    }
+
+    /// Windows Graphics Capture on a build with `IsBorderRequired` reads the property back as off.
+    #[test]
+    #[ignore = "captures the primary display"]
+    fn a_graphics_capture_session_runs_without_its_border() {
+        if !duplication::border_property_present() {
+            println!("BORDER_SKIP: IsBorderRequired is not present on this build");
+            return;
+        }
+        let (capture, _frame) = first_frame(Method::GraphicsCapture, false);
+        assert_eq!(capture.method(), Method::GraphicsCapture);
+        assert_eq!(capture.border_required(), Some(false));
+        println!("BORDER_OFF build={}", duplication::os_build());
+    }
+
     /// The first frames of the primary display: each one handed over is the picture that just arrived, so its
     /// arrival time is fresh when it is delivered.
     #[test]
@@ -4721,7 +8482,10 @@ mod tests {
 
         // SDR white at configured white level (2.5 scRGB = 200 nits) stays bright
         let sdr_white = tonemap_scrgb_pixel(2.5, 2.5, 2.5, 2.5);
-        assert!(sdr_white[0] >= 244 && sdr_white[0] < 255, "sdr_white={sdr_white:?}");
+        assert!(
+            sdr_white[0] >= 244 && sdr_white[0] < 255,
+            "sdr_white={sdr_white:?}"
+        );
 
         // Bright HDR highlights compress monotonically below/up to 255 without clipping below SDR white
         let hdr_4x = tonemap_scrgb_pixel(10.0, 10.0, 10.0, 2.5);
@@ -4873,7 +8637,11 @@ mod tests {
             let out = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), 16).to_vec();
             context.Unmap(&staging, 0);
             // Output format is B8G8R8A8_UNORM.
-            assert_eq!(&out[0..4], &[255, 255, 255, 255], "+Inf should map to white");
+            assert_eq!(
+                &out[0..4],
+                &[255, 255, 255, 255],
+                "+Inf should map to white"
+            );
             assert_eq!(&out[4..8], &[0, 0, 0, 255], "NaN should map to black");
             assert_eq!(&out[8..12], &[0, 0, 0, 255], "-Inf should map to black");
             assert_eq!(
@@ -5006,6 +8774,7 @@ mod tests {
         };
         let hlsl = HlslNv12Converter::new(&device).expect("init HlslNv12Converter");
         let mut pipeline = GpuNv12Pipeline {
+            capture_id: 0,
             out_width: 640,
             out_height: 360,
             backend: Nv12Backend::Hlsl(hlsl),
@@ -5057,6 +8826,7 @@ mod tests {
         // HD (`height >= 720`) switches the HLSL fallback cleanly to BT.709 studio range: pure red ~(63, 102, 240).
         let hlsl_hd = HlslNv12Converter::new(&device).expect("init HlslNv12Converter HD");
         let mut hd_pipeline = GpuNv12Pipeline {
+            capture_id: 0,
             out_width: 1280,
             out_height: 720,
             backend: Nv12Backend::Hlsl(hlsl_hd),
@@ -5083,13 +8853,22 @@ mod tests {
         };
         let mut packed_hd = Vec::new();
         unsafe {
-            read_nv12_texture(&device, &context, gpu_hd.texture(), 1280, 720, &mut packed_hd)
-                .expect("readback hd nv12");
+            read_nv12_texture(
+                &device,
+                &context,
+                gpu_hd.texture(),
+                1280,
+                720,
+                &mut packed_hd,
+            )
+            .expect("readback hd nv12");
         }
         let pic_hd = Picture::from_bytes(1280, 720, Layout::Nv12, packed_hd);
         let red_hd = sample_decoded_yuv(&pic_hd, 640, 360);
         assert!(
-            red_hd.0.abs_diff(63) <= 1 && red_hd.1.abs_diff(102) <= 1 && red_hd.2.abs_diff(240) <= 1,
+            red_hd.0.abs_diff(63) <= 1
+                && red_hd.1.abs_diff(102) <= 1
+                && red_hd.2.abs_diff(240) <= 1,
             "expected BT.709 studio red ~(63, 102, 240), got {red_hd:?}"
         );
     }
@@ -5228,14 +9007,19 @@ mod tests {
                 assert!(first.is_none(), "initial prime must not block");
                 let mut preview = None;
                 for _ in 0..40 {
-                    if let Some(pic) = unsafe { vpe.step_nonblocking(&context, &gpu) }.expect("poll preview") {
+                    if let Some(pic) =
+                        unsafe { vpe.step_nonblocking(&context, &gpu) }.expect("poll preview")
+                    {
                         preview = Some(pic);
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(2));
                 }
                 let preview = preview.expect("vpe preview");
-                assert_eq!((preview.width, preview.height, preview.layout), (320, 180, Layout::Rgba));
+                assert_eq!(
+                    (preview.width, preview.height, preview.layout),
+                    (320, 180, Layout::Rgba)
+                );
                 let pbytes = preview.cpu_bytes().expect("preview bytes");
                 let tl = (40 * 320 + 40) * 4;
                 assert!(
@@ -5585,6 +9369,27 @@ mod tests {
     #[test]
     #[ignore = "exercises separate capture/encode ID3D11Devices, shared NT NV12 slots, and dual fences on real GPU"]
     fn separate_capture_and_encode_devices_share_nt_nv12_with_dual_fences() {
+        exercise_shared_nv12(false, (640, 360));
+    }
+
+    #[test]
+    #[ignore = "requires hardware H.264, HEVC and two D3D11 devices, uses only synthetic textures"]
+    fn codec_switches_and_converter_recovery_preserve_gpu_input() {
+        exercise_shared_nv12(true, (1920, 1044));
+    }
+
+    #[test]
+    #[ignore = "requires hardware H.264 at 2560x1420 and two D3D11 devices, uses only synthetic textures"]
+    fn changing_quality_releases_and_reopens_the_encoder_on_a_fresh_thread() {
+        // Actual dimensions from #251, including the source and its rounded 1080p fit.
+        for size in [(1920, 1064), (2560, 1420), (1920, 1064)] {
+            std::thread::spawn(move || exercise_shared_nv12(false, size))
+                .join()
+                .expect("capture thread shut down");
+        }
+    }
+
+    fn exercise_shared_nv12(switch_codecs: bool, (w, h): (u32, u32)) {
         let (cap_device, cap_context) = create_device().expect("capture create_device");
         let cap_dxgi: IDXGIDevice = cap_device.cast().expect("IDXGIDevice");
         let (adapter_luid, adapter_vendor) = adapter_identity(&cap_dxgi);
@@ -5607,7 +9412,8 @@ mod tests {
         let manager = unsafe {
             let mut reset_token = 0u32;
             let mut mgr: Option<IMFDXGIDeviceManager> = None;
-            MFCreateDXGIDeviceManager(&mut reset_token, &mut mgr).expect("MFCreateDXGIDeviceManager");
+            MFCreateDXGIDeviceManager(&mut reset_token, &mut mgr)
+                .expect("MFCreateDXGIDeviceManager");
             let mgr = mgr.expect("manager non-null");
             mgr.ResetDevice(&bridge.encode_device, reset_token)
                 .expect("ResetDevice(encode_device)");
@@ -5615,7 +9421,6 @@ mod tests {
         };
         let manager_raw = manager.as_raw() as usize;
 
-        let (w, h) = (640u32, 360u32);
         let mut red_bgra = vec![0u8; (w * h * 4) as usize];
         let mut blue_bgra = vec![0u8; (w * h * 4) as usize];
         for px in red_bgra.chunks_exact_mut(4) {
@@ -5627,9 +9432,7 @@ mod tests {
         let tex_red = make_bgra_texture(&cap_device, w, h, &red_bgra);
         let tex_blue = make_bgra_texture(&cap_device, w, h, &blue_bgra);
 
-        let share_sync = bridge
-            .capture_sync(&cap_context)
-            .expect("capture_sync");
+        let share_sync = bridge.capture_sync(&cap_context).expect("capture_sync");
         let mut pipeline =
             GpuNv12Pipeline::new_with_share(&cap_device, &cap_context, w, h, Some(share_sync))
                 .expect("shared GpuNv12Pipeline");
@@ -5644,6 +9447,147 @@ mod tests {
             profile: crate::encode::Profile::Main,
             content: crate::encode::Content::Screen,
         };
+        let crop = Crop {
+            x: 0,
+            y: 0,
+            width: w,
+            height: h,
+        };
+        if switch_codecs {
+            // Reuse one capture pool for H.264 -> HEVC -> H.264. Then
+            // rebuild the converter on the same fence, as after a fallback.
+            use crate::VideoCodec::{H264, Hevc};
+            let mut previous_ready = 0;
+            for (phase, codec) in [H264, Hevc, H264, Hevc].into_iter().enumerate() {
+                if phase == 3 {
+                    let share = bridge.capture_sync(&cap_context).expect("capture sync");
+                    pipeline = GpuNv12Pipeline::new_with_share(
+                        &cap_device,
+                        &cap_context,
+                        w,
+                        h,
+                        Some(share),
+                    )
+                    .expect("rebuilt converter");
+                }
+                let mut encoder = crate::encode::Encoder::new_with_d3d11(
+                    crate::encode::Config { codec, ..cfg },
+                    Some(120),
+                    adapter_luid,
+                    adapter_vendor,
+                    Some(manager_raw),
+                )
+                .expect("open hardware codec");
+                assert!(encoder.uses_d3d11(), "{codec:?} requires GPU input");
+                let mut out = Vec::new();
+                let began = std::time::Instant::now();
+                for idx in 0..12u64 {
+                    bridge.poll_releases();
+                    let src = if idx < 6 { &tex_red } else { &tex_blue };
+                    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                    let gpu = loop {
+                        // SAFETY: synthetic BGRA textures and the context share cap_device.
+                        let frame = unsafe {
+                            pipeline.convert(&cap_device, &cap_context, src, (w, h), crop)
+                        }
+                        .expect("NV12 conversion");
+                        if let Some(frame) = frame {
+                            // SAFETY: signal on the same capture context and submit immediately.
+                            unsafe {
+                                pipeline.signal_ready_for_encode(&frame);
+                                cap_context.Flush();
+                            }
+                            break frame;
+                        }
+                        assert!(std::time::Instant::now() < deadline, "NV12 pool stalled");
+                        std::thread::sleep(Duration::from_millis(1));
+                        bridge.poll_releases();
+                    };
+                    let ready = gpu.ready_value();
+                    assert!(
+                        ready > previous_ready,
+                        "ready fence regressed {previous_ready} -> {ready}"
+                    );
+                    previous_ready = ready;
+                    let enc_tex = bridge.stage_for_encode(&gpu);
+                    let at = Duration::from_micros((phase as u64 * 12 + idx) * 16_667);
+                    let unit = encoder
+                        .encode_d3d11_at(&enc_tex, idx == 0, at)
+                        .expect("encode");
+                    bridge.mark_encoded(&gpu.slot);
+                    out.extend(unit);
+                }
+                for _ in 0..100 {
+                    if out.len() == 12 {
+                        break;
+                    }
+                    out.extend(encoder.take_pending_output().expect("drain"));
+                    bridge.poll_releases();
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                assert!(encoder.uses_d3d11());
+                assert_eq!(out.len(), 12, "{codec:?} pictures");
+                assert!(out[0].keyframe, "{codec:?} must open on a keyframe");
+                assert!(out.iter().all(|u| !u.data.is_empty()));
+                let elapsed = began.elapsed();
+                drop(encoder);
+                assert!(out.windows(2).all(|units| units[0].at < units[1].at));
+                let mut samples = Vec::new();
+                let mut gpu_frames = 0;
+                let opened = if phase < 2 {
+                    crate::decode::LiveDecoder::new(codec)
+                } else {
+                    crate::decode::LiveDecoder::new_live_gpu(codec, adapter_luid)
+                };
+                match opened {
+                    Ok(mut decoder) => {
+                        if codec == Hevc {
+                            // An IDR without an SPS must not open a decoder at a guessed size.
+                            let irap = [0, 0, 0, 1, crate::hevc::NAL_IDR_W_RADL << 1, 1, 0xdd];
+                            assert!(matches!(
+                                decoder.decode(&irap),
+                                Err(crate::decode::DecodeError::NeedKeyframe)
+                            ));
+                            assert!(decoder.needs_keyframe());
+                        }
+                        for unit in &out {
+                            if let Some(picture) =
+                                decoder.decode(&unit.data).expect("switch picture")
+                            {
+                                assert_eq!((picture.width, picture.height), (w, h));
+                                gpu_frames += usize::from(picture.is_gpu());
+                                samples.push(sample_decoded_yuv(&picture, w / 2, h / 2));
+                            }
+                        }
+                        assert!(
+                            samples.len() >= 8,
+                            "{codec:?} decoded only {} pictures",
+                            samples.len()
+                        );
+                        let first = samples[0];
+                        let last = samples.last().unwrap();
+                        assert!(
+                            first.2 > 210 && last.1 > 210,
+                            "{codec:?} red to blue: {samples:?}"
+                        );
+                    }
+                    // The Windows HEVC decoder is optional even on a PC with an HEVC encoder.
+                    Err(error)
+                        if codec == Hevc && !crate::decode::probe_decode_capabilities().hevc =>
+                    {
+                        println!("HEVC decode unavailable: {error}");
+                    }
+                    Err(error) => panic!("cannot decode {codec:?}: {error}"),
+                }
+                println!(
+                    "codec={codec:?} phase={phase} nv12={} ready={previous_ready} elapsed_ms={} decoded={} gpu_frames={gpu_frames}",
+                    out.len(),
+                    elapsed.as_millis(),
+                    samples.len()
+                );
+            }
+            return;
+        }
         let mut encoder = crate::encode::Encoder::new_with_d3d11(
             cfg,
             Some(120),
@@ -5657,12 +9601,6 @@ mod tests {
             "hardware encoder must accept dedicated encode device manager"
         );
 
-        let crop = Crop {
-            x: 0,
-            y: 0,
-            width: w,
-            height: h,
-        };
         let mut units = Vec::new();
         let mut reused_cycles = 0usize;
         for idx in 0..16u64 {
@@ -5723,21 +9661,27 @@ mod tests {
         );
         let mut decoder = crate::decode::Decoder::new().expect("decoder");
         let mut decoded = Vec::new();
+        let (red_y, blue_y) = if crate::picture::is_hd_bt709(h) {
+            (63, 32)
+        } else {
+            (82, 41)
+        };
         for (ui, u) in units.iter().enumerate() {
             let pic = decoder
                 .decode(&u.data)
                 .expect("decode unit")
                 .expect("decoded frame");
+            assert_eq!((pic.width, pic.height), (w, h));
             let yuv = sample_decoded_yuv(&pic, w / 2, h / 2);
             if ui < 8 {
                 assert!(
-                    yuv.0.abs_diff(82) <= 12 && yuv.2 > 215,
-                    "frame {ui} expected BT.601 red, got {yuv:?} (cross-device fence race!)"
+                    yuv.0.abs_diff(red_y) <= 12 && yuv.2 > 215,
+                    "frame {ui} expected red, got {yuv:?} (cross-device fence race!)"
                 );
             } else {
                 assert!(
-                    yuv.0.abs_diff(41) <= 12 && yuv.1 > 215,
-                    "frame {ui} expected BT.601 blue, got {yuv:?} (cross-device fence race!)"
+                    yuv.0.abs_diff(blue_y) <= 12 && yuv.1 > 215,
+                    "frame {ui} expected blue, got {yuv:?} (cross-device fence race!)"
                 );
             }
             decoded.push(yuv);
@@ -5745,7 +9689,7 @@ mod tests {
         let red_yuv = decoded[0];
         let blue_yuv = decoded[15];
         println!(
-            "SEPARATE_DEVICE_SHARED_NT_OK cap_prio={prio} enc_prio={enc_prio} shared_slots={} local_slots={} reused_cycles={reused_cycles} units={} keyframes={} red={red_yuv:?} blue={blue_yuv:?} ready_done={} release_done={}",
+            "SEPARATE_DEVICE_SHARED_NT_OK size={w}x{h} cap_prio={prio} enc_prio={enc_prio} shared_slots={} local_slots={} reused_cycles={reused_cycles} units={} keyframes={} red={red_yuv:?} blue={blue_yuv:?} ready_done={} release_done={}",
             pipeline.slots.len(),
             bridge.local_pool.len(),
             units.len(),
@@ -5801,7 +9745,9 @@ mod tests {
             size,
         )
         .expect("CreateFreeThreaded");
-        let session = pool.CreateCaptureSession(&item).expect("CreateCaptureSession");
+        let session = pool
+            .CreateCaptureSession(&item)
+            .expect("CreateCaptureSession");
         if session.SetIsBorderRequired(false).is_err() {
             println!("WGC_SKIP: SetIsBorderRequired(false) unsupported");
             let _ = session.Close();
@@ -5917,8 +9863,34 @@ mod tests {
             size.Height,
             unique_ptrs.len()
         );
-        assert!(recreate_res.is_ok(), "pool.Recreate failed: {recreate_res:?}");
+        assert!(
+            recreate_res.is_ok(),
+            "pool.Recreate failed: {recreate_res:?}"
+        );
         assert!(converted >= 1, "expected at least 1 WGC frame");
-        assert!(post_recreate >= 1, "expected at least 1 WGC frame after Recreate");
+        assert!(
+            post_recreate >= 1,
+            "expected at least 1 WGC frame after Recreate"
+        );
+    }
+
+    #[test]
+    fn display_presence_survives_monitor_handle_change_and_detects_unplug() {
+        let display1: Vec<u16> = r"\\.\DISPLAY1".encode_utf16().collect();
+        let display2: Vec<u16> = r"\\.\DISPLAY2".encode_utf16().collect();
+        let active = [(200, display1.as_slice()), (201, display2.as_slice())];
+
+        // Unchanged handle and device name: present.
+        assert!(display_is_present(200, Some(&display1), &active));
+        // Mode switch replaced HMONITOR 100 with 200 while \\.\DISPLAY1 stayed attached: present.
+        assert!(display_is_present(100, Some(&display1), &active));
+        // Display 2 unplugged (only display 1 left): absent.
+        let only_primary = [(200, display1.as_slice())];
+        assert!(!display_is_present(201, Some(&display2), &only_primary));
+        // Old handle reused by another display while our device name is gone: absent.
+        assert!(!display_is_present(200, Some(&display2), &only_primary));
+        // Without a recorded device name, fall back to matching the original HMONITOR.
+        assert!(display_is_present(200, None, &only_primary));
+        assert!(!display_is_present(100, None, &only_primary));
     }
 }

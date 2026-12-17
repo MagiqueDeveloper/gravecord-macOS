@@ -166,7 +166,9 @@ impl Root {
             let mut style = editor_style();
             style.size = 16.;
             style.line_height = 20.;
-            Editor::new(style, cx)
+            let mut editor = Editor::new(style, cx);
+            editor.set_scrolling_single_line();
+            editor
         });
         let events = cx.subscribe(&field, |this, ed, event: &EditorEvent, cx| {
             match event {
@@ -382,7 +384,13 @@ impl Root {
                             .bg(color("--input-background-default"))
                             .flex()
                             .items_center()
-                            .child(jump.field.clone()),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .child(jump.field.clone()),
+                            ),
                     ),
                     None => nav.child(
                         div()

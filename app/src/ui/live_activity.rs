@@ -2025,6 +2025,7 @@ pub(crate) enum ActivityMenuAction {
     },
     InviteToListen {
         target_user: Id,
+        session_id: Option<String>,
         party_id: Option<String>,
     },
     Join {
@@ -2116,6 +2117,7 @@ pub(crate) fn build_activity_menu_items(ctx: &ActivityMenuCtx) -> Vec<ActivityMe
                 disabled: false,
                 action: ActivityMenuAction::InviteToListen {
                     target_user: ctx.target_user_id,
+                    session_id: field(act, "session_id").map(str::to_owned),
                     party_id,
                 },
             });
@@ -2323,7 +2325,7 @@ impl Root {
         cx.notify();
     }
 
-    /// Module `308368` / `468389`: sends a JOIN (`1`), LISTEN (`3`), or JOIN_REQUEST (`5` Ask to Join)
+    /// Module `308368` / `468389`: sends a JOIN (`1`) or JOIN_REQUEST (`5` Ask to Join)
     /// activity invite message to a DM or channel.
     pub(super) fn send_activity_invite(
         &mut self,

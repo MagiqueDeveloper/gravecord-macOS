@@ -261,6 +261,19 @@ fn token_of(body: &Value) -> Option<Token> {
         .map(Token::new)
 }
 
+/// Strips formatting characters from typed or pasted MFA codes: hyphens and whitespace for backup codes (`xxxx-xxxx`
+/// as Discord prints them, matching module 397404's `replace(/-/g, "")`), whitespace for TOTP/SMS codes (`123 456`).
+pub fn normalize_mfa_code(kind: MfaKind, code: &str) -> String {
+    match kind {
+        MfaKind::Backup => code
+            .chars()
+            .filter(|ch| *ch != '-' && !ch.is_whitespace())
+            .collect(),
+        MfaKind::Totp | MfaKind::Sms => code.chars().filter(|ch| !ch.is_whitespace()).collect(),
+        MfaKind::WebAuthn => code.to_owned(),
+    }
+}
+
 impl AuthApi {
     /// `base` is the REST root, `pin::API_BASE` outside tests.
     pub fn new(base: impl Into<String>, identity: Identity) -> Result<Self, dc_http::Error> {
@@ -587,13 +600,16 @@ impl AuthApi {
         challenge: &MfaChallenge,
         captcha: Option<&CaptchaAnswer>,
     ) -> Result<Token, Failure> {
-        let body = json!({
-            "code": code,
-            "ticket": challenge.ticket,
-            "login_source": null,
-            "gift_code_sku_id": null,
-            "login_instance_id": challenge.login_instance_id,
-        });
+        let code = normalize_mfa_code(kind, code);
+        let mut body = serde_json::Map::new();
+        body.insert("code".to_owned(), json!(code));
+        body.insert("ticket".to_owned(), json!(challenge.ticket));
+        body.insert("login_source".to_owned(), Value::Null);
+        body.insert("gift_code_sku_id".to_owned(), Value::Null);
+        if let Some(instance_id) = &challenge.login_instance_id {
+            body.insert("login_instance_id".to_owned(), json!(instance_id));
+        }
+        let body = Value::Object(body);
         let route = format!("/auth/mfa/{}", kind.route());
         let (status, answer) = match self.post(&route, &body, captcha, None).await {
             Ok(answer) => answer,
@@ -930,6 +946,21 @@ mod tests {
         assert!(!format!("{found:?}").contains("SECRET-TICKET"));
         assert!(PasskeyChallenge::parse(&json!({"challenge": "x"})).is_none());
         assert!(PasskeyChallenge::parse(&json!({"challenge": "", "ticket": "t"})).is_none());
+    }
+
+    #[test]
+    fn mfa_code_normalization_strips_hyphens_for_backup_and_spaces_for_codes() {
+        assert_eq!(normalize_mfa_code(MfaKind::Backup, "abcd-1234"), "abcd1234");
+        assert_eq!(
+            normalize_mfa_code(MfaKind::Backup, " abcd - 1234 \n"),
+            "abcd1234"
+        );
+        assert_eq!(normalize_mfa_code(MfaKind::Totp, "123 456"), "123456");
+        assert_eq!(normalize_mfa_code(MfaKind::Sms, " 654 321 "), "654321");
+        assert_eq!(
+            normalize_mfa_code(MfaKind::WebAuthn, "{\"id\":\"a-b\"}"),
+            "{\"id\":\"a-b\"}"
+        );
     }
 
     #[test]

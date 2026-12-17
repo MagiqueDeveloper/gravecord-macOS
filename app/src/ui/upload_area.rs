@@ -328,6 +328,10 @@ impl Root {
         shift: bool,
         cx: &mut Context<Self>,
     ) {
+        // A read-only composer takes no files, and a Shift drop sends nothing.
+        if self.new_thread.is_none() && self.composer_disabled() {
+            return;
+        }
         // `preventUnwantedDrop` of module 65593: a drop holding anything but files (a folder) is refused with
         // "Invalid file type" unless AutoZipper is active to pack folders and targeted extensions.
         let raw_paths = paths.paths();

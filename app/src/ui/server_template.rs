@@ -68,6 +68,11 @@ impl Root {
                     style.line_height = 21.;
                 }
                 let mut editor = Editor::new(style, cx);
+                if text_area {
+                    editor.set_max_height(px(3. * 21.));
+                } else {
+                    editor.set_scrolling_single_line();
+                }
                 editor.set_placeholder(placeholder);
                 editor
             })
@@ -315,7 +320,7 @@ impl Root {
                 .px(px(if height > 40. { 10. } else { 12. }))
                 .when(height <= 40., |this| this.flex().items_center())
                 .when(height > 40., |this| this.pt(px(12.)))
-                .child(div().w_full().child(field))
+                .child(div().w_full().min_w(px(0.)).overflow_hidden().child(field))
         };
         let actions: AnyElement = match &template {
             None => {

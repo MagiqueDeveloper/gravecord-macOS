@@ -546,10 +546,11 @@ pub(crate) fn play_external_cached(cache_name: &str, url: &str, volume: f32) -> 
 }
 
 /// Fetches (and disk-caches) a full-length audio track (up to 10 minutes via `decode_attachment`) and loops it
-/// with live-adjustable gain (`Handle::set_live_gain`) until stopped.
+/// with live-adjustable gain (`Handle::set_live_gain`) until stopped, or until the account session ends.
 pub(crate) fn play_external_loop(cache_name: &str, url: &str, initial_gain: f32) -> Handle {
     let handle = Handle::new();
     handle.set_live_gain(initial_gain);
+    keep_loop(session(), &handle);
     if streamer_sounds_disabled()
         || storage::is_capture_run()
         || std::env::var_os("GRAVECORD_INERT").is_some()
@@ -733,13 +734,104 @@ pub fn play(sound: &str) -> Handle {
     play_with(sound, 1.0, Output::Default)
 }
 
-/// Loops a call ring sound (`call_ringing` / `call_calling`) at full volume (`1.0`) unless disabled.
-pub fn play_ring_loop(sound: &str) -> Option<Handle> {
+/// Loops a call ring sound (`call_ringing` / `call_calling`) at full volume (`1.0`) unless disabled. `session` is the
+/// account session that asks ([`session`]): a session that has ended starts nothing, and the loop stops when its
+/// session ends ([`end_session`]).
+pub fn play_ring_loop(sound: &str, session: u64) -> Option<Handle> {
+    if session != self::session() {
+        debug!(sound, "ring sound of an ended session");
+        return None;
+    }
     if is_sound_disabled(sound) {
         debug!(sound, "ring sound switched off");
         return None;
     }
-    Some(play_inner(sound, 1.0, Output::Default, true))
+    let handle = play_inner(sound, 1.0, Output::Default, true);
+    keep_loop(session, &handle);
+    Some(handle)
+}
+
+// ----- looping sounds and the account session -----
+
+/// The looping sounds of the account sessions: each loop belongs to the session it was started in, and ending that
+/// session (Log Out, Switch Accounts, Add Account, a refused login) stops all of them. The official client gets the
+/// same from `LOGOUT`: its socket closes, `CONNECTION_CLOSED` empties `CallStore` (module 470710) and the ring loop of
+/// module 413528 stops, and the incoming ring's hook (module 596339) stops its sound when the app view goes.
+pub struct Loops {
+    session: u64,
+    kept: Vec<(u64, Handle)>,
+}
+
+impl Default for Loops {
+    fn default() -> Self {
+        Self {
+            session: 1,
+            kept: Vec::new(),
+        }
+    }
+}
+
+impl Loops {
+    /// The session running now.
+    pub fn session(&self) -> u64 {
+        self.session
+    }
+
+    /// Keeps `handle` as a loop of `session`. A loop of a session that has already ended is stopped at once and
+    /// false is returned. Loops that finished are forgotten.
+    pub fn keep(&mut self, session: u64, handle: &Handle) -> bool {
+        self.kept
+            .retain(|(_, kept)| !kept.is_stopped() && !kept.is_finished());
+        if session != self.session {
+            handle.stop();
+            return false;
+        }
+        self.kept.push((session, handle.clone()));
+        true
+    }
+
+    /// The session ends: every loop kept stops, and the next session begins.
+    pub fn end(&mut self) {
+        for (_, handle) in self.kept.drain(..) {
+            handle.stop();
+        }
+        self.session = self.session.wrapping_add(1).max(1);
+    }
+
+    /// How many loops are kept and still running.
+    #[cfg(test)]
+    pub fn running(&self) -> usize {
+        self.kept
+            .iter()
+            .filter(|(_, handle)| !handle.is_stopped() && !handle.is_finished())
+            .count()
+    }
+}
+
+fn loops() -> &'static Mutex<Loops> {
+    static LOOPS: OnceLock<Mutex<Loops>> = OnceLock::new();
+    LOOPS.get_or_init(Mutex::default)
+}
+
+/// The account session running now; a looping sound started under it stops when it ends.
+pub fn session() -> u64 {
+    loops().lock().map_or(0, |loops| loops.session())
+}
+
+fn keep_loop(session: u64, handle: &Handle) {
+    if let Ok(mut loops) = loops().lock() {
+        loops.keep(session, handle);
+    }
+}
+
+/// The account session ended: every looping sound of it stops (the ring, music of an open dialog), the Preview Sound
+/// link's sound stops, and a loop asked for under the ended session never starts.
+pub fn end_session() {
+    if let Ok(mut loops) = loops().lock() {
+        loops.end();
+    }
+    stop_preview();
+    set_current_user(None);
 }
 
 /// Pre-fetches core voice, stream, and ring sounds in the background once per process when audio is active.
@@ -1117,6 +1209,47 @@ mod tests {
         switches.all = true;
         assert!(switches.is_disabled("deafen") && !switches.is_on("deafen"));
         assert_eq!(switches.disabled, ["unmute"]);
+    }
+
+    #[test]
+    fn ending_the_session_stops_its_loops() {
+        let mut loops = Loops::default();
+        let first = loops.session();
+        let (ring, music) = (Handle::new(), Handle::new());
+        assert!(loops.keep(first, &ring));
+        assert!(loops.keep(first, &music));
+        assert_eq!(loops.running(), 2);
+        loops.end();
+        assert!(ring.is_stopped() && music.is_stopped());
+        assert_eq!(loops.running(), 0);
+        assert_ne!(loops.session(), first, "the next session has its own id");
+    }
+
+    #[test]
+    fn a_loop_of_an_ended_session_never_runs() {
+        let mut loops = Loops::default();
+        let old = loops.session();
+        loops.end();
+        let late = Handle::new();
+        assert!(!loops.keep(old, &late), "the old session's view asked late");
+        assert!(late.is_stopped());
+        assert_eq!(loops.running(), 0);
+        let current = Handle::new();
+        assert!(loops.keep(loops.session(), &current));
+        assert!(!current.is_stopped());
+    }
+
+    #[test]
+    fn stopped_loops_are_forgotten() {
+        let mut loops = Loops::default();
+        let session = loops.session();
+        let stopped = Handle::new();
+        loops.keep(session, &stopped);
+        stopped.stop();
+        let next = Handle::new();
+        loops.keep(session, &next);
+        assert_eq!(loops.kept.len(), 1);
+        assert_eq!(loops.running(), 1);
     }
 
     #[test]

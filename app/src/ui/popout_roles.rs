@@ -395,7 +395,7 @@ impl Root {
             let mut input = Editor::new(style, cx);
             input.set_keeps_text(true);
             input.set_reports_all_edits(true);
-            input.set_single_line(true);
+            input.set_scrolling_single_line();
             input.set_placeholder(dc_intl::t("XPGZXP").to_owned());
             input
         });
@@ -591,7 +591,13 @@ impl Root {
                     .px(px(10.))
                     .flex()
                     .items_center()
-                    .child(open.input.clone()),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .child(open.input.clone()),
+                    ),
             )
             .child(
                 // `listBox_b5PEJH` (`941030`, `E.Ei` `auto_tqapBM`): rows past the fifth scroll inside with an 8px thumb

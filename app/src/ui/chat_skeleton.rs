@@ -200,16 +200,32 @@ fn line(group: &Group, index: usize, compact: bool, spacing: f32, rem: f32) -> A
     .into_any_element()
 }
 
+/// Whether a channel's messages are only what the gateway brought while no page of it was loaded: its window was never
+/// filled by a page (`hasFetched`) and is not `ready`. The official store takes no `MESSAGE_CREATE` into such a window
+/// (module 596344 returns while `!ready`), so its chat shows the loading placeholders until the first page; listing
+/// those few messages instead drew a nearly empty conversation and the history popped in around them a moment later.
+pub(super) fn gateway_only(window: Option<&dc_state::message_window::ChannelWindow>) -> bool {
+    window.is_some_and(|window| !window.ready && !window.has_fetched)
+}
+
 impl Root {
+    /// The open channel's messages are only what the gateway brought before its first page ([`gateway_only`]).
+    pub(super) fn chat_gateway_only(&self) -> bool {
+        self.channel
+            .is_some_and(|channel| gateway_only(self.stores.windows.get(&channel)))
+    }
+
     /// The open channel is on its first load: its window is not ready, still has older messages to fetch and holds
-    /// none (`hasMoreBefore` and an empty list), and no error stopped the load.
+    /// none (`hasMoreBefore` and an empty list, or only messages the gateway brought before any page), and no error
+    /// stopped the load.
     fn chat_loading(&self) -> Option<Id> {
         let channel = self.channel?;
-        let empty = self
-            .stores
-            .messages
-            .get(&channel)
-            .is_none_or(|list| list.is_empty());
+        let empty = self.chat_gateway_only()
+            || self
+                .stores
+                .messages
+                .get(&channel)
+                .is_none_or(|list| list.is_empty());
         let loading = self
             .stores
             .windows
@@ -371,5 +387,110 @@ mod tests {
         }
         // Compact keeps every group: K = 10 at this height (855 / 65 = 13.2 -> 14, * 1.05 -> 15).
         assert_eq!(specs(1000., true, 16., &mut rng).len(), 15);
+    }
+}
+
+/// A DM opened after the gateway brought it a message, before any page of it was loaded.
+#[cfg(all(test, feature = "capture"))]
+mod open_tests {
+    use super::super::{Root, Row};
+    use crate::net::request_channel;
+    use dc_state::message_window::ChannelWindow;
+    use gpui::{Entity, VisualTestContext};
+    use serde_json::{Value, json};
+
+    const ME: u64 = 1;
+    const OTHER: u64 = 14;
+    const DM: u64 = 501;
+
+    fn message(id: u64) -> Value {
+        json!({
+            "id": id.to_string(), "channel_id": DM.to_string(), "content": format!("m{id}"), "type": 0,
+            "timestamp": "2026-12-12T10:00:00.000000+00:00",
+            "author": {"id": OTHER.to_string(), "username": "other", "discriminator": "0"},
+            "attachments": [], "embeds": [], "mentions": [],
+        })
+    }
+
+    fn root(cx: &mut gpui::TestAppContext) -> (Entity<Root>, &mut VisualTestContext) {
+        let (requests, _queue) = request_channel();
+        let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+        let (root, cx) = cx.add_window_view(|_, cx| Root::new(requests, updates, cx));
+        root.update(cx, |root, cx| {
+            root.stores.dispatch(
+                "READY",
+                &json!({
+                    "user": {"id": ME.to_string(), "username": "me"},
+                    "guilds": [],
+                    "private_channels": [{
+                        "id": DM.to_string(), "type": 1, "last_message_id": "900",
+                        "recipients": [{"id": OTHER.to_string(), "username": "other"}],
+                    }],
+                }),
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+        (root, cx)
+    }
+
+    fn listed(root: &Entity<Root>, cx: &mut VisualTestContext) -> (usize, bool) {
+        cx.update(|_, cx| {
+            let root = root.read(cx);
+            let messages = root
+                .rows
+                .iter()
+                .filter(|row| matches!(row, Row::Message { .. }))
+                .count();
+            (messages, root.chat_loading().is_some())
+        })
+    }
+
+    #[test]
+    fn only_a_window_no_page_ever_filled_is_gateway_only() {
+        assert!(!super::gateway_only(None));
+        assert!(super::gateway_only(Some(&ChannelWindow::default())));
+        let mut window = ChannelWindow::default();
+        window.has_fetched = true;
+        // A page drawn, then a new gateway session made it stale: still listed.
+        assert!(!super::gateway_only(Some(&window)));
+        window.has_fetched = false;
+        window.ready = true;
+        assert!(!super::gateway_only(Some(&window)));
+    }
+
+    /// The DM shows its loading placeholders, not the message alone with the history popping in above it, until its
+    /// first page comes; then the page and the message are listed together.
+    #[test]
+    fn a_dm_with_only_a_gateway_message_waits_for_its_page() {
+        // The root view is deeper than the default test thread's stack in a debug build.
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| a_dm_with_only_a_gateway_message_waits_for_its_page_body(&mut gpui::TestAppContext::single()))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn a_dm_with_only_a_gateway_message_waits_for_its_page_body(cx: &mut gpui::TestAppContext) {
+        let (root, cx) = root(cx);
+        root.update(cx, |root, cx| {
+            root.stores.dispatch("MESSAGE_CREATE", &message(901));
+            root.select_home(Some(DM));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(listed(&root, cx), (0, true), "placeholders, no rows");
+
+        root.update(cx, |root, cx| {
+            let page = Value::Array((850..=900).rev().map(message).collect());
+            root.stores.load_messages(DM, &page);
+            root.rebuild_rows();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let (rows, loading) = listed(&root, cx);
+        assert!(!loading);
+        assert!(rows >= 51, "the page and what came since: {rows}");
     }
 }

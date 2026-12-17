@@ -179,12 +179,26 @@ pub(crate) fn take_full_paint(window_id: u64) -> bool {
     })
 }
 
+/// The bit a region reads presences under (`dc_state::presence::reading`).
+pub(crate) fn reader_bit(kind: Kind) -> u32 {
+    1 << kind as u32
+}
+
+/// The regions whose bits are set in `readers`.
+pub(crate) fn kinds_of(readers: u32) -> Vec<Kind> {
+    ALL.iter()
+        .copied()
+        .filter(|kind| readers & reader_bit(*kind) != 0)
+        .collect()
+}
+
 fn id_of(kind: Kind) -> Option<EntityId> {
     IDS.with(|ids| ids.borrow().1.get(kind as usize).copied())
 }
 
 /// Redraws only the listed region kinds when all of them are cached and created; returns `false` if the caller
 /// should fall back to notifying the main view.
+#[track_caller]
 pub(crate) fn wake_kinds(cx: &mut App, kinds: &[Kind]) -> bool {
     if kinds.is_empty() {
         return false;
@@ -218,7 +232,10 @@ pub(crate) fn view_named(name: &str) -> Option<EntityId> {
 
 /// Redraws these views on the next frame and nothing else (the main view renders every frame anyway, as their
 /// parent). The main view itself is woken through its pulse, so what it alone draws does not redraw every region.
+#[track_caller]
 pub(crate) fn wake_views(cx: &mut App, views: &[EntityId]) {
+    #[cfg(feature = "capture")]
+    crate::perf::tally_at("wake", std::panic::Location::caller());
     let root = IDS.with(|ids| ids.borrow().0);
     let pulse = PULSE.get();
     for view in views {
@@ -238,7 +255,10 @@ fn wake_target(view: EntityId, root: Option<EntityId>, pulse: Option<EntityId>) 
 /// composer, the typing line, the layers above the regions). A notify of the main view itself redraws every region
 /// (they observe it); the pulse is a child view of it, and gpui renders a notified view's ancestors again without
 /// telling their observers.
+#[track_caller]
 pub(crate) fn wake_main(cx: &mut App) {
+    #[cfg(feature = "capture")]
+    crate::perf::tally_at("wake_main", std::panic::Location::caller());
     match PULSE.get() {
         Some(pulse) => cx.notify(pulse),
         None => notify_root(cx),
@@ -247,6 +267,7 @@ pub(crate) fn wake_main(cx: &mut App) {
 
 /// Redraws the Shop's scroller and the main view's own drawing (the Shop's header, its dialogs and menus), and none
 /// of the other regions: for a Shop picture that arrived.
+#[track_caller]
 pub(crate) fn wake_shop(cx: &mut App) {
     if wake_kinds(cx, &[Kind::Shop]) {
         wake_main(cx);
@@ -256,7 +277,10 @@ pub(crate) fn wake_shop(cx: &mut App) {
 }
 
 /// Notifies every region (the main view's observers do the same on its own notify).
+#[track_caller]
 pub(crate) fn notify_all(cx: &mut App) {
+    #[cfg(feature = "capture")]
+    crate::perf::tally_at("wake_all", std::panic::Location::caller());
     let ids = IDS.with(|ids| ids.borrow().1.clone());
     for id in ids {
         cx.notify(id);
@@ -264,7 +288,10 @@ pub(crate) fn notify_all(cx: &mut App) {
 }
 
 /// Notifies the main view (`Root`) so all observed regions render on the next frame (producing a full paint).
+#[track_caller]
 pub(crate) fn notify_root(cx: &mut App) {
+    #[cfg(feature = "capture")]
+    crate::perf::tally_at("wake_root", std::panic::Location::caller());
     if let Some(root) = IDS.with(|ids| ids.borrow().0) {
         cx.notify(root);
     }
@@ -272,6 +299,7 @@ pub(crate) fn notify_root(cx: &mut App) {
 
 /// Redraws the main view, and with it every region, on the next frame: for a measure taken while painting that
 /// changes what the regions build.
+#[track_caller]
 pub(crate) fn notify_root_next_frame(window: &mut Window) {
     if let Some(root) = IDS.with(|ids| ids.borrow().0) {
         window.on_next_frame(move |_, cx| cx.notify(root));
@@ -287,6 +315,7 @@ pub(crate) fn note_drawn() {
 
 /// A frame timer of an animated thing fired: redraws the views it was drawn in and nothing else. When it was drawn
 /// where no view was known, or nowhere, the whole window is redrawn.
+#[track_caller]
 pub(crate) fn wake(cx: &mut App) {
     let drawn: Vec<Option<EntityId>> = DRAWN.with(|drawn| drawn.borrow_mut().drain().collect());
     let root = IDS.with(|ids| ids.borrow().0);
@@ -336,6 +365,7 @@ impl Render for Region {
         };
         let cached = enabled(self.kind);
         let entity_id = cx.entity_id();
+        crate::latency::region_rendered();
         RENDERED.with(|rendered| rendered.borrow_mut().insert(entity_id));
         SWEPT_RENDERED.with(|rendered| rendered.borrow_mut().insert(entity_id));
         if cached {
@@ -344,6 +374,8 @@ impl Render for Region {
             motion::leave_view();
         }
         let kind = self.kind;
+        // A presence this area asks for is one it shows: an update of it redraws the area (`presence_readers`).
+        let _reading = dc_state::presence::reading(reader_bit(kind));
         let content = match self.root.upgrade() {
             Some(root) => root.update(cx, |root, cx| {
                 let content = root.render_region(kind, window, cx);
@@ -433,6 +465,7 @@ pub(crate) fn style_of(kind: Kind) -> StyleRefinement {
         // `title_LnjVAX`: the bar across the window.
         Kind::Titlebar => style.flex_none().w_full().h(px(32.)),
         // `wrapper_5dqHTG` of the server rail.
+        Kind::Rail if super::horizontal_rail().is_some() => style.flex_none().w_full().h(px(72.)),
         Kind::Rail => style.flex_none().w(px(72.)).h_full(),
         // The channel list and the direct message list, default 303 wide.
         Kind::Sidebar => style_of_sidebar(303.),
@@ -491,6 +524,30 @@ pub(crate) fn chat_fade_extent(typing_gradient: bool, at_bottom: bool) -> (f32, 
         (true, true) => (32., 8.),
         (true, false) => (96., 72.),
     }
+}
+
+/// The docked form overlaps the message list. Typing and slowmode need
+/// the extra space of the solid part of the typing gradient even when
+/// a theme moves the input below the list.
+fn chat_clip_inset(detached: bool, height: f32, solid_at: f32) -> f32 {
+    (height - solid_at).max(if detached { 0. } else { 16. })
+}
+
+/// A second coat of translucent panel colour leaves a bright or dark
+/// stripe across the input. Clip the rows and their hit boxes instead.
+/// Give the list its original height so scroll position and anchoring
+/// stay stable as the typing row comes and goes.
+fn clipped_rows(rows: impl IntoElement, inset: f32) -> AnyElement {
+    if inset <= 0. {
+        return rows.into_any_element();
+    }
+    div()
+        .absolute()
+        .inset_0()
+        .bottom(px(inset))
+        .overflow_hidden()
+        .child(div().absolute().inset_0().bottom(px(-inset)).child(rows))
+        .into_any_element()
 }
 
 impl Root {
@@ -559,9 +616,12 @@ impl Root {
                         #[cfg(feature = "capture")]
                         let _row = crate::perf::Timer::row();
                         // The rows are built while the list is prepared, after the region's own render ended.
+                        let _reading = enabled(Kind::Messages)
+                            .then(|| dc_state::presence::reading(reader_bit(Kind::Messages)));
                         if enabled(Kind::Messages) {
                             motion::enter_view(window.current_view());
                         }
+                        let _rows = crate::latency::MessageRows::enter();
                         let row = this.row(index, cx);
                         let row = this.arrival_row(index, row);
                         let row = this.departure_row(index, row, cx);
@@ -575,48 +635,58 @@ impl Root {
                 let skeleton = self.chat_skeleton(f32::from(window.viewport_size().height));
                 let (height, solid_at) =
                     chat_fade_extent(self.messages_typing_gradient(), self.is_at_bottom());
-                let bottom_fade = match super::settings::client_theme::fade_cover(
-                    "--background-base-lower",
-                    solid_at,
-                ) {
-                    // Under a colour theme the scroller itself is masked (`gradientDefault_8AE1Qq`,
-                    // `typingGradient*`): the rows fade into the surface behind them, scrollbar included.
-                    Some(cover) => div()
-                        .parity("chat-bottom-gradient")
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .bottom_0()
-                        .h(px(height))
-                        .child(cover),
-                    // `chatGradientBase_8AE1Qq` (module 33176): 16px in from the right, clear to
-                    // `--background-base-lower` at `solid_at` and solid below it.
-                    None => {
-                        let fade_to = super::color("--background-base-lower");
-                        let fade_from = gpui::Rgba { a: 0., ..fade_to };
-                        div()
-                            .parity("chat-bottom-gradient")
-                            .absolute()
-                            .left_0()
-                            .right(px(16.))
-                            .bottom_0()
-                            .h(px(height))
-                            .bg(gpui::linear_gradient(
-                                180.,
-                                gpui::linear_color_stop(fade_from, 0.),
-                                gpui::linear_color_stop(fade_to, solid_at / height),
-                            ))
-                    }
-                };
-                div()
+                let chat = div()
                     .parity("messages")
                     .relative()
                     .flex_1()
                     .min_h(px(0.))
-                    .child(self.messages_entry(cx))
-                    .child(rows)
-                    .child(bottom_fade)
-                    .child(self.chat_thumb())
+                    .child(self.messages_entry(cx));
+                let chat = if let Some(cover) =
+                    super::settings::client_theme::fade_cover("--background-base-lower", solid_at)
+                {
+                    // A built-in colour theme masks the scrollbar as well.
+                    chat.child(rows).child(
+                        div()
+                            .parity("chat-bottom-gradient")
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .h(px(height))
+                            .child(cover),
+                    )
+                } else {
+                    // Match the actual panel, including a floating CSS panel.
+                    let layout = super::theme_layout();
+                    let fade_to = layout
+                        .map(super::theme_panel_fill)
+                        .unwrap_or_else(|| super::color("--background-base-lower"));
+                    if fade_to.a < 1. {
+                        let detached = self.detached_input(layout).is_some();
+                        chat.child(clipped_rows(
+                            rows,
+                            chat_clip_inset(detached, height, solid_at),
+                        ))
+                    } else {
+                        // chatGradientBase_8AE1Qq (33176) ends before the scrollbar.
+                        let fade_from = gpui::Rgba { a: 0., ..fade_to };
+                        chat.child(rows).child(
+                            div()
+                                .parity("chat-bottom-gradient")
+                                .absolute()
+                                .left_0()
+                                .right(px(16.))
+                                .bottom_0()
+                                .h(px(height))
+                                .bg(gpui::linear_gradient(
+                                    180.,
+                                    gpui::linear_color_stop(fade_from, 0.),
+                                    gpui::linear_color_stop(fade_to, solid_at / height),
+                                )),
+                        )
+                    }
+                };
+                chat.child(self.chat_thumb())
                     .children(skeleton)
                     .children(self.messages_load_error(cx))
                     .children(self.new_messages_bar(cx))
@@ -826,6 +896,20 @@ mod tests {
 
 #[cfg(test)]
 mod fade_tests {
+    #[test]
+    fn translucent_panels_protect_the_input_and_the_typing_row() {
+        for at_bottom in [true, false] {
+            let inset = |typing, detached| {
+                let (height, solid_at) = super::chat_fade_extent(typing, at_bottom);
+                super::chat_clip_inset(detached, height, solid_at)
+            };
+            assert_eq!(inset(false, false), 16.);
+            assert_eq!(inset(false, true), 0.);
+            assert_eq!(inset(true, false), 24.);
+            assert_eq!(inset(true, true), 24.);
+        }
+    }
+
     /// The three classes of module 33176: 16px clear to solid, and the typing row's 32px (solid from 8) and 96px
     /// (solid from 72).
     #[test]

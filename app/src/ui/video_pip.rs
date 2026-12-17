@@ -12,7 +12,8 @@
 //!   clear from 30% to 60%, black): the back arrow and the channel's name (Open in Theater: back to the call's
 //!   channel; so does a double click), the switcher between watched streams (module 6155: "Switch to {username}'s
 //!   Stream" for every other stream, when there are two or more), and at the bottom the person's name (`body-md`)
-//!   with, on the right 16px apart, the stream's settings (our own stream), Pop Out, Stop Streaming or Stop Watching
+//!   with, on the right 16px apart, a stream's viewers (the eye and their count, `stream_viewers.rs`), the stream's
+//!   settings (our own stream), Pop Out, Stop Streaming or Stop Watching
 //!   (a stream), or Disconnect (a camera). The controls fade out 1.8 seconds after the pointer stopped over the
 //!   window (`idle_qOjco6`).
 //! - Moved and resized as module 457864 does it: a press anywhere starts a drag once the pointer has gone over 3 px
@@ -44,8 +45,10 @@ const MAX_WIDTH: f32 = 960.;
 /// `I` of module 457864: the edge offsets of the corners.
 const TOP: f32 = 80.;
 /// Origami spring constants for PiP follow (`PIP_DRAG_SPRING`) and corner docking (`PIP_DOCK_SPRING`).
-const PIP_DRAG_SPRING: super::motion::SpringConfig = super::motion::SpringConfig::new(375., 25.);
-const PIP_DOCK_SPRING: super::motion::SpringConfig = super::motion::SpringConfig::new(230.2, 22.);
+pub(super) const PIP_DRAG_SPRING: super::motion::SpringConfig =
+    super::motion::SpringConfig::new(375., 25.);
+pub(super) const PIP_DOCK_SPRING: super::motion::SpringConfig =
+    super::motion::SpringConfig::new(230.2, 22.);
 const BOTTOM: f32 = 132.;
 const LEFT: f32 = 80.;
 const RIGHT: f32 = 80.;
@@ -55,7 +58,7 @@ const HANDLE_OUT: f32 = 7.;
 /// `timeout: 1800` of the idle wrapper.
 const IDLE: Duration = Duration::from_millis(1800);
 /// `persistKey` of `PictureInPictureStore` (module 334463).
-const STORE: &str = "PictureInPictureStore";
+pub(super) const STORE: &str = "PictureInPictureStore";
 
 /// `CUs` of module 652215: where the window docks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -68,7 +71,7 @@ pub(super) enum Corner {
 }
 
 impl Corner {
-    fn wire(self) -> &'static str {
+    pub(super) fn wire(self) -> &'static str {
         match self {
             Corner::TopLeft => "top-left",
             Corner::TopRight => "top-right",
@@ -77,7 +80,7 @@ impl Corner {
         }
     }
 
-    fn from_wire(value: &str) -> Option<Self> {
+    pub(super) fn from_wire(value: &str) -> Option<Self> {
         Some(match value {
             "top-left" => Corner::TopLeft,
             "top-right" => Corner::TopRight,
@@ -87,11 +90,11 @@ impl Corner {
         })
     }
 
-    fn right(self) -> bool {
+    pub(super) fn right(self) -> bool {
         matches!(self, Corner::TopRight | Corner::BottomRight)
     }
 
-    fn top(self) -> bool {
+    pub(super) fn top(self) -> bool {
         matches!(self, Corner::TopLeft | Corner::TopRight)
     }
 }
@@ -164,16 +167,64 @@ pub(super) fn resized(corner: Corner, start_width: f32, start_x: f32, x: f32) ->
 
 /// A press on the window, until it is let go.
 #[derive(Clone, Copy, Debug)]
-struct Drag {
+pub(super) struct Drag {
     start: (f32, f32),
     /// The pointer's offset from the window's corner.
     offset: (f32, f32),
     /// Where the window is drawn while dragged.
-    at: (f32, f32),
+    pub(super) at: (f32, f32),
     /// Past the 3 px threshold.
-    dragging: bool,
+    pub(super) dragging: bool,
     last: (f32, f32, Instant),
-    velocity: (f32, f32),
+    pub(super) velocity: (f32, f32),
+}
+
+impl Drag {
+    /// A press at `pointer` on a window whose top left corner is `at`.
+    pub(super) fn new(pointer: (f32, f32), at: (f32, f32)) -> Self {
+        Self {
+            start: pointer,
+            offset: (pointer.0 - at.0, pointer.1 - at.1),
+            at,
+            dragging: false,
+            last: (pointer.0, pointer.1, Instant::now()),
+            velocity: (0., 0.),
+        }
+    }
+
+    /// A move with the button held: past 3 px the window follows the pointer. Whether it is dragged now.
+    pub(super) fn follow(
+        &mut self,
+        pointer: (f32, f32),
+        size: (f32, f32),
+        max: (f32, f32),
+    ) -> bool {
+        let distance = (pointer.0 - self.start.0).powi(2) + (pointer.1 - self.start.1).powi(2);
+        if !self.dragging && distance > 9. {
+            self.dragging = true;
+            self.velocity = (0., 0.);
+            self.last = (pointer.0, pointer.1, Instant::now());
+        }
+        if !self.dragging {
+            return false;
+        }
+        // `handleDrag`: the speed between two moves, in px per ms.
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last.2).as_secs_f32() * 1000.;
+        if elapsed > 0. {
+            self.velocity = (
+                (pointer.0 - self.last.0) / elapsed,
+                (pointer.1 - self.last.1) / elapsed,
+            );
+            self.last = (pointer.0, pointer.1, now);
+        }
+        self.at = kept_inside(
+            (pointer.0 - self.offset.0, pointer.1 - self.offset.1),
+            size,
+            max,
+        );
+        true
+    }
 }
 
 /// The resize handle held.
@@ -395,14 +446,7 @@ impl Root {
     fn video_pip_press(&mut self, pointer: (f32, f32), max: (f32, f32)) {
         let (_, rect_at) = self.video_pip_rect(max);
         let at = self.video_pip.drawn_at.get().unwrap_or(rect_at);
-        self.video_pip.drag = Some(Drag {
-            start: pointer,
-            offset: (pointer.0 - at.0, pointer.1 - at.1),
-            at,
-            dragging: false,
-            last: (pointer.0, pointer.1, Instant::now()),
-            velocity: (0., 0.),
-        });
+        self.video_pip.drag = Some(Drag::new(pointer, at));
     }
 
     /// A move with the button held: the drag starts past 3 px, then the window follows; the handle resizes.
@@ -416,31 +460,7 @@ impl Root {
         let Some(drag) = self.video_pip.drag.as_mut() else {
             return false;
         };
-        let distance = (pointer.0 - drag.start.0).powi(2) + (pointer.1 - drag.start.1).powi(2);
-        if !drag.dragging && distance > 9. {
-            drag.dragging = true;
-            drag.velocity = (0., 0.);
-            drag.last = (pointer.0, pointer.1, Instant::now());
-        }
-        if !drag.dragging {
-            return false;
-        }
-        // `handleDrag`: the speed between two moves, in px per ms.
-        let now = Instant::now();
-        let elapsed = now.duration_since(drag.last.2).as_secs_f32() * 1000.;
-        if elapsed > 0. {
-            drag.velocity = (
-                (pointer.0 - drag.last.0) / elapsed,
-                (pointer.1 - drag.last.1) / elapsed,
-            );
-            drag.last = (pointer.0, pointer.1, now);
-        }
-        drag.at = kept_inside(
-            (pointer.0 - drag.offset.0, pointer.1 - drag.offset.1),
-            size,
-            max,
-        );
-        true
+        drag.follow(pointer, size, max)
     }
 
     /// The button let go: a drag docks at its corner, a resize snaps to 40 px.
@@ -783,8 +803,9 @@ impl Root {
         };
         let mut right: Vec<AnyElement> = Vec::new();
         if let OnScreen::Stream(owner) = on_screen {
-            // GAP: the viewers count of a stream (module 525788 compact) and our own stream's settings popout (module
-            // 352018) are not drawn here.
+            // `canSeeViewers`: who watches comes first (module 525788 compact). GAP: our own stream's settings popout
+            // (module 352018) is not drawn here.
+            right.extend(self.stream_viewers_compact(owner, channel, cx));
             if !own_stream {
                 right.push(self.video_pip_button(
                     "video-pip-popout",

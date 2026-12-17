@@ -110,13 +110,7 @@ impl Root {
                 .text_color(super::motion::rail::tile_foreground(&row_key, selected))
                 .child(dc_state::Guild::acronym_of(&guild.name)),
         };
-        div()
-            .relative()
-            .w(px(72.))
-            .h(px(40.))
-            .flex_none()
-            .flex()
-            .justify_center()
+        crate::ui::rail_folders::tile()
             .child(super::motion::rail::pill(&row_key, false, false))
             .child(super::motion::hover_probe(super::motion::rail::hover_key(
                 &row_key,

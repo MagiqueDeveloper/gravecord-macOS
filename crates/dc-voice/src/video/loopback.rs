@@ -89,12 +89,12 @@ pub(super) fn pair() -> (Dave, Dave) {
         alice
             .group_changed(29, &[&id[..], &commit].concat())
             .unwrap(),
-        5
+        Some(5)
     );
     assert_eq!(
         bob.group_changed(30, &[&id[..], &welcome].concat())
             .unwrap(),
-        5
+        Some(5)
     );
     alice.execute(5).unwrap();
     bob.execute(5).unwrap();

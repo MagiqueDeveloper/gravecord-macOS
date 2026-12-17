@@ -323,7 +323,7 @@ fn field_editor(
     cx: &mut Context<Editor>,
 ) -> Editor {
     let mut editor = Editor::new(style, cx);
-    editor.set_single_line(true);
+    editor.set_scrolling_single_line();
     editor.set_keeps_text(true);
     editor.set_placeholder(placeholder.to_owned());
     editor.set_text(text);
@@ -582,7 +582,7 @@ impl Root {
                 match invite_code(&text) {
                     Some(code) => {
                         self.add_server = None;
-                        self.open_invite_accept(code, cx);
+                        self.open_invite_accept(code, super::guild_join::location::JOIN_GUILD, cx);
                     }
                     None => {
                         if let Some(add) = self.add_server.as_mut() {
@@ -821,7 +821,7 @@ impl Root {
             })
             .flex()
             .items_center()
-            .child(div().flex_1().min_w(px(0.)).child(editor))
+            .child(div().flex_1().min_w(px(0.)).overflow_hidden().child(editor))
             .into_any_element()
     }
 
@@ -2059,7 +2059,13 @@ impl Root {
                             .bg(color("--input-background-default"))
                             .flex()
                             .items_center()
-                            .child(modal.name.clone()),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .child(modal.name.clone()),
+                            ),
                     ),
             )
             .when_some(modal.error.clone(), |col, err| {

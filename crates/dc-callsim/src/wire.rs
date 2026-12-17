@@ -12,8 +12,20 @@ use chacha20poly1305::{
 };
 
 pub(crate) const OPUS: u8 = 120;
-pub(crate) const H264: u8 = 101;
-pub(crate) const H264_RTX: u8 = 102;
+/// Video payload types as a client's codec table assigns them (`CodecTable` in `dc-voice/src/signal.rs`, after the
+/// official client): entry `i` of up to three codecs (AV1, H.265, H.264) sends media as `101 + 2 * i` and its
+/// retransmissions as `102 + 2 * i`. A machine that decodes AV1 and H.265 sends H.264 as 105, its RTX as 106.
+const VIDEO_PAYLOAD_TYPES: std::ops::RangeInclusive<u8> = 101..=106;
+
+/// A video payload type of some client's codec table, media or retransmission.
+pub(crate) fn is_video(payload_type: u8) -> bool {
+    VIDEO_PAYLOAD_TYPES.contains(&payload_type)
+}
+
+/// A video retransmission (RFC 4588) payload type.
+pub(crate) fn is_rtx(payload_type: u8) -> bool {
+    is_video(payload_type) && payload_type.is_multiple_of(2)
+}
 /// The transport-wide sequence number's one-byte extension id.
 pub(crate) const TRANSPORT_SEQUENCE: u8 = 5;
 const TAG: usize = 16;
@@ -115,7 +127,7 @@ impl Crypto {
             return None;
         }
         let payload_type = packet[1] & 0x7f;
-        if !matches!(payload_type, OPUS | H264 | H264_RTX) {
+        if payload_type != OPUS && !is_video(payload_type) {
             return None;
         }
         let csrc_end = 12 + usize::from(packet[0] & 15) * 4;
@@ -379,6 +391,8 @@ pub(crate) struct SourceStats {
     base: Option<u16>,
     cycles: u32,
     max: u16,
+    timestamp: u32,
+    pub timestamp_rewinds: u64,
     received: u64,
     expected_prior: u64,
     received_prior: u64,
@@ -395,6 +409,8 @@ impl SourceStats {
             base: None,
             cycles: 0,
             max: 0,
+            timestamp: 0,
+            timestamp_rewinds: 0,
             received: 0,
             expected_prior: 0,
             received_prior: 0,
@@ -411,6 +427,7 @@ impl SourceStats {
             None => {
                 self.base = Some(sequence);
                 self.max = sequence;
+                self.timestamp = timestamp;
             }
             Some(_) => {
                 let delta = sequence.wrapping_sub(self.max);
@@ -419,6 +436,12 @@ impl SourceStats {
                         self.cycles += 1 << 16;
                     }
                     self.max = sequence;
+                    // Count only sequence-forward packets. A fragment can have
+                    // the same timestamp, and both RTP counters can wrap.
+                    if (timestamp.wrapping_sub(self.timestamp) as i32) < 0 {
+                        self.timestamp_rewinds += 1;
+                    }
+                    self.timestamp = timestamp;
                 }
             }
         }
@@ -469,6 +492,16 @@ impl SourceStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_codec_table_payload_type_is_video_and_the_even_ones_are_retransmissions() {
+        // H.264 as the only codec, and as the third after AV1 and H.265.
+        for (media, rtx) in [(101, 102), (103, 104), (105, 106)] {
+            assert!(is_video(media) && !is_rtx(media), "{media}");
+            assert!(is_video(rtx) && is_rtx(rtx), "{rtx}");
+        }
+        assert!(!is_video(OPUS) && !is_video(100) && !is_video(107));
+    }
 
     #[test]
     fn what_the_server_seals_the_client_parses() {
@@ -525,6 +558,19 @@ mod tests {
             tampered[20] ^= 1;
             assert!(server.open_rtp(&tampered).is_none());
         }
+    }
+
+    #[test]
+    fn a_clock_rewind_is_distinct_from_a_late_packet_or_wrap() {
+        let mut stats = SourceStats::new(90_000);
+        let now = std::time::Instant::now();
+        stats.observe(65534, u32::MAX - 45, now);
+        stats.observe(65535, u32::MAX - 45, now);
+        stats.observe(0, 1000, now);
+        stats.observe(65535, u32::MAX - 45, now);
+        assert_eq!(stats.timestamp_rewinds, 0);
+        stats.observe(1, 30, now);
+        assert_eq!(stats.timestamp_rewinds, 1);
     }
 
     #[test]

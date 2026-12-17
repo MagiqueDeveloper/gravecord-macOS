@@ -277,7 +277,7 @@ impl Root {
             let mut editor = Editor::new(style, cx);
             editor.set_keeps_text(true);
             editor.set_reports_all_edits(true);
-            editor.set_single_line(true);
+            editor.set_scrolling_single_line();
             editor.set_placeholder(dc_intl::t("m1UwbP").to_owned());
             editor
         });
@@ -642,7 +642,7 @@ impl Root {
                             cx.stop_propagation();
                         }),
                     )
-                    .child(div().flex_1().min_w(px(0.)).child(editor))
+                    .child(div().flex_1().min_w(px(0.)).overflow_hidden().child(editor))
                     .into_any_element()
             } else {
                 div()

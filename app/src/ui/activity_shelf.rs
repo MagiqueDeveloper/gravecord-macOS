@@ -338,7 +338,8 @@ impl Root {
         };
         let _ = self.requests.send(Request::Fetch { key, route });
         let search = cx.new(|cx| {
-            let mut editor = Editor::new(editor_style(), cx);
+            let mut editor = Editor::search(editor_style(), cx);
+            editor.set_keeps_text(true);
             editor.set_placeholder(dc_intl::tr("Search").to_owned());
             editor
         });

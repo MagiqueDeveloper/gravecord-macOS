@@ -133,7 +133,8 @@ impl Root {
     /// The Games query field, made with the page.
     pub(super) fn new_games_query(cx: &mut Context<Self>) -> (Entity<Editor>, gpui::Subscription) {
         let field = cx.new(|cx| {
-            let mut editor = Editor::new(super::editor_style(), cx);
+            let mut editor = Editor::search(super::editor_style(), cx);
+            editor.set_keeps_text(true);
             editor.set_placeholder("Search for a game...".to_owned());
             editor
         });

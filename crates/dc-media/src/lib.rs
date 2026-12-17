@@ -14,6 +14,7 @@
 pub mod av1_obu;
 pub mod background;
 pub mod camera;
+pub mod clip_opus;
 pub mod decode;
 pub mod gpu;
 pub mod h264;
@@ -106,6 +107,11 @@ pub enum Error {
     #[cfg(target_os = "macos")]
     #[error("Allow Gravecord under System Settings > Privacy & Security > Screen & System Audio Recording.")]
     ScreenRecordingPermission,
+    /// Windows denied programmatic access to the selected screen or window.
+    #[error(
+        "Windows blocked screen capture. Check screen capture access in Windows privacy settings."
+    )]
+    WindowsCaptureDenied,
     /// The device or source is gone, busy, or blocked by the system.
     #[error("{0}")]
     Unavailable(String),

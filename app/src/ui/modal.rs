@@ -397,6 +397,24 @@ pub(super) fn render_with_input(
     render_sized(spec, 480., false, Some(input), None, cx)
 }
 
+/// Keep a single scroll viewport when a form limits its height even in a tall window.
+pub(super) fn render_with_limited_body(
+    spec: Spec,
+    input: AnyElement,
+    max_height: f32,
+    cx: &mut Context<Root>,
+) -> AnyElement {
+    render_sized_at(
+        spec,
+        480.,
+        false,
+        Some(input),
+        BodyLayout::Padded(Some(max_height)),
+        1,
+        cx,
+    )
+}
+
 /// `size-lg_dvN-MP`: the same dialog 680 wide (`max-width: 680px`), for plugins' `size="lg"` modals.
 pub(super) fn render_large(spec: Spec, cx: &mut Context<Root>) -> AnyElement {
     render_sized(spec, 680., false, None, None, cx)
@@ -428,7 +446,7 @@ pub(super) fn render_small_stacked(spec: Spec, cx: &mut Context<Root>) -> AnyEle
 
 /// The dialog above a layer that is still open under it (User Settings).
 pub(super) fn render_over_layers(spec: Spec, cx: &mut Context<Root>) -> AnyElement {
-    render_sized_at(spec, 480., false, None, BodyLayout::Padded, 4, cx)
+    render_sized_at(spec, 480., false, None, BodyLayout::Padded(None), 4, cx)
 }
 
 /// Centered edge-to-edge height-filled dialog above an open layer (`Select an Image` / `User Settings`,
@@ -448,8 +466,8 @@ fn tall_modal_height(viewport_height: f32) -> f32 {
 
 #[derive(Clone, Copy)]
 enum BodyLayout {
-    /// Standard padded scrollable body, centered with `56px` vertical margin.
-    Padded,
+    /// Standard scrollable body with an optional height limit including padding.
+    Padded(Option<f32>),
     /// Pinned `top` pixels from the top edge with fixed `height` and edge-to-edge body.
     Pinned { top: f32, height: f32 },
     /// Centered with `56px` vertical margin, fixed `height`, `pb(16.)`, and edge-to-edge flex body.
@@ -463,12 +481,20 @@ pub(super) fn render_with_input_over_layers(
     input: AnyElement,
     cx: &mut Context<Root>,
 ) -> AnyElement {
-    render_sized_at(spec, 480., false, Some(input), BodyLayout::Padded, 4, cx)
+    render_sized_at(
+        spec,
+        480.,
+        false,
+        Some(input),
+        BodyLayout::Padded(None),
+        4,
+        cx,
+    )
 }
 
 /// The small dialog above a popout that is still open under it (the inbox's Mark All as Read question).
 pub(super) fn render_small_over_popouts(spec: Spec, cx: &mut Context<Root>) -> AnyElement {
-    render_sized_at(spec, 400., false, None, BodyLayout::Padded, 4, cx)
+    render_sized_at(spec, 400., false, None, BodyLayout::Padded(None), 4, cx)
 }
 
 fn render_sized(
@@ -481,7 +507,7 @@ fn render_sized(
 ) -> AnyElement {
     let layout = match pinned {
         Some((top, height)) => BodyLayout::Pinned { top, height },
-        None => BodyLayout::Padded,
+        None => BodyLayout::Padded(None),
     };
     render_sized_at(spec, width, stacked, input, layout, 1, cx)
 }
@@ -499,12 +525,12 @@ fn render_sized_at(
     let voice_switch = spec.id == "voice-switch-channel";
     let pinned_bar = matches!(layout, BodyLayout::Pinned { .. }) && input.is_some();
     let fixed_height = match layout {
-        BodyLayout::Padded => None,
+        BodyLayout::Padded(_) => None,
         BodyLayout::Pinned { height, .. } | BodyLayout::Tall { height } => Some(height),
     };
     let pinned_top = match layout {
         BodyLayout::Pinned { top, .. } => Some(top),
-        BodyLayout::Padded | BodyLayout::Tall { .. } => None,
+        BodyLayout::Padded(_) | BodyLayout::Tall { .. } => None,
     };
     let close: std::rc::Rc<Handler> = std::rc::Rc::new(spec.close);
     let close_button = close.clone();
@@ -610,29 +636,32 @@ fn render_sized_at(
                         .child(subtitle)
                 })),
         )
-        .children(spec.body.map(|body| match layout {
-            BodyLayout::Pinned { .. } => {
-                div().flex_1().min_h(px(0.)).child(body).into_any_element()
+        .children(spec.body.map(|body| {
+            match layout {
+                BodyLayout::Pinned { .. } => {
+                    div().flex_1().min_h(px(0.)).child(body).into_any_element()
+                }
+                BodyLayout::Tall { .. } => div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(body)
+                    .into_any_element(),
+                BodyLayout::Padded(max_height) => div()
+                    .id(SharedString::from(format!("{}-body", spec.id)))
+                    .when_some(max_height, |this, h| this.max_h(px(h)))
+                    .flex_shrink_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .pt(px(16.))
+                    .pl(px(24.))
+                    .pr(px(24.))
+                    .child(body)
+                    .into_any_element(),
             }
-            BodyLayout::Tall { .. } => div()
-                .flex_1()
-                .min_h(px(0.))
-                .w_full()
-                .flex()
-                .flex_col()
-                .overflow_hidden()
-                .child(body)
-                .into_any_element(),
-            BodyLayout::Padded => div()
-                .id(SharedString::from(format!("{}-body", spec.id)))
-                .flex_shrink_1()
-                .min_h(px(0.))
-                .overflow_y_scroll()
-                .pt(px(16.))
-                .pl(px(24.))
-                .pr(px(24.))
-                .child(body)
-                .into_any_element(),
         }))
         // A dialog without buttons (Invite) ends with its body.
         .when(!buttons.is_empty(), |this| {

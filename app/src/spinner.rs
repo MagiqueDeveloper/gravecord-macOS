@@ -4,10 +4,12 @@
 //!
 //! Also keeps the lightweight MP4/H.264 box readers shared by `mp4_info`, `video_container`, and `gif_maker`.
 
+use crate::stored_frame::StoredFrame;
 use image::{AnimationDecoder, codecs::webp::WebPDecoder};
 #[cfg(test)]
 use openh264::formats::YUVSource;
 use std::io::Cursor;
+use std::sync::Arc;
 
 /// Embedded 200 x 200 @ 60 fps transparent animated WebP for the Gravecord splash spinner.
 const SPINNER_WEBP: &[u8] = include_bytes!("../assets/branding/gravecord/spinner.webp");
@@ -26,62 +28,65 @@ const ALPHA_FLOOR: f32 = 0.03;
 /// The clip's frame rate (60 fps).
 pub const FPS: f32 = 60.0;
 
-/// Frames of the loop: either full-color straight BGRA (`width * height * 4` bytes) or white alpha
-/// (`width * height` bytes) for legacy matte clips.
+/// Lossless BGRA frames. Repeated frames share one allocation.
 pub struct Clip {
-    pub width: u32,
-    pub height: u32,
-    pub frames: Vec<Vec<u8>>,
+    frames: Vec<Arc<StoredFrame>>,
 }
 
 impl Clip {
-    /// Frame `index` as straight BGRA, as gpui's atlas takes it.
-    pub fn bgra(&self, index: usize) -> Vec<u8> {
-        let frame = &self.frames[index];
-        let rgba_len = (self.width as usize)
-            .saturating_mul(self.height as usize)
-            .saturating_mul(4);
-        if frame.len() == rgba_len {
-            return frame.clone();
-        }
-        frame
-            .iter()
-            .flat_map(|alpha| [255, 255, 255, *alpha])
-            .collect()
+    pub(crate) fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// At most one 200×200 picture is expanded for upload when the visible
+    /// frame changes. The player already caches it until the next tick.
+    pub fn bgra(&self, index: usize) -> Option<image::RgbaImage> {
+        Some(self.frames.get(index)?.pixels()?.into_owned())
     }
 }
 
 fn gravecord_clip() -> Option<Clip> {
     let decoder = WebPDecoder::new(Cursor::new(SPINNER_WEBP)).ok()?;
-    let decoded = decoder.into_frames().collect_frames().ok()?;
-    let first = decoded.first()?;
-    let (width, height) = first.buffer().dimensions();
-    if width == 0 || height == 0 {
-        return None;
-    }
-    let mut frames = Vec::with_capacity(decoded.len());
-    for frame in decoded {
+    let mut compressor = zstd::bulk::Compressor::new(1).ok();
+    let mut frames = Vec::new();
+    // Decode and pack in one pass. Collecting the full animated WebP first
+    // leaves an entire loop of raw pixels resident during startup.
+    for decoded in decoder.into_frames() {
+        let frame = decoded.ok()?;
         let (num, den) = frame.delay().numer_denom_ms();
         let ms = if den == 0 {
-            0.0
+            0.
         } else {
             num as f32 / den as f32
         };
-        let repeats = ((ms * FPS / 1000.0).round() as usize).max(1);
-        let mut raw = frame.into_buffer().into_raw();
-        for px in raw.as_chunks_mut::<4>().0 {
-            px.swap(0, 2);
+        let repeats = ((ms * FPS / 1000.).round() as usize).max(1);
+        let mut buffer = frame.into_buffer();
+        if buffer.width() == 0 || buffer.height() == 0 {
+            return None;
         }
-        for _ in 1..repeats {
-            frames.push(raw.clone());
+        for pixel in buffer.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
         }
-        frames.push(raw);
+        let stored = Arc::new(StoredFrame::pack(buffer, &mut compressor));
+        frames.extend(std::iter::repeat_n(stored, repeats));
     }
-    Some(Clip {
-        width,
-        height,
-        frames,
-    })
+    (!frames.is_empty()).then_some(Clip { frames })
+}
+
+#[cfg(test)]
+struct MatteClip {
+    width: u32,
+    height: u32,
+    frames: Vec<Vec<u8>>,
+}
+#[cfg(test)]
+impl MatteClip {
+    fn bgra(&self, index: usize) -> Vec<u8> {
+        self.frames[index]
+            .iter()
+            .flat_map(|alpha| [255, 255, 255, *alpha])
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -115,14 +120,6 @@ fn settle_cache(path: &std::path::Path, decoded: bool, cached: bool, bytes: &[u8
 /// Synchronously decodes the bundled Gravecord splash spinner clip (no network or CDN cache required).
 pub fn load_cached() -> Option<Clip> {
     gravecord_clip()
-}
-
-/// Decodes the bundled Gravecord splash spinner clip on a blocking thread.
-pub async fn load(_client: &dc_http::Client) -> Option<Clip> {
-    tokio::task::spawn_blocking(gravecord_clip)
-        .await
-        .ok()
-        .flatten()
 }
 
 // ---- MP4 ----
@@ -491,7 +488,7 @@ fn frame(plane: &[u8], stride: usize, width: usize, height: usize) -> Vec<u8> {
 
 #[cfg(test)]
 /// The loop of an H.264 MP4 with one video track, as frames of a white mark.
-pub fn decode(mp4: &[u8]) -> Result<Clip, String> {
+fn decode(mp4: &[u8]) -> Result<MatteClip, String> {
     let track = H264Track::read(mp4)?;
     let mut decoder = openh264::decoder::Decoder::new().map_err(|error| error.to_string())?;
     let mut frames = Vec::new();
@@ -522,7 +519,7 @@ pub fn decode(mp4: &[u8]) -> Result<Clip, String> {
     if frames.is_empty() {
         return Err("the clip decoded to no frames".to_owned());
     }
-    Ok(Clip {
+    Ok(MatteClip {
         width: size.0,
         height: size.1,
         frames,
@@ -599,7 +596,7 @@ mod tests {
 
     #[test]
     fn a_frame_is_drawn_as_white_with_its_alpha() {
-        let clip = Clip {
+        let clip = MatteClip {
             width: 2,
             height: 1,
             frames: vec![vec![0, 255], vec![9, 128]],
@@ -671,7 +668,7 @@ mod tests {
 
 #[cfg(test)]
 mod cache_tests {
-    use super::{settle_cache, write_atomic};
+    use super::*;
 
     #[test]
     fn a_cache_write_replaces_the_file_whole_and_leaves_no_temporary() {
@@ -725,14 +722,14 @@ mod cache_tests {
     #[test]
     fn gravecord_soil_spinner_decodes_all_frames_without_edge_clipping() {
         let clip = super::gravecord_clip().expect("gravecord spinner clip decodes");
-        assert_eq!(clip.width, super::SPINNER_SIZE);
-        assert_eq!(clip.height, super::SPINNER_SIZE);
-        assert_eq!(clip.frames.len(), super::SPINNER_FRAMES);
-        let w = clip.width as usize;
-        let h = clip.height as usize;
+        let w = SPINNER_SIZE as usize;
+        let h = w;
+        assert_eq!(clip.len(), SPINNER_FRAMES);
         let mut peak_lit = 0usize;
-        for (idx, frame) in clip.frames.iter().enumerate() {
-            assert_eq!(frame.len(), w * h * 4);
+        for idx in 0..clip.len() {
+            let frame = clip.bgra(idx).expect("frame");
+            assert_eq!(frame.dimensions(), (SPINNER_SIZE, SPINNER_SIZE));
+            let frame = frame.as_raw();
             let alpha_at = |x: usize, y: usize| frame[(y * w + x) * 4 + 3];
             peak_lit = peak_lit.max(frame.as_chunks::<4>().0.iter().filter(|px| px[3] > 128).count());
             // Perimeter stays clean (no edge clipping during emergence, clod bursts, or sink).
@@ -749,7 +746,46 @@ mod cache_tests {
             peak_lit > 4_000,
             "standing grave frame should draw full soil mound and stone: {peak_lit}"
         );
-        assert_eq!(clip.bgra(0), clip.frames[0]);
-        assert_ne!(clip.frames[0], clip.frames[72], "frames should animate");
+        assert_ne!(clip.bgra(0), clip.bgra(72), "frames should animate");
+    }
+
+    #[test]
+    fn all_splash_frames_preserve_the_original_pixels_and_delay() {
+        let start = std::time::Instant::now();
+        let clip = gravecord_clip().unwrap();
+        let load = start.elapsed();
+        let mut previous = None;
+        let mut n = 0;
+        let mut encoded = 0;
+        let mut decode = std::time::Duration::ZERO;
+        let source = WebPDecoder::new(Cursor::new(SPINNER_WEBP)).unwrap();
+        for frame in source.into_frames() {
+            let frame = frame.unwrap();
+            let (a, b) = frame.delay().numer_denom_ms();
+            let ticks = ((a as f32 / b.max(1) as f32 * FPS / 1000.).round() as usize).max(1);
+            let mut reference = frame.into_buffer().into_raw();
+            for pixel in reference.as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2);
+            }
+            for at in 0..ticks {
+                let stored = &clip.frames[n];
+                if at != 0 {
+                    assert!(Arc::ptr_eq(stored, previous.unwrap()));
+                } else {
+                    encoded += stored.resident_bytes();
+                }
+                let start = std::time::Instant::now();
+                let picture = clip.bgra(n).unwrap();
+                decode += start.elapsed();
+                assert!(picture.as_raw() == &reference, "splash frame {n}");
+                previous = Some(stored);
+                n += 1;
+            }
+        }
+        assert_eq!(n, SPINNER_FRAMES);
+        assert!(clip.bgra(n).is_none());
+        let raw = n * (SPINNER_SIZE as usize).pow(2) * 4;
+        println!("splash frames={n} raw={raw} kept={encoded} load={load:?} unpack_loop={decode:?}");
+        assert!(encoded < raw / 2);
     }
 }

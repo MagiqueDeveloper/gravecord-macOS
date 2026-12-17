@@ -53,11 +53,13 @@ impl Root {
         let described = pending.description.clone();
         let name = cx.new(|cx| {
             let mut editor = Editor::new(super::editor_style(), cx);
+            editor.set_scrolling_single_line();
             editor.set_text(&plain);
             editor
         });
         let description = cx.new(|cx| {
             let mut editor = Editor::new(super::editor_style(), cx);
+            editor.set_max_height(px(63.));
             editor.set_placeholder("Add a description".to_owned());
             if let Some(text) = &described {
                 editor.set_text(text);
@@ -154,6 +156,8 @@ impl Root {
         let field = |editor: Entity<Editor>, height: f32, pad: (f32, f32)| {
             div()
                 .h(px(height))
+                .min_w(px(0.))
+                .overflow_hidden()
                 .px(px(pad.0))
                 .py(px(pad.1))
                 .rounded(px(8.))

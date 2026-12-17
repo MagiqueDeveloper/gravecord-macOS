@@ -3,7 +3,7 @@
 
 use crate::plugins::State;
 use dc_state::{Id, PrivateChannel, User};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 const ID: &str = "UniversalMention";
 
@@ -39,7 +39,7 @@ pub(in crate::ui) fn scope() -> MentionScope {
 /// Appends cached users to `out` (deduplicating IDs), honoring `only_dm_users`.
 pub(in crate::ui) fn append_extra_users(
     out: &mut Vec<(User, Option<String>)>,
-    users: &HashMap<Id, User>,
+    users: &dc_state::users::Users,
     private_channels: &[PrivateChannel],
     scope: MentionScope,
 ) {
@@ -72,6 +72,7 @@ pub(in crate::ui) fn append_extra_users(
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::collections::HashMap;
 
     #[test]
     fn filters_cached_users_to_dm_recipients_when_only_dm_users_enabled() {
@@ -116,6 +117,7 @@ mod tests {
             request_timestamp: None,
             blocked_user_warning_dismissed: false,
         }];
+        let users = dc_state::users::Users::from(users);
         let mut out = Vec::new();
         append_extra_users(&mut out, &users, &dms, sc);
         assert_eq!(out.len(), 1);

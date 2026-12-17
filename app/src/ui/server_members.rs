@@ -507,7 +507,7 @@ impl Root {
             style.text = "--input-text-default".into();
             style.caret = "--input-text-default".into();
             style.placeholder = "--input-placeholder-text-default".into();
-            let mut editor = Editor::new(style, cx);
+            let mut editor = Editor::search(style, cx);
             editor.set_placeholder("Search by username or id".to_owned());
             editor
         });
@@ -530,7 +530,7 @@ impl Root {
             cx.notify();
         });
         let join_search = cx.new(|cx| {
-            let mut editor = Editor::new(super::editor_style(), cx);
+            let mut editor = Editor::search(super::editor_style(), cx);
             editor.set_placeholder(dc_intl::t("YwJnGz").to_owned());
             editor
         });
@@ -1355,7 +1355,7 @@ impl Root {
                                             .border_color(color("--input-border-default"))
                                             .bg(color("--input-background-default"))
                                             // `sm_0PLWhS`: the 22px icon box 4px in (11px glass), the input 4px after it.
-                                            .pl(px(4.))
+                                            .pl(px(4.)).cursor_text().on_mouse_down(gpui::MouseButton::Left,crate::editor::Editor::focus_on_padding(&state.search,cx))
                                             .flex()
                                             .items_center()
                                             .gap(px(4.))
@@ -2417,6 +2417,11 @@ impl Root {
             rows.push(
                 div()
                     .id("members-table-invite-code-search")
+                    .cursor_text()
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        crate::editor::Editor::focus_on_padding(&state.join_search, cx),
+                    )
                     .flex_none()
                     .h(px(32.))
                     .rounded(px(8.))

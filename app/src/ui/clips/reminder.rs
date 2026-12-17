@@ -253,10 +253,10 @@ impl Root {
         let hovered = reminder.hover_since.is_some();
         let shown: Vec<&Clip> = clips.iter().take(3).copied().collect();
         let name = clips[0].meta.application_name.clone();
-        let backdrop = self.clip_picture(shown[0], cx);
+        let backdrop = self.clip_panel_picture(shown[0], cx);
         let mut stack = div().relative().h(px(96.)).w_full();
         for (index, pose) in poses(shown.len()) {
-            let picture = self.clip_picture(shown[index], cx);
+            let picture = self.clip_panel_picture(shown[index], cx);
             let (x, y) = if hovered {
                 (pose.hover_x, pose.hover_y)
             } else {

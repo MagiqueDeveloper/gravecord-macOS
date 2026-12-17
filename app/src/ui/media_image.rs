@@ -290,6 +290,10 @@ pub(super) fn spoiler_cover(id: &str, blur: bool) -> gpui::Stateful<gpui::Div> {
 }
 
 pub(super) fn attachment_url(attachment: &Attachment, width: u32, height: u32) -> String {
+    attachment_url_at(attachment, width, height, pixel_ratio())
+}
+
+fn attachment_url_at(attachment: &Attachment, width: u32, height: u32, ratio: f32) -> String {
     let source = attachment_source(attachment);
     if is_external_avif_url(source) {
         return source.to_owned();
@@ -307,7 +311,7 @@ pub(super) fn attachment_url(attachment: &Attachment, width: u32, height: u32) -
     ) {
         return url;
     }
-    scaled_image_url(source, animated, width, height)
+    scaled_image_url_at(source, animated, width, height, ratio)
 }
 
 pub(super) fn attachment_source(attachment: &Attachment) -> &str {
@@ -319,7 +323,14 @@ pub(super) fn attachment_source(attachment: &Attachment) -> &str {
 }
 
 /// `window.devicePixelRatio` (module 835517) as the main window last drew: f32 bits, 1.0 until the first frame.
+#[cfg(not(test))]
 static PIXEL_RATIO: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000);
+
+// Tests run in parallel and some draw a 2x window, so each test thread keeps its own ratio.
+#[cfg(test)]
+thread_local! {
+    static PIXEL_RATIO: std::cell::Cell<u32> = const { std::cell::Cell::new(0x3f80_0000) };
+}
 
 /// Records the main window's scale factor (with the UI zoom); pictures asked for afterwards are sized for it. Returns
 /// whether it changed, so the pictures already sized for the old one can be asked for again.
@@ -327,7 +338,11 @@ pub(super) fn set_pixel_ratio(ratio: f32) -> bool {
     if !ratio.is_finite() || ratio <= 0. {
         return false;
     }
-    PIXEL_RATIO.swap(ratio.to_bits(), std::sync::atomic::Ordering::Relaxed) != ratio.to_bits()
+    #[cfg(not(test))]
+    let old = PIXEL_RATIO.swap(ratio.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    let old = PIXEL_RATIO.replace(ratio.to_bits());
+    old != ratio.to_bits()
 }
 
 /// Whether a picture's address is a media proxy copy sized for the pixel ratio (`scaled_image_url`).
@@ -383,7 +398,11 @@ pub(super) fn emoji_url_at_ratio(url: &str, ratio: f32) -> Option<String> {
 }
 
 pub(super) fn pixel_ratio() -> f32 {
-    f32::from_bits(PIXEL_RATIO.load(std::sync::atomic::Ordering::Relaxed))
+    #[cfg(not(test))]
+    let bits = PIXEL_RATIO.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    let bits = PIXEL_RATIO.get();
+    f32::from_bits(bits)
 }
 
 /// Whether `url` is served by Discord's media proxy (`media.discordapp.net`, `images-ext-*.discordapp.net`),
@@ -1916,17 +1935,21 @@ mod tests {
             32,
             "https://media.discordapp.net/attachments/1/2/motion.gif?signature=preserve&",
         );
-        let url = reqwest::Url::parse(&attachment_url(&attachment, 160, 96)).unwrap();
-        let pairs: std::collections::HashMap<_, _> = url.query_pairs().collect();
-        assert_eq!(pairs.get("signature").unwrap(), "preserve");
-        assert_eq!(pairs.get("width").unwrap(), "160");
-        assert!(!pairs.contains_key("format"));
+        // A preceding window test may have left the process at any display scale.
+        for (ratio, width, height) in [(1., "160", "96"), (2., "320", "192")] {
+            let url = reqwest::Url::parse(&attachment_url_at(&attachment, 160, 96, ratio)).unwrap();
+            let pairs: std::collections::HashMap<_, _> = url.query_pairs().collect();
+            assert_eq!(pairs.get("signature").unwrap(), "preserve");
+            assert_eq!(pairs.get("width").unwrap(), width);
+            assert_eq!(pairs.get("height").unwrap(), height);
+            assert!(!pairs.contains_key("format"));
+        }
         attachment.filename = "motion.webp".into();
         assert!(attachment.is_animated());
         attachment.flags = 0;
         assert!(!attachment.is_animated());
         attachment.proxy_url = "https://media.discordapp.net/attachments/1/2/static.webp".into();
-        let url = attachment_url(&attachment, 160, 96);
+        let url = attachment_url_at(&attachment, 160, 96, 1.);
         assert!(url.contains("?format=webp&width=160&height=96"));
         assert!(!url.contains("quality=lossless"));
 
@@ -1935,16 +1958,16 @@ mod tests {
             "https://media.discordapp.net/attachments/1/2/photo.JPEG",
         ] {
             attachment.proxy_url = photo.into();
-            let u = attachment_url(&attachment, 320, 240);
+            let u = attachment_url_at(&attachment, 320, 240, 1.);
             assert!(u.contains("?format=webp&width=320&height=240"));
             assert!(!u.contains("quality=lossless"));
         }
 
         attachment.proxy_url = "https://media.discordapp.net/attachments/1/2/shot.png".into();
-        let u = attachment_url(&attachment, 320, 240);
+        let u = attachment_url_at(&attachment, 320, 240, 1.);
         assert!(u.contains("?format=webp&quality=lossless&width=320&height=240"));
         attachment.proxy_url = "https://media.discordapp.net/attachments/1/2/shot.AVIF".into();
-        let u = attachment_url(&attachment, 320, 240);
+        let u = attachment_url_at(&attachment, 320, 240, 1.);
         #[cfg(target_os = "macos")]
         assert!(u.contains("?animated=true&width=320&height=240"));
         #[cfg(not(target_os = "macos"))]

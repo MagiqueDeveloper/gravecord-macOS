@@ -1162,14 +1162,6 @@ mod tests {
     use std::sync::Arc;
     use std::time::Instant;
 
-    /// The official build's model files, when the local snapshot has them (it is not part of the repository).
-    fn official(name: &str) -> Option<Vec<u8>> {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../design/snapshot/desktop/modules/discord_voice-1/discord_voice")
-            .join(name);
-        std::fs::read(path).ok()
-    }
-
     #[test]
     fn half_floats_widen_exactly() {
         assert_eq!(half_to_f32(0x3c00), 1.0);
@@ -1269,15 +1261,15 @@ mod tests {
     }
 
     #[test]
-    fn the_official_models_load_and_run() {
+    fn both_bundled_models_load_and_run() {
         for (name, input) in [
             ("selfie_segmentation_landscape.tflite", (144, 256)),
             ("selfie_segmentation.tflite", (256, 256)),
         ] {
-            let Some(bytes) = official(name) else {
-                eprintln!("{name} is not in the local snapshot; skipped");
-                continue;
-            };
+            let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../app/assets/models")
+                .join(name);
+            let bytes = std::fs::read(path).expect(name);
             let model = Model::parse(&bytes).expect(name);
             assert_eq!(model.input_size(), input, "{name}");
             assert_eq!(model.output_size(), input, "{name}");

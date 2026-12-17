@@ -395,7 +395,8 @@ impl Root {
             return;
         }
         let role_search = cx.new(|cx| {
-            let mut editor = Editor::new(super::editor_style(), cx);
+            let mut editor = Editor::search(super::editor_style(), cx);
+            editor.set_keeps_text(true);
             editor.set_placeholder(dc_intl::t("ZveC7e").to_owned());
             editor
         });

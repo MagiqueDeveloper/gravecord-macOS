@@ -92,7 +92,7 @@ impl State {
     pub(in crate::ui) fn new(target: Target, initial: u32, cx: &mut Context<Root>) -> Self {
         let hex = cx.new(|cx| {
             let mut editor = Editor::new(crate::ui::editor_style(), cx);
-            editor.set_single_line(true);
+            editor.set_scrolling_single_line();
             editor.set_max_utf16(6);
             editor.set_text(&format!("{initial:06x}"));
             editor
@@ -351,7 +351,7 @@ impl Root {
                         .items_center()
                         .gap(px(4.))
                         .child(text("#", 16., 20., 400., "--text-muted"))
-                        .child(div().flex_1().child(hex))
+                        .child(div().flex_1().min_w(px(0.)).overflow_hidden().child(hex))
                         .when(!role, |this| {
                             this.child(
                                 svg()

@@ -7,11 +7,26 @@ const snapshot = join(root, 'design', 'snapshot');
 const map = readFileSync(join(snapshot, 'modules', '874629.js'), 'utf8');
 const images = JSON.parse(readFileSync(join(snapshot, 'dumps', 'IMAGES.md'), 'utf8'));
 
+// IMAGES.md misses asset modules whose id the bundle writes in exponent form (`358e3(e){...}`), so those are read
+// from the module file itself.
+const ASSET = /e\.exports=(?:n\.p\+)?"(?:\/assets\/)?([0-9a-f]+\.svg)"/;
+const assetFile = (module) => {
+  if (images[module]) return images[module];
+  try {
+    return ASSET.exec(readFileSync(join(snapshot, 'modules', `${module}.js`), 'utf8'))?.[1];
+  } catch {
+    return undefined;
+  }
+};
+
 const entries = [];
+const missing = [];
 for (const [, codepoints, module] of map.matchAll(/"\.\/([0-9a-f-]+)\.svg":"?(\d+)"?/g)) {
-  const file = images[module];
+  const file = assetFile(module);
   if (file) entries.push([codepoints, file]);
+  else missing.push(`${codepoints} (module ${module})`);
 }
+if (missing.length) throw new Error(`no asset file for ${missing.join(', ')}`);
 entries.sort(([a], [b]) => (a < b ? -1 : 1));
 const body = entries.map(([codepoints, file]) => `    (${JSON.stringify(codepoints)}, ${JSON.stringify(file)}),`).join('\n');
 writeFileSync(

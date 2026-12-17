@@ -7,20 +7,21 @@
 //! 10 ms to the place that continues the previous window best, and added together with Hann weights. At 1x the audio
 //! is copied untouched.
 //!
-//! A worker thread decodes nothing (the file is decoded once into mono 48 kHz samples when the message is first
-//! played) and fills a ring that the speaker's callback drains. With the silent sink (capture runs, which must never
+//! Voice messages supply decoded samples. For the clip editor, the worker expands only the Opus packets
+//! currently playing and fills the same ring for the speaker. With the silent sink (capture runs, which must never
 //! make a sound) the worker renders the same samples at the pace of the clock and drops them, so state and counts are
 //! real.
 
 use crate::{audio::output_config, ogg_opus};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use dc_clips::preview_audio::{PreviewMix, PreviewTrack};
 use std::sync::{
-    Arc, Mutex, OnceLock,
+    Arc, Mutex, OnceLock, RwLock,
     atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc,
 };
 use std::time::{Duration, Instant};
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 /// Samples per second of everything the engine renders.
 const RATE: usize = 48_000;
@@ -39,52 +40,140 @@ const TICK: Duration = Duration::from_millis(5);
 #[derive(Debug)]
 pub struct Clip {
     samples: Vec<f32>,
+    /// The samples of a clip that keeps growing while it plays ([`Clip::growing`]); `samples` is then empty.
+    growing: Option<Arc<Growing>>,
+}
+
+#[derive(Debug, Default)]
+struct Growing {
+    samples: RwLock<Vec<f32>>,
+    complete: AtomicBool,
+}
+
+/// The decoding side of a [`Clip::growing`] clip: it appends samples, and marks the clip complete when it is done or
+/// dropped.
+#[derive(Debug)]
+pub struct ClipWriter(Arc<Growing>);
+
+impl ClipWriter {
+    pub fn push(&self, samples: &[f32]) {
+        if let Ok(mut held) = self.0.samples.write() {
+            held.extend_from_slice(samples);
+        }
+    }
+
+    /// The samples written so far.
+    pub fn len(&self) -> usize {
+        self.0.samples.read().map_or(0, |held| held.len())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// No more samples come: the clip ends where it is.
+    pub fn finish(&self) {
+        self.0.complete.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for ClipWriter {
+    fn drop(&mut self) {
+        self.finish();
+    }
 }
 
 impl Clip {
     /// Decodes an Ogg Opus file.
     pub fn from_ogg(bytes: &[u8]) -> Result<Self, &'static str> {
         let pcm = ogg_opus::decode(bytes)?;
-        Ok(Self {
-            samples: pcm.samples,
-        })
+        Ok(Self::from_samples(pcm.samples))
+    }
+
+    /// The file of a voice message attachment. It is Ogg Opus when the sender's client recorded it, but some clients
+    /// send other audio under `voice-message.ogg` (an uploaded mp3, a WebM recording); the official player is an
+    /// `<audio>` element that plays whatever the bytes are, so anything [`Self::from_file`] reads is played too.
+    pub fn from_voice_message(bytes: Vec<u8>) -> Result<Self, &'static str> {
+        match Self::from_ogg(&bytes) {
+            Ok(clip) => Ok(clip),
+            Err(ogg) => Self::from_file(bytes).map_err(|_| ogg),
+        }
     }
 
     /// Any audio file (mp3, ogg, wav, flac, m4a): decoded whole, mixed down to mono at 48 kHz.
     pub fn from_file(bytes: Vec<u8>) -> Result<Self, &'static str> {
         let sound = crate::sound::decode_attachment(bytes)?;
-        Ok(Self {
-            samples: crate::sound::render(&sound, RATE as u32, 1, 1.0),
-        })
+        Ok(Self::from_samples(crate::sound::render(
+            &sound, RATE as u32, 1, 1.0,
+        )))
     }
 
     /// Zero-copy variant of [`Self::from_file`] for an already-shared attachment buffer.
     pub fn from_shared_file(bytes: Arc<Vec<u8>>) -> Result<Self, &'static str> {
         let sound = crate::sound::decode_attachment_shared(bytes)?;
-        Ok(Self {
-            samples: crate::sound::render(&sound, RATE as u32, 1, 1.0),
-        })
+        Ok(Self::from_samples(crate::sound::render(
+            &sound, RATE as u32, 1, 1.0,
+        )))
     }
 
     pub fn from_samples(samples: Vec<f32>) -> Self {
-        Self { samples }
+        Self {
+            samples,
+            growing: None,
+        }
+    }
+
+    /// A clip whose samples arrive while it plays (a video's sound decoded as its file downloads), with room for
+    /// `capacity` samples. Playing past the samples in waits for more instead of ending, until the writer finishes.
+    pub fn growing(capacity: usize) -> (Self, ClipWriter) {
+        let growing = Arc::new(Growing {
+            samples: RwLock::new(Vec::with_capacity(capacity)),
+            complete: AtomicBool::new(false),
+        });
+        let clip = Self {
+            samples: Vec::new(),
+            growing: Some(Arc::clone(&growing)),
+        };
+        (clip, ClipWriter(growing))
     }
 
     pub fn seconds(&self) -> f64 {
-        self.samples.len() as f64 / RATE as f64
+        self.len() as f64 / RATE as f64
     }
 
     pub fn len(&self) -> usize {
-        self.samples.len()
+        match &self.growing {
+            Some(growing) => growing.samples.read().map_or(0, |held| held.len()),
+            None => self.samples.len(),
+        }
     }
 
-    /// The decoded samples: mono at 48 kHz.
+    /// The decoded samples: mono at 48 kHz. Empty for a [`Clip::growing`] clip, which is read with
+    /// [`Clip::with_samples`].
     pub fn samples(&self) -> &[f32] {
         &self.samples
     }
 
+    /// Runs `read` on the samples in so far.
+    pub fn with_samples<T>(&self, read: impl FnOnce(&[f32]) -> T) -> T {
+        match &self.growing {
+            Some(growing) => match growing.samples.read() {
+                Ok(held) => read(&held),
+                Err(_) => read(&[]),
+            },
+            None => read(&self.samples),
+        }
+    }
+
+    /// No more samples will come.
+    pub fn is_complete(&self) -> bool {
+        self.growing
+            .as_ref()
+            .is_none_or(|growing| growing.complete.load(Ordering::Acquire))
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.samples.is_empty()
+        self.len() == 0
     }
 }
 
@@ -112,10 +201,65 @@ pub struct Status {
     pub play_seq: u64,
 }
 
+/// A message may grow while playing. The editor supplies complete tracks
+/// and mixes just the current hop instead of keeping another 48 kHz copy.
+enum Playback {
+    Single(Arc<Clip>),
+    Mixed(Box<Mix>),
+}
+
+impl Playback {
+    fn len(&self) -> usize {
+        match self {
+            Self::Single(clip) => clip.len(),
+            Self::Mixed(mix) => mix.len,
+        }
+    }
+
+    fn seconds(&self) -> f64 {
+        self.len() as f64 / RATE as f64
+    }
+
+    fn is_complete(&self) -> bool {
+        match self {
+            Self::Single(clip) => clip.is_complete(),
+            Self::Mixed(_) => true,
+        }
+    }
+}
+
+// Each playback owns its cursor. The worker reads through Samples, which
+// takes &self, but the decoder advances. No locks or sharing on the audio path.
+struct Mix {
+    len: usize,
+    reader: std::cell::RefCell<MixReader>,
+}
+
+struct MixReader {
+    audio: PreviewMix,
+    // Only needed when time stretching probes nearby samples out of order.
+    start: usize,
+    window: Vec<f32>,
+}
+
+impl Mix {
+    fn playback(tracks: Vec<Arc<PreviewTrack>>) -> Playback {
+        let audio = PreviewMix::new(tracks);
+        Playback::Mixed(Box::new(Self {
+            len: audio.len(),
+            reader: std::cell::RefCell::new(MixReader {
+                audio,
+                start: 0,
+                window: Vec::new(),
+            }),
+        }))
+    }
+}
+
 enum Command {
     Play {
         key: String,
-        clip: Arc<Clip>,
+        clip: Playback,
         from: f64,
         seq: u64,
     },
@@ -124,7 +268,7 @@ enum Command {
     Speed(f32),
     Volume(f32),
     Muted(bool),
-    Stop,
+    Stop(Option<String>),
 }
 
 pub struct Engine {
@@ -183,6 +327,21 @@ impl Engine {
     /// Starts `clip` (the message `key`) at `from` seconds; whatever played before stops. Returns the number this play
     /// will carry in [`Status::play_seq`] once applied.
     pub fn play(&self, key: &str, clip: Arc<Clip>, from: f64) -> u64 {
+        self.play_source(key, Playback::Single(clip), from)
+    }
+
+    /// Play complete mono tracks of an edited clip in sync. Growing voice
+    /// messages have no fixed samples and use `play` instead.
+    pub fn play_tracks(&self, key: &str, mut tracks: Vec<Arc<PreviewTrack>>, from: f64) {
+        tracks.retain(|clip| !clip.is_empty());
+        if tracks.is_empty() {
+            self.stop_if_current(key.to_owned());
+        } else {
+            self.play_source(key, Mix::playback(tracks), from);
+        }
+    }
+
+    fn play_source(&self, key: &str, clip: Playback, from: f64) -> u64 {
         let seq = self.plays.fetch_add(1, Ordering::Relaxed) + 1;
         let _ = self.commands.send(Command::Play {
             key: key.to_owned(),
@@ -218,7 +377,13 @@ impl Engine {
 
     /// Unloads the message.
     pub fn stop(&self) {
-        let _ = self.commands.send(Command::Stop);
+        let _ = self.commands.send(Command::Stop(None));
+    }
+
+    /// Drop a closed editor's audio even if its play command is still queued.
+    /// Checking the key on the worker keeps newer playback untouched.
+    pub fn stop_if_current(&self, key: String) {
+        let _ = self.commands.send(Command::Stop(Some(key)));
     }
 
     pub fn status(&self) -> Status {
@@ -249,8 +414,68 @@ fn hann() -> &'static [f32] {
     })
 }
 
-fn at(source: &[f32], index: usize) -> f32 {
-    source.get(index).copied().unwrap_or(0.)
+trait Samples {
+    fn count(&self) -> usize;
+    fn at(&self, index: usize) -> f32;
+
+    fn hop(&self, start: usize) -> Vec<f32> {
+        (0..HOP).map(|i| self.at(start + i)).collect()
+    }
+}
+
+impl Samples for [f32] {
+    fn count(&self) -> usize {
+        self.len()
+    }
+
+    fn at(&self, index: usize) -> f32 {
+        self.get(index).copied().unwrap_or(0.)
+    }
+}
+
+impl Samples for Mix {
+    fn count(&self) -> usize {
+        self.len
+    }
+
+    fn at(&self, index: usize) -> f32 {
+        if index >= self.len {
+            return 0.;
+        }
+        let mut reader = self.reader.borrow_mut();
+        let MixReader {
+            audio,
+            start,
+            window,
+        } = &mut *reader;
+        if index < *start || index - *start >= window.len() {
+            // A stretch search probes the same samples many times.
+            // Keep overlap when sliding forward so Opus doesn't have
+            // to seek backwards to the previous checkpoint each hop.
+            let next = index.saturating_sub(HOP);
+            let overlap = next
+                .checked_sub(*start)
+                .filter(|&skip| skip < window.len())
+                .map(|skip| {
+                    window.copy_within(skip.., 0);
+                    window.len() - skip
+                })
+                .unwrap_or(0);
+            *start = next;
+            window.resize(WINDOW + SEARCH * 2 + HOP, 0.);
+            audio.read(next + overlap, &mut window[overlap..]);
+        }
+        window[index - *start].clamp(-1., 1.)
+    }
+
+    fn hop(&self, start: usize) -> Vec<f32> {
+        let mut out = vec![0f32; HOP];
+        self.reader.borrow_mut().audio.read(start, &mut out);
+        for value in &mut out {
+            *value = value.clamp(-1., 1.);
+        }
+        out
+    }
 }
 
 impl Stretch {
@@ -260,25 +485,25 @@ impl Stretch {
         self.last = None;
     }
 
-    fn finished(&self, source: &[f32]) -> bool {
-        self.position >= source.len() as f64
+    fn finished(&self, source: &(impl Samples + ?Sized)) -> bool {
+        self.position >= source.count() as f64
     }
 
     /// The next 20 ms of output.
-    fn next(&mut self, source: &[f32], speed: f32) -> Vec<f32> {
+    fn next(&mut self, source: &(impl Samples + ?Sized), speed: f32) -> Vec<f32> {
         if (speed - 1.).abs() < 1e-3 {
             let start = self.position as usize;
             self.tail.clear();
             self.last = None;
             self.position += HOP as f64;
-            return (0..HOP).map(|index| at(source, start + index)).collect();
+            return source.hop(start);
         }
         let nominal = self.position as usize;
         let start = match self.last {
             Some(previous) if !self.tail.is_empty() => {
                 // The segment that would have followed the last window if the source had played on.
                 let natural: Vec<f32> = (0..HOP)
-                    .map(|index| at(source, previous + HOP + index))
+                    .map(|index| source.at(previous + HOP + index))
                     .collect();
                 let low = nominal.saturating_sub(SEARCH);
                 let high = nominal + SEARCH;
@@ -288,7 +513,7 @@ impl Stretch {
                     let (mut dot, mut energy) = (0f32, 1e-6f32);
                     let mut index = 0;
                     while index < HOP {
-                        let sample = at(source, candidate + index);
+                        let sample = source.at(candidate + index);
                         dot += sample * natural[index];
                         energy += sample * sample;
                         index += 4;
@@ -308,14 +533,14 @@ impl Stretch {
         let mut out: Vec<f32> = Vec::with_capacity(HOP);
         if self.tail.is_empty() {
             // The first window after a start or a seek: its rising half is played as it is.
-            out.extend((0..HOP).map(|index| at(source, start + index)));
+            out.extend((0..HOP).map(|index| source.at(start + index)));
         } else {
             out.extend(
-                (0..HOP).map(|index| self.tail[index] + at(source, start + index) * window[index]),
+                (0..HOP).map(|index| self.tail[index] + source.at(start + index) * window[index]),
             );
         }
         self.tail = (0..HOP)
-            .map(|index| at(source, start + HOP + index) * window[HOP + index])
+            .map(|index| source.at(start + HOP + index) * window[HOP + index])
             .collect();
         self.last = Some(start);
         self.position += HOP as f64 * f64::from(speed);
@@ -329,7 +554,7 @@ struct Worker {
     /// The number of the last play applied.
     play_seq: u64,
     key: Option<String>,
-    clip: Option<Arc<Clip>>,
+    clip: Option<Playback>,
     stretch: Stretch,
     playing: bool,
     ended: bool,
@@ -505,7 +730,8 @@ impl Worker {
                     silent = self.silent,
                     "voice message play"
                 );
-                let start = if from >= clip.seconds() {
+                // A play from the end starts over; a clip still growing waits there for its samples.
+                let start = if from >= clip.seconds() && clip.is_complete() {
                     0.
                 } else {
                     from.max(0.)
@@ -544,7 +770,11 @@ impl Worker {
             }
             Command::Seek(seconds) => {
                 if let Some(clip) = &self.clip {
-                    let seconds = seconds.clamp(0., clip.seconds());
+                    let seconds = if clip.is_complete() {
+                        seconds.clamp(0., clip.seconds())
+                    } else {
+                        seconds.max(0.)
+                    };
                     self.stretch.seek((seconds * RATE as f64) as usize);
                     self.start = seconds;
                     self.ended = false;
@@ -558,7 +788,10 @@ impl Worker {
             }
             Command::Volume(volume) => self.volume = volume.clamp(0., 1.),
             Command::Muted(muted) => self.muted = muted,
-            Command::Stop => {
+            Command::Stop(owner) => {
+                if owner.is_some() && owner != self.key {
+                    return;
+                }
                 self.playing = false;
                 self.clip = None;
                 self.key = None;
@@ -585,13 +818,19 @@ impl Worker {
         let Some(clip) = &self.clip else {
             return 0.;
         };
+        // A seek into a growing clip can precede its samples. Clamping
+        // back to the downloaded prefix also moves a later pause there.
+        let available = clip.seconds();
+        if self.start > available && !clip.is_complete() {
+            return self.start;
+        }
         heard_seconds(
             self.stretch.position,
             self.pending(),
             self.sink.as_ref().map_or(0., Sink::unheard),
             self.speed,
             self.start,
-            clip.seconds(),
+            available,
         )
     }
 
@@ -606,17 +845,41 @@ impl Worker {
             return;
         }
         self.idle_since = None;
-        let Some(clip) = self.clip.clone() else {
+        let Some(clip) = self.clip.take() else {
             return;
         };
-        let source = &clip.samples;
+        match &clip {
+            Playback::Single(clip) => {
+                let complete = clip.is_complete();
+                clip.with_samples(|source| self.render_from(source, complete));
+            }
+            Playback::Mixed(mix) => self.render_from(mix.as_ref(), true),
+        }
+        self.clip = Some(clip);
+    }
+
+    /// Whether the stretch can render its next hop from `source`: anything left of a complete clip, and of a growing
+    /// one only a full window past the next hop, so it never plays the silence past what has been decoded.
+    fn can_render(&self, source: &(impl Samples + ?Sized), complete: bool) -> bool {
+        if complete {
+            !self.stretch.finished(source)
+        } else {
+            self.stretch.position + (WINDOW + SEARCH + HOP) as f64 <= source.count() as f64
+        }
+    }
+
+    fn render_from(&mut self, source: &(impl Samples + ?Sized), complete: bool) {
         if self.silent {
             self.owed += self.paced_at.elapsed().as_secs_f64() * RATE as f64;
             self.paced_at = Instant::now();
-            while self.owed >= HOP as f64 && !self.stretch.finished(source) {
+            while self.owed >= HOP as f64 && self.can_render(source, complete) {
                 let hop = self.stretch.next(source, self.speed);
                 self.rendered += hop.len() as u64;
                 self.owed -= HOP as f64;
+            }
+            if !self.can_render(source, complete) {
+                // Waiting for samples: the wait is not owed afterwards.
+                self.owed = self.owed.min(HOP as f64);
             }
         } else {
             if self
@@ -631,7 +894,7 @@ impl Worker {
                 match open_sink() {
                     Ok(sink) => self.sink = Some(sink),
                     Err(error) => {
-                        debug!("voice message not played: {error}");
+                        warn!("voice message not played: {error}");
                         self.error = Some(error.to_owned());
                         self.playing = false;
                         return;
@@ -639,7 +902,7 @@ impl Worker {
                 }
             }
             let gain = if self.muted { 0. } else { self.volume };
-            while self.pending() < AHEAD && !self.stretch.finished(source) {
+            while self.pending() < AHEAD && self.can_render(source, complete) {
                 let hop = self.stretch.next(source, self.speed);
                 self.rendered += hop.len() as u64;
                 if let Some(sink) = &mut self.sink {
@@ -649,7 +912,7 @@ impl Worker {
                 }
             }
         }
-        if self.stretch.finished(source) && (self.silent || self.pending() == 0) {
+        if complete && self.stretch.finished(source) && (self.silent || self.pending() == 0) {
             info!(rendered = self.rendered, "voice message ended");
             self.playing = false;
             self.ended = true;
@@ -871,6 +1134,125 @@ impl Feed {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_live_mix_matches_the_full_buffer_through_seeks_and_a_change_of_speed() {
+        let a: Vec<_> = (0..3 * HOP + 144)
+            .map(|i| (i as f32 * 0.05).sin())
+            .collect();
+        let b: Vec<_> = (0..6 * HOP + 16).map(|i| (i as f32 * 0.11).cos()).collect();
+        let c: Vec<_> = (0..2 * HOP)
+            .map(|i| (i as f32 * 0.04).sin() * 0.875)
+            .collect();
+        let mut full = vec![0.0f32; b.len()];
+        for track in [&a, &b, &c] {
+            for (v, x) in full.iter_mut().zip(track) {
+                *v += x;
+            }
+        }
+        for x in &mut full {
+            *x = x.clamp(-1., 1.);
+        }
+        let tracks: Vec<_> = [a, b, c].into_iter().map(PreviewTrack::from_mono).collect();
+        let first = Arc::downgrade(&tracks[0]);
+        let one = Mix::playback(vec![tracks[0].clone()]);
+        assert_eq!(one.len(), tracks[0].len());
+        assert_eq!(Arc::strong_count(&tracks[0]), 2);
+        drop(one);
+        let source = Mix::playback(tracks);
+        assert_eq!(source.len(), full.len());
+        assert!(source.is_complete());
+        let Playback::Mixed(mix) = &source else {
+            panic!()
+        };
+        let (mut reference, mut streaming) = (Stretch::default(), Stretch::default());
+        for start in [0, HOP + 55, 6 * HOP, 13] {
+            reference.seek(start);
+            streaming.seek(start);
+            for speed in [1.0, 1.0, 1.5, 1.5, 0.75, 1.0] {
+                let a = reference.next(full.as_slice(), speed);
+                let b = streaming.next(mix.as_ref(), speed);
+                assert_eq!(a, b);
+                assert_eq!(
+                    reference.finished(full.as_slice()),
+                    streaming.finished(mix.as_ref())
+                );
+            }
+        }
+
+        let mut worker = Worker::new(true, Arc::new(Mutex::new(Status::default())));
+        worker.apply(Command::Play {
+            key: "mixed".into(),
+            clip: source,
+            from: 0.,
+            seq: 1,
+        });
+        worker.apply(Command::Seek(0.04));
+        worker.owed = HOP as f64;
+        worker.render();
+        assert!(worker.rendered >= HOP as u64);
+        assert!(first.upgrade().is_some());
+        worker.apply(Command::Stop(Some("mixed".into())));
+        assert!(first.upgrade().is_none());
+    }
+
+    #[test]
+    fn compressed_tracks_are_exact_through_speed_changes_and_backward_seeks() {
+        use dc_clips::audio::{encode_stereo_packets, decode_track_mono};
+        let pcm = (0..(HOP * 2 * 127))
+            .map(|x| (x as f32 * 0.043).sin() * 0.83)
+            .collect::<Vec<_>>();
+        let (skip, packets) = encode_stereo_packets(&pcm);
+        let full = decode_track_mono(2, skip, &packets);
+        let track = PreviewTrack::build(2, skip, packets, || false).unwrap();
+        assert!(track.is_indexed());
+        let weak = Arc::downgrade(&track);
+        let Playback::Mixed(mix) = Mix::playback(vec![track]) else {
+            panic!()
+        };
+        let (mut expected, mut actual) = (Stretch::default(), Stretch::default());
+        for start in [0, HOP * 49 - 31, HOP * 98 + 13, full.len() - 207, HOP * 9] {
+            expected.seek(start);
+            actual.seek(start);
+            for speed in [1.0, 1.5, 1.5, 1.5, 1.5, 2.0, 2.0, 0.75, 0.75, 1.0] {
+                let a = expected.next(full.as_slice(), speed);
+                let b = actual.next(mix.as_ref(), speed);
+                assert_eq!(a, b);
+                assert_eq!(
+                    actual.finished(mix.as_ref()),
+                    expected.finished(full.as_slice())
+                );
+            }
+        }
+        drop(mix);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn unloading_an_editor_frees_its_samples_but_not_a_newer_message() {
+        let mut worker = Worker::new(true, Arc::new(Mutex::new(Status::default())));
+        let clip = Arc::new(Clip::from_samples(vec![0.25; 480]));
+        let weak = Arc::downgrade(&clip);
+        worker.apply(Command::Play {
+            key: "editor".into(),
+            clip: Playback::Single(clip),
+            from: 0.,
+            seq: 1,
+        });
+        worker.apply(Command::Pause);
+        assert!(weak.upgrade().is_some());
+        worker.apply(Command::Stop(Some("editor".into())));
+        assert!(weak.upgrade().is_none());
+        worker.apply(Command::Play {
+            key: "message".into(),
+            clip: Playback::Single(Arc::new(Clip::from_samples(vec![0.; 480]))),
+            from: 0.,
+            seq: 2,
+        });
+        worker.apply(Command::Stop(Some("editor".into())));
+        assert!(worker.playing);
+        assert_eq!(worker.key.as_deref(), Some("message"));
+    }
+
     /// The worker waits for commands without waking while nothing plays and no speaker is held, renders every
     /// [`TICK`] while a message plays, and wakes once to let a held speaker go.
     #[test]
@@ -965,12 +1347,12 @@ mod tests {
         let source = tone(2., 440.);
         let mut stretch = Stretch::default();
         stretch.seek(RATE);
-        let hop = stretch.next(&source, 1.5);
+        let hop = stretch.next(source.as_slice(), 1.5);
         assert_eq!(hop.len(), HOP);
         assert!((stretch.position - (RATE + HOP * 3 / 2) as f64).abs() < 1.);
-        assert!(!stretch.finished(&source));
+        assert!(!stretch.finished(source.as_slice()));
         stretch.seek(source.len());
-        assert!(stretch.finished(&source));
+        assert!(stretch.finished(source.as_slice()));
     }
 
     #[test]
@@ -1046,6 +1428,30 @@ mod tests {
     }
 
     #[test]
+    fn seek_past_the_downloaded_audio_keeps_its_target_through_pause() {
+        let (clip, writer) = Clip::growing(4 * RATE);
+        writer.push(&vec![0.; RATE]);
+        let mut worker = Worker::new(true, Arc::new(Mutex::new(Status::default())));
+        worker.apply(Command::Play {
+            key: "video".into(),
+            clip: Playback::Single(Arc::new(clip)),
+            from: 3.,
+            seq: 1,
+        });
+        worker.render();
+        assert!(worker.playing && !worker.ended);
+        assert_eq!(worker.rendered, 0);
+        assert_eq!(worker.heard_position(), 3.);
+        worker.apply(Command::Pause);
+        assert_eq!(worker.start, 3.);
+        writer.push(&vec![0.; 3 * RATE]);
+        writer.finish();
+        assert_eq!(worker.heard_position(), 3.);
+        worker.apply(Command::Seek(8.));
+        assert_eq!(worker.heard_position(), 4.);
+    }
+
+    #[test]
     fn the_position_is_what_is_heard_not_what_was_rendered() {
         // Two seconds read, 100 ms in the ring and 50 ms in the device: 1.85 s is being heard.
         let heard = heard_seconds(2. * RATE as f64, RATE / 10, 0.05, 1., 0., 10.);
@@ -1060,5 +1466,29 @@ mod tests {
         let unheard = unheard_at(40_000_000, 1_000_000_000, 1_015_000_000);
         assert!((unheard - 0.025).abs() < 1e-9, "{unheard}");
         assert_eq!(unheard_at(40_000_000, 1_000_000_000, 2_000_000_000), 0.);
+    }
+
+    /// A voice message muxed by another encoder (libopus through ffmpeg: stereo, 44.1 kHz source, several packets a
+    /// page, its own tags) plays at its own length.
+    #[test]
+    fn a_voice_message_from_another_encoder_plays() {
+        let bytes = include_bytes!("../../../tests/fixtures/voice_message_libopus_stereo.ogg");
+        let clip = Clip::from_ogg(bytes).expect("decodes");
+        assert!((clip.seconds() - 1.5).abs() < 0.01, "{}", clip.seconds());
+        let energy =
+            clip.samples().iter().map(|s| s * s).sum::<f32>() / clip.samples().len() as f32;
+        // ffmpeg's sine is 1/8 of full scale, upmixed to stereo at -3 dB: a mean square of about 0.0039.
+        assert!((0.003..0.005).contains(&energy), "mean square {energy}");
+    }
+
+    /// Audio that is not Ogg Opus sent as a voice message (an uploaded mp3 under `voice-message.ogg`) is refused by
+    /// the Ogg reader and still plays, as the official `<audio>` player plays it.
+    #[test]
+    fn a_voice_message_that_is_not_ogg_opus_still_plays() {
+        let bytes = include_bytes!("../../../tests/fixtures/voice_message_not_ogg.mp3");
+        assert!(Clip::from_ogg(bytes).is_err());
+        let clip = Clip::from_voice_message(bytes.to_vec()).expect("decodes");
+        assert!((clip.seconds() - 1.5).abs() < 0.1, "{}", clip.seconds());
+        assert!(Clip::from_voice_message(b"not audio at all".to_vec()).is_err());
     }
 }

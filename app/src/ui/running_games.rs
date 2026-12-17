@@ -373,7 +373,7 @@ impl Root {
                 .flat_map(|guild| guild.emojis.iter())
                 .find(|emoji| emoji.id == custom.emoji_id && emoji.available)
                 .filter(|emoji| {
-                    let tier = self.premium();
+                    let tier = self.account_premium();
                     tier.has(dc_state::premium::Feature::EmojisEverywhere)
                         && (!emoji.animated || tier.has(dc_state::premium::Feature::AnimatedEmojis))
                 })
@@ -1171,7 +1171,7 @@ impl Root {
                 let mut input = Editor::new(style, cx);
                 input.set_keeps_text(true);
                 input.set_max_utf16(NAME_LIMIT);
-                input.set_single_line(true);
+                input.set_scrolling_single_line();
                 input.set_text(name);
                 input
             });
@@ -1223,7 +1223,7 @@ impl Root {
             }))
             .flex()
             .items_center()
-            .child(div().flex_1().min_w(px(0.)).child(editor))
+            .child(div().flex_1().min_w(px(0.)).overflow_hidden().child(editor))
             .into_any_element()
     }
 

@@ -33,6 +33,11 @@ pub(crate) struct AppToast {
     pub icon: Option<(&'static str, &'static str)>,
     /// `success_O41c2-` (green edge, a check, 90px down) rather than `default_O41c2-` (the forward arrow, 40px).
     pub success: bool,
+    /// `critical_O41c2-`: the red wash and edge (`P0({variant: "critical"})`).
+    pub critical: bool,
+    /// A success toast on the `app` surface: `top_W6gbBa` puts it at the top bar's height plus `--space-8` (40px),
+    /// where the default and critical ones sit.
+    pub at_top: bool,
     pub until: Instant,
 }
 
@@ -126,7 +131,11 @@ impl Root {
 
     /// The saved state of a message: `None` unsaved, `Some(None)` bookmarked, `Some(Some(due))` a reminder.
     pub(super) fn saved_state(&self, channel: Id, message: Id) -> Option<Option<String>> {
-        self.stores.saved.get(&(channel, message)).cloned()
+        self.stores
+            .saved
+            .get(&(channel, message))
+            .cloned()
+            .or_else(|| self.stores.bookmark_ids.contains(&message).then_some(None))
     }
 
     pub(super) fn show_toast(
@@ -194,6 +203,27 @@ impl Root {
         }
     }
 
+    /// `P0({text, variant: "critical"})`: `CircleErrorIcon` in `--icon-feedback-critical` (module 994484) over the
+    /// critical wash.
+    pub(in crate::ui) fn put_critical_toast(&mut self, message: String, cx: &mut Context<Self>) {
+        self.put_app_toast(message, false, cx);
+        if let Some(toast) = self.app_toast.as_mut() {
+            toast.icon = Some((
+                "icons/standing_circle_error.svg",
+                "--icon-feedback-critical",
+            ));
+            toast.critical = true;
+        }
+    }
+
+    /// `P0({text, variant: "success"})` on the `app` surface (no offset given): the success look, 40px down.
+    pub(in crate::ui) fn put_top_success_toast(&mut self, message: String, cx: &mut Context<Self>) {
+        self.put_app_toast(message, true, cx);
+        if let Some(toast) = self.app_toast.as_mut() {
+            toast.at_top = true;
+        }
+    }
+
     pub(in crate::ui) fn put_app_toast(
         &mut self,
         message: String,
@@ -208,6 +238,8 @@ impl Root {
             message,
             icon: None,
             success,
+            critical: false,
+            at_top: false,
             until,
         });
         cx.spawn(async move |this, cx| {
@@ -238,6 +270,8 @@ impl Root {
         .into_iter()
         .map(|(message, success, opacity, offset)| {
             let icon = active.and_then(|toast| toast.icon);
+            let critical = active.is_some_and(|toast| toast.critical);
+            let at_top = active.is_some_and(|toast| toast.at_top);
             // A name with emoji in it ("Switched to ...") shows Discord's pictures (`.emoji`, 1.375em of 16px).
             let message = match self.emoji_text(
                 &message,
@@ -248,7 +282,14 @@ impl Root {
                 Some(line) => line.into_any_element(),
                 None => message.into_any_element(),
             };
-            toast_view(message, success, icon, opacity, offset)
+            let variant = if critical {
+                ToastVariant::Critical
+            } else if success {
+                ToastVariant::Success
+            } else {
+                ToastVariant::Default
+            };
+            toast_view(message, variant, at_top, icon, opacity, offset)
         })
         .collect()
     }
@@ -257,73 +298,121 @@ impl Root {
 /// One toast, `opacity` and `offset` being its enter or leave pose.
 fn toast_view(
     message: AnyElement,
-    success: bool,
+    variant: ToastVariant,
+    at_top: bool,
     icon: Option<(&'static str, &'static str)>,
     opacity: f32,
     offset: f32,
 ) -> AnyElement {
+    let low = variant == ToastVariant::Success && !at_top;
     deferred(
         div()
             .absolute()
-            .top(px((if success { 90. } else { 40. }) + offset))
+            .top(px((if low { 90. } else { 40. }) + offset))
             .opacity(opacity)
             .left(px(0.))
             .right(px(0.))
             .flex()
             .justify_center()
-            .child(
-                div()
-                    .relative()
-                    // A toast blocks no pointer: a web view under it steps aside (`web_frames.rs`).
-                    .child(super::web_frames::layer_probe())
-                    // `padding: var(--space-12)` with the edge on the absolute `baselayer_O41c2-`, so the 1px border
-                    // comes out of the padding: 44 tall for one line (`toasts/forwarded`).
-                    .p(px(11.))
-                    .rounded(px(12.))
-                    .border_1()
-                    .when(!success, |this| {
-                        this.border_color(color("--border-normal"))
-                            .bg(color("--background-surface-highest"))
-                    })
-                    // `.success_O41c2-`: `--background-base-low` under the `baselayer_O41c2- success` wash and edge
-                    // (`--toast-success-background`, `--toast-success-border`).
-                    .when(success, |this| {
-                        this.border_color(color("--toast-success-border"))
-                            .bg(super::settings::client_theme::solid("--background-base-low"))
-                    })
-                    .shadow(vec![super::shadow_high()])
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .when(success, |this| {
-                        this.child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .rounded(px(12.))
-                                .bg(color("--toast-success-background")),
-                        )
-                    })
-                    .relative()
-                    .child({
-                        let (path, token) = icon.unwrap_or(if success {
-                            ("icons/toast_success.svg", "--icon-feedback-positive")
-                        } else {
-                            ("icons/toast_forwarded.svg", "--icon-feedback-positive")
-                        });
-                        svg().path(path).size(px(18.)).text_color(color(token))
-                    })
-                    .child(
-                        div()
-                            .text_size(px(16.))
-                            .line_height(px(20.))
-                            .text_color(color("--text-strong"))
-                            .child(message),
-                    ),
-            ),
+            .child(toast_pill_variant(message, variant, icon, true)),
     )
     .with_priority(110)
     .into_any_element()
+}
+
+/// The toast's box (`wrapper_O41c2-`): icon and text. A plain toast that names no icon gets the forwarded one when
+/// `default_icon` is set; otherwise it has none (`v` of module 994484 draws no icon for the default variant).
+pub(super) fn toast_pill(
+    message: AnyElement,
+    success: bool,
+    icon: Option<(&'static str, &'static str)>,
+    default_icon: bool,
+) -> gpui::Div {
+    let variant = if success {
+        ToastVariant::Success
+    } else {
+        ToastVariant::Default
+    };
+    toast_pill_variant(message, variant, icon, default_icon)
+}
+
+/// The variant classes of `wrapper_O41c2-` and `baselayer_O41c2-`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ToastVariant {
+    Default,
+    Success,
+    Critical,
+}
+
+/// [`toast_pill`] in any variant.
+fn toast_pill_variant(
+    message: AnyElement,
+    variant: ToastVariant,
+    icon: Option<(&'static str, &'static str)>,
+    default_icon: bool,
+) -> gpui::Div {
+    let success = variant == ToastVariant::Success;
+    let critical = variant == ToastVariant::Critical;
+    let icon = icon.or(if success {
+        Some(("icons/toast_success.svg", "--icon-feedback-positive"))
+    } else if default_icon {
+        Some(("icons/toast_forwarded.svg", "--icon-feedback-positive"))
+    } else {
+        None
+    });
+    div()
+        .relative()
+        // A toast blocks no pointer: a web view under it steps aside (`web_frames.rs`).
+        .child(super::web_frames::layer_probe())
+        // `padding: var(--space-12)` with the edge on the absolute `baselayer_O41c2-`, so the 1px border
+        // comes out of the padding: 44 tall for one line (`toasts/forwarded`).
+        .p(px(11.))
+        .rounded(px(12.))
+        .border_1()
+        .when(!success && !critical, |this| {
+            this.border_color(color("--border-normal"))
+                .bg(color("--background-surface-highest"))
+        })
+        // `.critical_O41c2-`: the same base under `--toast-critical-background` and `--toast-critical-border`.
+        .when(critical, |this| {
+            this.border_color(color("--toast-critical-border")).bg(
+                super::settings::client_theme::solid("--background-base-low"),
+            )
+        })
+        // `.success_O41c2-`: `--background-base-low` under the `baselayer_O41c2- success` wash and edge
+        // (`--toast-success-background`, `--toast-success-border`).
+        .when(success, |this| {
+            this.border_color(color("--toast-success-border"))
+                .bg(super::settings::client_theme::solid("--background-base-low"))
+        })
+        .shadow(vec![super::shadow_high()])
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .when(success || critical, |this| {
+            this.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(12.))
+                    .bg(color(if critical {
+                        "--toast-critical-background"
+                    } else {
+                        "--toast-success-background"
+                    })),
+            )
+        })
+        .relative()
+        .children(
+            icon.map(|(path, token)| svg().path(path).size(px(18.)).text_color(color(token))),
+        )
+        .child(
+            div()
+                .text_size(px(16.))
+                .line_height(px(20.))
+                .text_color(color("--text-strong"))
+                .child(message),
+        )
 }
 
 impl Root {
@@ -362,6 +451,7 @@ impl Root {
     pub(super) fn toggle_bookmark(&mut self, channel: Id, message: Id, cx: &mut Context<Self>) {
         let bookmarked = self.saved_state(channel, message).is_some();
         if bookmarked {
+            self.stores.bookmark_ids.remove(&message);
             self.stores.saved.remove(&(channel, message));
         } else {
             self.stores.saved.insert((channel, message), None);
@@ -394,6 +484,7 @@ impl Root {
             .with_timezone(&chrono::Utc)
             .format("%Y-%m-%dT%H:%M:%S%.3fZ")
             .to_string();
+        self.stores.bookmark_ids.remove(&message);
         self.stores
             .saved
             .insert((channel, message), Some(due_at.clone()));

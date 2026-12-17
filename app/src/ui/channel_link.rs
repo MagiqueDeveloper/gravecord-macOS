@@ -196,12 +196,7 @@ impl Root {
                 .child(text.to_owned())
         };
 
-        div()
-            .group(group.clone())
-            .relative()
-            .h(px(62.))
-            .border_b_1()
-            .border_color(color("--border-subtle"))
+        let content = div()
             .flex()
             .gap(px(20.))
             .items_center()
@@ -291,23 +286,18 @@ impl Root {
                     .flex_none()
                     .child(mono(dc_intl::t("PqEzn8"))),
             )
-            .child(div().w(px(95.)).flex_none())
-            .child(
-                div()
-                    .id(row_id)
-                    .absolute()
-                    .right(px(-31.))
-                    .top(px(23.))
-                    .size(px(16.))
-                    .cursor_pointer()
-                    .opacity(0.6)
-                    .group_hover(group, |style| style.opacity(1.))
-                    .child(icon("modal_close", 16., "--icon-subtle"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_channel_link_modal(row_click.clone(), cx);
-                    })),
-            )
-            .into_any_element()
+            .child(div().w(px(95.)).flex_none());
+
+        self.invite_settings_row(
+            group,
+            row_id,
+            content,
+            move |this, _, _, cx| {
+                this.open_channel_link_modal(row_click.clone(), cx);
+            },
+            cx,
+        )
+        .into_any_element()
     }
 
     pub(in crate::ui) fn open_channel_link_modal(

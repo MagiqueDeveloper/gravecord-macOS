@@ -36,6 +36,16 @@ pub(super) enum Kind {
     },
 }
 
+impl Kind {
+    /// The name with its colons.
+    pub(super) fn label(&self) -> String {
+        match self {
+            Kind::Standard(glyph) => super::reaction_tip::emoji_label(glyph, false),
+            Kind::Custom { name, .. } => super::reaction_tip::emoji_label(name, true),
+        }
+    }
+}
+
 pub(super) struct EmojiPopout {
     kind: Kind,
     anchor: Bounds<Pixels>,
@@ -198,7 +208,7 @@ impl Root {
     }
 
     /// The picture at 48px (`size: "jumbo"`), from message/reaction caches or requested on demand.
-    fn emoji_picture(&self, kind: &Kind) -> AnyElement {
+    pub(super) fn emoji_picture(&self, kind: &Kind) -> AnyElement {
         let animate = self.pref_on("animate_emojis", true) && !super::motion::reduced();
         let (cache_key, image) = match kind {
             Kind::Standard(glyph) => {
@@ -253,7 +263,6 @@ impl Root {
         div()
             .relative()
             .size(px(48.))
-            .mt(px(4.))
             .flex_none()
             .overflow_hidden()
             .children(image.map(|image| {
@@ -279,7 +288,7 @@ impl Root {
     fn emoji_header(&self, kind: &Kind, name: String, description: AnyElement) -> AnyElement {
         div()
             .flex()
-            .child(self.emoji_picture(kind))
+            .child(div().mt(px(4.)).flex_none().child(self.emoji_picture(kind)))
             .child(
                 div()
                     .ml(px(10.))

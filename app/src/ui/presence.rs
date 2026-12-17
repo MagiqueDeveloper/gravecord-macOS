@@ -1,6 +1,6 @@
 //! Compact activity rows from modules 342312/566903 and the captured member DOM.
 
-use super::{Root, color, icon};
+use super::{Root, color, icon, regions};
 use dc_state::{Id, User, presence::activity_text};
 use gpui::{AnyElement, FontWeight, IntoElement, div, img, prelude::*, px};
 use serde_json::Value;
@@ -91,6 +91,15 @@ pub(super) fn sub_text() -> gpui::Div {
         .whitespace_nowrap()
 }
 
+/// The regions of the reader bits `asked` (`PresenceStore::asked_by`), when regions were the only readers.
+fn region_readers(asked: u32) -> Option<Vec<regions::Kind>> {
+    if asked == 0 || asked & dc_state::presence::ANY_READER != 0 {
+        return None;
+    }
+    let kinds = regions::kinds_of(asked);
+    (!kinds.is_empty()).then_some(kinds)
+}
+
 impl Root {
     /// A gateway event whose change nothing on screen has read (`Stores::unseen_by_views`): it needs no redraw.
     pub(super) fn dispatch_unseen(&self, name: &str, data: &Value) -> bool {
@@ -99,6 +108,41 @@ impl Root {
             return false;
         }
         self.stores.unseen_by_views(name, data)
+    }
+
+    /// The regions a `PRESENCE_UPDATE` leaves to draw again, when only regions ever asked for that person's presence
+    /// (each region reads under its own bit, `regions::reader_bit`): the rest of the window does not show it.
+    /// `None` when anything else asked, or the update carries more of the user than the id.
+    pub(super) fn presence_readers(&self, name: &str, data: &Value) -> Option<Vec<regions::Kind>> {
+        if name != "PRESENCE_UPDATE" {
+            return None;
+        }
+        #[cfg(feature = "capture")]
+        if crate::perf::legacy("presence_regions") {
+            return None;
+        }
+        let user = &data["user"];
+        if user
+            .as_object()
+            .is_some_and(|fields| fields.keys().any(|key| key != "id"))
+        {
+            return None;
+        }
+        let id = user["id"]
+            .as_str()
+            .or_else(|| data["user_id"].as_str())
+            .and_then(|id| id.parse::<Id>().ok())?;
+        if self.stores.current_user.as_ref().map(|me| me.id) == Some(id) {
+            return None;
+        }
+        let asked = self.stores.presence.asked_by(id);
+        let readers = region_readers(asked);
+        super::elsewhere::why(match (&readers, asked) {
+            (Some(_), _) => "presence_regions",
+            (None, 0) => "presence_unseen",
+            (None, _) => "presence_anywhere",
+        });
+        readers
     }
 
     /// Whether a typing notice running out in `channel` changes the screen: only where its typing was ever shown.
@@ -418,6 +462,29 @@ impl Root {
         }
         // Not in the pinned client: BetterActivities' icons close the line.
         Some(row.children(icons).into_any_element())
+    }
+}
+
+#[cfg(test)]
+mod reader_tests {
+    use super::*;
+
+    #[test]
+    fn a_presence_only_regions_asked_for_redraws_those_regions() {
+        let friends = regions::reader_bit(regions::Kind::Friends);
+        let sidebar = regions::reader_bit(regions::Kind::Sidebar);
+        assert_eq!(
+            region_readers(friends | sidebar),
+            Some(vec![regions::Kind::Sidebar, regions::Kind::Friends])
+        );
+        // Asked outside a region (a popout, a dialog), or everyone at once: the whole window.
+        assert_eq!(
+            region_readers(friends | dc_state::presence::ANY_READER),
+            None
+        );
+        assert_eq!(region_readers(u32::MAX), None);
+        // Nobody asked: nothing to redraw, which `dispatch_unseen` answers.
+        assert_eq!(region_readers(0), None);
     }
 }
 

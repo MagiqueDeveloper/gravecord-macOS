@@ -15,6 +15,42 @@ const QUICK_BAR_PROVEN: bool = true;
 /// Slots in the bar (`slice(0, 4)` padded to four).
 const SLOTS: usize = 4;
 
+/// The panel and modal can repaint independently. A cached panel still owns
+/// the thumbnails it last drew when a gallery scroll repaints the modal.
+#[derive(Default)]
+pub(super) struct PictureUse {
+    pub(super) modal: HashSet<String>,
+    panel: HashSet<String>,
+}
+
+impl PictureUse {
+    fn needs(&self, id: &str) -> bool {
+        self.modal.contains(id) || self.panel.contains(id)
+    }
+
+    fn retire(
+        &self,
+        pictures: &mut std::collections::HashMap<String, Option<Arc<RenderImage>>>,
+        preview: Option<&Arc<RenderImage>>,
+    ) -> Vec<Arc<RenderImage>> {
+        let mut retired = Vec::new();
+        pictures.retain(|id, entry| {
+            if self.needs(id)
+                || entry
+                    .as_ref()
+                    .is_some_and(|image| preview.is_some_and(|held| Arc::ptr_eq(held, image)))
+            {
+                return true;
+            }
+            if let Some(image) = entry.take() {
+                retired.push(image);
+            }
+            false
+        });
+        retired
+    }
+}
+
 /// Maximum concurrent background keyframe decodes for clips without embedded thumbnails.
 const MAX_THUMB_IN_FLIGHT: usize = 2;
 
@@ -28,6 +64,19 @@ pub(in crate::ui) struct ThumbFallback {
 }
 
 impl ThumbFallback {
+    /// Only queued jobs can be cancelled here. A worker that already has a
+    /// frame in flight is allowed to finish and checked again on delivery.
+    fn retain_visible(&mut self, visible: &PictureUse) {
+        self.queued.retain(|(id, _)| {
+            if visible.needs(id) {
+                true
+            } else {
+                self.pending.remove(id);
+                false
+            }
+        });
+    }
+
     /// Queues `(id, path)` if not already queued/in-flight and not permanently failed.
     /// Returns `true` when the caller should pump the queue.
     pub(super) fn enqueue(&mut self, id: &str, path: &Path) -> bool {
@@ -103,13 +152,63 @@ fn belongs(clip: &Clip, game: &crate::clips_capture::Game) -> bool {
 }
 
 impl Root {
-    /// Returns the cached thumbnail for `clip`, decoding its embedded data URL immediately when present, or scheduling
-    /// a bounded off-thread first-keyframe decode when the stored metadata thumbnail is empty or unreadable.
+    /// Forget decoded pictures with no remaining owner. An open share
+    /// dialog can outlive its gallery, so spare its actual preview.
+    pub(super) fn retire_clip_pictures(&self, cx: &mut Context<Self>) {
+        let ui = &self.clips.engine.ui;
+        if ui.pictures.borrow().is_empty() && ui.thumb_fallback.borrow().queued.is_empty() {
+            return;
+        }
+        let used = ui.picture_use.borrow();
+        ui.thumb_fallback.borrow_mut().retain_visible(&used);
+        let preview = self
+            .forward
+            .as_ref()
+            .and_then(|forward| forward.clips.first())
+            .and_then(|clip| clip.thumbnail.as_ref());
+        let retired = used.retire(&mut ui.pictures.borrow_mut(), preview);
+        if !retired.is_empty() {
+            cx.defer(move |cx| {
+                for image in retired {
+                    cx.drop_image(image, None);
+                }
+            });
+        }
+    }
+
+    pub(super) fn clip_panel_picture(
+        &self,
+        clip: &Clip,
+        cx: &mut Context<Self>,
+    ) -> Option<Arc<RenderImage>> {
+        self.clips
+            .engine
+            .ui
+            .picture_use
+            .borrow_mut()
+            .panel
+            .insert(clip.meta.id.clone());
+        self.load_clip_picture(clip, cx)
+    }
+
     pub(super) fn clip_picture(
         &self,
         clip: &Clip,
         cx: &mut Context<Self>,
     ) -> Option<Arc<RenderImage>> {
+        self.clips
+            .engine
+            .ui
+            .picture_use
+            .borrow_mut()
+            .modal
+            .insert(clip.meta.id.clone());
+        self.load_clip_picture(clip, cx)
+    }
+
+    /// Returns the cached thumbnail for `clip`, decoding its embedded data URL immediately when present, or scheduling
+    /// a bounded off-thread first-keyframe decode when the stored metadata thumbnail is empty or unreadable.
+    fn load_clip_picture(&self, clip: &Clip, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
         let id = &clip.meta.id;
         if let Some(cached) = self.clips.engine.ui.pictures.borrow().get(id) {
             return cached.clone();
@@ -157,7 +256,9 @@ impl Root {
                         .thumb_fallback
                         .borrow_mut()
                         .finish(&id, succeeded);
-                    if this.clips.engine.clips.contains_key(&id) {
+                    if this.clips.engine.clips.contains_key(&id)
+                        && this.clips.engine.ui.picture_use.borrow().needs(&id)
+                    {
                         let image = decoded.and_then(|(width, height, bgra)| {
                             let buffer = image::RgbaImage::from_raw(width, height, bgra)?;
                             Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
@@ -213,6 +314,13 @@ impl Root {
 
     /// The Quick Bar, or nothing: shown while it is open, reminders are on and the visible game has a clip.
     pub(in crate::ui) fn clips_panels(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.clips.engine.ui.picture_use.borrow_mut().panel.clear();
+        let panels = self.render_clips_panels(cx);
+        self.retire_clip_pictures(cx);
+        panels
+    }
+
+    fn render_clips_panels(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         // The reminder panel takes the bar's place while it is open (`I7` returns nothing when the store `isOpen`).
         if self.clips_reminder_open() {
             return self.clips_reminder_view(cx);
@@ -266,7 +374,7 @@ impl Root {
                         this.open_clip_editor(opened.clone(), cx);
                     }
                 }));
-            let picture = self.clip_picture(clip, cx);
+            let picture = self.clip_panel_picture(clip, cx);
             let slot = slot.children(picture.map(|picture| {
                 img(picture)
                     .size_full()
@@ -323,6 +431,59 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gallery_scroll_and_close_keep_only_other_visible_owners() {
+        let image = || {
+            Arc::new(RenderImage::new(vec![image::Frame::new(
+                image::RgbaImage::new(16, 9),
+            )]))
+        };
+        let mut pictures = std::collections::HashMap::from([
+            ("old".to_owned(), Some(image())),
+            ("card".to_owned(), Some(image())),
+            ("panel".to_owned(), Some(image())),
+            ("preview".to_owned(), Some(image())),
+            ("empty".to_owned(), None),
+        ]);
+        let preview = pictures["preview"].clone().unwrap();
+        let mut use_now = PictureUse::default();
+        use_now.modal.insert("card".to_owned());
+        use_now.panel.insert("panel".to_owned());
+        let gone = use_now.retire(&mut pictures, Some(&preview));
+        assert_eq!(gone.len(), 1);
+        assert_eq!(pictures.len(), 3);
+        assert!(pictures.contains_key("panel") && pictures.contains_key("card"));
+        assert!(Arc::ptr_eq(pictures["preview"].as_ref().unwrap(), &preview));
+        use_now.modal.clear();
+        assert_eq!(use_now.retire(&mut pictures, Some(&preview)).len(), 1);
+        assert!(!pictures.contains_key("card"));
+        assert_eq!(use_now.retire(&mut pictures, None).len(), 1);
+        assert!(pictures.contains_key("panel"));
+        use_now.panel.clear();
+        assert_eq!(use_now.retire(&mut pictures, None).len(), 1);
+        assert!(pictures.is_empty());
+    }
+
+    #[test]
+    fn a_scroll_discards_waiting_thumbnail_requests_without_losing_the_active_slots() {
+        let mut queue = ThumbFallback::default();
+        let file = Path::new("example.mp4");
+        for id in ["running", "other", "old", "new"] {
+            assert!(queue.enqueue(id, file));
+        }
+        assert_eq!(queue.pop_ready().len(), 2);
+        let mut visible = PictureUse::default();
+        visible.modal.insert("new".to_owned());
+        queue.retain_visible(&visible);
+        assert_eq!(queue.queued.len(), 1);
+        assert_eq!(queue.in_flight, 2);
+        assert!(!queue.pending.contains("old"));
+        assert!(queue.pending.contains("running"));
+        assert!(queue.enqueue("old", file));
+        queue.finish("running", true);
+        assert_eq!(queue.pop_ready(), vec![("new".to_owned(), file.to_owned())]);
+    }
 
     #[test]
     fn thumb_fallback_deduplicates_bounds_concurrency_and_latches_failures() {

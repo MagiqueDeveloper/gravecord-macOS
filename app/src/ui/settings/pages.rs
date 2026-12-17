@@ -514,6 +514,13 @@ const NOTIFICATIONS: &[Node] = &[
                 on: true,
             },
             Node::Switch {
+                key: "focus_mode",
+                label: "Focus Mode (BETA)",
+                badge: false,
+                description: &[("Disables desktop notifications & message sounds.", false)],
+                on: false,
+            },
+            Node::Switch {
                 key: "task_bar_flashing",
                 label: "Enable Taskbar Flashing",
                 badge: false,

@@ -156,7 +156,11 @@ impl Root {
         command_name: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let picker_search = cx.new(|cx| Editor::new(editor_style(), cx));
+        let picker_search = cx.new(|cx| {
+            let mut editor = Editor::search(editor_style(), cx);
+            editor.set_keeps_text(true);
+            editor
+        });
         let events = cx.subscribe(&picker_search, |this, ed, event: &EditorEvent, cx| {
             if matches!(event, EditorEvent::Edited) {
                 let req = if let Some(m) = this.command_permissions.as_mut() {

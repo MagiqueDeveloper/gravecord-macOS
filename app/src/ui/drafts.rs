@@ -5,8 +5,8 @@
 //! Sending clears the box, and the save of the empty text deletes the draft (`clearValue` of module 84046).
 
 use super::Root;
-use dc_state::Id;
 use dc_state::draft::{DraftType, PERSIST_KEY};
+use dc_state::{Id, Message};
 use gpui::{Context, Task};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -16,6 +16,7 @@ pub(super) const SAVE_THROTTLE: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 pub(super) struct ComposerDraft {
+    replies: PendingReplies,
     /// The channel and user the composer's text belongs to, once synced.
     synced: Option<(Option<Id>, Option<Id>)>,
     /// The text the store last heard of, so caret moves do not count as changes.
@@ -30,6 +31,70 @@ pub(super) struct ComposerDraft {
     pending_files_by_channel: HashMap<Id, Vec<super::uploads::Pending>>,
     /// Staged stickers saved for channels that are not currently open.
     staged_stickers_by_channel: HashMap<Id, Id>,
+}
+
+/// PendingReplyStore (853145). Only the open channel's reply belongs to the
+/// composer. Move the message off the active path while away, including the
+/// mention choice. This survives history eviction without cloning messages.
+#[derive(Default)]
+struct PendingReplies {
+    user: Option<Id>,
+    parked: HashMap<Id, (Box<Message>, bool)>,
+}
+
+impl PendingReplies {
+    fn select(
+        &mut self,
+        active: &mut Option<Message>,
+        ping: &mut bool,
+        channel: Option<Id>,
+        user: Option<Id>,
+    ) {
+        if self.user.is_some() && self.user != user {
+            *active = None;
+            *ping = true;
+            self.parked.clear();
+        }
+        self.user = user;
+        if active
+            .as_ref()
+            .is_some_and(|message| Some(message.channel_id) == channel)
+        {
+            return;
+        }
+        if let Some(outgoing) = active.take() {
+            self.parked
+                .insert(outgoing.channel_id, (Box::new(outgoing), *ping));
+        }
+        *ping = true;
+        if let Some((message, mention)) = channel.and_then(|id| self.parked.remove(&id)) {
+            *active = Some(*message);
+            *ping = mention;
+        }
+    }
+
+    fn forget(
+        &mut self,
+        active: &mut Option<Message>,
+        ping: &mut bool,
+        channel: Id,
+        matches: impl Fn(Id) -> bool,
+    ) {
+        if active
+            .as_ref()
+            .is_some_and(|m| m.channel_id == channel && matches(m.id))
+        {
+            *active = None;
+            *ping = true;
+        }
+        if self
+            .parked
+            .get(&channel)
+            .is_some_and(|(m, _)| matches(m.id))
+        {
+            self.parked.remove(&channel);
+        }
+    }
 }
 
 impl ComposerDraft {
@@ -116,6 +181,7 @@ impl ComposerDraft {
 
     #[cfg(feature = "capture")]
     pub(super) fn clear_attachments(&mut self) {
+        self.replies = PendingReplies::default();
         self.pending_files_by_channel.clear();
         self.staged_stickers_by_channel.clear();
         self.attachments_synced = None;
@@ -162,8 +228,48 @@ impl Root {
         self.persist_drafts();
     }
 
-    /// Synchronizes staged files and staged sticker with `self.channel` and the signed-in account.
+    pub(super) fn sync_channel_reply(&mut self) {
+        self.composer_draft.replies.select(
+            &mut self.replying,
+            &mut self.reply_ping,
+            self.channel,
+            self.stores.current_user.as_ref().map(|user| user.id),
+        );
+    }
+
+    pub(super) fn clear_channel_replies(&mut self) {
+        self.composer_draft.replies = PendingReplies::default();
+        self.replying = None;
+        self.reply_ping = true;
+    }
+
+    pub(super) fn forget_deleted_reply(&mut self, event: &str, data: &serde_json::Value) {
+        let id = |v: &serde_json::Value| v.as_str().and_then(|s| s.parse::<Id>().ok());
+        let channel = match event {
+            "CHANNEL_DELETE" | "THREAD_DELETE" => id(&data["id"]),
+            "MESSAGE_DELETE" | "MESSAGE_DELETE_BULK" => id(&data["channel_id"]),
+            _ => return,
+        };
+        if let Some(channel) = channel {
+            self.composer_draft.replies.forget(
+                &mut self.replying,
+                &mut self.reply_ping,
+                channel,
+                |target| match event {
+                    "MESSAGE_DELETE" => id(&data["id"]) == Some(target),
+                    "MESSAGE_DELETE_BULK" => data["ids"]
+                        .as_array()
+                        .is_some_and(|ids| ids.iter().any(|value| id(value) == Some(target))),
+                    _ => true,
+                },
+            );
+        }
+    }
+
+    /// Keep the reply, staged files and sticker with the open channel and account,
+    /// including a submit before the first frame after navigation.
     pub(super) fn sync_channel_attachments(&mut self) {
+        self.sync_channel_reply();
         let user = self.stores.current_user.as_ref().map(|user| user.id);
         let mut staged = self.sticker_ui.take_staged();
         let changed = self.composer_draft.sync_attachments(
@@ -184,6 +290,12 @@ impl Root {
     /// typed in, and the box shows the new channel's draft.
     pub(super) fn drafts_frame(&mut self, cx: &mut Context<Self>) {
         self.sync_channel_attachments();
+        // The text area follows the open channel's permissions as channel, role and member updates change them.
+        let disabled = self.composer_disabled();
+        if self.composer.read(cx).is_disabled() != disabled {
+            self.composer
+                .update(cx, |composer, _| composer.set_disabled(disabled));
+        }
         let user = self.stores.current_user.as_ref().map(|user| user.id);
         let key = (self.channel, user);
         let previous = self.composer_draft.synced;
@@ -277,6 +389,60 @@ mod tests {
 
     fn sample_pending(name: &str) -> super::super::uploads::Pending {
         super::super::uploads::Pending::new(PathBuf::from(name)).expect("pending sample")
+    }
+
+    fn reply(channel: Id, id: Id) -> Message {
+        Message::from_value(&serde_json::json!({
+            "id": id.to_string(),
+            "channel_id": channel.to_string(),
+            "author": { "id": "3", "username": "someone" },
+            "timestamp": "2026-12-11T00:00:00.000Z",
+            "content": "hi",
+            "embeds": []
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn replies_and_mentions_return_only_to_their_channel() {
+        let mut drafts = PendingReplies::default();
+        let (mut active, mut ping) = (Some(reply(10, 41)), false);
+        drafts.select(&mut active, &mut ping, Some(20), Some(1));
+        assert!(active.is_none() && ping);
+        active = Some(reply(20, 42));
+        drafts.select(&mut active, &mut ping, None, Some(1));
+        assert!(active.is_none());
+        drafts.select(&mut active, &mut ping, Some(10), Some(1));
+        assert_eq!(active.take().unwrap().id, 41);
+        assert!(!ping);
+        drafts.select(&mut active, &mut ping, Some(20), Some(1));
+        assert_eq!(active.as_ref().unwrap().id, 42);
+        assert!(ping);
+        drafts.select(&mut active, &mut ping, Some(10), Some(1));
+        assert!(
+            active.is_none(),
+            "a sent or cancelled reply must stay cleared"
+        );
+        drafts.select(&mut active, &mut ping, Some(20), Some(2));
+        assert!(active.is_none() && drafts.parked.is_empty());
+    }
+
+    #[test]
+    fn delete_only_discards_the_matching_active_or_parked_reply() {
+        let mut drafts = PendingReplies::default();
+        let (mut active, mut ping) = (Some(reply(10, 41)), false);
+        drafts.select(&mut active, &mut ping, Some(10), None);
+        drafts.select(&mut active, &mut ping, Some(10), Some(1));
+        assert!(!ping);
+        drafts.select(&mut active, &mut ping, Some(20), Some(1));
+        active = Some(reply(20, 42));
+        ping = false;
+        drafts.forget(&mut active, &mut ping, 10, |id| id == 42);
+        assert_eq!(drafts.parked.len(), 1);
+        drafts.forget(&mut active, &mut ping, 10, |id| id == 41);
+        assert!(active.is_some() && !ping && drafts.parked.is_empty());
+        drafts.forget(&mut active, &mut ping, 20, |_| true);
+        assert!(active.is_none() && ping);
     }
 
     #[test]

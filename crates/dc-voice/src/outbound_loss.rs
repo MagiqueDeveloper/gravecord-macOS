@@ -40,10 +40,16 @@ struct RrSourceState {
     last_rtt: Option<(Duration, Instant)>,
 }
 
+/// A changed measurement. An expired measurement clears the last value exactly once.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LossUpdate {
+    pub percent: Option<f32>,
+}
+
 /// Tracks outbound packet delivery outcomes per session and per SSRC.
 #[derive(Default)]
 pub(crate) struct OutboundLossTracker {
-    ever_measured: bool,
+    last_emitted: Option<f32>,
     twcc_packets: BTreeMap<u64, TwccPacket>,
     twcc_cumulative_lost: HashMap<u32, u64>,
     rr_by_ssrc: HashMap<u32, RrSourceState>,
@@ -65,7 +71,6 @@ impl OutboundLossTracker {
         if packets.is_empty() {
             return;
         }
-        self.ever_measured = true;
         for packet in packets {
             match packet.received {
                 Some(_) => {
@@ -127,7 +132,6 @@ impl OutboundLossTracker {
 
     /// Feeds one parsed RTCP SR/RR reception report block matching one of our SSRCs.
     pub fn observe_report_block(&mut self, block: OutboundReportBlock, now: Instant) {
-        self.ever_measured = true;
         let fraction_pct = f32::from(block.fraction_lost) * 100.0 / 256.0;
         let cum_u64 = u64::try_from(block.cumulative_lost).unwrap_or(0);
         let rtt = (block.last_sender_report != 0)
@@ -145,6 +149,18 @@ impl OutboundLossTracker {
             .flatten()
             .filter(|rtt| !rtt.is_zero());
 
+        // An idle sender can get an RR every second with the same highest sequence
+        // and counters. Its empty interval is not a new sample of successful delivery.
+        if let Some(prev) = self.rr_by_ssrc.get_mut(&block.ssrc)
+            && block.highest_seq == prev.last_highest_seq
+            && block.cumulative_lost == prev.last_cumulative_lost
+            && block.fraction_lost == 0
+        {
+            if let Some(rtt) = rtt {
+                prev.last_rtt = Some((rtt, now));
+            }
+            return;
+        }
         let (prev_cum, prev_rtt, delta_pct) = if let Some(prev) = self.rr_by_ssrc.get(&block.ssrc) {
             let expected_delta = block.highest_seq.wrapping_sub(prev.last_highest_seq);
             let delta_pct = if expected_delta > 0 && expected_delta < 0x8000_0000 {
@@ -199,12 +215,8 @@ impl OutboundLossTracker {
             .retain(|_, pkt| now.saturating_duration_since(pkt.observed_at) <= TWCC_WINDOW);
     }
 
-    /// Current outbound packet loss rate across the call or stream connection in percent (`0.0..=100.0`).
-    /// Returns `None` until at least one RTCP feedback or reception report has been observed.
+    /// Measured loss in percent. Silence or missing feedback provides no evidence of delivery.
     pub fn current_percent(&mut self, now: Instant) -> Option<f32> {
-        if !self.ever_measured {
-            return None;
-        }
         self.settle_and_prune(now);
 
         let mut acked = 0u64;
@@ -226,16 +238,11 @@ impl OutboundLossTracker {
             .map(|rr| rr.last_percent)
             .reduce(f32::max);
 
-        Some(match (twcc_pct, rr_pct) {
-            (Some(t), Some(r)) => t.max(r),
-            (Some(t), None) => t,
-            (None, Some(r)) => r,
-            (None, None) => 0.0,
-        })
+        twcc_pct.into_iter().chain(rr_pct).reduce(f32::max)
     }
 
     /// Emits an updated loss percentage if forced (e.g. RR received) or at least [`EMIT_INTERVAL`] has elapsed.
-    pub fn poll_emit(&mut self, now: Instant, force: bool) -> Option<f32> {
+    pub fn poll_emit(&mut self, now: Instant, force: bool) -> Option<LossUpdate> {
         if !force
             && self
                 .last_emitted_at
@@ -243,9 +250,13 @@ impl OutboundLossTracker {
         {
             return None;
         }
-        let percent = self.current_percent(now)?;
+        let percent = self.current_percent(now);
         self.last_emitted_at = Some(now);
-        Some(percent)
+        if self.last_emitted == percent {
+            return None;
+        }
+        self.last_emitted = percent;
+        Some(LossUpdate { percent })
     }
 
     /// Cumulative packets lost for `ssrc` (the larger of RR cumulative lost and settled TWCC losses).
@@ -422,6 +433,7 @@ mod tests {
         );
         let pct = tracker
             .poll_emit(settled + Duration::from_millis(50), true)
+            .and_then(|update| update.percent)
             .unwrap();
         assert!((pct - 25.0).abs() < 0.01, "expected 25.0%, got {pct}");
     }
@@ -446,7 +458,10 @@ mod tests {
             },
             start,
         );
-        assert_eq!(tracker.poll_emit(start, true), Some(0.0));
+        assert_eq!(
+            tracker.poll_emit(start, true),
+            Some(LossUpdate { percent: Some(0.0) })
+        );
 
         // Second RR: 1 out of 400 packets lost (~0.25%), fraction_lost rounds to 0/256 (0%),
         // but cumulative_lost delta is 1 / 400 = 0.25%.
@@ -464,13 +479,13 @@ mod tests {
             },
             t1,
         );
-        let pct = tracker.poll_emit(t1, true).unwrap();
+        let pct = tracker.poll_emit(t1, true).unwrap().percent.unwrap();
         assert!((pct - 0.25).abs() < 0.01, "expected ~0.25%, got {pct}");
         assert_eq!(tracker.packets_lost(ssrc, t1), 1);
     }
 
     #[test]
-    fn loss_decays_to_zero_after_window_when_link_recovers_or_sender_goes_silent() {
+    fn expired_transport_feedback_is_unknown_until_the_next_receipt() {
         let start = Instant::now();
         let mut history = SentHistory::default();
         let mut tracker = OutboundLossTracker::default();
@@ -491,8 +506,33 @@ mod tests {
 
         // Advance past TWCC_WINDOW: all old entries expire, reporting 0.0% without discarding cumulative counter.
         let expired = start + Duration::from_millis(3200);
-        assert_eq!(tracker.current_percent(expired), Some(0.0));
-        assert_eq!(tracker.packets_lost(ssrc, expired), 1);
+        assert_eq!(
+            tracker.poll_emit(start + Duration::from_millis(410), false),
+            Some(LossUpdate {
+                percent: Some(25.0)
+            })
+        );
+        assert_eq!(tracker.current_percent(expired), None);
+        assert_eq!(
+            tracker.poll_emit(expired, false),
+            Some(LossUpdate { percent: None })
+        );
+        assert_eq!(tracker.poll_emit(expired + EMIT_INTERVAL, false), None);
+
+        let clean = expired + EMIT_INTERVAL * 2;
+        history.sent_with_ssrc(ssrc, 200, clean);
+        let packets = history.feedback(&TransportCc {
+            base: 4,
+            reference: 1,
+            count: 1,
+            arrivals: vec![Some(0)],
+        });
+        tracker.observe_transport(&packets, clean);
+        assert_eq!(
+            tracker.poll_emit(clean, false),
+            Some(LossUpdate { percent: Some(0.) })
+        );
+        assert_eq!(tracker.packets_lost(ssrc, clean), 1);
     }
 
     #[test]
@@ -536,5 +576,38 @@ mod tests {
             tracker.receiver_rtt(ssrc, recv_at + RR_FRESHNESS + Duration::from_millis(1)),
             None
         );
+    }
+    #[test]
+    fn empty_reports_do_not_erase_loss_or_keep_measurements_alive() {
+        let start = Instant::now();
+        let mut tracker = OutboundLossTracker::default();
+        assert_eq!(tracker.poll_emit(start, false), None);
+        let mut block = OutboundReportBlock {
+            sender_ssrc: 1,
+            ssrc: 111,
+            fraction_lost: 32,
+            cumulative_lost: 1,
+            highest_seq: 55,
+            jitter: 0,
+            last_sender_report: 0,
+            delay: 0,
+        };
+        tracker.observe_report_block(block, start);
+        assert_eq!(tracker.poll_emit(start, true).unwrap().percent, Some(12.5));
+        block.fraction_lost = 0;
+        tracker.observe_report_block(block, start + Duration::from_secs(1));
+        assert_eq!(
+            tracker.current_percent(start + Duration::from_secs(1)),
+            Some(12.5)
+        );
+        let expired = start + RR_FRESHNESS + Duration::from_millis(1);
+        tracker.observe_report_block(block, expired);
+        assert_eq!(
+            tracker.poll_emit(expired, true),
+            Some(LossUpdate { percent: None })
+        );
+        block.highest_seq += 3;
+        tracker.observe_report_block(block, expired);
+        assert_eq!(tracker.poll_emit(expired, true).unwrap().percent, Some(0.));
     }
 }

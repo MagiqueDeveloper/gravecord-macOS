@@ -336,7 +336,7 @@ impl Root {
                                     this.soundboard_mute_changed(user_id);
                                 }
                                 if disable_video {
-                                    super::super::call_menus::set_video_disabled(user_id, deaf);
+                                    this.set_video_disabled(user_id, deaf);
                                 }
                                 cx.notify();
                             }

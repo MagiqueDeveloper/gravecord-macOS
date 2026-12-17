@@ -51,6 +51,7 @@ pub(crate) struct CallStats {
     /// A stand-in for `RTCConnection.hostname` when no voice server is known (harness captures only).
     hostname: Option<String>,
     loss: Option<f32>,
+    inbound_audio_loss: Option<f32>,
     /// The DAVE epoch's voice privacy code, thirty digits.
     privacy_code: Option<String>,
 }
@@ -77,8 +78,19 @@ impl CallStats {
         }
     }
 
-    pub fn set_loss(&mut self, percent: f32) {
-        self.loss = Some(percent);
+    pub fn set_loss(&mut self, percent: Option<f32>) {
+        self.loss = percent;
+    }
+
+    pub fn set_inbound_loss(&mut self, percent: Option<f32>) {
+        self.inbound_audio_loss = percent;
+    }
+
+    fn worst_loss(&self) -> Option<f32> {
+        self.loss
+            .into_iter()
+            .chain(self.inbound_audio_loss)
+            .reduce(f32::max)
     }
 
     pub fn set_privacy_code(&mut self, code: String) {
@@ -113,7 +125,7 @@ impl CallStats {
         let Some(last) = self.last().filter(|_| connected) else {
             return Quality::Unknown;
         };
-        let loss = self.loss.unwrap_or(0.);
+        let loss = self.worst_loss().unwrap_or(0.);
         if last > 500. || loss > 10. {
             Quality::Bad
         } else if last > 250. || loss > 5. {
@@ -172,12 +184,102 @@ fn short_hostname(endpoint: &str) -> &str {
 /// line and one 8px gap; its paragraph wraps to five lines in the measured popout.
 fn panel_height(code_known: bool, graph: bool) -> f32 {
     let privacy = if code_known { 291. } else { 251. };
-    // Stats 48, the paragraph 80, the rule 1, the buttons 32, the banner 24 and five 8px gaps.
-    let connection = 217. + if graph { GRAPH_BLOCK } else { 0. };
+    // Stats 64 (including the separate incoming audio row), the paragraph 80, the rule 1, the buttons 32, the banner 24 and five 8px gaps.
+    let connection = 233. + if graph { GRAPH_BLOCK } else { 0. };
     f32::max(privacy, connection)
 }
 
 const GRAPH_BLOCK: f32 = ping_graph::CONTAINER_HEIGHT + 16. + 18. + 8.;
+
+// The pinned connection panel has a phrase for outbound loss only.
+fn inbound_audio_label(locale: &str) -> &'static str {
+    match locale {
+        "tr" => "Gelen ses paketi kaybı",
+        "ru" => "Потеря входящих аудиопакетов",
+        "uk" => "Втрата вхідних аудіопакетів",
+        "vi" => "Mất gói âm thanh đến",
+        "de" => "Paketverlust bei Audioempfang",
+        "es-ES" | "es-419" => "Pérdida de paquetes de audio entrantes",
+        "fr" => "Perte de paquets audio entrants",
+        "it" => "Perdita pacchetti audio in entrata",
+        "pt-BR" => "Perda de pacotes de áudio recebidos",
+        "pl" => "Utrata przychodzących pakietów audio",
+        "nl" => "Inkomend audiopakketverlies",
+        "ja" => "受信音声パケット損失率",
+        "ko" => "수신 오디오 패킷 손실률",
+        "zh-CN" => "接收音频丢包率",
+        "zh-TW" => "接收音訊封包遺失率",
+        "sv-SE" => "Paketförlust för inkommande ljud",
+        "fi" => "Saapuvan äänen pakettihävikki",
+        "da" => "Pakketab for indgående lyd",
+        "no" => "Pakketap for innkommende lyd",
+        "cs" => "Ztráta příchozích zvukových paketů",
+        "hu" => "Bejövő hang csomagvesztése",
+        "ro" => "Pierderi de pachete audio primite",
+        "bg" => "Загуба на входящи аудиопакети",
+        "hr" => "Gubitak ulaznih audiopaketa",
+        "el" => "Απώλεια εισερχόμενων πακέτων ήχου",
+        "lt" => "Gaunamų garso paketų praradimas",
+        "id" => "Paket audio masuk yang hilang",
+        "th" => "อัตราการสูญเสียแพ็กเก็ตเสียงขาเข้า",
+        "hi" => "इनकमिंग ऑडियो पैकेट की हानि",
+        "he" => "אובדן חבילות שמע נכנסות",
+        "ar" => "فقدان حزم الصوت الواردة",
+        _ => "Inbound audio packet loss",
+    }
+}
+
+fn loss_value(percent: f32) -> String {
+    if percent > 0. && percent < 0.05 {
+        "<0.1".to_owned()
+    } else {
+        format!("{percent:.1}")
+    }
+}
+
+fn packet_loss_text(percent: Option<f32>, inbound: bool) -> (String, String) {
+    let mut label = String::new();
+    let mut value = String::new();
+    // Use the localized percent sign position and spacing, including Turkish's leading %.
+    for (part, tag) in dc_intl::format_runs(
+        "VIBJM+",
+        &[(
+            "outboundLossRate",
+            loss_value(percent.unwrap_or_default()).into(),
+        )],
+    ) {
+        if tag.as_deref() == Some("$b") {
+            value.push_str(&part);
+        } else {
+            label.push_str(&part);
+        }
+    }
+    if inbound {
+        label = format!("{}: ", inbound_audio_label(dc_intl::locale()));
+    }
+    if percent.is_none() {
+        value = "—".to_owned();
+    }
+    (label, value)
+}
+
+fn packet_loss_row(percent: Option<f32>, inbound: bool) -> gpui::Div {
+    let (mut text, value) = packet_loss_text(percent, inbound);
+    let start = text.len();
+    text.push_str(&value);
+    let end = text.len();
+    div()
+        .text_size(px(12.))
+        .line_height(px(16.))
+        .text_color(color("--text-default"))
+        .child(gpui::StyledText::new(text).with_highlights([(
+            start..end,
+            gpui::HighlightStyle {
+                font_weight: Some(FontWeight(600.)),
+                ..Default::default()
+            },
+        )]))
+}
 
 /// Splits an intl message around its `$link` run so any locale preserves link placement.
 fn split_link_message(key: &str, values: &dc_intl::Args<'_>) -> (String, String, String) {
@@ -603,7 +705,7 @@ impl Root {
                             FontWeight(600.),
                         ))
                 };
-                let (before, link, after) = advice(stats.loss.is_some());
+                let (before, link, after) = advice(stats.worst_loss().is_some());
                 // Any state but `RTC_CONNECTED`: one `body-sm/normal` `text-muted` paragraph in place of the numbers.
                 let explanation = rtc_explanation(rtc_state).map(|(key, url)| {
                     let paragraph = div()
@@ -710,9 +812,8 @@ impl Root {
                                         stat("6iv2TF", "lastPing", format!("{last:.0}"))
                                     }),
                                 )
-                                .children(stats.loss.map(|loss| {
-                                    stat("VIBJM+", "outboundLossRate", format!("{loss:.1}"))
-                                })),
+                                .child(packet_loss_row(stats.loss, false))
+                                .child(packet_loss_row(stats.inbound_audio_loss, true)),
                         )
                         .child(
                             div()
@@ -999,7 +1100,7 @@ impl Root {
     }
 
     /// Harness only: the connection popout with a ping history (`pinggraph open | privacy | peer | solo | code |
-    /// rtcdebug | clear | points N | screenshot | long | host <endpoint> | state`). Nothing is sent.
+    /// rtcdebug | clear | points N | loss <out|none> <in|none> | screenshot | long | host <endpoint> | state`). Nothing is sent.
     #[cfg(feature = "capture")]
     pub(crate) fn script_ping_history(&mut self, args: &[&str], cx: &mut Context<Self>) -> String {
         match args {
@@ -1073,8 +1174,16 @@ impl Root {
         };
         let now = now_ms();
         let line = match args {
+            ["loss", outbound, inbound] => {
+                let sample = |s: &str| s.parse::<f32>().ok().filter(|v| (0.0..=100.0).contains(v));
+                call.stats.set_loss(sample(outbound));
+                call.stats.set_inbound_loss(sample(inbound));
+                format!("loss outbound={:?} inbound={:?}", call.stats.loss, call.stats.inbound_audio_loss)
+            }
             ["clear"] => {
                 call.stats.pings.clear();
+                call.stats.set_loss(None);
+                call.stats.set_inbound_loss(None);
                 "no pings".to_owned()
             }
             ["points", count] => {
@@ -1111,7 +1220,7 @@ impl Root {
                         .map_or(base, |(_, value)| *value);
                     call.stats.ping_at(now - 5_000. * (54 - n) as f64, value);
                 }
-                call.stats.set_loss(0.);
+                call.stats.set_loss(Some(0.));
                 format!("{} pings", call.stats.pings.len())
             }
             // More than the 199 kept, one a second.
@@ -1180,7 +1289,7 @@ impl Root {
                     frame.ticks.len()
                 )
             }
-            _ => "usage: pinggraph open | privacy | hover-ping <frac|clear> | peer | solo | dave N | code <30|sample> | rtcdebug open|close|section|localip | clear | points N | screenshot | long | host <endpoint> | state"
+            _ => "usage: pinggraph open | privacy | hover-ping <frac|clear> | peer | solo | dave N | code <30|sample> | rtcdebug open|close|section|localip | clear | points N | loss <out|none> <in|none> | screenshot | long | host <endpoint> | state"
                 .to_owned(),
         };
         cx.notify();
@@ -1834,8 +1943,8 @@ mod tests {
         assert_eq!(panel_height(false, false), 251.);
         assert_eq!(panel_height(true, false), 291.);
         // 217 of the Connection panel plus the 85 graph block, its 16 margin, the 18 host name and one 8 gap.
-        assert_eq!(panel_height(false, true), 344.);
-        assert_eq!(panel_height(true, true), 344.);
+        assert_eq!(panel_height(false, true), 360.);
+        assert_eq!(panel_height(true, true), 360.);
     }
 
     #[test]
@@ -1850,10 +1959,29 @@ mod tests {
         stats.ping(501.);
         assert_eq!(stats.quality(true), Quality::Bad);
         stats.ping(100.);
-        stats.set_loss(6.);
+        stats.set_loss(Some(6.));
         assert_eq!(stats.quality(true), Quality::Average);
-        stats.set_loss(11.);
+        stats.set_loss(Some(11.));
         assert_eq!(stats.quality(true), Quality::Bad);
+    }
+
+    #[test]
+    fn independent_voice_loss_rows_distinguish_silence_from_measured_delivery() {
+        let mut stats = CallStats::default();
+        stats.ping(71.);
+        stats.set_loss(Some(0.));
+        stats.set_inbound_loss(Some(28.2));
+        assert_eq!(stats.quality(true), Quality::Bad);
+        assert_eq!(packet_loss_text(stats.loss, false).1, "0.0%");
+        assert_eq!(packet_loss_text(stats.inbound_audio_loss, true).1, "28.2%");
+        stats.set_inbound_loss(None);
+        assert_eq!(stats.quality(true), Quality::Fine);
+        assert_eq!(packet_loss_text(stats.inbound_audio_loss, true).1, "—");
+        stats.set_loss(None);
+        assert_eq!(stats.worst_loss(), None);
+        assert_eq!(packet_loss_text(stats.loss, false).1, "—");
+        assert_eq!(loss_value(0.003), "<0.1");
+        assert_eq!(loss_value(13.25), "13.2");
     }
 
     #[test]

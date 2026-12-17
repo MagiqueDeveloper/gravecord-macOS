@@ -1598,6 +1598,7 @@ impl Root {
     ) -> (Entity<Editor>, Subscription) {
         let editor = cx.new(|cx| {
             let mut editor = Editor::new(super::editor_style(), cx);
+            editor.set_scrolling_single_line();
             editor.set_placeholder(placeholder);
             editor.set_text(text);
             editor
@@ -1841,7 +1842,13 @@ impl Root {
                     let handle = gpui::Focusable::focus_handle(focused.read(cx), cx);
                     window.focus(&handle, cx);
                 }))
-                .child(div().w_full().child(editor.clone()))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .child(editor.clone()),
+                )
         };
         let mut body = div().flex().flex_col();
         body = body.children(rules_body);

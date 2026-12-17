@@ -1193,9 +1193,9 @@ impl Root {
             .current_user
             .as_ref()
             .and_then(|me| self.stores.presence.get(me.id, None))
-            .map(|presence| presence.activities.clone())
+            .map(|presence| presence.activities.as_slice())
             .unwrap_or_default();
-        let joinable = dc_overlay::nudge::joinable_activity(&own, Some(gaming_id)).cloned();
+        let joinable = dc_overlay::nudge::joinable_activity(own, Some(gaming_id)).cloned();
         let rows: Vec<AnyElement> = friends
             .into_iter()
             .enumerate()

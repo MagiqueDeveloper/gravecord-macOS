@@ -377,6 +377,15 @@ pub fn raw_mentions(
     out
 }
 
+/// Module 121681 gives primary Unicode names precedence over a custom emoji, then tries aliases.
+pub fn resolve_emoji_code(name: &str, custom: impl FnOnce() -> Option<String>) -> Option<String> {
+    let unicode = dc_tokens::emoji_by_name(name);
+    if let Some(emoji) = unicode.filter(|emoji| emoji.names.first() == Some(&name)) {
+        return Some(emoji.surrogates.to_owned());
+    }
+    custom().or_else(|| unicode.map(|emoji| emoji.surrogates.to_owned()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -440,6 +449,19 @@ mod tests {
             name: name.into(),
             discriminator: discriminator.map(Into::into),
         }
+    }
+
+    #[test]
+    fn single_letter_emoji_names_work_without_converting_code_or_escapes() {
+        let text = r"hi :x: :cross_mark: `:x:` \:x: :unknown_code:";
+        let edits = raw_mentions(text, |kind| match kind {
+            RawKind::Emoji(name) => resolve_emoji_code(name, || None),
+            _ => None,
+        });
+        assert_eq!(edits, vec![(3..6, "❌".to_owned()), (7..19, "❌".to_owned())]);
+        let custom = || Some("custom".to_owned());
+        assert_eq!(resolve_emoji_code("x", custom).as_deref(), Some("❌"));
+        assert_eq!(resolve_emoji_code("cross_mark", custom).as_deref(), Some("custom"));
     }
 
     #[test]

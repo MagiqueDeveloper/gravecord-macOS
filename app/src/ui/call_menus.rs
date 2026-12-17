@@ -1516,7 +1516,7 @@ impl Root {
             }
             Run::Unfocus => self.vv.focus.grid(),
             Run::VideoBackground => self.open_camera_preview(cx),
-            Run::DisableVideo(user) => set_video_disabled(user, !video_disabled(user)),
+            Run::DisableVideo(user) => self.set_video_disabled(user, !video_disabled(user)),
             Run::VoiceSettings => self.open_settings_section("Voice & Video", cx),
             Run::CopyText(text) => cx.write_to_clipboard(gpui::ClipboardItem::new_string(text)),
             Run::ReportStream(owner) => self.open_stream_report(owner, cx),
@@ -2250,16 +2250,37 @@ pub(super) fn video_disabled(user: Id) -> bool {
         .is_some_and(|stored| stored[user.to_string()].as_bool() == Some(true))
 }
 
-pub(super) fn set_video_disabled(user: Id, on: bool) {
-    let mut stored = crate::storage::get(VIDEO_DISABLED).unwrap_or_else(|| serde_json::json!({}));
-    if let Some(map) = stored.as_object_mut() {
-        if on {
-            map.insert(user.to_string(), serde_json::json!(true));
-        } else {
-            map.remove(&user.to_string());
+impl Root {
+    pub(super) fn set_video_disabled(&self, user: Id, on: bool) {
+        let mut stored =
+            crate::storage::get(VIDEO_DISABLED).unwrap_or_else(|| serde_json::json!({}));
+        if let Some(map) = stored.as_object_mut() {
+            if on {
+                map.insert(user.to_string(), serde_json::json!(true));
+            } else {
+                map.remove(&user.to_string());
+            }
+        }
+        crate::storage::set(VIDEO_DISABLED, stored);
+        self.apply_disabled_cameras();
+    }
+
+    /// Reapply saved per-user preferences at call start, including people
+    /// whose cameras have not appeared in the call yet.
+    pub(super) fn apply_disabled_cameras(&self) {
+        if let Some(call) = &self.call {
+            let saved = crate::storage::get(VIDEO_DISABLED);
+            call.controls.set_disabled_cameras(
+                saved
+                    .as_ref()
+                    .and_then(|v| v.as_object())
+                    .into_iter()
+                    .flatten()
+                    .filter(|(_, value)| value.as_bool() == Some(true))
+                    .filter_map(|(user, _)| user.parse().ok()),
+            );
         }
     }
-    crate::storage::set(VIDEO_DISABLED, stored);
 }
 
 pub(super) fn own_stream_hidden(channel: Id) -> bool {

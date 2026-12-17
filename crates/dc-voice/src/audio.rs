@@ -31,6 +31,8 @@ pub struct Prefs {
     output_gain: AtomicU32,
     /// Bumped when a device changes, so the worker reopens its streams.
     pub(crate) generation: AtomicU64,
+    /// Bumped only when the input device changes, so input-only workers ignore speaker changes.
+    pub(crate) input_generation: AtomicU64,
     /// Echo cancellation, Reduce Room Echo and Noise Suppression, read by the worker before every frame.
     pub processing: crate::process::ProcessingPrefs,
     /// `qos`: mark the voice UDP packets high priority.
@@ -55,6 +57,7 @@ pub fn prefs() -> &'static Prefs {
         input_gain: AtomicU32::new(1.0f32.to_bits()),
         output_gain: AtomicU32::new(1.0f32.to_bits()),
         generation: AtomicU64::new(0),
+        input_generation: AtomicU64::new(0),
         processing: crate::process::ProcessingPrefs::new(),
         qos: AtomicBool::new(false),
         input_detected: AtomicU8::new(0),
@@ -77,6 +80,7 @@ impl Prefs {
         if let Ok(mut slot) = self.input.lock() {
             *slot = device;
         }
+        self.input_generation.fetch_add(1, Ordering::AcqRel);
         self.generation.fetch_add(1, Ordering::AcqRel);
     }
     pub fn set_output_device(&self, device: Option<String>) {
@@ -812,13 +816,27 @@ pub(crate) fn process_frame(
     voice: &mut crate::gate::Gate,
     processing: &crate::process::ProcessingPrefs,
 ) -> bool {
+    process_frame_inner(frame, processor, voice, processing, true)
+}
+
+/// Shared capture processing and voice gate step; `update_meter` is `false` for background
+/// standalone clip capture so it never clobbers the Voice & Video settings meter.
+pub(crate) fn process_frame_inner(
+    frame: &mut Frame,
+    processor: &mut crate::process::Processor,
+    voice: &mut crate::gate::Gate,
+    processing: &crate::process::ProcessingPrefs,
+    update_meter: bool,
+) -> bool {
     // A manual threshold is calibrated against the microphone. If it listens after noise
     // suppression, changing filters can close it on a quiet syllable at the very same input level.
     let manual = (!processing.auto_threshold() && !processing.push_to_talk())
         .then(|| voice.update(frame, processing));
     processor.capture(frame, processing);
     let (level, open) = manual.unwrap_or_else(|| voice.update(frame, processing));
-    processing.set_meter(level, open);
+    if update_meter {
+        processing.set_meter(level, open);
+    }
     open
 }
 
@@ -1407,6 +1425,10 @@ impl Drop for Preview {
 /// The microphone of a voice message recording (a child module so it can use what this one keeps private).
 #[path = "voice_input.rs"]
 pub(crate) mod voice_input;
+
+/// Standalone microphone capture for Clips without streaming outside a voice call.
+#[path = "clip_mic.rs"]
+pub mod clip_mic;
 
 /// A call's speaker callback without a device: what the OS buffer receives, for offline level measurements.
 #[cfg(test)]

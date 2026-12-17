@@ -647,9 +647,104 @@ fn insert_styles(
     }
 }
 
+/// A single Save can PATCH the banner, update widgets and change a server
+/// tag independently. Replies can arrive in any order and must not finish
+/// a later save if the editor has been closed and reopened.
+pub(super) struct SaveBatch {
+    waiting: Vec<String>,
+    error: Option<String>,
+    summary: Value,
+}
+
+impl SaveBatch {
+    pub(super) fn start(count: usize) -> Self {
+        let id = super::next_profile_request();
+        Self {
+            waiting: (0..count)
+                .map(|index| format!("{}save:{id}:{index}", super::FETCH_PREFIX))
+                .collect(),
+            error: None,
+            summary: json!({}),
+        }
+    }
+
+    pub(super) fn keys(&self) -> impl Iterator<Item = &String> {
+        self.waiting.iter()
+    }
+
+    /// Keep only the server-assigned banner identifier and widget data.
+    pub(super) fn accept(
+        &mut self,
+        key: &str,
+        response: &mut Value,
+        guild: bool,
+    ) -> Option<Result<Value, String>> {
+        let index = self.waiting.iter().position(|candidate| candidate == key)?;
+        self.waiting.swap_remove(index);
+        if response["ok"] == true
+            || (response["refused"] == true && crate::storage::is_capture_run())
+        {
+            for field in ["banner", "widgets"] {
+                if !response["body"][field].is_null() {
+                    self.summary[field] = response["body"][field].take();
+                }
+            }
+        } else if self.error.is_none() {
+            let tag = response["body"]["errors"]["guild_tag"]
+                .as_array()
+                .and_then(|objects| objects.first())
+                .and_then(Value::as_str);
+            self.error = Some(super::profile_save_error_message(guild, tag));
+        }
+        self.waiting.is_empty().then(|| match self.error.take() {
+            Some(error) => Err(error),
+            None => Ok(self.summary.take()),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saving_a_banner_waits_for_all_changes_and_ignores_duplicate_and_stale_replies() {
+        let mut batch = super::SaveBatch::start(2);
+        let old = super::SaveBatch::start(1);
+        let keys: Vec<_> = batch.keys().cloned().collect();
+        let mut widget = json!({"ok":true,"body":{"widgets":[{"type":3}]}});
+        assert!(
+            batch
+                .accept(old.keys().next().unwrap(), &mut widget, false)
+                .is_none()
+        );
+        assert!(batch.accept(&keys[1], &mut widget, false).is_none());
+        assert!(batch.accept(&keys[1], &mut widget, false).is_none());
+        let mut banner = json!({"ok":true,"body":{"banner":"hash","bio":"not cached"}});
+        let saved = batch.accept(&keys[0], &mut banner, false).unwrap().unwrap();
+        assert_eq!(saved, json!({"banner":"hash","widgets":[{"type":3}]}));
+    }
+
+    #[test]
+    fn a_failed_banner_request_is_not_masked_by_a_successful_account_request() {
+        for first in [0, 1] {
+            let mut batch = super::SaveBatch::start(2);
+            let keys: Vec<_> = batch.keys().cloned().collect();
+            let mut replies = [json!({"ok":true}), json!({"ok":false,"status":400})];
+            assert!(
+                batch
+                    .accept(&keys[first], &mut replies[first], false)
+                    .is_none()
+            );
+            let other = 1 - first;
+            assert!(
+                batch
+                    .accept(&keys[other], &mut replies[other], false)
+                    .unwrap()
+                    .is_err()
+            );
+        }
+    }
 
     #[test]
     fn empty_pending_writes_nothing() {

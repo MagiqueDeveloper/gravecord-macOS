@@ -58,6 +58,7 @@ pub(crate) struct Group {
     /// no commit until they are added again.
     detached: HashSet<Member>,
     next_transition: u16,
+    skip_execute: HashSet<u16>,
     pub commits: u64,
     pub welcomes: u64,
 }
@@ -84,9 +85,17 @@ impl Group {
             transition: None,
             detached: HashSet::new(),
             next_transition: 1,
+            skip_execute: HashSet::new(),
             commits: 0,
             welcomes: 0,
         }
+    }
+
+    /// Forces the next prepared transition ID to `next_id` and omits Op 22 for it, simulating a
+    /// transition superseded by the one that follows (`next_id + 1`).
+    pub(crate) fn skip_next_transition(&mut self, next_id: u16) {
+        self.next_transition = next_id;
+        self.skip_execute.insert(next_id);
     }
 
     /// Op 25, the first thing a connection gets after its session description.
@@ -361,11 +370,14 @@ impl Group {
         }
         let id = transition.id;
         self.transition = None;
-        let mut out: Vec<Send> = self
-            .members()
-            .into_iter()
-            .map(|member| Send::Text(member, 22, serde_json::json!({"transition_id": id})))
-            .collect();
+        let mut out = if self.skip_execute.remove(&id) {
+            Vec::new()
+        } else {
+            self.members()
+                .into_iter()
+                .map(|member| Send::Text(member, 22, serde_json::json!({"transition_id": id})))
+                .collect()
+        };
         out.extend(self.next());
         out
     }

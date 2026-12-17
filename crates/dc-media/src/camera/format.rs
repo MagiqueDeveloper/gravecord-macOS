@@ -195,6 +195,65 @@ mod tests {
     }
 
     #[test]
+    fn a_usb2_webcam_takes_720p_mjpeg_over_slow_raw_modes_and_small_raw_ones() {
+        // What a typical USB 2 webcam reports: raw YUY2 is fast only at small sizes, MJPEG at every size.
+        let modes = [
+            mode(640, 480, 30.0, PixelFormat::Yuy2),
+            mode(1280, 720, 10.0, PixelFormat::Yuy2),
+            mode(1920, 1080, 5.0, PixelFormat::Yuy2),
+            mode(640, 480, 30.0, PixelFormat::Mjpeg),
+            mode(1280, 720, 30.0, PixelFormat::Mjpeg),
+            mode(1920, 1080, 30.0, PixelFormat::Mjpeg),
+        ];
+        let order = order_modes(&modes, Target::DEFAULT);
+        assert_eq!(modes[order[0]], mode(1280, 720, 30.0, PixelFormat::Mjpeg));
+        // Every mode stays a candidate, so a mode the driver refuses falls through to the next one.
+        assert_eq!(order.len(), modes.len());
+        // The 5 fps raw 1080p mode is the last resort.
+        assert_eq!(
+            modes[*order.last().unwrap()],
+            mode(1920, 1080, 5.0, PixelFormat::Yuy2)
+        );
+    }
+
+    #[test]
+    fn a_virtual_camera_with_nv12_only_at_its_canvas_size_is_used_as_it_is() {
+        // A virtual camera offers its output canvas only, in NV12 (and maybe the RGB it converts to).
+        let modes = [
+            mode(1920, 1080, 30.0, PixelFormat::Nv12),
+            mode(1920, 1080, 30.0, PixelFormat::Rgb32),
+        ];
+        assert_eq!(select_mode(&modes, Target::DEFAULT), Some(0));
+        // At an equal size and rate, uncompressed formats go first in the order NV12, I420, YUY2, RGB32, RGB24.
+        let formats = [
+            PixelFormat::Mjpeg,
+            PixelFormat::Rgb24,
+            PixelFormat::Rgb32,
+            PixelFormat::Yuy2,
+            PixelFormat::I420,
+            PixelFormat::Nv12,
+            PixelFormat::Other,
+        ];
+        let modes: Vec<Mode> = formats.iter().map(|&f| mode(1280, 720, 30.0, f)).collect();
+        let order: Vec<PixelFormat> = order_modes(&modes, Target::DEFAULT)
+            .into_iter()
+            .map(|index| modes[index].format)
+            .collect();
+        assert_eq!(
+            order,
+            [
+                PixelFormat::Nv12,
+                PixelFormat::I420,
+                PixelFormat::Yuy2,
+                PixelFormat::Rgb32,
+                PixelFormat::Rgb24,
+                PixelFormat::Mjpeg,
+                PixelFormat::Other,
+            ]
+        );
+    }
+
+    #[test]
     fn four_k_only_camera_is_accepted_and_picks_nearest_fps() {
         let modes = [
             mode(3840, 2160, 60.0, PixelFormat::Mjpeg),

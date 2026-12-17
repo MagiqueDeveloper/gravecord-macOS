@@ -36,6 +36,7 @@ fn read() -> Totals {
 }
 
 pub(super) async fn run(ms: u64, label: &str, cx: &mut gpui::AsyncApp) -> String {
+    let tallies = crate::perf::tallies();
     let before = read();
     let begun = Instant::now();
     cx.background_executor()
@@ -83,6 +84,15 @@ pub(super) async fn run(ms: u64, label: &str, cx: &mut gpui::AsyncApp) -> String
             (count - count0) as f64 / wall,
             (ns - ns0) as f64 / 1e6 / (count - count0).max(1) as f64
         ));
+    }
+    for (name, count) in crate::perf::tallies() {
+        let count0 = tallies.get(name).copied().unwrap_or(0);
+        line.push_str(&format!(
+            " why_{name}_per_s={:.2}",
+            (count - count0) as f64 / wall
+        ));
+        // Since the process started, for what is counted over a whole script.
+        line.push_str(&format!(" why_{name}_total={count}"));
     }
     line
 }

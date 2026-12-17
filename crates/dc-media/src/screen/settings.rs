@@ -255,6 +255,16 @@ pub struct Settings {
     pub overrides: Overrides,
 }
 
+/// The Linux picker card has an estimated size. Once the portal has shown a
+/// preview, use the negotiated pixels, including for later quality changes.
+fn size_for_source(resolution: Resolution, source: &super::Source) -> Option<(u32, u32)> {
+    #[cfg(target_os = "linux")]
+    if let Some((width, height)) = super::capture::dimensions(source.id) {
+        return output_size(resolution, width, height);
+    }
+    output_size(resolution, source.width, source.height)
+}
+
 impl Settings {
     /// Settings for a picker choice. `None` when the pair is not offered or does not fit the source.
     pub fn new(
@@ -265,7 +275,7 @@ impl Settings {
         audio: bool,
     ) -> Option<Self> {
         required_quality(resolution, fps)?;
-        let (width, height) = output_size(resolution, source.width, source.height)?;
+        let (width, height) = size_for_source(resolution, source)?;
         Some(Self {
             source: source.id,
             width,
@@ -292,7 +302,7 @@ impl Settings {
         if !(1..=MAX_FPS).contains(&fps) {
             return None;
         }
-        let (width, height) = output_size(resolution, source.width, source.height)?;
+        let (width, height) = size_for_source(resolution, source)?;
         Some(Self {
             source: source.id,
             width,

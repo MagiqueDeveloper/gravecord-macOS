@@ -36,6 +36,11 @@ pub struct ReadStates {
     /// Channels whose mention badges are kept out of view (the app's MuteChannelMentions plugin sets it; `None` is
     /// the pinned client: every count as the server keeps it).
     pub hidden: Option<HiddenMentions>,
+    /// Channels whose read state the server knows (`_persisted` of module 218461): listed in READY's `read_state`,
+    /// acked, or a thread this account created. `hasOpenedThread` reads it.
+    pub opened: HashSet<Id>,
+    /// `ackMessageIdAtChannelSelect` (module 218461 `CHANNEL_SELECT`): the channel's ack when it was last selected.
+    pub ack_at_select: HashMap<Id, Id>,
 }
 
 /// Mention badges kept out of view for some channels: none, or with `direct_only` only the mentions of you by name
@@ -117,6 +122,7 @@ impl ReadStates {
             let Some(channel) = snowflake(&entry["id"]) else {
                 continue;
             };
+            self.opened.insert(channel);
             self.states.insert(
                 channel,
                 ReadState {
@@ -143,6 +149,9 @@ impl ReadStates {
         if !manual && prev.is_some_and(|prev| !prev.manual && message < prev.acked) {
             return;
         }
+        if !manual {
+            self.opened.insert(channel);
+        }
         self.states.insert(
             channel,
             ReadState {
@@ -156,6 +165,9 @@ impl ReadStates {
 
     /// Local ack before the gateway confirms it.
     pub fn ack_local(&mut self, channel: Id, message: Id, manual: bool) {
+        if !manual {
+            self.opened.insert(channel);
+        }
         self.states.insert(
             channel,
             ReadState {
@@ -194,6 +206,43 @@ impl ReadStates {
         self.states.get(&channel).map_or(joined, |state| {
             state.acked.max(if state.acked == 0 { joined } else { 0 })
         })
+    }
+
+    /// `hasOpenedThread`: the thread has a read state the server knows.
+    pub fn has_opened(&self, channel: Id) -> bool {
+        self.opened.contains(&channel)
+    }
+
+    /// `getTrackedAckMessageId`: the channel's own ack, if it has one.
+    pub fn tracked_ack(&self, channel: Id) -> Option<Id> {
+        self.states
+            .get(&channel)
+            .map(|state| state.acked)
+            .filter(|acked| *acked != 0)
+    }
+
+    /// `CHANNEL_SELECT`: keeps the channel's ack as it is now (`ackMessageId ?? fromTimestamp(getAckTimestamp())`,
+    /// the join date for a channel never read), the line past which a forum post counts as new while it is open.
+    pub fn channel_selected(&mut self, channel: Id, joined: Id) {
+        let acked = self.acked(channel, joined);
+        self.ack_at_select.insert(channel, acked);
+    }
+
+    /// `THREAD_CREATE` (module 218461): the thread is the parent's newest entry, and a thread this account made is
+    /// opened and acks its parent locally (`e0` with `manual: false`), without a request.
+    pub fn thread_created(&mut self, parent: Id, thread: Id, mine: bool) {
+        let latest = self.latest.entry(parent).or_insert(0);
+        *latest = (*latest).max(thread);
+        if mine {
+            self.opened.insert(thread);
+            if self
+                .states
+                .get(&parent)
+                .is_none_or(|state| state.acked < thread)
+            {
+                self.ack_local(parent, thread, false);
+            }
+        }
     }
 
     pub fn is_unread(&self, channel: Id, joined: Id) -> bool {

@@ -916,6 +916,8 @@ impl Root {
                 options,
                 selected,
                 required: false,
+                single: false,
+                placeholder: None,
                 on_change: Rc::new(move |this, next, cx| {
                     for (option, on) in super::ds::combobox::changes(&before, &next) {
                         on_select(this, option, on, cx);

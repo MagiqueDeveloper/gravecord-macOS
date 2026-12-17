@@ -563,7 +563,7 @@ impl Root {
         }
         let editor = cx.new(|cx| {
             let mut editor = Editor::new(editor_style(), cx);
-            editor.set_single_line(true);
+            editor.set_scrolling_single_line();
             // Enter submits the text; the box keeps what was typed until the lookup succeeds.
             editor.set_keeps_text(true);
             editor.set_placeholder("WUMP-AAAAA-BBBBB-CCCCC".to_owned());
@@ -1032,7 +1032,7 @@ impl Root {
             .flex()
             .items_center();
         if let Some(editor) = gift.editor.clone() {
-            field = field.child(div().flex_1().min_w(px(0.)).child(editor));
+            field = field.child(div().flex_1().min_w(px(0.)).overflow_hidden().child(editor));
         }
         let mut row = div()
             .relative()

@@ -101,7 +101,9 @@ fn pixmaps(set: crate::branding::IconSet, icon: Icon) -> Vec<ksni::Icon> {
             width: size as i32,
             height: size as i32,
             data: rgba
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .flat_map(|pixel| [pixel[3], pixel[0], pixel[1], pixel[2]])
                 .collect(),
         })
@@ -219,7 +221,9 @@ mod tests {
                 .unwrap();
         let argb = &pixmaps(crate::branding::IconSet::Gravecord, Icon::Default)[0].data;
         let opaque = rgba
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .position(|pixel| pixel[3] == 255)
             .unwrap();
         assert_eq!(

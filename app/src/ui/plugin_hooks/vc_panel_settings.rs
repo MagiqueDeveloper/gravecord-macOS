@@ -318,7 +318,9 @@ impl Root {
                     .iter()
                     .find(|d| Some(&d.id) == selected.as_ref())
                     .map(|d| d.name.clone())
-                    .unwrap_or_else(|| "No Camera Detected".to_owned());
+                    .unwrap_or_else(|| {
+                        crate::ui::settings::voice_camera::no_cameras_label().to_owned()
+                    });
                 let list = devices.into_iter().map(|d| (d.id, d.name)).collect();
                 items.push(self.vc_panel_device_selector(
                     "vc-panel-camera-dev",

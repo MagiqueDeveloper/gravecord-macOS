@@ -116,15 +116,7 @@ impl Root {
         }
         let counts = self.member_counts(guild, false, voice)?;
         let online = counts.online.map_or_else(|| "?".to_owned(), number);
-        let mut row = div()
-            .mt(px(16.))
-            .px(px(16.))
-            .flex()
-            .flex_wrap()
-            .justify_center()
-            .gap(px(13.6))
-            .text_size(px(16.))
-            .line_height(px(19.2));
+        let mut row = count_row();
         row = row.child(self.with_tip(
             "membercount-online",
             Tip::body(
@@ -190,6 +182,21 @@ impl Root {
     }
 }
 
+// The scroll extent runs from the first child's top to the last child's
+// bottom. A leading margin puts the final 16px outside that extent.
+fn count_row() -> gpui::Div {
+    div()
+        .flex_none()
+        .pt(px(16.))
+        .px(px(16.))
+        .flex()
+        .flex_wrap()
+        .justify_center()
+        .gap(px(13.6))
+        .text_size(px(16.))
+        .line_height(px(19.2))
+}
+
 /// `CircleIcon`: a dot of radius 8 in 24 (online: filled with `--status-online`; total: a 4px ring of
 /// `--icon-status-offline`, in 24 too).
 fn dot(size: f32, filled: bool) -> AnyElement {
@@ -225,6 +232,34 @@ fn part(icon: AnyElement, text: String, tint: &str) -> gpui::Stateful<gpui::Div>
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(feature = "capture")]
+    #[gpui::test]
+    fn the_last_member_can_scroll_fully_into_view(cx: &mut gpui::TestAppContext) {
+        use gpui::{Render, ScrollHandle, StatefulInteractiveElement, Window, size};
+
+        struct Members(ScrollHandle);
+        impl Render for Members {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .id("member-rows")
+                    .track_scroll(&self.0)
+                    .overflow_y_scroll()
+                    .child(count_row().child(div().size(px(20.))))
+                    .children((0..31).map(|_| div().flex_none().h(px(42.))))
+            }
+        }
+        let scroll = ScrollHandle::new();
+        let _window = cx.open_window(size(px(264.), px(720.)), |_, _| Members(scroll.clone()));
+        cx.run_until_parked();
+        assert_eq!(
+            scroll.max_offset().y + scroll.bounds().size.height,
+            px(16. + 20. + 31. * 42.)
+        );
+    }
 
     #[test]
     fn numbers_read_as_intl_does() {

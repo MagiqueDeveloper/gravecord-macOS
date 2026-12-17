@@ -4,6 +4,8 @@
 //! official class keeps beside it: `hasMoreBefore`, `hasMoreAfter`, the jump state and the two caches.
 
 use crate::Id;
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// `ChannelMessages.truncate`: a window longer than this is cut down.
 pub const TRUNCATE_LIMIT: usize = 120;
@@ -299,6 +301,9 @@ pub struct ChannelWindow<T = crate::Message> {
     pub at_bottom: bool,
     /// Message anchored near the viewport top when `!at_bottom`, used to keep newer-half viewports intact.
     pub anchor_message_id: Option<Id>,
+    // Window snapshots are cloned by the UI. Share the times, allocating
+    // only for channels where we actually received a live message.
+    arrivals: Option<Arc<BTreeMap<Id, u64>>>,
     before: Cache<T>,
     after: Cache<T>,
 }
@@ -321,6 +326,7 @@ impl<T> Default for ChannelWindow<T> {
             jump_sequence_id: 1,
             at_bottom: false,
             anchor_message_id: None,
+            arrivals: None,
             before: Cache {
                 messages: Vec::new(),
                 was_at_edge: false,
@@ -632,14 +638,16 @@ impl<T: Windowed> ChannelWindow<T> {
                 && !loaded.is_after
                 && jump.is_none_or(|jump| jump.message_id.is_none() && jump.offset.is_none())
             {
-                if let (Some(newest), Some(started)) = (newest, loaded.request_start_ms) {
+                // A new chat can receive its very first message while an empty
+                // page is in flight. Only the request time bounds that case.
+                if let Some(started) = loaded.request_start_ms {
                     kept.extend(
                         array
                             .iter()
                             .filter(|known| {
                                 known.message_state() == crate::MessageState::Sent
-                                    && known.message_id() > newest
-                                    && extract_timestamp(known.message_id()) >= started
+                                    && newest.is_none_or(|id| known.message_id() > id)
+                                    && self.arrived_since(known.message_id(), started)
                             })
                             .cloned(),
                     );
@@ -691,6 +699,24 @@ impl<T: Windowed> ChannelWindow<T> {
         self.error = false;
     }
 
+    /// Record only rows delivered by MESSAGE_CREATE, never HTTP history or
+    /// local placeholders. A late packet can carry an older snowflake even
+    /// when we received it after the request started on this machine.
+    pub(crate) fn note_arrival(&mut self, id: Id, at_ms: u64) {
+        let arrivals = Arc::make_mut(self.arrivals.get_or_insert_with(Arc::default));
+        arrivals.entry(id).or_insert(at_ms);
+        if arrivals.len() > TRUNCATE_LIMIT {
+            arrivals.pop_first();
+        }
+    }
+
+    fn arrived_since(&self, id: Id, start_ms: u64) -> bool {
+        self.arrivals
+            .as_ref()
+            .and_then(|arrivals| arrivals.get(&id))
+            .map_or_else(|| extract_timestamp(id) >= start_ms, |at| *at >= start_ms)
+    }
+
     /// `receiveMessage` for a message of someone else. While the window is detached nothing is added (it only
     /// counts as unread elsewhere). Returns whether the message went into the array.
     pub fn receive_message(&mut self, array: &mut Vec<T>, message: T) -> bool {
@@ -719,6 +745,9 @@ impl<T: Windowed> ChannelWindow<T> {
 
     /// `remove`: a deleted message leaves the array and both caches.
     pub fn remove(&mut self, array: &mut Vec<T>, id: Id) {
+        if let Some(arrivals) = &mut self.arrivals {
+            Arc::make_mut(arrivals).remove(&id);
+        }
         array.retain(|known| known.message_id() != id);
         self.before
             .messages
@@ -1186,6 +1215,96 @@ mod tests {
         assert_eq!(window.jump_plan(&array, stamp(40)), JumpPlan::Fetch);
         window.has_more_after = false;
         assert_eq!(window.jump_plan(&array, stamp(40)), JumpPlan::InWindow);
+    }
+
+    #[test]
+    fn gateway_arrivals_are_bounded_and_end_with_their_message() {
+        let mut window = ready();
+        let mut array = Vec::new();
+        for i in 1..=(TRUNCATE_LIMIT + 5) as u64 {
+            window.note_arrival(i, 2_000_000_000_000 + i);
+        }
+        let arrivals = window.arrivals.as_ref().unwrap();
+        assert_eq!(arrivals.len(), TRUNCATE_LIMIT);
+        assert!(!arrivals.contains_key(&5));
+        let latest = (TRUNCATE_LIMIT + 5) as u64;
+        assert!(window.arrived_since(latest, 2_000_000_000_000));
+        window.note_arrival(latest, 2_000_000_005_000);
+        assert!(!window.arrived_since(latest, 2_000_000_004_999));
+        window.remove(&mut array, latest);
+        assert!(!window.arrived_since(latest, 2_000_000_000_000));
+    }
+
+    #[test]
+    fn the_first_live_messages_survive_an_empty_initial_page() {
+        let mut window = ChannelWindow::<M>::default();
+        let first = 5_000_001u64 << 22;
+        let mut array = vec![M(first - 1)];
+        let load = Loaded {
+            request_start_ms: Some(extract_timestamp(first)),
+            jump: Some(Jump::default()),
+            ..Loaded::default()
+        };
+        assert!(window.receive_message(&mut array, M(first)));
+        assert!(window.receive_message(&mut array, M(first + 1)));
+        window.load_complete(&mut array, Vec::new(), &load);
+        assert_eq!(ids(&array), vec![first, first + 1]);
+        assert!(window.ready && !window.has_more_before && !window.has_more_after);
+        // A server response which already includes the arrivals must not duplicate them.
+        window.load_complete(&mut array, vec![M(first + 1), M(first)], &load);
+        assert_eq!(ids(&array), vec![first, first + 1]);
+    }
+
+    #[test]
+    fn an_empty_page_cannot_recover_a_deleted_message_or_stale_history() {
+        let sent = 5_000_001u64 << 22;
+        let mut window = ready();
+        let mut array = vec![M(sent)];
+        window.remove(&mut array, sent);
+        let load = Loaded {
+            request_start_ms: Some(extract_timestamp(sent) - 1),
+            jump: Some(Jump::to_present()),
+            ..Loaded::default()
+        };
+        window.load_complete(&mut array, Vec::new(), &load);
+        assert!(array.is_empty());
+
+        for load in [
+            Loaded::default(),
+            Loaded {
+                jump: Some(Jump::to_message(101, true, None)),
+                ..load.clone()
+            },
+            Loaded {
+                request_start_ms: Some(extract_timestamp(sent) + 1),
+                ..load
+            },
+        ] {
+            array.push(M(sent));
+            window.load_complete(&mut array, Vec::new(), &load);
+            assert!(array.is_empty());
+        }
+    }
+
+    #[test]
+    fn empty_present_keeps_the_live_row_before_local_failed_and_pending_sends() {
+        let sent = 5_000_001u64 << 22;
+        let mut window = ChannelWindow::<crate::Message>::default();
+        let mut array = vec![
+            stateful_message(sent, "SENT"),
+            stateful_message(102, "SEND_FAILED"),
+            stateful_message(101, "SENDING"),
+        ];
+        let load = Loaded {
+            request_start_ms: Some(extract_timestamp(sent) - 10),
+            jump: Some(Jump::to_present()),
+            ..Loaded::default()
+        };
+        window.load_complete(&mut array, Vec::new(), &load);
+        assert_eq!(
+            array.iter().map(|m| m.id).collect::<Vec<_>>(),
+            [sent, 102, 101]
+        );
     }
 
     #[test]

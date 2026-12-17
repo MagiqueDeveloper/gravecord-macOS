@@ -749,7 +749,7 @@ impl Root {
         }
         let editor = cx.new(|cx| {
             let mut editor = crate::editor::Editor::new(crate::ui::editor_style(), cx);
-            editor.set_single_line(true);
+            editor.set_scrolling_single_line();
             editor.set_placeholder(dc_intl::t("5prvKe").to_owned());
             if !query.is_empty() {
                 editor.set_text(&query);
@@ -808,7 +808,7 @@ impl Root {
                             .justify_center()
                             .child(super::mask_icon("settings_search", 16., "--icon-default")),
                     )
-                    .child(div().flex_1().min_w(px(0.)).child(editor))
+                    .child(div().flex_1().min_w(px(0.)).overflow_hidden().child(editor))
                     .when(!query.is_empty(), |row| {
                         row.child(
                             div()

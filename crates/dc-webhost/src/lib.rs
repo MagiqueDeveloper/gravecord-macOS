@@ -1528,6 +1528,10 @@ fn run(
     // Made at the box's whole size; the first `apply` moves it into place.
     let size = placement.frame.snapped();
     let builder = WebViewBuilder::new_with_web_context(&mut context)
+        // An inline embed can arrive while the user is typing. Wry otherwise
+        // calls MoveFocus on the controller even for a WS_EX_NOACTIVATE host.
+        // Leave explicitly opened players and interactive pages alone.
+        .with_focused(!matches!(&page, Page::Url { .. }))
         .with_bounds(physical(Px {
             left: 0,
             top: 0,

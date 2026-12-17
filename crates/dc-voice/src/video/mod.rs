@@ -3,6 +3,7 @@
 //!
 //! The audio path never waits for any of this: decoded pictures are handed over on decoder threads, every queue is
 //! bounded, and a full queue drops the picture and asks the sender for a keyframe.
+pub(crate) mod camera_wants;
 pub(crate) mod depacketize;
 #[cfg(test)]
 mod loopback;
@@ -92,6 +93,10 @@ impl AtomicOptionU64 {
 #[derive(Clone)]
 pub struct VideoHub {
     sink: Arc<Mutex<Option<VideoSink>>>,
+    /// Only the call socket consumes these. Watching a stream from a
+    /// person whose camera is hidden still requests their stream.
+    camera_prefs: Arc<Mutex<camera_wants::Preferences>>,
+    camera_changed: Arc<AtomicBool>,
     /// Level of each watched stream's audio in the mixer, 0.0 to 2.0, by the stream's owner (the app's per-stream
     /// volume); 1.0 for an owner without one.
     stream_volumes: Arc<Mutex<HashMap<u64, f32>>>,
@@ -125,6 +130,8 @@ impl VideoHub {
     pub fn new() -> Self {
         Self {
             sink: Arc::default(),
+            camera_prefs: Arc::default(),
+            camera_changed: Arc::default(),
             stream_volumes: Arc::default(),
             stream_audio: Arc::default(),
             sidechain: Arc::default(),
@@ -169,6 +176,32 @@ impl VideoHub {
         *self.sink.lock().unwrap_or_else(|e| e.into_inner()) = sink;
     }
 
+    pub(crate) fn set_disabled_cameras(&self, users: impl IntoIterator<Item = u64>) {
+        let disabled = users.into_iter().collect();
+        let mut prefs = self.camera_prefs.lock().unwrap_or_else(|e| e.into_inner());
+        if prefs.disabled != disabled {
+            prefs.disabled = disabled;
+            self.camera_changed.store(true, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn set_focused_camera(&self, user: Option<u64>) {
+        let mut prefs = self.camera_prefs.lock().unwrap_or_else(|e| e.into_inner());
+        if prefs.focus != user {
+            prefs.focus = user;
+            self.camera_changed.store(true, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn take_camera_change(&self) -> bool {
+        self.camera_changed.swap(false, Ordering::AcqRel)
+    }
+
+    pub(crate) fn camera_wants(&self, receivers: &receive::Receivers) -> camera_wants::Wants {
+        let prefs = self.camera_prefs.lock().unwrap_or_else(|e| e.into_inner());
+        receivers.camera_wants(&prefs)
+    }
+
     pub fn has_sink(&self) -> bool {
         self.sink
             .lock()
@@ -194,22 +227,44 @@ impl VideoHub {
 
     /// A connection that watches `owner`'s stream takes the owner's queue, empty; the number it gets tells it from
     /// a connection it replaced, whose late frames and cleanup then no longer count.
+    #[cfg(test)]
     pub(crate) fn begin_stream_audio(&self, owner: u64) -> u64 {
+        let mut all = self.stream_audio.lock().unwrap_or_else(|e| e.into_inner());
         let connection = self
             .stream_connections
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1;
-        self.stream_audio
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                owner,
-                StreamAudio {
-                    connection,
-                    ..StreamAudio::default()
-                },
-            );
+        all.insert(
+            owner,
+            StreamAudio {
+                connection,
+                ..StreamAudio::default()
+            },
+        );
         connection
+    }
+
+    /// Claims both the hub's fallback audio queue and the attached playout's stream generation
+    /// atomically under the stream audio lock so concurrent callers never invert their order.
+    pub(crate) fn begin_stream_session(
+        &self,
+        owner: u64,
+    ) -> (u64, Option<Arc<crate::playout::CallPlayout>>, u64) {
+        let playout = self.playout();
+        let mut all = self.stream_audio.lock().unwrap_or_else(|e| e.into_inner());
+        let connection = self
+            .stream_connections
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        all.insert(
+            owner,
+            StreamAudio {
+                connection,
+                ..StreamAudio::default()
+            },
+        );
+        let stream_gen = playout.as_ref().map_or(0, |p| p.begin_stream_session(owner));
+        (connection, playout, stream_gen)
     }
 
     pub(crate) fn push_stream_audio(&self, owner: u64, connection: u64, frame: Stereo) {
@@ -331,7 +386,7 @@ impl VideoHub {
         let mut all = self.stream_audio.lock().unwrap_or_else(|e| e.into_inner());
         if all
             .get(&owner)
-            .is_some_and(|audio| audio.connection != connection)
+            .is_none_or(|audio| audio.connection != connection)
         {
             return false;
         }
@@ -515,6 +570,49 @@ mod tests {
         hub.forget_stream_audio(1, one);
         hub.push_stream_audio(1, newer, [0.4; 1920]);
         assert!((hub.pop_stream_audio(None).unwrap()[0] - 0.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn begin_stream_audio_keeps_highest_generation_under_concurrent_calls() {
+        let hub = VideoHub::new();
+        let rounds = 4_000;
+        let start = Arc::new(std::sync::Barrier::new(3));
+        let done = Arc::new(std::sync::Barrier::new(3));
+        let id1 = Arc::new(AtomicU64::new(0));
+        let id2 = Arc::new(AtomicU64::new(0));
+        let spawn = |slot: Arc<AtomicU64>| {
+            let hub = hub.clone();
+            let start = Arc::clone(&start);
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                for _ in 0..rounds {
+                    start.wait();
+                    slot.store(hub.begin_stream_audio(99), Ordering::Release);
+                    done.wait();
+                }
+            })
+        };
+        let t1 = spawn(Arc::clone(&id1));
+        let t2 = spawn(Arc::clone(&id2));
+        for _ in 0..rounds {
+            start.wait();
+            done.wait();
+            let a = id1.load(Ordering::Acquire);
+            let b = id2.load(Ordering::Acquire);
+            let winner = a.max(b);
+            let loser = a.min(b);
+            assert!(
+                !hub.forget_stream_audio(99, loser),
+                "lower generation {loser} must never overwrite higher generation {winner}"
+            );
+            hub.push_stream_audio(99, winner, [0.5; 1920]);
+            assert!(
+                hub.pop_stream_audio(None).is_some(),
+                "higher generation {winner} must own the stream audio queue"
+            );
+        }
+        t1.join().unwrap();
+        t2.join().unwrap();
     }
 
     #[test]

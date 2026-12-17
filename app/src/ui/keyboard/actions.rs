@@ -166,6 +166,7 @@ impl Root {
     pub(super) fn run_shortcut(
         &mut self,
         hit: Hit,
+        held: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -176,8 +177,8 @@ impl Root {
             "shortcut"
         );
         match hit.entry.action {
-            Action::ServerNext => self.step_server(1, cx),
-            Action::ServerPrev => self.step_server(-1, cx),
+            Action::ServerNext => self.step_server(1, held, cx),
+            Action::ServerPrev => self.step_server(-1, held, cx),
             Action::ChannelNext => self.step_channel(1, cx),
             Action::ChannelPrev => self.step_channel(-1, cx),
             Action::NavigateBack => self.go_back(cx),
@@ -233,11 +234,10 @@ impl Root {
                 self.open_quick_switcher(window, cx);
             }
             Action::OpenChannelTab => {
-                if self.channel_tabs.enabled
-                    && let Some(cid) = self.channel
-                {
-                    self.channel_tabs.open_channel(self.guild, cid);
-                    cx.notify();
+                if self.native_tabs_enabled() {
+                    if !held {
+                        self.new_desktop_tab(Default::default(), false, cx);
+                    }
                 } else {
                     self.open_quick_switcher(window, cx);
                 }
@@ -298,26 +298,20 @@ impl Root {
             Action::CallStart => self.call_start_shortcut(hit.bind, cx),
             Action::CallAccept => self.call_accept_shortcut(cx),
             Action::CloseChannelTab => {
-                if let Some(active_id) = self.channel_tabs.active_tab_id {
-                    self.channel_tabs.close_tab(active_id);
-                    if let Some(next_id) = self.channel_tabs.active_tab_id
-                        && let Some(tab) = self.channel_tabs.set_active(next_id).cloned()
-                    {
-                        self.guild = tab.guild_id;
-                        self.channel = Some(tab.channel_id);
-                    }
-                    cx.notify();
-                    return true;
+                if !self.native_tabs_enabled() {
+                    return false;
                 }
-                return false;
+                if !held {
+                    self.close_desktop_tab(None, crate::ui::desktop_tabs::Close::One, cx);
+                }
             }
             Action::ToggleChannelTabPin => {
-                if let Some(active_id) = self.channel_tabs.active_tab_id {
-                    self.channel_tabs.toggle_pin(active_id);
-                    cx.notify();
-                    return true;
+                if !self.native_tabs_enabled() {
+                    return false;
                 }
-                return false;
+                if !held {
+                    self.pin_desktop_tab(None, cx);
+                }
             }
             Action::VibeWithWumpus | Action::OpenAppDirectory => return false,
             Action::RecordVoiceMessage => {
@@ -331,7 +325,7 @@ impl Root {
         true
     }
 
-    fn guild_ids(&self) -> Vec<Id> {
+    pub(in crate::ui) fn guild_ids(&self) -> Vec<Id> {
         let mut ids = Vec::new();
         for id in self.stores.folders.flattened() {
             if self.stores.guild(id).is_some() && !ids.contains(&id) {
@@ -395,11 +389,10 @@ impl Root {
         cx.notify();
     }
 
-    fn step_server(&mut self, delta: i32, cx: &mut Context<Self>) {
+    fn step_server(&mut self, delta: i32, held: bool, cx: &mut Context<Self>) {
         let now = Instant::now();
-        if self
-            .keys
-            .last_step
+        // Distinct presses can arrive together after a busy frame. Only throttle auto-repeat.
+        if held && self.keys.last_step
             .is_some_and(|last| now.duration_since(last) < SERVER_STEP_GAP)
         {
             return;
@@ -457,8 +450,9 @@ impl Root {
         }
     }
 
-    /// The text channels the sidebar shows, in its order: collapsed categories hide theirs unless the channel is open,
-    /// has a mention or holds the call (`forEachShownChannel` with `withCurrentVoiceChannel`, module 310953).
+    /// The text channels the sidebar shows, in its order: collapsed categories keep only their open, mentioned,
+    /// unread or thread-listing channels and the call (`forEachShownChannel` with `withCurrentVoiceChannel`, module
+    /// 310953).
     fn navigable_channels(&self, guild: Id) -> Vec<Id> {
         let Some(known) = self.stores.guild(guild) else {
             return Vec::new();
@@ -473,18 +467,12 @@ impl Root {
             .filter(|row| self.followed_sidebar_row(known, row))
             .filter(|row| {
                 !self.hide_muted(guild)
+                    || self.sidebar_pinned(guild, row.id)
                     || self.sidebar_channel_attention(known, row)
                     || !self.stores.guild_settings.channel_muted(guild, row.id, now)
+                    || !self.sidebar_threads_in(known, row.id).is_empty()
             })
-            .filter(|row| {
-                let collapsed = row.parent_id.is_some_and(|category| {
-                    self.stores
-                        .guild_settings
-                        .channel(guild, category)
-                        .collapsed
-                });
-                !collapsed || self.sidebar_channel_attention(known, row)
-            })
+            .filter(|row| !self.sidebar_collapse_hides(known, row))
             .filter(|row| {
                 row.kind == ChannelKind::Text
                     || row.is_forum()
@@ -544,13 +532,12 @@ impl Root {
     }
 
     fn home_stops(&self) -> Vec<HomeStop> {
+        let links = self.home_links();
         build_home_stops(
-            self.stores.message_requests_entry_visible(),
-            !super::super::plugin_hooks::declutter::hides_home_link("shop"),
-            self.family_center_row_shown()
-                && !super::super::plugin_hooks::declutter::hides_home_link("family-center"),
-            !super::super::plugin_hooks::declutter::hides_home_link("quests")
-                && !super::super::plugin_hooks::questify::hides_home_quests_tab(),
+            links.requests,
+            links.shop,
+            links.family_center,
+            links.quests,
             &self.sidebar_dm_ids(),
         )
     }
@@ -839,7 +826,8 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.composer_reachable() {
+        // Module 989161 `nf`: the shortcuts open nothing while the text area is disabled.
+        if !self.composer_reachable() || self.composer_disabled() {
             return;
         }
         let Some(bounds) = self.tip_anchors.borrow().get("composer-box").copied() else {
@@ -1080,5 +1068,229 @@ mod tests {
             Some(ServerTarget::Guild(100))
         );
         assert_eq!(jump_digit_target(&guilds, true, 5), None);
+    }
+}
+
+/// The whole window drawn while switching servers from the keyboard.
+#[cfg(all(test, feature = "capture"))]
+mod switch_focus_tests {
+    use crate::net::request_channel;
+    use crate::ui::Root;
+    use gpui::{Entity, Focusable, VisualTestContext};
+    use serde_json::json;
+
+    const ME: u64 = 1;
+    const OWNER: u64 = 2;
+    const WRITABLE: u64 = 100;
+    const READ_ONLY: u64 = 200;
+    const OTHER: u64 = 300;
+
+    /// A server whose `@everyone` has `permissions` and one text channel, the channel's id being `guild + 1`.
+    fn guild(id: u64, permissions: &str) -> serde_json::Value {
+        json!({
+            "id": id.to_string(),
+            "properties": {"name": format!("server {id}"), "owner_id": OWNER.to_string()},
+            "roles": [{"id": id.to_string(), "name": "@everyone", "permissions": permissions}],
+            "channels": [{"id": (id + 1).to_string(), "type": 0, "name": "chat", "position": 0}],
+            "members": [{"user": {"id": ME.to_string(), "username": "me"}, "roles": []}],
+        })
+    }
+
+    fn root(cx: &mut gpui::TestAppContext) -> (Entity<Root>, &mut VisualTestContext) {
+        let (requests, _queue) = request_channel();
+        let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+        let (root, cx) = cx.add_window_view(|_, cx| Root::new(requests, updates, cx));
+        root.update_in(cx, |root, window, cx| {
+            root.watch_server_shortcuts(window, cx);
+            // Each window owns its starting draft state. Other fixtures can
+            // write the same mock channel IDs to the in-process test store.
+            root.stores.drafts = dc_state::draft::DraftStore::initialize(None, None);
+            root.stores.dispatch(
+                "READY",
+                &json!({
+                    "user": {"id": ME.to_string(), "username": "me"},
+                    // View Channel and Send Messages; View Channel alone for the read-only server.
+                    "guilds": [guild(WRITABLE, "3072"), guild(READ_ONLY, "1024"), guild(OTHER, "3072")],
+                    "private_channels": [],
+                }),
+            );
+            root.select(WRITABLE, Some(WRITABLE + 1));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        (root, cx)
+    }
+
+    /// A key pressed, then the frame after it: the test platform draws but runs no next-frame callback, so the focus
+    /// check of that frame (`settle_undrawn_focus`) runs here.
+    fn press(root: &Entity<Root>, cx: &mut VisualTestContext, keys: &str) {
+        cx.simulate_keystrokes(keys);
+        cx.run_until_parked();
+        root.update_in(cx, |root, window, cx| {
+            if let Some(focused) = window.focused(cx) {
+                root.settle_undrawn_focus(focused, window, cx);
+            }
+        });
+        cx.run_until_parked();
+    }
+
+    fn open(root: &Entity<Root>, cx: &mut VisualTestContext) -> (Option<u64>, bool) {
+        cx.update(|_, cx| {
+            let root = root.read(cx);
+            (root.guild, root.composer_disabled())
+        })
+    }
+
+    #[test]
+    fn a_background_tab_keeps_the_draft_and_does_not_read_incoming_messages() {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                let mut context = gpui::TestAppContext::single();
+                let (root, cx) = root(&mut context);
+                root.update_in(cx, |root, window, cx| {
+                    root.ready = true;
+                    root.notification_focused = true;
+                    let input = root.composer.read(cx).focus_handle(cx);
+                    window.focus(&input, cx);
+                    cx.notify();
+                });
+                cx.run_until_parked();
+                cx.simulate_input("first draft");
+                cx.run_until_parked();
+                let incoming = 1400000000000000000u64;
+                root.update(cx, |root, cx| {
+                    assert!(root.background_tab(Some(OTHER), Some(OTHER + 1), cx));
+                    root.update(
+                        crate::net::Update::Dispatch {
+                            name: "MESSAGE_CREATE".into(),
+                            data: json!({
+                                "id": incoming.to_string(), "guild_id":"300", "channel_id":"301",
+                                "author":{"id":"2","username":"other"}, "content":"hello",
+                                "timestamp":"2026-11-01T12:00:00Z", "type":0
+                            }),
+                        },
+                        cx,
+                    );
+                });
+                cx.run_until_parked();
+                assert_eq!(open(&root, cx).0, Some(WRITABLE));
+                root.update_in(cx, |root, window, cx| {
+                    assert_eq!(root.channel_tabs.tabs.len(), 2);
+                    assert_eq!(root.composer.read(cx).text(), "first draft");
+                    assert!(root.composer.read(cx).focus_handle(cx).is_focused(window));
+                    assert!(root.stores.read_states.acked(OTHER + 1, 0) < incoming);
+                });
+                for _ in 0..3 {
+                    root.update(cx, |root, cx| {
+                        root.set_desktop_tabs_enabled(false, cx);
+                        assert!(!root.native_tabs_enabled());
+                        assert!(!root.background_tab(Some(OTHER), Some(OTHER + 1), cx));
+                    });
+                    cx.run_until_parked();
+                    root.update(cx, |root, cx| root.set_desktop_tabs_enabled(true, cx));
+                    cx.run_until_parked();
+                    root.update_in(cx, |root, window, cx| {
+                        assert_eq!(root.channel_tabs.tabs.len(), 2);
+                        assert!(root.native_tabs_enabled());
+                        assert_eq!(root.composer.read(cx).text(), "first draft");
+                        assert!(root.composer.read(cx).focus_handle(cx).is_focused(window));
+                        assert!(root.stores.read_states.acked(OTHER + 1, 0) < incoming);
+                    });
+                }
+                press(&root, cx, "ctrl-tab");
+                assert_eq!(open(&root, cx).0, Some(OTHER));
+                cx.simulate_input("second draft");
+                cx.run_until_parked();
+                press(&root, cx, "ctrl-shift-tab");
+                root.update(cx, |root, cx| {
+                    assert_eq!(root.composer.read(cx).text(), "first draft")
+                });
+                press(&root, cx, "ctrl-shift-2");
+                assert_eq!(open(&root, cx).0, Some(OTHER));
+                root.update(cx, |root, cx| {
+                    assert_eq!(root.composer.read(cx).text(), "second draft")
+                });
+                press(&root, cx, "ctrl-shift-p");
+                press(&root, cx, "ctrl-3");
+                assert_eq!(open(&root, cx), (Some(READ_ONLY), true));
+                root.update(cx, |root, _| assert_eq!(root.channel_tabs.tabs.len(), 3));
+                press(&root, cx, "ctrl-w");
+                assert_eq!(open(&root, cx).0, Some(OTHER));
+                press(&root, cx, "ctrl-t");
+                assert_eq!(open(&root, cx).0, None);
+                press(&root, cx, "ctrl-w");
+                root.update(cx, |root, cx| {
+                    assert_eq!(root.composer.read(cx).text(), "second draft")
+                });
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// Ctrl+Tab, Ctrl+Shift+Tab and Ctrl+digit pressed one after another: a switch into a channel the account may
+    /// not send in must not leave the focus on the composer of the channel before, which the read-only text area does
+    /// not draw. Every following switch, and typing once back in a writable channel, still reach the window.
+    #[test]
+    fn every_ctrl_switch_after_a_read_only_channel_still_switches() {
+        // The root view is deeper than the default test thread's stack in a debug build.
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                every_ctrl_switch_after_a_read_only_channel_still_switches_body(&mut gpui::TestAppContext::single())
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn every_ctrl_switch_after_a_read_only_channel_still_switches_body(cx: &mut gpui::TestAppContext) {
+        let (root, cx) = root(cx);
+        let composer = cx.update(|_, cx| root.read(cx).composer.read(cx).focus_handle(cx));
+        cx.update(|window, cx| window.focus(&composer, cx));
+        cx.run_until_parked();
+        assert_eq!(open(&root, cx), (Some(WRITABLE), false));
+
+        root.update(cx, |root, cx| {
+            root.notification_focused = true;
+            root.update(crate::net::Update::Dispatch {
+                name: "MESSAGE_CREATE".into(),
+                data: json!({
+                    "id": "1400000000000000000", "guild_id": "100", "channel_id": "101",
+                    "author": {"id": "2", "username": "other"}, "content": "hello",
+                    "timestamp": "2026-11-01T12:00:00Z", "type": 0
+                }),
+            }, cx);
+            assert_eq!(root.stores.read_states.acked(101, 0), 1400000000000000000);
+        });
+        let _gone = cx.update(|window, cx| {
+            let handle = cx.focus_handle();
+            window.focus(&handle, cx);
+            handle
+        });
+        press(&root, cx, "ctrl-tab");
+        assert_eq!(open(&root, cx), (Some(READ_ONLY), true));
+
+        press(&root, cx, "ctrl-tab");
+        assert_eq!(open(&root, cx).0, Some(OTHER), "Ctrl+Tab out of the read-only channel");
+
+        press(&root, cx, "ctrl-shift-tab");
+        assert_eq!(open(&root, cx).0, Some(READ_ONLY));
+
+        press(&root, cx, "ctrl-2");
+        assert_eq!(open(&root, cx).0, Some(WRITABLE), "Ctrl+2 out of the read-only channel");
+
+        press(&root, cx, "ctrl-3");
+        press(&root, cx, "ctrl-4");
+        assert_eq!(open(&root, cx).0, Some(OTHER));
+        let typed = cx.update(|window, cx| {
+            window.focus(&composer, cx);
+            composer.is_focused(window)
+        });
+        assert!(typed, "the composer takes focus again in a writable channel");
+        cx.simulate_input("hi");
+        let text = cx.update(|_, cx| root.read(cx).composer.read(cx).text().to_owned());
+        assert_eq!(text, "hi");
     }
 }

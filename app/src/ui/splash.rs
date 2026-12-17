@@ -294,7 +294,7 @@ pub(super) const TIPS: &[&[Seg]] = &[
     )],
 ];
 
-/// The screen's own state. Frames of the spinner arrive once the clip is fetched and decoded.
+/// The screen's own state. Frames arrive once the bundled spinner has been decoded.
 pub(super) struct Splash {
     started: Instant,
     /// When the first content was in; the fade runs from here.
@@ -636,13 +636,13 @@ impl Root {
         cx: &mut gpui::App,
     ) -> Option<Arc<RenderImage>> {
         let clip = self.splash.clip.clone()?;
-        let at = (elapsed.as_secs_f32() * spinner::FPS) as usize % clip.frames.len().max(1);
+        let at = (elapsed.as_secs_f32() * spinner::FPS) as usize % clip.len();
         if let Some((shown, image)) = &self.splash.shown
             && *shown == at
         {
             return Some(image.clone());
         }
-        let buffer = image::RgbaImage::from_raw(clip.width, clip.height, clip.bgra(at))?;
+        let buffer = clip.bgra(at)?;
         let image = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
         if let Some((_, old)) = self.splash.shown.replace((at, image.clone())) {
             cx.drop_image(old, Some(window));
@@ -681,26 +681,12 @@ impl Root {
                 self.splash.done = false;
                 self.splash.hold = true;
                 if self.splash.clip.is_none() {
-                    if let Some(clip) = crate::spinner::load_cached() {
-                        self.splash_clip(Arc::new(clip));
-                    } else {
-                        let updates = self.updates.clone();
-                        std::thread::spawn(move || {
-                            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                                .enable_all()
-                                .build()
-                            else {
-                                return;
-                            };
-                            if let Ok(client) = dc_http::Client::new(
-                                dc_proto::secrets::Token::new(""),
-                                dc_proto::identity::Identity::new(),
-                            ) && let Some(clip) = rt.block_on(crate::spinner::load(&client))
-                            {
-                                let _ = updates.send(crate::net::Update::Spinner(Arc::new(clip)));
-                            }
-                        });
-                    }
+                    let updates = self.updates.clone();
+                    std::thread::spawn(move || {
+                        if let Some(clip) = crate::spinner::load_cached() {
+                            let _ = updates.send(crate::net::Update::Spinner(Arc::new(clip)));
+                        }
+                    });
                 }
                 "splash held".to_owned()
             }
@@ -762,7 +748,8 @@ impl Root {
         // The fade and the problems' slide move every frame. Otherwise the only change is the spinner's next frame (the
         // official `<video>` repaints at the clip's 60 fps, not at the display's rate): a redraw is asked for when it is
         // due, and none at all while the clip is not in, until the slide starts. Every redraw builds the whole window.
-        match next_redraw(elapsed, faded.is_some(), self.splash.clip.is_some()) {
+        let fading = faded.is_some() && !self.splash.hold;
+        match next_redraw(elapsed, fading, self.splash.clip.is_some()) {
             Redraw::EveryFrame => window.request_animation_frame(),
             Redraw::After(delay) => {
                 let due = Instant::now() + delay;

@@ -193,6 +193,10 @@ impl<T: Clone> Queue<T> {
         }
         self.holding = false;
         self.list.append(&mut self.held);
+        // Keep the same priority and newest-first rule as push. Appending behind an
+        // already full stack leaves every new message hidden until it times out.
+        self.list
+            .sort_unstable_by_key(|entry| std::cmp::Reverse((entry.options.priority, entry.id)));
         self.list.truncate(MAX);
         for entry in &mut self.list {
             let managed = entry.options.externally_managed;
@@ -285,6 +289,16 @@ impl<T: Clone> Queue<T> {
 
     /// `OVERLAY_SET_INPUT_LOCKED`.
     pub fn set_locked(&mut self, locked: bool, now: f64) {
+        self.set_locked_with_reply(locked, now, |_| true);
+    }
+
+    /// A message without a reply box cannot take focus or hold future notifications.
+    pub fn set_locked_with_reply(
+        &mut self,
+        locked: bool,
+        now: f64,
+        can_reply: impl Fn(&T) -> bool,
+    ) {
         if locked {
             let focused: Vec<u64> = self
                 .list
@@ -326,6 +340,7 @@ impl<T: Clone> Queue<T> {
             .iter()
             .filter(|entry| entry.options.kind == Kind::Text)
             .max_by(|a, b| a.timestamp.total_cmp(&b.timestamp))
+            .filter(|entry| can_reply(&entry.content))
             .map(|entry| entry.id);
         if let Some(id) = newest_text {
             self.update_status(id, Status::Focused, now);
@@ -334,11 +349,13 @@ impl<T: Clone> Queue<T> {
 
     /// `CHANNEL_SELECT`: the text messages of a channel just opened go.
     pub fn channel_selected(&mut self, channel: u64, now: f64) -> bool {
-        let before = self.list.len();
-        self.list.retain(|entry| {
+        let before = self.list.len() + self.held.len();
+        let keep = |entry: &Entry<T>| {
             entry.options.kind != Kind::Text || entry.options.channel != Some(channel)
-        });
-        let changed = self.list.len() != before;
+        };
+        self.list.retain(keep);
+        self.held.retain(keep);
+        let changed = self.list.len() + self.held.len() != before;
         if changed {
             self.release(now);
         }
@@ -555,8 +572,83 @@ mod tests {
         // Locking again puts it back and lets the waiting one in.
         queue.set_locked(true, 300.);
         assert_eq!(queue.entries()[0].status, Status::Active);
-        assert!(queue.entries().iter().any(|entry| entry.id == waiting));
+        assert_eq!(queue.entries()[0].id, waiting);
         assert!(queue.entries().iter().any(|entry| entry.id == older));
+    }
+
+    #[test]
+    fn a_burst_during_a_reply_surfaces_before_older_messages_and_has_a_full_lifetime() {
+        let mut queue = Queue::default();
+        for i in 0..MAX {
+            queue.push(i, text(1), i as f64);
+        }
+        queue.set_locked(false, 100.);
+        let focused = queue.entries()[0].id;
+        let call = queue.push(
+            98,
+            Options {
+                kind: Kind::IncomingCall,
+                priority: Priority::Urgent,
+                ..Options::default()
+            },
+            200.,
+        );
+        let earlier = queue.push(99, text(2), 210.);
+        let latest = queue.push(100, text(2), 210.);
+        assert_eq!(queue.entries()[0].id, focused);
+        assert_eq!(queue.entries()[0].status, Status::Focused);
+        queue.set_locked(true, 300.);
+        let visible = queue.visible(true);
+        assert_eq!(queue.entries().len(), MAX);
+        assert_eq!(visible[0].1.id, call);
+        assert_eq!(visible[1].1.id, latest);
+        assert_eq!(visible[2].1.id, earlier);
+        assert_eq!(visible[1].1.deadline(), Some(300. + text(2).duration));
+        assert_eq!(queue.entries()[0].status, Status::Active);
+    }
+
+    #[test]
+    fn selecting_a_channel_clears_its_pending_text_and_releases_the_other_channels() {
+        let mut queue = Queue::default();
+        queue.push("reply", text(1), 0.);
+        queue.set_locked(false, 10.);
+        queue.push("read", text(1), 20.);
+        queue.push("also read", text(2), 30.);
+        let unseen = queue.push("unread", text(3), 40.);
+        queue.push(
+            "call",
+            Options {
+                kind: Kind::IncomingCall,
+                channel: Some(1),
+                ..Options::default()
+            },
+            50.,
+        );
+        assert!(!queue.channel_selected(4, 60.));
+        assert!(queue.channel_selected(2, 70.));
+        assert_eq!(queue.entries().len(), 1);
+        assert!(queue.channel_selected(1, 80.));
+        assert_eq!(queue.entries().len(), 2);
+        assert!(queue.call_of(1).is_some());
+        assert_eq!(queue.entries()[1].id, unseen);
+        assert!(queue.next_deadline().is_some());
+    }
+
+    #[test]
+    fn no_inline_reply_keeps_the_queue_live_while_unlocked() {
+        let mut queue = Queue::default();
+        queue.push("reply available", text(1), 0.);
+        queue.push("chat widget", text(2), 10.);
+        queue.set_locked_with_reply(false, 20., |content| *content == "reply available");
+        let next = queue.push("fresh", text(3), 30.);
+        assert_eq!(queue.visible(false)[0].1.id, next);
+        assert!(
+            queue
+                .entries()
+                .iter()
+                .all(|entry| entry.status == Status::Active)
+        );
+        assert!(queue.next_deadline().is_some());
     }
 
     #[test]

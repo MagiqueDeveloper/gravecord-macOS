@@ -3,7 +3,7 @@ use super::Root;
 use crate::notifications::Notice;
 use dc_state::{
     Id,
-    notifications::{DeviceSettings, message_decision},
+    notifications::{DeviceSettings, message_decision, overlay_text_notifies},
 };
 use gpui::Context;
 use serde_json::Value;
@@ -65,6 +65,45 @@ fn channel_title_parts(
         return Some((parent.name.clone(), above));
     }
     Some((thread.name.clone(), parent.map(|p| p.name.clone())))
+}
+
+/// Module 534765 `THREAD_CREATE`: title `2IGVl5` names the server and the forum, body `jPhTvT` the post and its poster
+/// (`tY`, 763754 `FT`: the server nickname, else the account's name). A click opens the post.
+fn forum_post_notice(stores: &dc_state::Stores, thread: &Value) -> Option<Notice> {
+    use dc_intl::Arg;
+    let id_of = |key: &str| thread[key].as_str().and_then(|id| id.parse::<Id>().ok());
+    let (id, parent, owner) = (id_of("id")?, id_of("parent_id")?, id_of("owner_id")?);
+    let guild = stores.guild_of_channel(parent)?;
+    let forum = guild.channels.iter().find(|known| known.id == parent)?;
+    let user = stores.users.get(&owner)?;
+    let name = stores
+        .members
+        .get(guild.id, owner)
+        .and_then(|member| member.nick.clone())
+        .unwrap_or_else(|| user.display_name().to_owned());
+    let title = dc_intl::format(
+        "2IGVl5",
+        &[
+            ("channelName", Arg::Str(forum.name.as_str().into())),
+            ("guildName", Arg::Str(guild.name.as_str().into())),
+        ],
+    );
+    let body = dc_intl::format(
+        "jPhTvT",
+        &[
+            (
+                "channelName",
+                Arg::Str(thread["name"].as_str().unwrap_or_default().into()),
+            ),
+            ("userUsername", Arg::Str(name.into())),
+        ],
+    );
+    Some(Notice {
+        channel: id,
+        message: id,
+        title,
+        body,
+    })
 }
 
 #[cfg(test)]
@@ -137,6 +176,12 @@ fn fallback_body_with(message: &Value, text: &dyn Fn(&dc_markdown::Span) -> Stri
         .and_then(|file| file["filename"].as_str())
         .map(|name| format!("Uploaded {name}"))
         .unwrap_or_default()
+}
+
+/// Whether the gateway event `name` leaves every unread and mention count as it was, so the badge on the taskbar
+/// and the tray icon need no new look: someone's presence, someone typing.
+pub(super) fn event_keeps_counts(name: &str) -> bool {
+    matches!(name, "PRESENCE_UPDATE" | "TYPING_START")
 }
 
 impl Root {
@@ -360,18 +405,31 @@ impl Root {
         named.unwrap_or_else(|| span.source().to_owned())
     }
 
-    pub(super) fn notify_message(&mut self, message: &Value, cx: &mut Context<Self>) {
+    /// Returns whether the message was announced: a notification, a sound, a flash or an activity toast.
+    pub(super) fn notify_message(&mut self, message: &Value, cx: &mut Context<Self>) -> bool {
         self.speak_incoming(message, cx);
+        // Keep the message, unread tracking and accessibility independent of
+        // the notification. A quiet account also silences plugin toasts and
+        // automatic navigation triggered by a notification.
+        let device = self.notification_device();
+        if device.quiet_mode {
+            return false;
+        }
+        let now = chrono::Utc::now();
         let decision = message_decision(
             &self.stores,
             message,
             self.channel,
             self.notification_focused,
-            self.notification_device(),
-            chrono::Utc::now(),
+            device,
+            now,
         );
         // Not in the pinned client: OnePingPerDM's one sound per unread DM (`plugin_hooks.rs`).
         let decision = super::plugin_hooks::one_ping_per_dm(&self.stores, message, decision);
+        let announced = decision.desktop
+            || decision.sound.is_some()
+            || decision.flash
+            || dc_overlay::nudge::activity_kind(message).is_some();
         let overlay_handles = self.overlay_handles_text_notifications();
         let msg_id = message["id"].as_str().and_then(|id| id.parse::<Id>().ok());
         let (deliver_desktop, deliver_flash) = Self::should_deliver_desktop(
@@ -389,12 +447,19 @@ impl Root {
         if deliver_flash {
             self.notification_runtime.flash(true);
         }
-        if let Some(channel) = message["channel_id"]
-            .as_str()
-            .and_then(|id| id.parse::<Id>().ok())
-            && let Some(author) = dc_state::User::from_value(&message["author"])
+        // Equicord listens for RPC_NOTIFICATION_CREATE, not the raw gateway event.
+        // Module 534765 excludes in-game notices and runs before the desktop toast preference.
+        if decision.notification
+            && !overlay_handles
+            && crate::plugin_on!("AutoJumpToMessage")
+            && let Some(channel) = message["channel_id"]
+                .as_str()
+                .and_then(|id| id.parse::<Id>().ok())
+            && let Some(author) = message["author"]["id"]
+                .as_str()
+                .and_then(|id| id.parse::<Id>().ok())
         {
-            self.auto_jump_on_notification(channel, author.id, cx);
+            self.auto_jump_on_notification(channel, author, cx);
         }
         // Module 348639 `MESSAGE_CREATE`: a Join, Ask to Join or Request to Stream message is the overlay's activity toast
         // (`lx` whatever the status) and then no text toast.
@@ -405,20 +470,24 @@ impl Root {
                 chrono::Utc::now(),
             )
             && self.overlay_activity_notice(message, cx);
-        if !decision.desktop {
-            return;
+        let show_in_game = overlay_handles
+            && !activity_toast
+            && (decision.desktop || overlay_text_notifies(&self.stores, message, device, now));
+        if !decision.desktop && !show_in_game {
+            return announced;
         }
+        let announced = announced || show_in_game;
         let Some(channel) = message["channel_id"]
             .as_str()
             .and_then(|id| id.parse::<Id>().ok())
         else {
-            return;
+            return announced;
         };
         let Some(id) = message["id"].as_str().and_then(|id| id.parse::<Id>().ok()) else {
-            return;
+            return announced;
         };
         let Some(author) = dc_state::User::from_value(&message["author"]) else {
-            return;
+            return announced;
         };
         // 411238 `J`: the author's name by channel kind (a server's nickname, a DM's friend nickname), then the
         // channel line of `Q`.
@@ -463,14 +532,16 @@ impl Root {
         };
         let body = self.notification_body(message);
         // The game overlay's text toast (module 348639 `MESSAGE_CREATE`), when the overlay is up.
-        if !activity_toast {
-            let id = message["id"].as_str().and_then(|id| id.parse().ok());
-            self.overlay_text_notice(channel, id, &author, title.clone(), body.clone(), cx);
+        if show_in_game {
+            self.overlay_text_notice(channel, Some(id), &author, title.clone(), body.clone(), cx);
+        }
+        if !decision.desktop {
+            return announced;
         }
         // Not in the pinned client: XSOverlay VR notifications (`plugin_hooks/xs_overlay.rs`).
         self.xs_overlay_on_message(message, channel, &author, &title, &body, cx);
         if !deliver_desktop {
-            return;
+            return announced;
         }
         // Module 534765 passes the author's avatar with `isUserAvatar`, and module 119622 waits for it before it shows
         // the notification: the server avatar first, then the account's, then the default one.
@@ -507,6 +578,53 @@ impl Root {
             url,
             cx,
         );
+        announced
+    }
+
+    /// Module 534765 `THREAD_CREATE`: a post just created in a forum or media channel whose "New Posts Created" is on
+    /// raises "Server (#forum)" / "Post - Posted by Name" with the poster's avatar, and no sound.
+    pub(super) fn notify_forum_post(&mut self, thread: &Value, cx: &mut Context<Self>) {
+        // A post open beside its forum's list is the thread view route of the forum, so the forum is the selected
+        // channel; a post open in full is selected itself.
+        let selected = if self.forum_post_in_split_viewport() {
+            self.open_post_forum()
+        } else {
+            self.channel
+        };
+        let device = self.notification_device();
+        if !dc_state::notifications::forum_post_notifies(
+            &self.stores,
+            thread,
+            selected,
+            self.notification_focused,
+            device,
+            chrono::Utc::now(),
+        ) {
+            return;
+        }
+        let Some(notice) = forum_post_notice(&self.stores, thread) else {
+            return;
+        };
+        let Some(user) = thread["owner_id"]
+            .as_str()
+            .and_then(|id| id.parse::<Id>().ok())
+            .and_then(|owner| self.stores.users.get(&owner))
+        else {
+            return;
+        };
+        // `getAvatarURL(void 0, 128)`: the account's avatar, not a server one.
+        let url = match &user.avatar {
+            Some(hash) => super::cdn::user_avatar(user.id, hash, 128, false),
+            None => format!(
+                "https://cdn.discordapp.com/embed/avatars/{}.png",
+                user.default_avatar_index()
+            ),
+        };
+        // Module 119622 `showNotification` flashes the taskbar button with every notification it shows.
+        if device.taskbar_flash && !self.notification_focused {
+            self.notification_runtime.flash(true);
+        }
+        self.show_with_icon(notice, url, cx);
     }
 
     /// Shows `notice` once its icon is fetched and cut to a circle, or without one after `ICON_WAIT` or a failed fetch.
@@ -527,9 +645,7 @@ impl Root {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(ICON_WAIT).await;
             let _ = this.update(cx, |this, _| {
-                if let Some((notice, _)) = this.notify_icons.remove(&key) {
-                    this.notification_runtime.show(notice);
-                }
+                this.finish_notification(&key, None);
             });
         })
         .detach();
@@ -542,23 +658,47 @@ impl Root {
         bytes: Option<Vec<u8>>,
         cx: &mut Context<Self>,
     ) {
-        let Some((notice, name)) = self.notify_icons.remove(key) else {
-            return;
-        };
         let Some(bytes) = bytes else {
-            self.notification_runtime.show(notice);
+            self.finish_notification(key, None);
             return;
         };
+        let Some((_, name)) = self.notify_icons.get(key) else {
+            return;
+        };
+        // Leave the entry in the map during decoding. Reading the channel,
+        // activating Focus Mode or the three-second timeout can still win.
+        let key = key.to_owned();
+        let name = name.clone();
         cx.spawn(async move |this, cx| {
             let icon = cx
                 .background_executor()
                 .spawn(async move { write_circle_icon(&bytes, &name) })
                 .await;
             let _ = this.update(cx, |this, _| {
-                this.notification_runtime.show_with_icon(notice, icon);
+                this.finish_notification(&key, icon);
             });
         })
         .detach();
+    }
+
+    fn finish_notification(&mut self, key: &str, icon: Option<std::path::PathBuf>) {
+        if let Some((notice, _)) = self.notify_icons.remove(key)
+            && !self.stores.notification_quiet_mode()
+        {
+            self.notification_runtime.show_with_icon(notice, icon);
+        }
+    }
+
+    pub(super) fn clear_channel_notifications(&mut self, channel: Id) {
+        self.notify_icons
+            .retain(|_, (notice, _)| notice.channel != channel);
+        self.notification_runtime.clear(channel);
+    }
+
+    pub(super) fn cancel_pending_notifications(&mut self) {
+        self.notify_icons.clear();
+        self.notification_sounds.cancel_pending();
+        self.notification_runtime.flash(false);
     }
 
     fn should_deliver_desktop(
@@ -613,15 +753,16 @@ impl Root {
         .detach();
     }
 
+    pub(super) fn resume_foreground_updates(&mut self, cx: &mut Context<Self>) {
+        // A local stream holds its preview while the main window is in the background.
+        self.video_convert(cx);
+        self.notification_runtime.flash(false);
+    }
+
     pub(super) fn notification_focus_changed(&mut self, focused: bool, cx: &mut Context<Self>) {
         self.notification_focused = focused;
         if focused {
-            // The own stream's tile held its picture while no window was focused: it takes the newest one now.
-            self.video_convert(cx);
-            self.notification_runtime.flash(false);
-            if let Some(channel) = self.channel {
-                self.notification_runtime.clear(channel);
-            }
+            self.resume_foreground_updates(cx);
             self.read_current_channel();
         } else if let Some((channel, _)) = self.unread_from
             && Some(channel) == self.channel
@@ -648,6 +789,23 @@ impl Root {
             .map(|guild| guild.id)
         {
             self.select(guild, Some(channel));
+        } else if let Some((guild, forum_post)) = self.stores.guilds.iter().find_map(|guild| {
+            let thread = guild.threads.iter().find(|known| known.id == channel)?;
+            let forum_post = guild
+                .channels
+                .iter()
+                .any(|known| known.id == thread.parent_id && known.kind.is_forum_like());
+            Some((guild.id, forum_post))
+        }) {
+            // A post opens as module 747926 `JA` does: beside its forum's list with "Open threads in split view" on,
+            // in full otherwise. Any other thread opens as its channel (`iN`).
+            if !forum_post {
+                self.select(guild, Some(channel));
+            } else if self.threads_split_view() {
+                self.open_thread_in_split_view(channel, cx);
+            } else {
+                self.open_thread_full_view(channel, cx);
+            }
         } else if self
             .stores
             .private_channels
@@ -658,7 +816,7 @@ impl Root {
         } else {
             return;
         }
-        self.notification_runtime.clear(channel);
+        self.clear_channel_notifications(channel);
         self.request_images();
         cx.notify();
     }
@@ -667,6 +825,83 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "capture")]
+    #[test]
+    fn reading_a_dm_cancels_only_its_loading_toasts_and_focus_mode_cancels_the_rest() {
+        std::thread::Builder::new()
+            .stack_size(128 << 20)
+            .spawn(|| {
+                let mut app = gpui::TestAppContext::single();
+                let (requests, _queue) = crate::net::request_channel();
+                let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+                let (root, cx) = app.add_window_view(|_, cx| Root::new(requests, updates, cx));
+                root.update(cx, |root, cx| {
+                    root.stores.dispatch(
+                        "READY",
+                        &json!({
+                            "user": { "id": "1", "username": "local" },
+                            "user_settings_proto": "",
+                            "private_channels": [
+                                {"id":"41", "type":1, "recipients":[{"id":"4", "username":"a"}]},
+                                {"id":"42", "type":1, "recipients":[{"id":"5", "username":"b"}]}
+                            ]
+                        }),
+                    );
+                    root.select_home(Some(41));
+                    root.notification_focused = false;
+                    let notice = |channel, message| Notice {
+                        channel,
+                        message,
+                        title: "test".to_owned(),
+                        body: String::new(),
+                    };
+                    for (channel, message) in [(41, 400), (41, 401), (42, 402)] {
+                        root.show_with_icon(notice(channel, message), String::new(), cx);
+                    }
+                    assert_eq!(root.notify_icons.len(), 3);
+                    // One icon is decoding, another has not arrived.
+                    let decoding = format!("{ICON_PREFIX}400");
+                    root.notification_icon(&decoding, Some(Vec::new()), cx);
+                    assert!(root.notify_icons.contains_key(&decoding));
+                    root.read_current_channel();
+                    assert_eq!(root.notify_icons.len(), 3);
+                    root.notification_focus_changed(true, cx);
+                    assert_eq!(root.notify_icons.len(), 1);
+                    assert!(root.notify_icons.contains_key(&format!("{ICON_PREFIX}402")));
+                    root.notification_icon(&format!("{ICON_PREFIX}401"), None, cx);
+                    root.finish_notification(&decoding, None);
+                    assert_eq!(root.notify_icons.len(), 1);
+                    root.toggle_focus_mode(cx);
+                    assert!(root.notify_icons.is_empty());
+                    root.notification_icon(&format!("{ICON_PREFIX}402"), None, cx);
+                    assert_eq!(root.channel, Some(41));
+                    assert_eq!(root.stores.read_states.acked(42, 0), 0);
+                });
+                cx.run_until_parked();
+                app.update(|cx| cx.quit());
+                app.run_until_parked();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn a_presence_or_a_typing_notice_leaves_the_badge_alone() {
+        assert!(event_keeps_counts("PRESENCE_UPDATE"));
+        assert!(event_keeps_counts("TYPING_START"));
+        // Anything that can change what is unread, mentioned or asked of the account counts again.
+        for name in [
+            "MESSAGE_CREATE",
+            "MESSAGE_ACK",
+            "RELATIONSHIP_ADD",
+            "GUILD_DELETE",
+            "READY",
+        ] {
+            assert!(!event_keeps_counts(name), "{name}");
+        }
+    }
     use serde_json::json;
     #[test]
     fn threads_and_posts_are_titled_with_their_parent() {
@@ -705,6 +940,38 @@ mod tests {
             message_title("Ann", "chat", None),
             "\u{2068}Ann\u{2069} (\u{2068}#chat\u{2069})"
         );
+    }
+    #[test]
+    fn a_forum_post_notice_names_the_server_forum_post_and_poster() {
+        let mut stores = dc_state::Stores::default();
+        stores.dispatch(
+            "READY",
+            &json!({
+                "user":{"id":"1","username":"fixture"},
+                "users":[{"id":"7","username":"alt","global_name":"Alt Account"}],
+                "guilds":[{"id":"100","name":"Test Server","channels":[
+                    {"id":"2","type":15,"name":"ideas"}
+                ]}]
+            }),
+        );
+        let post = json!({"id":"61","guild_id":"100","parent_id":"2","type":11,"name":"New idea",
+            "owner_id":"7","newly_created":true});
+        let notice = forum_post_notice(&stores, &post).expect("a notice");
+        assert_eq!(notice.channel, 61);
+        assert_eq!(notice.message, 61);
+        assert_eq!(notice.title, "Test Server (#ideas)");
+        // The account's name without a server nickname, the nickname with one.
+        assert_eq!(notice.body, "New idea - Posted by Alt Account");
+        stores.dispatch(
+            "GUILD_MEMBER_UPDATE",
+            &json!({"guild_id":"100","user":{"id":"7","username":"alt"},"nick":"Nick","roles":[]}),
+        );
+        let notice = forum_post_notice(&stores, &post).expect("a notice");
+        assert_eq!(notice.body, "New idea - Posted by Nick");
+        // A poster the client does not know has no notice (`tY` finds no user).
+        let mut stranger = post.clone();
+        stranger["owner_id"] = json!("8");
+        assert!(forum_post_notice(&stores, &stranger).is_none());
     }
     #[test]
     fn notification_fallbacks_use_the_pinned_strings() {

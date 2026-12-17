@@ -7,11 +7,13 @@
 use super::super::Root;
 use super::super::voice_message::Load;
 use crate::plugins::State;
-use crate::plugins::better_audio_player::{Analyser, Frame, bars, parse_color, scope};
+use crate::plugins::better_audio_player::{
+    Analyser, Frame, bar_columns, bars, parse_color, playback_gain, scope,
+};
 use dc_voice::voice_player;
 use gpui::{
-    AnyElement, IntoElement, PathBuilder, Styled, canvas, fill, linear_color_stop, linear_gradient,
-    point, px, rgb,
+    AnyElement, Background, IntoElement, PathBuilder, Styled, canvas, fill, linear_color_stop,
+    linear_gradient, point, px, rgb,
 };
 use serde_json::Value;
 use std::cell::RefCell;
@@ -84,7 +86,7 @@ fn settings() -> Option<Settings> {
 }
 
 /// The frame to draw for the player `key`: read anew while it plays, the last one while it does not.
-fn frame_of(key: &str, samples: Option<&[f32]>) -> Option<Rc<Frame>> {
+fn frame_of(key: &str, samples: Option<&[f32]>, gain: f32) -> Option<Rc<Frame>> {
     let status = voice_player::engine().status();
     let playing = status.playing && status.key.as_deref() == Some(key);
     PLAYERS.with(|players| {
@@ -112,7 +114,7 @@ fn frame_of(key: &str, samples: Option<&[f32]>) -> Option<Rc<Frame>> {
         // The last frame's drawing has let go of it by now, so this writes in place.
         player
             .analyser
-            .read(samples, sample, Rc::make_mut(&mut player.frame));
+            .read(samples, sample, gain, Rc::make_mut(&mut player.frame));
         Some(player.frame.clone())
     })
 }
@@ -129,11 +131,15 @@ impl Root {
         if !settings.oscilloscope && !settings.spectrograph {
             return None;
         }
-        let clip = match self.voice_hub.borrow().load(key) {
-            Some(Load::Ready(clip)) => Some(clip),
-            _ => None,
+        let (clip, gain) = {
+            let hub = self.voice_hub.borrow();
+            let clip = match hub.load(key) {
+                Some(Load::Ready(clip)) => Some(clip),
+                _ => None,
+            };
+            (clip, playback_gain(hub.volume, hub.muted))
         };
-        let frame = frame_of(key, clip.as_ref().map(|clip| clip.samples()))?;
+        let frame = frame_of(key, clip.as_ref().map(|clip| clip.samples()), gain)?;
         crate::plugins::note(ID);
         Some(
             canvas(
@@ -166,27 +172,32 @@ impl Root {
                             }
                         }
                         if settings.spectrograph {
-                            for bar in bars(
+                            let scale = window.scale_factor();
+                            let origin_x_dp = (f32::from(origin.x) * scale).round();
+                            let raw_bars = bars(
                                 &frame.frequency,
                                 width,
                                 height,
                                 settings.spectrograph_color,
                                 settings.spectrograph_solid,
-                            ) {
+                            );
+                            for column in bar_columns(&raw_bars, width, height, scale) {
+                                let x = (origin_x_dp + column.column as f32) / scale;
                                 let area = gpui::Bounds::new(
-                                    point(origin.x + px(bar.x), origin.y + px(bar.top)),
-                                    gpui::size(px(bar.width), px(bar.height)),
+                                    point(px(x), origin.y + px(column.top)),
+                                    gpui::size(px(1. / scale), px(column.height)),
                                 );
-                                let background = if bar.top_color == bar.bottom_color {
-                                    tint(bar.top_color).into()
-                                } else {
-                                    linear_gradient(
-                                        180.,
-                                        linear_color_stop(tint(bar.top_color), 0.),
-                                        linear_color_stop(tint(bar.bottom_color), 1.),
-                                    )
-                                };
-                                window.paint_quad(fill(area, background));
+                                let background: Background =
+                                    if column.top_color == column.bottom_color {
+                                        tint(column.top_color).into()
+                                    } else {
+                                        linear_gradient(
+                                            180.,
+                                            linear_color_stop(tint(column.top_color), 0.),
+                                            linear_color_stop(tint(column.bottom_color), 1.),
+                                        )
+                                    };
+                                window.paint_quad(fill(area, background.opacity(column.coverage)));
                             }
                         }
                     });

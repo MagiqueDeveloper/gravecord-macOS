@@ -160,7 +160,7 @@ impl Root {
     /// A message whose components can be used: in the open channel or in the thread of the side panel, where the
     /// official client's buttons and selects work as well.
     fn message_by_id(&self, id: Id) -> Option<Message> {
-        let side = self.thread_side.as_ref().map(|side| side.thread);
+        let side = self.thread_side.as_ref().map(|side| side.channel);
         find_message(
             &self.stores.messages,
             self.channel.into_iter().chain(side),
@@ -395,7 +395,7 @@ impl Root {
         } else {
             let editor = cx.new(|cx| {
                 let mut editor = Editor::new(super::editor_style(), cx);
-                editor.set_single_line(true);
+                editor.set_scrolling_single_line();
                 editor.set_reports_all_edits(true);
                 editor
             });

@@ -250,7 +250,7 @@ fn field_editor(
         if area {
             editor.set_enter_inserts_newline(true);
         } else {
-            editor.set_single_line(true);
+            editor.set_scrolling_single_line();
         }
         editor.set_max_utf16(limit);
         editor.set_placeholder(placeholder.to_owned());
@@ -1229,7 +1229,13 @@ impl Root {
                             .px(px(11.))
                             .cursor_text()
                             .on_click(focus_on_click(&create.location, cx))
-                            .child(div().flex_1().min_w(px(0.)).child(create.location.clone())),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .child(create.location.clone()),
+                            ),
                     ),
                 )
             })
@@ -1356,7 +1362,15 @@ impl Root {
                             .text_size(px(16.))
                             .line_height(px(20.))
                             .text_color(color("--text-strong"))
-                            .when(open, |this| this.child(editor.clone()))
+                            .when(open, |this| {
+                                this.child(
+                                    div()
+                                        .w_full()
+                                        .min_w(px(0.))
+                                        .overflow_hidden()
+                                        .child(editor.clone()),
+                                )
+                            })
                             .when(!open, |this| this.child(time_label(time))),
                     )
                     .child(chevron(open))
@@ -1434,7 +1448,13 @@ impl Root {
                             .px(px(11.))
                             .cursor_text()
                             .on_click(focus_on_click(&create.topic, cx))
-                            .child(div().flex_1().min_w(px(0.)).child(create.topic.clone())),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .child(create.topic.clone()),
+                            ),
                     ),
             )
             .child(

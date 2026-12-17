@@ -172,8 +172,8 @@ pub(super) struct MediaBarLook {
     pub preview: f32,
     /// The preview shows (`opacity: .3` while the bar is hovered).
     pub preview_shown: bool,
-    /// The whole file is buffered (`buffer_s1cr3c`).
-    pub buffered: bool,
+    /// The fraction of the track buffered from the start, 0 to 1.
+    pub buffered: f32,
     pub bubble_text: String,
     /// Where the time bubble stands, 0 to 1: the pointer, or the progress while dragging.
     pub bubble_at: f32,
@@ -251,8 +251,8 @@ pub(super) fn media_bar_parts(look: MediaBarLook) -> (gpui::Div, gpui::Div, gpui
                 .rounded_r(px(3.))
                 .bg(rail),
         );
-    if buffered {
-        track = track.child(segment(1., color("--white"), 0.3));
+    if buffered > 0. {
+        track = track.child(segment(buffered.min(1.), color("--white"), 0.3));
     }
     track = track
         .child(segment(
@@ -810,7 +810,7 @@ impl Root {
             fraction,
             preview,
             preview_shown: show,
-            buffered,
+            buffered: if buffered { 1. } else { 0. },
             bubble_text,
             bubble_at: preview,
         });

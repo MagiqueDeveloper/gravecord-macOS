@@ -14,7 +14,7 @@ use gpui::{
     AnyElement, Context, Entity, FocusHandle, FontWeight, IntoElement, Subscription, Window, div,
     prelude::*, px, rgba,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 
 /// `IS_GUEST_INVITE` flag bit (module 821418).
 const IS_GUEST_INVITE: u64 = 1;
@@ -90,6 +90,10 @@ pub(crate) struct InviteAcceptModal {
     pub nickname_editor: Entity<Editor>,
     _events: Subscription,
     pub accepting: bool,
+    /// Where the dialog was opened: the `location` its accept sends (`guild_join.rs`).
+    pub location: &'static str,
+    /// `INVITE_MODAL_ERROR`: why the last accept failed, shown in the header (module 700156 `error`).
+    pub error: Option<String>,
     focus: FocusHandle,
 }
 
@@ -246,10 +250,17 @@ impl Root {
         self.invite_accept.is_some()
     }
 
-    /// Opens the Invite Accept preview modal (module 700156) and resolves `GET /invites/{code}`.
-    pub(super) fn open_invite_accept(&mut self, code: String, cx: &mut Context<Self>) {
+    /// Opens the Invite Accept preview modal (module 700156) and resolves `GET /invites/{code}`. `location` is what
+    /// its accept sends as the place it was made.
+    pub(super) fn open_invite_accept(
+        &mut self,
+        code: String,
+        location: &'static str,
+        cx: &mut Context<Self>,
+    ) {
         let editor = cx.new(|cx| {
             let mut ed = Editor::new(editor_style(), cx);
+            ed.set_scrolling_single_line();
             ed.set_placeholder(dc_intl::t("09Q8yp").to_owned());
             ed
         });
@@ -273,6 +284,8 @@ impl Root {
             nickname_editor: editor,
             _events: events,
             accepting: false,
+            location,
+            error: None,
             focus: cx.focus_handle(),
         });
         let _ = self.requests.send(Request::Fetch {
@@ -292,7 +305,8 @@ impl Root {
         key: &gpui::Keystroke,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.invite_accept.is_none() {
+        // An open captcha takes Escape first (`close_top_overlay_modal`).
+        if self.invite_accept.is_none() || self.rest_captcha.is_some() {
             return false;
         }
         if key.key == "escape" {
@@ -325,36 +339,72 @@ impl Root {
         true
     }
 
-    /// Accepts the currently previewed invite and sends optional join settings.
+    /// Accepts the currently previewed invite and sends optional join settings. The dialog stays open until the
+    /// answer (module 972387 closes it on success and shows the error otherwise).
     fn submit_invite_accept(&mut self, cx: &mut Context<Self>) {
-        let Some(modal) = self.invite_accept.as_mut() else {
-            return;
-        };
-        if modal.accepting {
+        if let Some(InviteTarget::Guild {
+            guild_id: Some(id),
+            guild_name,
+            ..
+        }) = self.invite_accept.as_ref().map(|modal| &modal.target)
+            && self.own_application(*id).is_some()
+        {
+            let (id, name) = (*id, guild_name.clone());
+            self.invite_accept = None;
+            self.show_application_status(id, Some(name), cx);
             return;
         }
+        if let Some((key, pending)) = self.begin_invite_accept() {
+            self.send_guild_join(key, pending);
+        }
+        cx.notify();
+    }
+
+    /// The store side of [`Root::submit_invite_accept`]: the dialog marked accepting, its join settings kept for after
+    /// the join, and the request with `getInviteContext(location, invite)` and the invite's event.
+    pub(super) fn begin_invite_accept(
+        &mut self,
+    ) -> Option<(String, super::guild_join::PendingJoin)> {
+        let modal = self.invite_accept.as_mut()?;
+        if modal.accepting || matches!(modal.target, InviteTarget::Error(_) | InviteTarget::Loading)
+        {
+            return None;
+        }
         modal.accepting = true;
+        modal.error = None;
         let code = modal.code.clone();
+        let location = modal.location;
         let join_settings = PendingInviteJoin {
             nick: modal.settings.nickname.trim().to_owned(),
             allow_dms: modal.settings.dms_allowed,
             show_activity: modal.settings.show_activity,
         };
-        self.pending_invite_joins.insert(code.clone(), join_settings);
-        let _ = self.requests.send(Request::Rest {
-            key: Some(format!("{}{code}", super::invite_embed::ACCEPT_KEY)),
-            method: reqwest::Method::POST,
-            route: format!("/invites/{code}"),
-            body: Some(json!({})),
-        });
-        self.invite_accept = None;
-        cx.notify();
+        self.pending_invite_joins
+            .insert(code.clone(), join_settings);
+        let invite = self
+            .fetched
+            .get(&format!("{PREVIEW_KEY_PREFIX}{code}"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let context = super::guild_join::with_event(
+            super::guild_join::invite_context(location, &invite),
+            super::guild_join::invite_event(&code, Some(&invite)),
+        );
+        let session = self.stores.session_id.clone();
+        Some((
+            format!("{}{code}", super::invite_embed::ACCEPT_KEY),
+            super::guild_join::accept_write(&code, context, session.as_deref()),
+        ))
     }
 
     /// Capture helper: `invite-accept [expanded|stream|app|group|friend|error]` opens the modal.
     #[cfg(feature = "capture")]
     pub(crate) fn script_invite_accept(&mut self, arg: &str, cx: &mut Context<Self>) -> String {
-        self.open_invite_accept("gravecord-demo".to_owned(), cx);
+        self.open_invite_accept(
+            "gravecord-demo".to_owned(),
+            super::guild_join::location::DESKTOP_INVITE_MODAL,
+            cx,
+        );
         if let Some(m) = self.invite_accept.as_mut() {
             m.target = if arg.contains("stream") {
                 InviteTarget::Guild {
@@ -423,11 +473,35 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let modal = self.invite_accept.as_ref()?;
-        let (eyebrow, title, subtitle) = format_invite_header(&modal.target);
+        // Module 700156 with `error`: "An error occurred" over the error in place of the header.
+        let (eyebrow, title, subtitle) = match &modal.error {
+            Some(error) => format_invite_header(&InviteTarget::Error(error.clone())),
+            None => format_invite_header(&modal.target),
+        };
         let is_error = matches!(modal.target, InviteTarget::Error(_));
-        let is_loading = matches!(modal.target, InviteTarget::Loading);
+        let is_loading = modal.accepting || matches!(modal.target, InviteTarget::Loading);
+        let application = match &modal.target {
+            InviteTarget::Guild {
+                guild_id: Some(guild),
+                ..
+            } if self.own_application(*guild).is_some() => Some(dc_intl::t("4yfIDk")),
+            InviteTarget::Guild {
+                guild_id: Some(guild),
+                ..
+            } if (self.stores.guild(*guild).is_none() || self.is_lurking_guild(*guild))
+                && self
+                    .fetched
+                    .get(&format!("{PREVIEW_KEY_PREFIX}{}", modal.code))
+                    .is_some_and(super::applications::invite_application) =>
+            {
+                Some(dc_intl::t("7XdMW2"))
+            }
+            _ => None,
+        };
 
-        let initial = title
+        // The icon keeps the server's initial while the header shows an error.
+        let initial = format_invite_header(&modal.target)
+            .1
             .chars()
             .next()
             .unwrap_or('?')
@@ -454,7 +528,7 @@ impl Root {
         let dms_allowed = modal.settings.dms_allowed;
         let show_activity = modal.settings.show_activity;
 
-        let settings_accordion = show_settings.then(|| {
+        let settings_accordion = (show_settings && application.is_none()).then(|| {
             let mut body = div().px(px(14.)).pb(px(14.)).flex().flex_col().gap(px(12.));
 
             if nickname_changeable {
@@ -481,7 +555,13 @@ impl Root {
                                     .bg(color("--input-background-default"))
                                     .flex()
                                     .items_center()
-                                    .child(modal.nickname_editor.clone()),
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .overflow_hidden()
+                                            .child(modal.nickname_editor.clone()),
+                                    ),
                             ),
                     )
                     .child(div().h(px(1.)).bg(color("--border-subtle")));
@@ -778,7 +858,7 @@ impl Root {
                                             .text_size(px(14.))
                                             .font_weight(FontWeight(600.))
                                             .text_color(color("--white"))
-                                            .child("Accept Invite"),
+                                            .child(application.unwrap_or("Accept Invite")),
                                     )
                                 }),
                         ),

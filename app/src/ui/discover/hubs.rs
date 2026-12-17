@@ -84,7 +84,7 @@ impl Root {
         let email = cx.new(|cx| {
             let mut editor = Editor::new(editor_style(), cx);
             editor.set_placeholder("name@school.edu".to_owned());
-            editor.set_single_line(true);
+            editor.set_scrolling_single_line();
             editor
         });
         let events = cx.subscribe_in(&email, window, |this, _, event: &EditorEvent, _, cx| {
@@ -334,7 +334,13 @@ impl Root {
             .pr(px(11.))
             .flex()
             .items_center()
-            .child(div().flex_1().min_w(px(0.)).child(dialog.email.clone()));
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .child(dialog.email.clone()),
+            );
         let terms = terms_text();
         let modal = div()
             .id("discover-hub-dialog")

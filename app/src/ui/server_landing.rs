@@ -198,6 +198,9 @@ impl Root {
             editor.set_reports_all_edits(true);
             if text_area {
                 editor.set_enter_inserts_newline(true);
+                editor.set_max_height(px(10. * 21.));
+            } else {
+                editor.set_scrolling_single_line();
             }
             editor
         })
@@ -756,6 +759,7 @@ impl Root {
                 div()
                     .flex_1()
                     .min_w_0()
+                    .overflow_hidden()
                     .cursor_text()
                     .on_mouse_down(
                         gpui::MouseButton::Left,
@@ -900,7 +904,7 @@ impl Root {
                                 .child(PLATFORMS[at].2),
                         )
                     })
-                    .child(div().flex_1().min_w_0().children(editor))
+                    .child(div().flex_1().min_w_0().overflow_hidden().children(editor))
                     .child(
                         div()
                             .id(SharedString::from(format!("landing-link-remove-{index}")))

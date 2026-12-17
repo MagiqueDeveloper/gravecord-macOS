@@ -191,6 +191,9 @@ impl Root {
     }
 
     pub(super) fn save_engagement(&mut self, guild: Id, cx: &mut Context<Self>) {
+        if !self.server_settings_can_manage(guild) {
+            return;
+        }
         let Some(state) = self.server_settings.as_ref().map(|open| &open.engagement) else {
             return;
         };

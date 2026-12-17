@@ -20,6 +20,8 @@ pub(super) struct Facts {
     /// The row's `locked`: the account cannot connect. Only read for voice and stage.
     pub locked: bool,
     pub active_threads: bool,
+    /// A text channel with a linked game lobby (713654).
+    pub linked_lobby: bool,
 }
 
 /// The plain padlock: a voice or stage channel the account cannot enter.
@@ -60,6 +62,7 @@ pub(super) fn name(facts: &Facts) -> &'static str {
         MEDIA => pick("media_channel_nsfw", "media_channel_lock", "media_channel"),
         STAGE => vocal("stage_channel_lock", "stage_channel"),
         ChannelKind::Voice if facts.nsfw => "voice_channel_nsfw",
+        ChannelKind::Text if facts.linked_lobby => "text_channel_game",
         ChannelKind::Voice => vocal("voice_channel_lock", "voice_channel"),
         _ => pick("text_channel_nsfw", "text_channel_lock", "text_channel"),
     }
@@ -80,6 +83,7 @@ pub(super) fn label(facts: &Facts) -> Option<&'static str> {
         }
     };
     Some(match facts.kind {
+        ChannelKind::Text if facts.linked_lobby => dc_intl::t("Lt3PAK"),
         ChannelKind::Text if facts.active_threads => dc_intl::tr("Text (Active Threads)"),
         ChannelKind::Text => pick(
             dc_intl::tr("Text (Age-Restricted)"),
@@ -127,7 +131,30 @@ mod tests {
             pending: false,
             locked: false,
             active_threads: false,
+            linked_lobby: false,
         }
+    }
+
+    #[test]
+    fn linked_lobbies_have_their_own_glyph_and_tooltip_on_text_channels() {
+        let mut row = facts(ChannelKind::Text);
+        assert_eq!((name(&row), label(&row)), ("text_channel", Some("Text")));
+        row.linked_lobby = true;
+        for marked in [false, true] {
+            row.nsfw = marked;
+            row.active_threads = marked;
+            row.private = marked;
+            assert_eq!(name(&row), "text_channel_game");
+            assert_eq!(label(&row), Some("Text (Linked to Game)"));
+        }
+        row.rules = true;
+        assert_eq!((name(&row), label(&row)), ("ob_rules", Some("Rules")));
+        let voice = Facts {
+            linked_lobby: true,
+            ..facts(ChannelKind::Voice)
+        };
+        assert_eq!(name(&voice), "voice_channel");
+        assert_eq!(label(&voice), label(&facts(ChannelKind::Voice)));
     }
 
     #[test]

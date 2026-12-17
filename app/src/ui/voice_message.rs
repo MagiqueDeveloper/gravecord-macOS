@@ -19,7 +19,7 @@ use gpui::{
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
-use tracing::info;
+use tracing::{info, warn};
 
 /// A clip fetched for a message.
 #[derive(Clone)]
@@ -202,8 +202,11 @@ impl Hub {
             .and_then(|loads| loads.get(key).cloned())
     }
 
+    /// Downloads and decodes the file of `key` once; a load that failed is tried again by the next request (the next
+    /// press of play), as an `<audio>` element loads its source again.
     pub(super) fn request(&mut self, key: &str, url: &str) {
-        if !self.requested.insert(key.to_owned()) {
+        let failed = matches!(self.load(key), Some(Load::Failed));
+        if !self.requested.insert(key.to_owned()) && !failed {
             return;
         }
         if let Ok(mut loads) = self.loads.lock() {
@@ -213,16 +216,23 @@ impl Hub {
         let _ = std::thread::Builder::new()
             .name("dc-voice-fetch".into())
             .spawn(move || {
-                // A message of the audio attachment kind decodes any file; a voice message is Ogg Opus.
-                let made = fetch(&url)
-                    .and_then(|bytes| {
-                        if key.starts_with(super::audio_attachment::KEY) {
-                            Clip::from_file(bytes).map_err(str::to_owned)
-                        } else {
-                            Clip::from_ogg(&bytes).map_err(str::to_owned)
-                        }
-                    })
-                    .map_or(Load::Failed, |clip| Load::Ready(Arc::new(clip)));
+                // A message of the audio attachment kind decodes any file; a voice message is Ogg Opus, or any
+                // audio another client sent under the voice message's name.
+                let made = fetch(&url).and_then(|bytes| {
+                    if key.starts_with(super::audio_attachment::KEY) {
+                        Clip::from_file(bytes).map_err(str::to_owned)
+                    } else {
+                        Clip::from_voice_message(bytes).map_err(str::to_owned)
+                    }
+                });
+                let made = match made {
+                    Ok(clip) => Load::Ready(Arc::new(clip)),
+                    Err(error) => {
+                        // `VOICE_MESSAGE_PLAYBACK_FAILED` (module 548146): the player itself shows nothing.
+                        warn!("voice message not loaded: {error}");
+                        Load::Failed
+                    }
+                };
                 if let Ok(mut loads) = loads.lock() {
                     loads.insert(key, made);
                 }
@@ -1961,11 +1971,7 @@ impl Root {
         {
             voice_player::engine().stop();
         }
-        let ping = self.reply_ping;
-        let reply = self
-            .replying
-            .take()
-            .map(|message| (self.guild, message.id, ping));
+        let reply = self.take_channel_reply(channel);
         let _ = self.requests.send(crate::net::Request::SendVoice {
             key: format!("{VOICE_SEND_KEY}{channel}"),
             channel,
@@ -2513,6 +2519,42 @@ mod tests {
         let bytes = include_bytes!("../../../tests/fixtures/voice_message.ogg");
         let clip = Clip::from_ogg(bytes).expect("decodes");
         assert!((clip.seconds() - 6.0).abs() < 0.05, "{}", clip.seconds());
+    }
+
+    fn wait_load(hub: &Hub, key: &str) -> Option<Load> {
+        for _ in 0..400 {
+            match hub.load(key) {
+                Some(Load::Loading) | None => {
+                    std::thread::sleep(std::time::Duration::from_millis(5))
+                }
+                done => return done,
+            }
+        }
+        hub.load(key)
+    }
+
+    /// A voice message whose file is not Ogg Opus (an mp3 another client sent as `voice-message.ogg`) loads and plays,
+    /// and a load that failed is tried again by the next press of play instead of leaving the button dead.
+    #[test]
+    fn a_failed_load_is_tried_again_and_any_audio_plays() {
+        let mut hub = Hub::new();
+        let missing = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../tests/fixtures/no-such-voice-message.ogg"
+        );
+        hub.request("t:2", &format!("file:{missing}"));
+        assert!(matches!(wait_load(&hub, "t:2"), Some(Load::Failed)));
+        let mp3 = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../tests/fixtures/voice_message_not_ogg.mp3"
+        );
+        hub.request("t:2", &format!("file:{mp3}"));
+        match wait_load(&hub, "t:2") {
+            Some(Load::Ready(clip)) => {
+                assert!((clip.seconds() - 1.5).abs() < 0.1, "{}", clip.seconds())
+            }
+            _ => panic!("the second request did not load the file"),
+        }
     }
 
     #[test]

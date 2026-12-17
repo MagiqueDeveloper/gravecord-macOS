@@ -356,7 +356,7 @@ pub(super) const TABLE: &[Entry] = &[
         Open,
         "158781",
     ),
-    // With the channel tabs experiment off, `mod+t` opens the quick switcher (158781 `OPEN_CHANNEL_TAB`).
+    // Desktop tabs (158781). A plugin that provides its own tabs gets first refusal.
     entry(
         A::OpenChannelTab,
         "OPEN_CHANNEL_TAB",
@@ -364,25 +364,19 @@ pub(super) const TABLE: &[Entry] = &[
         Open,
         "158781",
     ),
-    with(
-        entry(
-            A::CloseChannelTab,
-            "CLOSE_CHANNEL_TAB",
-            &["mod+w"],
-            Open,
-            "158781",
-        ),
-        Availability::Disabled("channel tabs are off (ChannelTabsStore.isEnabled)"),
+    entry(
+        A::CloseChannelTab,
+        "CLOSE_CHANNEL_TAB",
+        &["mod+w"],
+        Open,
+        "158781",
     ),
-    with(
-        entry(
-            A::ToggleChannelTabPin,
-            "TOGGLE_CHANNEL_TAB_PIN",
-            &["mod+shift+p"],
-            Open,
-            "158781",
-        ),
-        Availability::Disabled("channel tabs are off (ChannelTabsStore.isEnabled)"),
+    entry(
+        A::ToggleChannelTabPin,
+        "TOGGLE_CHANNEL_TAB_PIN",
+        &["mod+shift+p"],
+        Open,
+        "158781",
     ),
     entry(
         A::SearchEmojis,
@@ -625,7 +619,13 @@ pub(super) struct Hit {
 }
 
 /// The active table entry a key press matches.
+#[cfg(test)]
 pub(super) fn lookup(keystroke: &Keystroke) -> Option<Hit> {
+    lookup_where(keystroke, |_, _| true)
+}
+
+/// The active table entry a key press matches among the binds `bound` keeps (an entry and one of its parsed binds).
+fn lookup_where(keystroke: &Keystroke, bound: impl Fn(&Entry, &Combo) -> bool) -> Option<Hit> {
     TABLE
         .iter()
         .filter(|entry| entry.availability == Availability::Active)
@@ -636,7 +636,7 @@ pub(super) fn lookup(keystroke: &Keystroke) -> Option<Hit> {
                     return None;
                 }
                 parse(bind)
-                    .filter(|combo| combo.matches(keystroke))
+                    .filter(|combo| combo.matches(keystroke) && bound(entry, combo))
                     .map(|_| Hit { entry, bind })
             })
         })
@@ -673,9 +673,22 @@ pub(super) enum Route {
 /// The order in which the layers see a key: an open dialog or menu first, the focused text field next, the global
 /// table last (module 775121 binds every action with `bindGlobal`, so a key that names an action reaches it even
 /// from a text field). Plain printable keys are not in the table: they belong to the field, or start typing.
+#[cfg(test)]
 pub(super) fn route(keystroke: &Keystroke, facts: Facts) -> Route {
+    route_where(keystroke, facts, |_, _| true)
+}
+
+/// [`route`] over the binds `bound` keeps: module 775121 leaves out the binds a keybind has the keys of
+/// (`getRegistrableBinds`, `validateKeybind`), and binds nothing while it is disabled.
+pub(super) fn route_where(
+    keystroke: &Keystroke,
+    facts: Facts,
+    bound: impl Fn(&Entry, &Combo) -> bool,
+) -> Route {
     // Under a settings layer the page's layout is not registered: its keys reach the layer and the focused field.
-    if let Some(hit) = lookup(keystroke).filter(|hit| !facts.layers || hit.entry.in_layers) {
+    if let Some(hit) =
+        lookup_where(keystroke, bound).filter(|hit| !facts.layers || hit.entry.in_layers)
+    {
         if facts.modal && !hit.entry.under_modal {
             return Route::Overlay;
         }
@@ -897,6 +910,27 @@ mod tests {
         // Mute and deafen are not about the dialog.
         assert!(matches!(
             route(&stroke("ctrl-shift-m"), modal),
+            Route::Global(hit) if hit.entry.action == Action::ToggleMute
+        ));
+    }
+
+    /// A bind the layout leaves out (a keybind has its keys) is not run from the window: the keybind alone acts.
+    #[test]
+    fn a_bind_left_out_of_the_layout_reaches_nobody_in_the_table() {
+        let idle = Facts::default();
+        let without_mute = |entry: &Entry, combo: &Combo| {
+            !(entry.action == Action::ToggleMute && combo.ctrl && combo.shift && combo.key == "m")
+        };
+        assert!(matches!(
+            route_where(&stroke("ctrl-shift-m"), idle, without_mute),
+            Route::Pass
+        ));
+        assert!(matches!(
+            route_where(&stroke("ctrl-shift-d"), idle, without_mute),
+            Route::Global(hit) if hit.entry.action == Action::ToggleDeafen
+        ));
+        assert!(matches!(
+            route(&stroke("ctrl-shift-m"), idle),
             Route::Global(hit) if hit.entry.action == Action::ToggleMute
         ));
     }

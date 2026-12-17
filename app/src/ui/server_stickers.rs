@@ -421,6 +421,11 @@ impl Root {
                         style.line_height = line_height;
                     }
                     let mut editor = Editor::new(style, cx);
+                    if line_height.is_some() {
+                        editor.set_max_height(px(3. * 21.));
+                    } else {
+                        editor.set_scrolling_single_line();
+                    }
                     editor.set_placeholder(placeholder.to_owned());
                     editor
                 });
@@ -962,7 +967,13 @@ impl Root {
                                     .bg(color("--input-background-default"))
                                     .flex()
                                     .items_center()
-                                    .child(div().w_full().child(dialog.name.clone())),
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w(px(0.))
+                                            .overflow_hidden()
+                                            .child(dialog.name.clone()),
+                                    ),
                             ),
                         ),
                     )

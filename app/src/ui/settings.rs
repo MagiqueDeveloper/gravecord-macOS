@@ -22,6 +22,7 @@ mod connections;
 mod content_filters;
 mod controls;
 mod custom_theme;
+pub(in crate::ui) mod footer;
 pub(in crate::ui) mod gift_inventory_page;
 pub(in crate::ui) mod gift_redeem;
 mod keybinds;
@@ -55,7 +56,11 @@ mod system;
 pub(in crate::ui) mod theme_mix_tokens;
 mod theme_state;
 mod themes;
+#[cfg(target_os = "windows")]
+pub(in crate::ui) use themes::sync_opaque_window;
 mod voice;
+#[cfg(feature = "capture")]
+pub(in crate::ui) use voice::{Talk, set_push_to_talk_held};
 pub(in crate::ui) mod voice_camera;
 pub(super) use actions::State as ActionsState;
 pub(super) use clips::ClipsState;
@@ -1461,6 +1466,8 @@ impl Root {
         let anchors = anchors_of(entry);
         let page = entry.page;
         let nav_id = entry.nav_id();
+        let slide =
+            super::theme_interactions::slide(super::theme_interactions::Row::Setting, nav_id);
         // The sidebar is a list: one tab stop on the open page, the arrows, Home and End move between items.
         let handle = self.stop(&format!("settings-nav-{nav_id}"), cx);
         self.join("settings-nav", super::keyboard::Nav::List, &handle);
@@ -1472,8 +1479,10 @@ impl Root {
             false,
         )
         .relative()
+        .children(slide.probe())
         .h(px(36.))
         .p(px(8.))
+        .pl(px(8. + slide.offset))
         .rounded(px(8.))
         .flex()
         .items_center()
@@ -1622,9 +1631,11 @@ impl Root {
                             .h(px(height))
                             .overflow_hidden()
                             .opacity(opacity)
-                            .child(self.settings_subnav(
-                                &anchors, nav_id, active, expanded, window, cx,
-                            )),
+                            .child(
+                                self.settings_subnav(
+                                    &anchors, nav_id, active, expanded, window, cx,
+                                ),
+                            ),
                     )
                 },
             )
@@ -1862,6 +1873,11 @@ impl Root {
         let typed = !editor.read(cx).text().is_empty();
         let clear = editor.clone();
         div()
+            .cursor_text()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                crate::editor::Editor::focus_on_padding(&editor, cx),
+            )
             .h(px(40.))
             .pl(px(4.))
             .pr(px(4.))
@@ -2010,19 +2026,87 @@ impl Root {
                     .flex()
                     .items_center()
                     .gap(px(4.))
-                    .child(footnote(
-                        dc_intl::tr("Privacy Policy").to_owned(),
-                        "--text-link",
+                    .child(self.settings_footer_link(
+                        "settings-footer-privacy",
+                        dc_intl::t("Knf/f/"),
+                        footer::PRIVACY_URL,
+                        cx,
                     ))
                     .child(footnote("\u{2022}".to_owned(), "--text-muted"))
-                    .child(footnote(
-                        dc_intl::tr("Terms of Service").to_owned(),
-                        "--text-link",
+                    .child(self.settings_footer_link(
+                        "settings-footer-terms",
+                        dc_intl::t("uFSTGq"),
+                        footer::TERMS_URL,
+                        cx,
                     ))
                     .child(footnote("\u{2022}".to_owned(), "--text-muted"))
-                    .child(footnote(dc_intl::tr("More").to_owned(), "--text-muted")),
+                    .child(self.settings_footer_more(cx)),
             )
             .into_any_element()
+    }
+
+    /// Privacy Policy or Terms of Service: an `Anchor` (module 28863) with `anchorUnderlineOnHover`, `--text-link`,
+    /// underlined at rest only with Always Underline Links (`--link-decoration`), opening the page in the browser
+    /// (`target="_blank"`). The press area is the anchor's full 21px line box, as in the official layout.
+    fn settings_footer_link(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        url: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        div()
+            .id(id)
+            .h_full()
+            .flex()
+            .items_center()
+            .text_size(px(10.))
+            .line_height(px(12.))
+            .text_color(color("--text-link"))
+            .cursor_pointer()
+            .when(self.underline_links(), |link| link.underline())
+            .hover(|style| style.underline())
+            .on_click(cx.listener(move |this, _, _, cx| this.settings_open_url(url, cx)))
+            .child(label)
+    }
+
+    /// More (`moreButton_-PxvD_`): `--text-muted`, `--text-default` while hovered or while its menu is open, never
+    /// underlined (`useDefaultUnderlineStyles: false`). The menu opens above it, centred, touching it.
+    fn settings_footer_more(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        const ANCHOR: &str = "settings-footer-more";
+        let open = self
+            .context
+            .open
+            .as_ref()
+            .is_some_and(|open| open.target == super::context_menu::Target::SettingsFooterMore);
+        div()
+            .id(ANCHOR)
+            .relative()
+            .h_full()
+            .flex()
+            .items_center()
+            .child(self.anchor_probe(ANCHOR))
+            .text_size(px(10.))
+            .line_height(px(12.))
+            .text_color(color(if open {
+                "--text-default"
+            } else {
+                "--text-muted"
+            }))
+            .hover(|style| style.text_color(color("--text-default")))
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.tip = None;
+                let anchor = this.tip_anchors.borrow().get(ANCHOR).copied();
+                if let Some(anchor) = anchor {
+                    this.open_context_menu(
+                        super::context_menu::Target::SettingsFooterMore,
+                        point(anchor.center().x, anchor.top()),
+                        cx,
+                    );
+                }
+            }))
+            .child(dc_intl::t("UKOtz+"))
     }
 
     /// A key moved focus onto a sidebar item: the list scrolls just far enough to show it.
@@ -2784,7 +2868,7 @@ impl Root {
                 Page::Experiments => self.experiments_page(cx),
                 Page::Mods => self.mods_page(cx),
                 Page::Plugins => unreachable!(),
-                Page::Themes => self.themes_page(cx),
+                Page::Themes => self.themes_page(panel_width, cx),
                 Page::Backup => self.backup_page(cx),
                 Page::Updates => self.updates_page(cx),
                 Page::ReportBug => self.report_bug_page(cx),
@@ -2867,6 +2951,7 @@ impl Root {
             };
             if page == Page::Appearance {
                 body.insert(0, self.icon_set_picker(cx));
+                body.insert(1, self.desktop_tabs_switch(cx));
             }
             let drag_spring = content_spring.clone();
             let abort_content: Rc<dyn Fn()> = Rc::new(move || drag_spring.borrow_mut().abort());

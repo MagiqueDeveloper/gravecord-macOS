@@ -6,6 +6,9 @@
 //! mention of module 332173 (`.wrapper_NDaLCQ`: `--mention-background`, 3px radius, `--mention-foreground`,
 //! `--font-weight-medium`, `padding:0 2px`), drawn as the message pills are, or a custom emoji (`.emoji`: 1.375em,
 //! `vertical-align:bottom`). It never breaks across rows.
+//!
+//! Inline code does break across rows: `.editor_SHcSVi` sets `word-break: break-word`, which the code span inherits,
+//! so a row breaks at the last line-break opportunity that fits and, when a run has none, between graphemes.
 
 use super::{EditorStyle, TokenSpan};
 use gpui::{
@@ -64,6 +67,16 @@ pub struct CodeStyle {
     pub background: Hsla,
     pub border: Hsla,
     pub radius: Pixels,
+}
+
+/// The part of an inline code span on one row: `open` where it holds the span's start (the `before_inlineCode` side
+/// with its border and corners) and `close` where it holds the end (`after_inlineCode`); a row break leaves the side
+/// open, as the middle `.inlineCode_nsjAhz` has neither inline border.
+#[derive(Clone, Copy, Debug)]
+struct CodePiece {
+    style: CodeStyle,
+    open: bool,
+    close: bool,
 }
 
 /// `.searchToken_tknKcK`: an `inline-flex` box of `22px`, `padding: 1px var(--space-4)`, a 1px `--border-muted` border
@@ -162,7 +175,7 @@ struct Piece {
 }
 
 enum Body {
-    Text(ShapedLine, Option<CodeStyle>),
+    Text(ShapedLine, Option<CodePiece>),
     Token(ShapedLine, TokenBox),
     Atom {
         look: Rc<AtomLook>,
@@ -323,7 +336,7 @@ impl Line {
                                 let mut text_top = top;
                                 if let Some(code) = code {
                                     paint_code_box(code, piece, left, top, window);
-                                    text_top += code.shift;
+                                    text_top += code.style.shift;
                                 }
                                 let _ = shaped.paint(
                                     point(left, text_top),
@@ -365,19 +378,34 @@ impl Line {
     }
 }
 
-/// The code's box, from the opening backticks (`before_inlineCode`: left border and corners) to the closing ones
-/// (`after_inlineCode`: right border and corners); a span stays whole on its row.
-fn paint_code_box(code: &CodeStyle, piece: &Piece, left: Pixels, top: Pixels, window: &mut Window) {
+/// The code's box on one row, from the opening backticks (`before_inlineCode`: left border and corners) to the
+/// closing ones (`after_inlineCode`: right border and corners); a side cut by a row break has neither.
+fn paint_code_box(code: &CodePiece, piece: &Piece, left: Pixels, top: Pixels, window: &mut Window) {
+    let style = &code.style;
     let bounds = Bounds::new(
-        point(left, top + code.box_top),
-        size(piece.width, code.box_height),
+        point(left, top + style.box_top),
+        size(piece.width, style.box_height),
+    );
+    let (start, end) = (
+        if code.open { style.radius } else { px(0.) },
+        if code.close { style.radius } else { px(0.) },
     );
     window.paint_quad(gpui::quad(
         bounds,
-        code.radius,
-        code.background,
-        gpui::Edges::all(px(1.)),
-        code.border,
+        Corners {
+            top_left: start,
+            bottom_left: start,
+            top_right: end,
+            bottom_right: end,
+        },
+        style.background,
+        gpui::Edges {
+            top: px(1.),
+            right: if code.close { px(1.) } else { px(0.) },
+            bottom: px(1.),
+            left: if code.open { px(1.) } else { px(0.) },
+        },
+        style.border,
         gpui::BorderStyle::Solid,
     ));
 }
@@ -518,6 +546,87 @@ fn slice_runs(runs: &[TextRun], range: &Range<usize>) -> Vec<TextRun> {
     out
 }
 
+/// One grapheme of text, or one whole box, as the row breaker sees it.
+#[derive(Clone, Copy, Debug)]
+struct Cell {
+    /// Its byte offset in the paragraph.
+    at: usize,
+    width: f32,
+    /// A space or tab: it hangs past the row's end rather than breaking it.
+    space: bool,
+}
+
+/// The graphemes of `text` (at `base` in the paragraph) with their widths in `shaped`, the same text laid out.
+fn grapheme_cells(text: &str, base: usize, shaped: &ShapedLine, cells: &mut Vec<Cell>) {
+    let bounds: Vec<usize> = icu_segmenter::GraphemeClusterSegmenter::new()
+        .segment_str(text)
+        .collect();
+    // Glyph starts with their x. In byte order (left-to-right text) one forward walk finds every boundary's x, read as
+    // `x_for_index` reads it (the first glyph at or after the offset), which would scan from the start each time.
+    let glyphs: Vec<(usize, Pixels)> = shaped
+        .runs
+        .iter()
+        .flat_map(|run| {
+            run.glyphs
+                .iter()
+                .map(|glyph| (glyph.index, glyph.position.x))
+        })
+        .collect();
+    let ordered = glyphs.is_sorted_by_key(|(index, _)| *index);
+    let mut next = 0;
+    let mut x_at = |offset: usize| {
+        if !ordered {
+            return shaped.x_for_index(offset);
+        }
+        while next < glyphs.len() && glyphs[next].0 < offset {
+            next += 1;
+        }
+        glyphs.get(next).map_or(shaped.width, |(_, x)| *x)
+    };
+    let mut left = x_at(0);
+    for pair in bounds.windows(2) {
+        let (from, to) = (pair[0], pair[1]);
+        let right = x_at(to);
+        let width = f32::from(right - left).abs();
+        left = right;
+        cells.push(Cell {
+            at: base + from,
+            width,
+            space: matches!(&text[from..to], " " | "\t"),
+        });
+    }
+}
+
+/// Where rows start (after the first), breaking `cells` to `limit`: at the last opportunity (a byte offset out of
+/// `opportunities`) on the row; where the row has none, before the grapheme that overflows (`word-break:
+/// break-word`). A cell wider than the row stays whole on a row of its own.
+fn break_rows(cells: &[Cell], opportunities: &[usize], limit: f32) -> Vec<usize> {
+    let mut breaks = Vec::new();
+    let mut start = 0;
+    let mut width = 0.;
+    let mut last = None;
+    let mut index = 0;
+    while index < cells.len() {
+        let cell = cells[index];
+        if index > start && opportunities.binary_search(&cell.at).is_ok() {
+            last = Some(index);
+        }
+        width += cell.width;
+        if width > limit && !cell.space && index > start {
+            let at = last.unwrap_or(index);
+            breaks.push(cells[at].at);
+            // The cells carried to the new row are measured again: a word longer than the row breaks within.
+            start = at;
+            index = at;
+            width = 0.;
+            last = None;
+            continue;
+        }
+        index += 1;
+    }
+    breaks
+}
+
 /// A paragraph with voids: `atoms` are byte ranges of `paragraph` with their looks, `runs` style the whole paragraph.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn rich_line(
@@ -578,7 +687,7 @@ pub(super) fn rich_line(
     if at < paragraph.len() {
         items.push(Item::Text(at..paragraph.len()));
     }
-    // Inline code spans are kept whole on a row, shaped at the code's own size.
+    // Inline code spans, shaped at the code's own size.
     if let Some((codes, code)) = code {
         let mut split = Vec::new();
         for item in items {
@@ -645,6 +754,52 @@ pub(super) fn rich_line(
         items = split;
     }
     let breaks: Vec<usize> = match width {
+        // Code is measured in its own font, which gpui's one-font wrapper cannot do.
+        Some(width) if code.is_some() => {
+            let mut cells = Vec::new();
+            // The text the break opportunities are found in: a box stands in as letters, which keep it attached to
+            // the words beside it, as gpui's wrapper does.
+            let mut probe = String::with_capacity(paragraph.len());
+            for item in &items {
+                match item {
+                    Item::Text(range) => {
+                        let shaped = system.shape_line(
+                            SharedString::from(paragraph[range.clone()].to_owned()),
+                            font_size,
+                            &slice_runs(runs, range),
+                            None,
+                        );
+                        grapheme_cells(&paragraph[range.clone()], range.start, &shaped, &mut cells);
+                        probe.push_str(&paragraph[range.clone()]);
+                    }
+                    Item::Code(range, shaped) => {
+                        grapheme_cells(&paragraph[range.clone()], range.start, shaped, &mut cells);
+                        probe.push_str(&paragraph[range.clone()]);
+                    }
+                    Item::Token(range, shaped, look) => {
+                        cells.push(Cell {
+                            at: range.start,
+                            width: f32::from(look.advance(shaped.width)),
+                            space: false,
+                        });
+                        probe.extend(std::iter::repeat_n('a', range.len()));
+                    }
+                    Item::Atom(range, _, _, width) => {
+                        cells.push(Cell {
+                            at: range.start,
+                            width: f32::from(*width),
+                            space: false,
+                        });
+                        probe.extend(std::iter::repeat_n('a', range.len()));
+                    }
+                }
+            }
+            let opportunities: Vec<usize> =
+                icu_segmenter::LineSegmenter::new_for_non_complex_scripts(Default::default())
+                    .segment_str(&probe)
+                    .collect();
+            break_rows(&cells, &opportunities, f32::from(width))
+        }
         Some(width) => {
             let fragments: Vec<gpui::LineFragment> = items
                 .iter()
@@ -701,16 +856,33 @@ pub(super) fn rich_line(
                     x += width;
                 }
                 Item::Code(range, shaped) => {
-                    if range.start < start || range.start >= end {
+                    let (from, to) = (range.start.max(start), range.end.min(end));
+                    if from >= to {
                         continue;
                     }
-                    pieces.push(Piece {
-                        range: range.clone(),
-                        x,
-                        width: shaped.width,
-                        body: Body::Text((**shaped).clone(), code.map(|(_, style)| style)),
+                    let shaped = if from == range.start && to == range.end {
+                        (**shaped).clone()
+                    } else {
+                        system.shape_line(
+                            SharedString::from(paragraph[from..to].to_owned()),
+                            code.map_or(font_size, |(_, style)| style.size),
+                            &slice_runs(runs, &(from..to)),
+                            None,
+                        )
+                    };
+                    let width = shaped.width;
+                    let look = code.map(|(_, style)| CodePiece {
+                        style,
+                        open: from == range.start,
+                        close: to == range.end,
                     });
-                    x += shaped.width;
+                    pieces.push(Piece {
+                        range: from..to,
+                        x,
+                        width,
+                        body: Body::Text(shaped, look),
+                    });
+                    x += width;
                 }
                 Item::Token(range, shaped, look) => {
                     if range.start < start || range.start >= end {
@@ -750,6 +922,75 @@ pub(super) fn rich_line(
         });
     }
     RichLine { rows }
+}
+
+#[cfg(test)]
+mod break_tests {
+    use super::*;
+
+    /// Every character 10px wide, opportunities from the line segmenter.
+    fn rows(text: &str, limit: f32) -> Vec<&str> {
+        let cells: Vec<Cell> = text
+            .char_indices()
+            .map(|(at, character)| Cell {
+                at,
+                width: 10.,
+                space: matches!(character, ' ' | '\t'),
+            })
+            .collect();
+        let opportunities: Vec<usize> =
+            icu_segmenter::LineSegmenter::new_for_non_complex_scripts(Default::default())
+                .segment_str(text)
+                .collect();
+        let mut edges = vec![0];
+        edges.extend(break_rows(&cells, &opportunities, limit));
+        edges.push(text.len());
+        edges
+            .windows(2)
+            .map(|pair| &text[pair[0]..pair[1]])
+            .collect()
+    }
+
+    #[test]
+    fn a_long_run_of_inline_code_breaks_between_graphemes_at_the_row_width() {
+        let code = format!("`{}`", "a".repeat(23));
+        assert_eq!(rows(&code, 100.), ["`aaaaaaaaa", "aaaaaaaaaa", "aaaa`"]);
+    }
+
+    #[test]
+    fn a_word_too_long_for_its_row_moves_to_the_next_before_breaking_within() {
+        let text = format!("hi `{}`", "b".repeat(12));
+        assert_eq!(rows(&text, 100.), ["hi ", "`bbbbbbbbb", "bbb`"]);
+    }
+
+    #[test]
+    fn code_breaks_at_its_own_spaces_first_and_spaces_hang_at_the_row_end() {
+        assert_eq!(rows("`abcd efgh ij`", 100.), ["`abcd efgh ", "ij`"]);
+        // The space after a full row overhangs it instead of pushing the next word down early.
+        assert_eq!(rows("abcdefghij klm", 100.), ["abcdefghij ", "klm"]);
+    }
+
+    #[test]
+    fn a_box_wider_than_the_row_stays_whole() {
+        let cells = [
+            Cell {
+                at: 0,
+                width: 30.,
+                space: false,
+            },
+            Cell {
+                at: 1,
+                width: 150.,
+                space: false,
+            },
+            Cell {
+                at: 7,
+                width: 10.,
+                space: false,
+            },
+        ];
+        assert_eq!(break_rows(&cells, &[0, 8], 100.), [1, 7]);
+    }
 }
 
 #[cfg(test)]

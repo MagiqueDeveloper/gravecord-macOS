@@ -202,6 +202,38 @@ fn feed() -> Url {
 }
 
 #[test]
+fn a_nightly_with_an_arch_package_still_picks_the_windows_setup() {
+    let setup = b"signed setup";
+    let arch = "gravecord-0.6.0.nightly.202612162000-1-x86_64.pkg.tar.zst";
+    let asset = |name: &str, data: &[u8]| {
+        serde_json::json!({
+            "name": name, "browser_download_url": name,
+            "size": data.len(), "digest": format!("sha256:{}", hex(&digest(data))),
+        })
+    };
+    let mut release = serde_json::json!({
+        "tag_name": "nightly", "name": "0.6.0-nightly.202612162000", "prerelease": true,
+        "assets": [asset(arch, b"arch package")],
+    });
+    let parse = |doc: &serde_json::Value, kind| {
+        Manifest::parse_for(doc.to_string().as_bytes(), &feed(), Policy::STRICT, kind)
+    };
+    assert!(parse(&release, Asset::Setup).is_err());
+    release["assets"]
+        .as_array_mut()
+        .unwrap()
+        .push(asset("gravecord-setup.exe", setup));
+    for _ in 0..2 {
+        let manifest = parse(&release, Asset::Setup).unwrap();
+        assert_eq!(manifest.name, "gravecord-setup.exe");
+        assert_eq!(manifest.sha256, digest(setup));
+        assert_eq!(manifest.size, setup.len() as u64);
+        assert!(parse(&release, Asset::AppImage).is_err());
+        release["assets"].as_array_mut().unwrap().reverse();
+    }
+}
+
+#[test]
 fn a_good_feed_parses_and_a_relative_setup_address_resolves_against_the_feed() {
     let data = b"setup bytes";
     let json = feed_json("0.3.0", setup_asset(), data);

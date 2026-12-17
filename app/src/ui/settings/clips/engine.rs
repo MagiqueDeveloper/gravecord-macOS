@@ -99,6 +99,9 @@ pub(in crate::ui) struct Engine {
     pub in_flight: u32,
     /// `L`: the last engine error, shown in the entry points' tooltip.
     pub last_error: Option<String>,
+    /// Whether an auto-clip failure (bad location or write error) has already been reported once
+    /// since the last successful save or location change.
+    pub auto_error_reported: bool,
     /// The account is listed for Clips (Nitro): the settings the recorder gets depend on it.
     listed: std::cell::Cell<bool>,
     #[cfg(any(windows, target_os = "macos"))]
@@ -135,6 +138,14 @@ pub(in crate::ui) struct Engine {
     /// Debounces brief visible-game flaps while an active capture is still alive.
     #[cfg(any(windows, target_os = "macos"))]
     pub game_change_debounce: crate::clips_capture::GameChangeDebounce,
+    /// Standalone microphone capture for no-stream clips outside a voice call.
+    pub mic: Option<dc_voice::ClipMic>,
+    /// The account session ended (logout, account switch, or quit): never reopen the clip mic on this view.
+    pub session_ended: bool,
+    /// Whether a clip mic worker-start error was already reported for the current failure streak.
+    pub mic_error_reported: bool,
+    /// Earliest instant to retry starting the clip mic worker after a spawn error.
+    pub mic_retry_at: Option<std::time::Instant>,
 }
 
 impl Engine {
@@ -164,6 +175,22 @@ impl Engine {
             .map(|clip| (clip.meta.id.clone(), clip))
             .collect();
         self.has_clips = !self.clips.is_empty();
+    }
+
+    /// Records an auto-clip failure and returns `true` only once until cleared by a successful
+    /// save or storage-location update.
+    pub(super) fn report_auto_error(&mut self, message: String) -> bool {
+        self.last_error = Some(message);
+        if self.auto_error_reported {
+            false
+        } else {
+            self.auto_error_reported = true;
+            true
+        }
+    }
+
+    pub(super) fn clear_auto_error(&mut self) {
+        self.auto_error_reported = false;
     }
 
     /// `CLIPS_SAVE_CLIP`: the counter goes down, the clip is stored with its new-clip mark.
@@ -254,11 +281,12 @@ fn run_save(
         let decision = trigger.decision_json(snapshot.end_ms);
         timeline.push(decision.clone());
         meta.decision = Some(decision);
-        meta.audio_events = Some(trigger.audio_events_json(snapshot.start_ms, snapshot.duration_ms));
+        meta.audio_events =
+            Some(trigger.audio_events_json(snapshot.start_ms, snapshot.duration_ms));
         let duration_s = snapshot.duration_ms as f64 / 1000.0;
         let start_s = trigger.trim_start_ms.saturating_sub(snapshot.start_ms) as f64 / 1000.0;
-        let end_s = (trigger.trim_end_ms.saturating_sub(snapshot.start_ms) as f64 / 1000.0)
-            .min(duration_s);
+        let end_s =
+            (trigger.trim_end_ms.saturating_sub(snapshot.start_ms) as f64 / 1000.0).min(duration_s);
         if end_s >= start_s + 5.0 && (start_s > 0.5 || end_s + 0.5 < duration_s) {
             meta.edit_metadata = Some(serde_json::json!({
                 "start": start_s,
@@ -290,6 +318,56 @@ fn run_save(
     })
 }
 
+/// Quiet toast shown when an auto clip finishes saving.
+fn auto_clip_toast(kind: dc_clips::SignalKind) -> &'static str {
+    match kind {
+        dc_clips::SignalKind::Shouting => "Auto Clip saved (Shouting)",
+        dc_clips::SignalKind::Laughter => "Auto Clip saved (LOL)",
+    }
+}
+
+/// Whether manual clip saving has an eligible source: clipping is enabled, and either our own
+/// stream is active or no-stream game recording is enabled with an active game capture.
+pub(super) fn save_eligible(
+    clips_enabled: bool,
+    streaming: bool,
+    decoupled_enabled: bool,
+    has_game_capture: bool,
+) -> bool {
+    clips_enabled && (streaming || (decoupled_enabled && has_game_capture))
+}
+
+/// Inputs to [`should_open_clip_mic`]: whether standalone no-stream clip capture should open the microphone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ClipMicSituation {
+    /// Enable Clipping is on and the account is listed for it.
+    pub clips_enabled: bool,
+    /// "Record clips without streaming" is on.
+    pub decoupled_enabled: bool,
+    /// "Record my microphone" is on.
+    pub mic_enabled: bool,
+    /// Standalone game capture is actively running (not starting, stopped, or handed over to a stream).
+    pub game_capture_running: bool,
+    /// A voice call is connecting or connected.
+    pub in_voice_call: bool,
+    /// An account session is active with a known user id (not logged out, switching, or quitting).
+    pub session_active: bool,
+}
+
+/// Whether standalone no-stream clip capture should hold the user's microphone open.
+///
+/// Opens only while Clips, "Record clips without streaming", and "Record my microphone" are all
+/// enabled, standalone game capture is really running, no voice call is connecting or connected,
+/// and the account session is active.
+pub(super) fn should_open_clip_mic(s: &ClipMicSituation) -> bool {
+    s.clips_enabled
+        && s.decoupled_enabled
+        && s.mic_enabled
+        && s.game_capture_running
+        && !s.in_voice_call
+        && s.session_active
+}
+
 impl Root {
     /// Whether Nitro Tier 2 Auto Clipping is active for this account.
     pub(in crate::ui) fn clips_autoclip_active(&self) -> bool {
@@ -309,6 +387,151 @@ impl Root {
         self.clips.engine.listed.set(self.clips_listed());
         self.clips.engine.configure(&self.clips.store.settings);
         dc_clips::recorder().set_autoclip_enabled(self.clips_autoclip_active());
+        if !self.clips_enabled()
+            || !self.clips_decoupled_enabled()
+            || !self.clips_decoupled_mic_enabled()
+        {
+            self.clips_stop_mic();
+        }
+    }
+
+    /// Whether the standalone no-stream clip microphone is currently open.
+    pub(in crate::ui) fn clips_mic_active(&self) -> bool {
+        self.clips.engine.mic.is_some()
+    }
+
+    /// Applies account-panel mute/deafen immediately to an active standalone clip microphone.
+    pub(in crate::ui) fn clips_sync_mic_muted(&self) {
+        if let Some(mic) = &self.clips.engine.mic {
+            mic.set_muted(self.self_mute || self.self_deaf);
+        }
+    }
+
+    /// Closes the standalone clip microphone immediately and updates the push-to-talk hook.
+    pub(in crate::ui) fn clips_stop_mic(&mut self) {
+        if self.clips.engine.mic.take().is_some() {
+            tracing::debug!("clips: standalone microphone stopped");
+            self.clips.engine.note("clip mic stopped");
+            self.sync_ptt_hook();
+        }
+        self.clips.engine.mic_error_reported = false;
+        self.clips.engine.mic_retry_at = None;
+    }
+
+    /// Ends clip microphone capture permanently for this view (logout, account switch, or quit).
+    pub(in crate::ui) fn clips_end_session(&mut self) {
+        self.clips.engine.session_ended = true;
+        self.clips_stop_mic();
+    }
+
+    fn clips_mic_situation(&self) -> ClipMicSituation {
+        let own_stream = self.own_stream_active() && dc_clips::recorder().is_stream_attached();
+        #[cfg(any(windows, target_os = "macos"))]
+        let game_capture_running = !own_stream
+            && self
+                .clips
+                .engine
+                .capture
+                .as_ref()
+                .is_some_and(|capture| capture.ended().is_none());
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let game_capture_running = false;
+        let has_user_id = self
+            .stores
+            .current_user
+            .as_ref()
+            .is_some_and(|user| user.id != 0);
+        ClipMicSituation {
+            clips_enabled: self.clips_enabled(),
+            decoupled_enabled: self.clips_decoupled_enabled(),
+            mic_enabled: self.clips_decoupled_mic_enabled(),
+            game_capture_running,
+            in_voice_call: self.call.is_some(),
+            session_active: !self.clips.engine.session_ended && has_user_id,
+        }
+    }
+
+    /// Opens or closes the standalone clip microphone to match [`should_open_clip_mic`], syncs
+    /// mute state, and surfaces any once-per-outage open failure as a toast.
+    pub(in crate::ui) fn clips_sync_mic(&mut self, cx: &mut Context<Self>) {
+        let situation = self.clips_mic_situation();
+        if !should_open_clip_mic(&situation) {
+            self.clips_stop_mic();
+            return;
+        }
+        let Some(user_id) = self.stores.current_user.as_ref().map(|user| user.id) else {
+            self.clips_stop_mic();
+            return;
+        };
+        let muted = self.self_mute || self.self_deaf;
+        if let Some(mic) = &self.clips.engine.mic {
+            if mic.user_id() == user_id {
+                mic.set_muted(muted);
+                if let Some(error) = mic.take_failure() {
+                    self.clips
+                        .engine
+                        .note(format!("clip mic unavailable: {error}"));
+                    if !crate::storage::is_capture_run() {
+                        self.show_app_toast(
+                            "Could not open microphone; clips will continue without your voice",
+                            cx,
+                        );
+                    }
+                }
+                return;
+            }
+            self.clips_stop_mic();
+        }
+        #[cfg(windows)]
+        let is_test_game = self
+            .clips
+            .engine
+            .capture
+            .as_ref()
+            .is_some_and(|capture| capture.game.window == crate::clips_capture::TEST_WINDOW);
+        #[cfg(not(windows))]
+        let is_test_game = false;
+        if is_test_game
+            || crate::storage::is_capture_run()
+            || crate::inert::skip("clip microphone")
+        {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if self
+            .clips
+            .engine
+            .mic_retry_at
+            .is_some_and(|retry| now < retry)
+        {
+            return;
+        }
+        match dc_voice::ClipMic::start(user_id, muted) {
+            Ok(mic) => {
+                tracing::debug!("clips: standalone microphone started");
+                self.clips.engine.note("clip mic started");
+                self.clips.engine.mic = Some(mic);
+                self.clips.engine.mic_error_reported = false;
+                self.clips.engine.mic_retry_at = None;
+                self.sync_ptt_hook();
+            }
+            Err(error) => {
+                self.clips.engine.mic_retry_at = Some(now + dc_voice::CLIP_MIC_RETRY_DELAY);
+                if !self.clips.engine.mic_error_reported {
+                    self.clips.engine.mic_error_reported = true;
+                    tracing::warn!("clip microphone unavailable: {error}");
+                    self.clips
+                        .engine
+                        .note(format!("clip mic could not start: {error}"));
+                    if !crate::storage::is_capture_run() {
+                        self.show_app_toast(
+                            "Could not open microphone; clips will continue without your voice",
+                            cx,
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// The game the decoupled path records changed (`getVisibleGame()`): `None` when there is none or it has no window.
@@ -413,13 +636,25 @@ impl Root {
     #[cfg(any(windows, target_os = "macos"))]
     pub(in crate::ui) fn clips_sync_capture(&mut self, cx: &mut Context<Self>) {
         self.clips_sync_engine();
+        if self.clips_autoclip_active() && !crate::storage::is_capture_run() {
+            self.clips_ensure_ticking(cx);
+        }
         let wanted_quality = capture_quality(&self.clips.store.settings);
-        let location = self.clips.store.settings.storage_location.clone();
+        let location = &self.clips.store.settings.storage_location;
         let location_set = !location.is_empty() && location != DEFAULT_LOCATION;
         let enabled = self.clips_enabled();
+        let decoupled = self.clips_decoupled_enabled();
         let own_stream = self.own_stream_active() && dc_clips::recorder().is_stream_attached();
+        // The timer also services reminders. It needn't enumerate windows or
+        // query fullscreen state when no standalone capture can run.
+        let standalone = enabled && decoupled && location_set && !own_stream;
+        if !standalone && self.clips.engine.capture.is_none() {
+            self.clips_sync_mic(cx);
+            return;
+        }
         let engine = &mut self.clips.engine;
-        if !engine.test_game
+        if standalone
+            && !engine.test_game
             && let Some(current) = engine.game.as_mut()
             && let Some(fresh) = dc_detect::main_window(current.pid)
         {
@@ -446,6 +681,7 @@ impl Root {
         );
         let plan = crate::clips_capture::plan(&crate::clips_capture::Situation {
             enabled,
+            decoupled,
             own_stream,
             location_set,
             game: planned_game,
@@ -458,7 +694,8 @@ impl Root {
                 .zip(engine.capture_quality)
                 .map(|(capture, quality)| (&capture.game, quality, ended)),
             starting: engine.capture_starting,
-            exclusive_fullscreen: !engine.test_game
+            exclusive_fullscreen: standalone
+                && !engine.test_game
                 && planned_game
                     .is_some_and(|game| crate::clips_capture::exclusive_fullscreen(game.window)),
         });
@@ -498,6 +735,7 @@ impl Root {
         if capture_stopped {
             self.update_power_mode(cx);
         }
+        self.clips_sync_mic(cx);
         if !plan.start {
             return;
         }
@@ -529,11 +767,18 @@ impl Root {
                 .await;
             let mut result = Some(result);
             let _ = this.update(cx, |this, cx| {
+                // A slow device can finish opening after the user has switched
+                // clipping or no-stream game recording off. Drop it here instead of running until the next tick.
+                this.clips.engine.capture_starting = false;
+                if !this.clips_enabled() || !this.clips_decoupled_enabled() {
+                    return;
+                }
                 let mut started_ok = false;
                 #[cfg(target_os = "macos")]
                 let (wanted, wanted_quality) = {
                     let settings = &this.clips.store.settings;
                     let wanted = this.clips_enabled()
+                        && this.clips_decoupled_enabled()
                         && !this.own_stream_active()
                         && !settings.storage_location.is_empty()
                         && settings.storage_location != DEFAULT_LOCATION;
@@ -541,7 +786,6 @@ impl Root {
                 };
                 {
                     let engine = &mut this.clips.engine;
-                    engine.capture_starting = false;
                     let Some(result) = result.take() else { return };
                     #[cfg(target_os = "macos")]
                     let result = {
@@ -599,6 +843,7 @@ impl Root {
                 }
                 if started_ok {
                     this.clips_ensure_ticking(cx);
+                    this.clips_sync_mic(cx);
                     this.update_power_mode(cx);
                 }
                 cx.notify();
@@ -680,6 +925,18 @@ impl Root {
         self.clips_sync_engine();
         self.sync_clips_hook();
         self.clips_reload_directory(cx);
+        if self.clips_autoclip_active() && !crate::storage::is_capture_run() {
+            self.clips_ensure_ticking(cx);
+        }
+    }
+
+    /// Loads the clips of `dir` into the library as the folder scan does, without saving it as the location.
+    #[cfg(feature = "capture")]
+    pub(super) fn clips_load_library(&mut self, dir: &Path) -> usize {
+        let clips = dc_clips::load_directory(dir);
+        let count = clips.len();
+        self.clips.engine.directory_loaded(clips);
+        count
     }
 
     /// `loadClipsDirectory(storageLocation)` and `CLIPS_LOAD_DIRECTORY_SUCCESS`. Does nothing while the location is
@@ -709,6 +966,16 @@ impl Root {
             });
         })
         .detach();
+    }
+
+    /// Only an installed save hook can claim a keypad press in the focused window.
+    #[cfg(windows)]
+    pub(in crate::ui) fn hooked_clip_shortcut(&self) -> Option<&[[u32; 3]]> {
+        self.clips
+            .engine
+            .hook
+            .as_ref()
+            .map(|_| self.clips.keybind.as_slice())
     }
 
     /// The system-wide `SAVE_CLIP` keybind (module 596339): watched while Enable Clipping is on, never in a capture run,
@@ -772,13 +1039,19 @@ impl Root {
             return noop(self, NoOp::MaxConcurrentSaves);
         }
         // The native module is part of this client, so it is always loaded. A source: the account is clipping and
-        // streaming (`F`), or clipping with a visible game whose window is being captured (`B`).
+        // streaming (`F`), or clipping with no-stream game recording enabled and a visible game being captured (`B`).
         let streaming = self.own_stream_active();
         #[cfg(any(windows, target_os = "macos"))]
-        let decoupled = self.clips.engine.game.is_some() && self.clips.engine.capture.is_some();
+        let has_game_capture =
+            self.clips.engine.game.is_some() && self.clips.engine.capture.is_some();
         #[cfg(not(any(windows, target_os = "macos")))]
-        let decoupled = false;
-        if !self.clips_enabled() || !(streaming || decoupled) {
+        let has_game_capture = false;
+        if !save_eligible(
+            self.clips_enabled(),
+            streaming,
+            self.clips_decoupled_enabled(),
+            has_game_capture,
+        ) {
             return noop(self, NoOp::NoEligibleSource);
         }
         let recorder = dc_clips::recorder();
@@ -834,7 +1107,7 @@ impl Root {
                 .spawn(async move { run_save(dir, meta, None) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.clips_save_finished(&watched, result, Some(sound), false, cx);
+                this.clips_save_finished(&watched, result, Some(sound), None, cx);
             });
         })
         .detach();
@@ -857,10 +1130,20 @@ impl Root {
 
     /// Polls the real-time Nitro Auto Clipping detector on the 1-second tick and triggers a silent save when due.
     fn clips_poll_autoclip(&mut self, cx: &mut Context<Self>) {
-        if !self.clips_autoclip_active() || self.clips.engine.in_flight >= MAX_SAVES_IN_FLIGHT {
+        if !self.clips_autoclip_active() {
             return;
         }
-        let Some(trigger) = dc_clips::recorder().take_due_autoclip() else {
+        let recorder = dc_clips::recorder();
+        if self.clips.engine.in_flight >= MAX_SAVES_IN_FLIGHT {
+            if recorder.note_autoclip_deferred_in_flight() {
+                tracing::debug!(
+                    in_flight = self.clips.engine.in_flight,
+                    "autoclip: detection waiting (save in flight)"
+                );
+            }
+            return;
+        }
+        let Some(trigger) = recorder.take_due_autoclip() else {
             return;
         };
         self.clips_save_auto(trigger, cx);
@@ -871,13 +1154,24 @@ impl Root {
     fn clips_save_auto(&mut self, trigger: dc_clips::AutoClipTrigger, cx: &mut Context<Self>) {
         let location = self.clips.store.settings.storage_location.clone();
         if location == DEFAULT_LOCATION || location.is_empty() {
+            tracing::debug!("autoclip: detection skipped (no storage location)");
+            tracing::warn!("autoclip: cannot save clip because no clips storage location is set");
+            self.clips
+                .engine
+                .note("CLIPS_SAVE_CLIP_ERROR clipMethod=auto reason=no_storage_location");
+            if self
+                .clips
+                .engine
+                .report_auto_error("No clips storage location is configured".to_owned())
+                && !crate::storage::is_capture_run()
+            {
+                self.show_app_toast("Auto Clip failed: choose a clips storage folder", cx);
+            }
+            cx.notify();
             return;
         }
         self.clips.engine.in_flight += 1;
-        let toast_msg = match trigger.kind {
-            dc_clips::SignalKind::Shouting => "Auto Clip captured (Shouting)",
-            dc_clips::SignalKind::Laughter => "Auto Clip captured (LOL)",
-        };
+        let toast_msg = auto_clip_toast(trigger.kind);
         self.clips.engine.note(format!(
             "CLIPS_SAVE_CLIP_START clipMethod=auto signal={}",
             trigger.kind.as_str()
@@ -902,7 +1196,6 @@ impl Root {
         }
         let id = meta.id.clone();
         let dir = PathBuf::from(location);
-        let debug_toast = self.clips.store.settings.debug_tooltips_enabled;
         cx.spawn(async move |this, cx| {
             let watched = id.clone();
             let result = cx
@@ -910,10 +1203,7 @@ impl Root {
                 .spawn(async move { run_save(dir, meta, Some(trigger)) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.clips_save_finished(&watched, result, None, true, cx);
-                if debug_toast && !crate::storage::is_capture_run() {
-                    this.show_app_toast(toast_msg, cx);
-                }
+                this.clips_save_finished(&watched, result, None, Some(toast_msg), cx);
             });
         })
         .detach();
@@ -969,9 +1259,10 @@ impl Root {
         id: &str,
         result: Result<Saved, SaveFailure>,
         sound: Option<dc_voice::sound::Handle>,
-        is_auto: bool,
+        auto_toast: Option<&'static str>,
         cx: &mut Context<Self>,
     ) {
+        let is_auto = auto_toast.is_some();
         match result {
             Ok(Saved { clip }) => {
                 self.clips.engine.note(format!(
@@ -981,8 +1272,14 @@ impl Root {
                     clip.meta.length
                 ));
                 self.clips.engine.clip_saved(clip);
-                if is_auto {
+                if let Some(toast_msg) = auto_toast {
+                    self.clips.engine.clear_auto_error();
+                    self.clips.engine.last_error = None;
                     self.clips_prune_auto_clips(cx);
+                    self.clips_after_save(cx);
+                    if !crate::storage::is_capture_run() {
+                        self.show_app_toast(toast_msg, cx);
+                    }
                 } else {
                     self.clips_after_save(cx);
                     if !crate::storage::is_capture_run() {
@@ -1000,12 +1297,14 @@ impl Root {
                     "CLIPS_SAVE_CLIP_NO_OP reason={}",
                     NoOp::BufferWarmingUp.code()
                 ));
-                if !is_auto && !crate::storage::is_capture_run() {
+                if is_auto {
+                    tracing::debug!("autoclip: save skipped (buffer warming up)");
+                } else if !crate::storage::is_capture_run() {
                     self.show_app_toast("Clip buffer is still warming up", cx);
                 }
             }
             Err(SaveFailure::Error(message)) => {
-                // `CLIPS_SAVE_CLIP_ERROR`: the sound stops, `clip_error` plays, "Unable to save clip" is shown.
+                // `CLIPS_SAVE_CLIP_ERROR`: the sound stops, `clip_error` plays for manual clips.
                 if let Some(sound) = sound {
                     sound.stop();
                 }
@@ -1013,7 +1312,14 @@ impl Root {
                 self.clips
                     .engine
                     .note(format!("CLIPS_SAVE_CLIP_ERROR {message}"));
-                if !is_auto {
+                if is_auto {
+                    tracing::warn!("autoclip: failed to save clip: {message}");
+                    if self.clips.engine.report_auto_error(message)
+                        && !crate::storage::is_capture_run()
+                    {
+                        self.show_app_toast("Unable to save auto clip", cx);
+                    }
+                } else {
                     crate::sounds::play_with("clip_error", SAVE_SOUND_VOLUME, Output::Default);
                     self.clips.engine.note("sound clip_error volume=0.5");
                     self.clips
@@ -1193,5 +1499,359 @@ mod tests {
         // Invalid or non-keyframe input returns empty string cleanly.
         assert!(thumbnail(&[]).is_empty());
         assert!(thumbnail(&[0, 0, 0, 1, 0x41, 0x9a]).is_empty());
+    }
+
+    #[test]
+    fn save_gate_requires_stream_or_enabled_decoupled_game_capture() {
+        // Clipping off: never eligible.
+        assert!(!save_eligible(false, true, true, true));
+        assert!(!save_eligible(false, false, true, true));
+
+        // Streaming: eligible regardless of the no-stream option or game capture state.
+        assert!(save_eligible(true, true, false, false));
+        assert!(save_eligible(true, true, true, false));
+
+        // No stream with option off: never eligible, even if a capture handle were still present.
+        assert!(!save_eligible(true, false, false, false));
+        assert!(!save_eligible(true, false, false, true));
+
+        // No stream with option on: eligible only when a game capture is actually running.
+        assert!(!save_eligible(true, false, true, false));
+        assert!(save_eligible(true, false, true, true));
+    }
+
+    #[test]
+    fn auto_clip_errors_report_once_until_cleared() {
+        let mut engine = Engine::default();
+        assert!(engine.report_auto_error("no folder".into()));
+        assert_eq!(engine.last_error.as_deref(), Some("no folder"));
+        assert!(!engine.report_auto_error("still no folder".into()));
+        assert_eq!(engine.last_error.as_deref(), Some("still no folder"));
+
+        // Clearing (after picking a location or a successful save) allows reporting again if a new error happens.
+        engine.clear_auto_error();
+        assert!(engine.report_auto_error("disk full".into()));
+        assert_eq!(engine.last_error.as_deref(), Some("disk full"));
+
+        assert_eq!(
+            auto_clip_toast(dc_clips::SignalKind::Shouting),
+            "Auto Clip saved (Shouting)"
+        );
+        assert_eq!(
+            auto_clip_toast(dc_clips::SignalKind::Laughter),
+            "Auto Clip saved (LOL)"
+        );
+    }
+
+    #[test]
+    fn clip_mic_decision_requires_all_conditions() {
+        let active = ClipMicSituation {
+            clips_enabled: true,
+            decoupled_enabled: true,
+            mic_enabled: true,
+            game_capture_running: true,
+            in_voice_call: false,
+            session_active: true,
+        };
+        assert!(should_open_clip_mic(&active));
+
+        // Each condition individually gates opening the microphone.
+        assert!(!should_open_clip_mic(&ClipMicSituation {
+            clips_enabled: false,
+            ..active
+        }));
+        assert!(!should_open_clip_mic(&ClipMicSituation {
+            decoupled_enabled: false,
+            ..active
+        }));
+        assert!(!should_open_clip_mic(&ClipMicSituation {
+            mic_enabled: false,
+            ..active
+        }));
+        // Turning the switch on without a running standalone game capture must never open the mic.
+        assert!(!should_open_clip_mic(&ClipMicSituation {
+            game_capture_running: false,
+            ..active
+        }));
+        // Any connecting or connected voice call keeps the standalone clip mic closed.
+        assert!(!should_open_clip_mic(&ClipMicSituation {
+            in_voice_call: true,
+            ..active
+        }));
+        // Logout, account switch, or quit closes the mic and prevents reopening.
+        assert!(!should_open_clip_mic(&ClipMicSituation {
+            session_active: false,
+            ..active
+        }));
+    }
+
+    fn test_voice_frame(phase: &mut f32, level: f32) -> [f32; 960] {
+        std::array::from_fn(|_| {
+            *phase += std::f32::consts::TAU * 180.0 / 48_000.0;
+            let harmonic: f32 = (1..8).map(|h| (*phase * h as f32).sin() / h as f32).sum();
+            (harmonic * level).clamp(-0.95, 0.95)
+        })
+    }
+
+    fn push_synthetic_video(tap: &dc_clips::Tap, start_ms: u64, end_ms: u64) {
+        let mut generator = dc_media::synthetic::Generator::new(160, 96, 30, 800_000).unwrap();
+        let mut first = generator.next(true).unwrap().expect("start keyframe");
+        first.timestamp = 0;
+        tap.push_video_at(&first, start_ms);
+        let mut last = generator.next(true).unwrap().expect("end keyframe");
+        last.timestamp = ((end_ms - start_ms) * 90) as u32;
+        tap.push_video_at(&last, end_ms);
+    }
+
+    fn write_and_parse_clip(
+        snap: &dc_clips::Snapshot,
+        label: &str,
+        initial_users: Vec<String>,
+    ) -> (dc_clips::mp4::ClipFile, dc_clips::ClipMetadata) {
+        let mut meta = dc_clips::ClipMetadata::new_manual(
+            label.into(),
+            snap.end_ms,
+            snap.source.name.clone(),
+            initial_users,
+        );
+        for uid in &snap.speaking_users {
+            let id_str = uid.to_string();
+            if !meta.users.contains(&id_str) {
+                meta.users.push(id_str);
+            }
+        }
+        meta.timeline = snap.speaking_timeline.clone();
+        let dir = std::env::temp_dir().join(format!(
+            "gravecord-clip-mic-app-{}-{label}",
+            std::process::id()
+        ));
+        let path = dir.join(format!("{label}.mp4"));
+        snap.write(&path, &mut meta).expect("write clip mp4");
+        let bytes = std::fs::read(&path).expect("read clip mp4");
+        let _ = std::fs::remove_dir_all(&dir);
+        (
+            dc_clips::mp4::read_clip(&mut std::io::Cursor::new(&bytes)).expect("parse clip mp4"),
+            meta,
+        )
+    }
+
+    #[test]
+    fn synthetic_solo_clip_records_own_voice_track_supports_editor_mute_and_honors_gates() {
+        let user_id = 123_456u64;
+        let user_str = user_id.to_string();
+        let expected_track = format!("{user_id}:voice");
+        let game_stereo = [0.2f32; 1920];
+
+        let base_situation = ClipMicSituation {
+            clips_enabled: true,
+            decoupled_enabled: true,
+            mic_enabled: true,
+            game_capture_running: true,
+            in_voice_call: false,
+            session_active: true,
+        };
+
+        let make_prefs = || {
+            let prefs = dc_voice::ProcessingPrefs::new();
+            prefs.set_suppression(dc_voice::Suppression::None);
+            prefs.set_echo_cancellation(false);
+            prefs.set_automatic_gain_control(false);
+            prefs.set_auto_threshold(false);
+            prefs.set_threshold_db(-50.0);
+            prefs
+        };
+
+        // 1. Switch on, unmuted, voice activity: saved clip has `{userId}:voice`, participant,
+        //    speaking timeline, and editor per-user mute silences only the voice track.
+        {
+            let recorder = dc_clips::standalone();
+            recorder.configure(true, 30_000);
+            recorder.announce_source(SourceInfo {
+                name: "Solo Game".into(),
+                application_id: None,
+            });
+            let tap = recorder.attach();
+            push_synthetic_video(&tap, 10_000, 11_000);
+            let prefs = make_prefs();
+            let mut pipeline = dc_voice::ClipMicPipeline::new(user_id, recorder);
+            let mut phase = 0.0f32;
+            for step in 0..25u64 {
+                let t = 10_020 + step * 20;
+                tap.push_audio_at(dc_clips::Track::Application, &game_stereo, t);
+                if should_open_clip_mic(&base_situation) {
+                    pipeline.push_raw_frame_at(test_voice_frame(&mut phase, 0.4), 1.0, false, &prefs, t);
+                }
+            }
+            pipeline.finish_at(10_600);
+            let snap = recorder.snapshot_at(11_100).expect("snapshot");
+            let (parsed, meta) = write_and_parse_clip(&snap, "solo-on", vec![]);
+            let names: Vec<&str> = parsed.audio.iter().map(|t| t.name.as_str()).collect();
+            assert!(names.contains(&"application"));
+            assert!(names.contains(&expected_track.as_str()));
+            assert!(meta.users.contains(&user_str));
+            assert!(!meta.timeline.is_empty());
+
+            // Editor lists the user from `{userId}:voice`, and muting them silences only voice.
+            let listed: Vec<&str> = parsed
+                .audio
+                .iter()
+                .filter_map(|t| crate::ui::clips::model::voice_track_user_id(&t.name))
+                .collect();
+            assert_eq!(listed, vec![user_str.as_str()]);
+            let (mut edit, _) = crate::ui::clips::model::Edit::of(&meta, 1.0);
+            assert!(edit.keeps_track("application"));
+            assert!(edit.keeps_track(&expected_track));
+            edit.muted_users.insert(user_str.clone());
+            assert!(edit.keeps_track("application"));
+            assert!(!edit.keeps_track(&expected_track));
+        }
+
+        // 2. Switch off: no `{userId}:voice` track and no speaking participant.
+        {
+            let recorder = dc_clips::standalone();
+            recorder.configure(true, 30_000);
+            let tap = recorder.attach();
+            push_synthetic_video(&tap, 20_000, 21_000);
+            let prefs = make_prefs();
+            let mut pipeline = dc_voice::ClipMicPipeline::new(user_id, recorder);
+            let off = ClipMicSituation {
+                mic_enabled: false,
+                ..base_situation
+            };
+            let mut phase = 0.0f32;
+            for step in 0..20u64 {
+                let t = 20_020 + step * 20;
+                tap.push_audio_at(dc_clips::Track::Application, &game_stereo, t);
+                if should_open_clip_mic(&off) {
+                    pipeline.push_raw_frame_at(test_voice_frame(&mut phase, 0.4), 1.0, false, &prefs, t);
+                }
+            }
+            let snap = recorder.snapshot_at(21_100).expect("snapshot");
+            let (parsed, meta) = write_and_parse_clip(&snap, "solo-off", vec![]);
+            assert!(parsed.audio.iter().all(|t| t.name == "application"));
+            assert!(!meta.users.contains(&user_str));
+        }
+
+        // 3. Muted / deafened, or Push-to-Talk not held: no `{userId}:voice` track.
+        for (case, muted, ptt_mode) in [("muted", true, false), ("ptt-up", false, true)] {
+            let recorder = dc_clips::standalone();
+            recorder.configure(true, 30_000);
+            let tap = recorder.attach();
+            push_synthetic_video(&tap, 30_000, 31_000);
+            let prefs = make_prefs();
+            if ptt_mode {
+                prefs.set_push_to_talk(true);
+                prefs.set_push_to_talk_held(false);
+            }
+            let mut pipeline = dc_voice::ClipMicPipeline::new(user_id, recorder);
+            let mut phase = 0.0f32;
+            for step in 0..20u64 {
+                let t = 30_020 + step * 20;
+                tap.push_audio_at(dc_clips::Track::Application, &game_stereo, t);
+                pipeline.push_raw_frame_at(test_voice_frame(&mut phase, 0.5), 1.0, muted, &prefs, t);
+            }
+            let snap = recorder.snapshot_at(31_100).expect("snapshot");
+            let (parsed, meta) = write_and_parse_clip(&snap, case, vec![]);
+            assert!(
+                parsed.audio.iter().all(|t| t.name == "application"),
+                "{case}: unexpected voice track"
+            );
+            assert!(!meta.users.contains(&user_str), "{case}: unexpected user");
+        }
+
+        // 4. Call takeover does not record voice twice; leaving the call hands it back cleanly.
+        {
+            let recorder = dc_clips::standalone();
+            recorder.configure(true, 30_000);
+            let tap = recorder.attach();
+            push_synthetic_video(&tap, 40_000, 41_000);
+            let prefs = make_prefs();
+            prefs.set_push_to_talk(true);
+            prefs.set_push_to_talk_held(true);
+            prefs.set_push_to_talk_delay_ms(0);
+            let mut pipeline = dc_voice::ClipMicPipeline::new(user_id, recorder);
+            let mut phase = 0.0f32;
+            for step in 0..50u64 {
+                let t = 40_020 + step * 20;
+                let in_call = (15..35).contains(&step);
+                let situation = ClipMicSituation {
+                    in_voice_call: in_call,
+                    ..base_situation
+                };
+                let frame = test_voice_frame(&mut phase, 0.35);
+                if should_open_clip_mic(&situation) {
+                    pipeline.push_raw_frame_at(frame, 1.0, false, &prefs, t);
+                } else {
+                    // Voice call takes over: standalone pipeline stops, call path pushes own voice once.
+                    pipeline.finish_at(t);
+                    recorder.push_user_voice_at(user_id, &frame, t);
+                }
+            }
+            pipeline.finish_at(41_020);
+            let snap = recorder.snapshot_at(41_100).expect("snapshot");
+            let voice_tracks: Vec<_> = snap
+                .audio
+                .iter()
+                .filter(|t| t.name == expected_track)
+                .collect();
+            assert_eq!(voice_tracks.len(), 1, "exactly one per-user voice track");
+            // 50 continuous 20 ms frames = 1000 ms; duplicate recording during the 20-frame call
+            // window would inflate packet count to ~70.
+            assert_eq!(
+                voice_tracks[0].packets.len(),
+                50,
+                "call takeover must not double-record frames"
+            );
+        }
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod root_clip_mic_tests {
+    use super::*;
+    use crate::net::request_channel;
+    use gpui::AppContext;
+    use serde_json::json;
+
+    #[gpui::test]
+    fn root_setting_toggles_preserve_mic_choice_and_never_open_without_game_capture(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (requests, _queue) = request_channel();
+        let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+        let cx = cx.add_empty_window();
+        let root = cx.update(|_, cx| cx.new(|cx| Root::new(requests, updates, cx)));
+        root.update_in(cx, |root, _, cx| {
+            root.stores.dispatch(
+                "READY",
+                &json!({
+                    "user": {"id": "42", "username": "solo", "premium_type": 2},
+                }),
+            );
+            assert!(!root.clips_decoupled_mic_enabled());
+            assert!(!root.clips_mic_active());
+
+            // Enable Clips, parent, and child mic switch without any running game capture.
+            root.clips.store.set_enabled(true);
+            root.set_clips_decoupled_enabled(true, cx);
+            root.set_clips_decoupled_mic_enabled(true, cx);
+            assert!(root.clips_decoupled_mic_enabled());
+            assert!(
+                !root.clips_mic_active(),
+                "turning the setting on without a running game capture must not open the mic"
+            );
+
+            // Toggling the parent off and on preserves the child choice.
+            root.set_clips_decoupled_enabled(false, cx);
+            assert!(root.clips_decoupled_mic_enabled());
+            root.set_clips_decoupled_enabled(true, cx);
+            assert!(root.clips_decoupled_mic_enabled());
+
+            // Ending the account session marks the view ended so clip mic stays closed.
+            root.end_account_session(cx);
+            assert!(!root.clips_mic_active());
+            assert!(!root.clips_mic_situation().session_active);
+            assert!(!should_open_clip_mic(&root.clips_mic_situation()));
+        });
     }
 }

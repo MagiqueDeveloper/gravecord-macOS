@@ -13,11 +13,12 @@ use crate::{
     audio::Audio,
     capture::{Captured, SendPacer, Step},
     clock,
-    dave::Dave,
+    dave::{Dave, DecryptFailure, PrepareOutcome},
     playout::CallPlayout,
     rtc_stats::{
         CameraStats, InboundAudioStats, InboundUserStats, InboundVideoStats, OutboundAudioStats,
-        OutboundStats, OutboundVideoStats, RtcStatsSnapshot, RtcStatsStore, TransportStats,
+        OutboundStats, OutboundVideoStats, RemoteWantsTracker, RtcStatsSnapshot, RtcStatsStore,
+        TransportStats,
     },
     rtp::{self, MAX_PACKET, Mode, Transport},
     signal::{self, CLOSE_DISCONNECTED, CodecTable, Context, DaveAt, Ids, MAX_SIGNAL, VideoCodec},
@@ -35,7 +36,7 @@ use dc_proto::voice_op::{VoiceOp, close};
 use futures_util::{SinkExt, StreamExt};
 use opus2::{Application, Bitrate, Channels, Encoder, SoftClip};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     net::SocketAddr,
     sync::{
         Arc, Mutex,
@@ -56,7 +57,7 @@ use tokio_tungstenite::{
         protocol::{WebSocketConfig, frame::coding::CloseCode},
     },
 };
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use zeroize::Zeroizing;
 
 pub(crate) type Socket = WebSocketStream<dc_http::Upgraded>;
@@ -567,19 +568,27 @@ pub(crate) struct UdpFailures {
     consecutive: u32,
     pub sent_packets: u64,
     pub sent_bytes: u64,
+    /// Datagrams the socket refused, and the last reason, for the debug log.
+    pub failed_packets: u64,
+    pub last_error: Option<std::io::ErrorKind>,
 }
 impl UdpFailures {
     /// Best-effort datagram send (RTCP feedback, keepalives, discovery retransmits): never kills
     /// the call on transient routing/interface errors.
     pub(crate) fn send_best_effort(&mut self, socket: &UdpSocket, data: &[u8]) -> bool {
-        if socket.try_send(data).is_ok() {
-            self.since = None;
-            self.consecutive = 0;
-            self.sent_packets += 1;
-            self.sent_bytes += data.len() as u64;
-            true
-        } else {
-            false
+        match socket.try_send(data) {
+            Ok(_) => {
+                self.since = None;
+                self.consecutive = 0;
+                self.sent_packets += 1;
+                self.sent_bytes += data.len() as u64;
+                true
+            }
+            Err(error) => {
+                self.failed_packets += 1;
+                self.last_error = Some(error.kind());
+                false
+            }
         }
     }
 
@@ -630,6 +639,193 @@ pub(crate) fn transient_receive(error: &std::io::Error) -> bool {
             error.raw_os_error(),
             Some(WSAEMSGSIZE | WSAENETDOWN | WSAENETUNREACH | WSAECONNABORTED | WSAEHOSTUNREACH)
         ))
+}
+
+/// Outcome of applying a call `Op 21` (`DavePrepareTransition`) or `Op 22` (`DaveExecuteTransition`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CallTransitionEffect {
+    send_ready: bool,
+    force_keyframe: bool,
+    send_pli: bool,
+    reset_invalid: bool,
+}
+
+/// One-shot Stage v0 -> v1 encryption switch for a call connection.
+/// Fires at most once, only when `dave.protocol()` transitions from 0 to 1.
+/// Ordinary encrypted calls (protocol 1 from the start) never trip it.
+#[derive(Default)]
+struct CallStageSwitch {
+    was_unencrypted: bool,
+}
+
+struct CallSwitchMedia<'a> {
+    video_sender: &'a mut Option<VideoSender>,
+    camera_frames: &'a mut mpsc::Receiver<EncodedFrame>,
+    camera_sent_keyframe: &'a mut bool,
+    capture: &'a std_mpsc::Receiver<Captured>,
+    playout: &'a CallPlayout,
+    session_gen: u64,
+    remote_speaking: &'a mut activity::RemoteSpeaking,
+    receivers: &'a mut Receivers,
+    decoders: &'a mut Decoders,
+    secure: &'a mut bool,
+    was_secure: &'a mut bool,
+    transport_ready: bool,
+}
+
+impl CallStageSwitch {
+    fn note_unencrypted(&mut self, dave: &Dave) {
+        if dave.unencrypted() {
+            self.was_unencrypted = true;
+        }
+    }
+
+    /// Runs the full encryption switch once when `dave` moves from version 0 to version 1.
+    /// Returns `true` if the switch ran; ordinary v1 connections always return `false`.
+    fn finish(&mut self, dave: &Dave, media: &mut CallSwitchMedia<'_>) -> bool {
+        if dave.unencrypted() {
+            self.was_unencrypted = true;
+            return false;
+        }
+        if !self.was_unencrypted {
+            return false;
+        }
+        self.was_unencrypted = false;
+        if let Some(sender) = media.video_sender.as_mut() {
+            sender.clear();
+        }
+        while media.camera_frames.try_recv().is_ok() {}
+        *media.camera_sent_keyframe = false;
+        while media.capture.try_recv().is_ok() {}
+        let _ = media.playout.clear_for_switch(media.session_gen);
+        media.remote_speaking.clear();
+        media.decoders.clear();
+        media.receivers.reset_buffers();
+        *media.secure = dave.media_secure() && media.transport_ready;
+        if !*media.secure {
+            *media.was_secure = false;
+        }
+        true
+    }
+}
+
+struct CallTransitionState<'a> {
+    resuming: bool,
+    ready_announced: &'a mut bool,
+    deadline: &'a mut Option<Instant>,
+    now: Instant,
+}
+
+fn apply_call_prepare_transition(
+    stage_switch: &mut CallStageSwitch,
+    dave: &mut Dave,
+    id: u16,
+    state: CallTransitionState<'_>,
+    media: &mut CallSwitchMedia<'_>,
+) -> Result<CallTransitionEffect, &'static str> {
+    let mut effect = CallTransitionEffect::default();
+    match dave.prepare_transition(id)? {
+        PrepareOutcome::SendReady => {
+            state
+                .deadline
+                .get_or_insert_with(|| state.now + RENEGOTIATION);
+            effect.send_ready = true;
+        }
+        PrepareOutcome::Immediate => {
+            if !state.resuming {
+                *state.deadline = None;
+            }
+            if dave.waiting {
+                *state.ready_announced = false;
+            }
+        }
+        PrepareOutcome::PendingGroup => {
+            state
+                .deadline
+                .get_or_insert_with(|| state.now + RENEGOTIATION);
+        }
+    }
+    if stage_switch.finish(dave, media) && *media.secure {
+        effect.force_keyframe = true;
+        effect.send_pli = true;
+    }
+    Ok(effect)
+}
+
+fn apply_call_execute_transition(
+    stage_switch: &mut CallStageSwitch,
+    dave: &mut Dave,
+    id: u16,
+    state: CallTransitionState<'_>,
+    media: &mut CallSwitchMedia<'_>,
+) -> Result<CallTransitionEffect, &'static str> {
+    let mut effect = CallTransitionEffect::default();
+    match dave.execute(id) {
+        Ok(true) => {
+            if dave.settled() && !state.resuming {
+                *state.deadline = None;
+            } else if !dave.settled() && !dave.waiting {
+                state
+                    .deadline
+                    .get_or_insert_with(|| state.now + RENEGOTIATION);
+            }
+            if stage_switch.finish(dave, media) && *media.secure {
+                effect.force_keyframe = true;
+                effect.send_pli = true;
+            }
+        }
+        Ok(false) => {}
+        Err(_) => {
+            *state.ready_announced = false;
+            let _ = media.playout.clear_for(media.session_gen);
+            media.remote_speaking.clear();
+            dave.reset()?;
+            *state.deadline = Some(state.now + RENEGOTIATION);
+            effect.reset_invalid = true;
+            let _ = stage_switch.finish(dave, media);
+        }
+    }
+    Ok(effect)
+}
+
+fn apply_call_prepare_epoch(
+    stage_switch: &mut CallStageSwitch,
+    dave: &mut Dave,
+    deadline: &mut Option<Instant>,
+    now: Instant,
+    media: &mut CallSwitchMedia<'_>,
+) -> Result<bool, &'static str> {
+    dave.reinitialize()?;
+    if dave.alone() {
+        dave.require_encrypted();
+    }
+    *deadline = Some(now + RENEGOTIATION);
+    Ok(stage_switch.finish(dave, media))
+}
+
+/// Updates the privacy-code announcement edge and clears `deadline` whenever DAVE has settled or
+/// entered sole-member waiting and no Resume is under way. Keeping this gated on `dave.settled()`
+/// rather than `dave.media_ready()` keeps `deadline` armed during a Stage v0 -> v1 upgrade, after
+/// an ignored commit with no Welcome, or while a prepared transition awaits execution.
+fn update_negotiation_state(
+    dave: &Dave,
+    transport_ready: bool,
+    resuming: bool,
+    ready_announced: &mut bool,
+    deadline: &mut Option<Instant>,
+) -> bool {
+    let settled = dave.settled() && transport_ready;
+    let waiting = dave.waiting && transport_ready;
+    if (settled || waiting) && !resuming {
+        *deadline = None;
+    }
+    if !settled {
+        *ready_announced = false;
+    } else if !*ready_announced {
+        *ready_announced = true;
+        return true;
+    }
+    false
 }
 
 fn negotiation_timeout(
@@ -698,16 +894,135 @@ pub(crate) fn emit(events: &mpsc::UnboundedSender<Event>, event: Event) {
     let _ = events.send(event);
 }
 
-struct SessionGuard {
+/// Rate limit for anonymous `info!` audio receive drop diagnostics.
+const RECEIVE_DROP_LOG_INTERVAL: Duration = Duration::from_secs(10);
+/// Upper bound on distinct unknown SSRCs tracked per call for diagnostics.
+const MAX_TRACKED_UNKNOWN_SSRCS: usize = 256;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ReceiveDropCounts {
+    unknown_ssrc: u64,
+    unknown_ssrc_distinct: usize,
+    not_dave_member: u64,
+    decrypt_no_decryptor: u64,
+    decrypt_unencrypted: u64,
+    decrypt_no_cryptor: u64,
+}
+
+impl ReceiveDropCounts {
+    fn total(self) -> u64 {
+        self.unknown_ssrc
+            + self.not_dave_member
+            + self.decrypt_no_decryptor
+            + self.decrypt_unencrypted
+            + self.decrypt_no_cryptor
+    }
+}
+
+/// Rate-limited, anonymous counters of dropped inbound audio packets for user log files.
+struct ReceiveDropDiag {
+    counts: ReceiveDropCounts,
+    unknown_ssrcs: HashSet<u32>,
+    last_logged: Option<ReceiveDropCounts>,
+    next_log_at: Instant,
+}
+
+impl ReceiveDropDiag {
+    fn new(now: Instant) -> Self {
+        Self {
+            counts: ReceiveDropCounts::default(),
+            unknown_ssrcs: HashSet::new(),
+            last_logged: None,
+            next_log_at: now + RECEIVE_DROP_LOG_INTERVAL,
+        }
+    }
+
+    fn record_unknown_ssrc(&mut self, ssrc: u32) {
+        self.counts.unknown_ssrc = self.counts.unknown_ssrc.saturating_add(1);
+        if self.unknown_ssrcs.len() < MAX_TRACKED_UNKNOWN_SSRCS {
+            self.unknown_ssrcs.insert(ssrc);
+            self.counts.unknown_ssrc_distinct = self.unknown_ssrcs.len();
+        }
+    }
+
+    fn record_not_dave_member(&mut self) {
+        self.counts.not_dave_member = self.counts.not_dave_member.saturating_add(1);
+    }
+
+    fn record_decrypt_failure(&mut self, reason: DecryptFailure) {
+        match reason {
+            DecryptFailure::NoDecryptor => {
+                self.counts.decrypt_no_decryptor = self.counts.decrypt_no_decryptor.saturating_add(1);
+            }
+            DecryptFailure::UnencryptedFrame => {
+                self.counts.decrypt_unencrypted = self.counts.decrypt_unencrypted.saturating_add(1);
+            }
+            DecryptFailure::NoValidCryptor => {
+                self.counts.decrypt_no_cryptor = self.counts.decrypt_no_cryptor.saturating_add(1);
+            }
+        }
+    }
+
+    /// Emits at most one `info!` line per 10 s, only when something was dropped and the counts changed.
+    /// Logs counts only: never a user id, SSRC, key, name, or token.
+    fn maybe_log(
+        &mut self,
+        now: Instant,
+        call_users: usize,
+        known_ssrcs: usize,
+        decryptors: usize,
+    ) -> bool {
+        if now < self.next_log_at
+            || self.counts.total() == 0
+            || self.last_logged == Some(self.counts)
+        {
+            return false;
+        }
+        self.last_logged = Some(self.counts);
+        self.next_log_at = now + RECEIVE_DROP_LOG_INTERVAL;
+        info!(
+            unknown_ssrc = self.counts.unknown_ssrc,
+            unknown_ssrc_distinct = self.counts.unknown_ssrc_distinct,
+            not_dave_member = self.counts.not_dave_member,
+            decrypt_no_decryptor = self.counts.decrypt_no_decryptor,
+            decrypt_unencrypted = self.counts.decrypt_unencrypted,
+            decrypt_no_cryptor = self.counts.decrypt_no_cryptor,
+            call_users,
+            known_ssrcs,
+            decryptors,
+            "voice audio receive drops"
+        );
+        true
+    }
+}
+
+pub(crate) struct SessionGuard {
     playout: Arc<CallPlayout>,
     rtc_stats: Arc<RtcStatsStore>,
+    generation: u64,
+}
+
+impl SessionGuard {
+    pub(crate) fn enter(playout: Arc<CallPlayout>, rtc_stats: Arc<RtcStatsStore>) -> Self {
+        let generation = playout.begin_session();
+        Self {
+            playout,
+            rtc_stats,
+            generation,
+        }
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
 }
 
 impl Drop for SessionGuard {
     fn drop(&mut self) {
-        self.playout.clear();
-        self.rtc_stats
-            .update(|snap| *snap = RtcStatsSnapshot::default());
+        if self.playout.end_session(self.generation) {
+            self.rtc_stats
+                .update(|snap| *snap = RtcStatsSnapshot::default());
+        }
     }
 }
 
@@ -716,9 +1031,12 @@ pub(crate) async fn run(
     mut controls: watch::Receiver<ControlState>,
     events: mpsc::UnboundedSender<Event>,
     shared: Arc<Shared>,
+    guard: SessionGuard,
 ) -> Result<DisconnectReason, &'static str> {
     #[cfg(feature = "sim")]
     let _live = crate::sim::Live::call();
+    let session_gen = guard.generation();
+    let _guard = guard;
     let url = signal::endpoint_url(&credentials.endpoint)?;
     if controls.borrow_and_update().disconnect {
         return Ok(DisconnectReason::Requested);
@@ -726,11 +1044,6 @@ pub(crate) async fn run(
     let mut system_seen = controls.borrow().system_seq;
     emit(&events, Event::State(RtcState::Connecting));
     let playout = Arc::clone(&shared.playout);
-    let _guard = SessionGuard {
-        playout: Arc::clone(&playout),
-        rtc_stats: Arc::clone(&shared.rtc_stats),
-    };
-    playout.clear();
     playout.sync_user_mix_table(&shared.user_mix.lock().unwrap_or_else(|e| e.into_inner()));
     let own = credentials.user_id;
     let opened = open_with_stages("call", &url).await?;
@@ -747,7 +1060,7 @@ pub(crate) async fn run(
     .await?;
     emit(&events, Event::State(RtcState::Authenticating));
 
-    let mut dave = Dave::new(own, credentials.channel_id)?;
+    let mut dave = Dave::new(own, credentials.channel_id)?.with_stage(credentials.stage);
     let mut mode: Option<Mode> = None;
     let mut transport: Option<Transport> = None;
     let mut secured_at: Option<Instant> = None;
@@ -760,6 +1073,7 @@ pub(crate) async fn run(
     let mut last_audio: HashMap<u32, (u16, Instant)> = HashMap::new();
     let mut arrival_gap_max = Duration::ZERO;
     let mut tally_at = Instant::now() + Duration::from_secs(5);
+    let mut receive_drops = ReceiveDropDiag::new(Instant::now());
     let mut udp: Option<UdpSocket> = None;
     let mut udp_peer: Option<SocketAddr> = None;
     // Declared after `udp`, so the flow is taken out of qWAVE before the socket closes.
@@ -780,6 +1094,8 @@ pub(crate) async fn run(
     let mut media_session_id: Option<String> = None;
     let mut ping_ms: Option<u64> = None;
     let mut loss_tracker = crate::outbound_loss::OutboundLossTracker::default();
+    let mut inbound_loss_at = Instant::now() + Duration::from_secs(1);
+    let mut inbound_loss = None;
     let mut last_audio_timestamp = 0u32;
     let mut last_sr_audio_packets = 0u64;
     let mut last_sr_video_packets = 0u64;
@@ -812,7 +1128,6 @@ pub(crate) async fn run(
     let mut last_healthy_at = Instant::now();
     let mut deadline = Some(Instant::now() + NEGOTIATION);
     let mut ready_announced = false;
-    let mut waiting_announced = false;
     let mut connected = false;
     let mut resuming = false;
     let mut resume_attempts = 0u8;
@@ -876,8 +1191,13 @@ pub(crate) async fn run(
     );
     let mut receivers = Receivers::with_codecs(codecs.clone());
     let mut decoders = Decoders::new(hub.clone(), |_| VideoSource::Camera);
-    let mut wants_video = false;
+    let mut sent_wants = None;
+    let mut cameras_visible = false;
+    let mut sources_changed = false;
     let mut wants_video_at = Instant::now();
+    let mut camera_limit = CAMERA_MAX_BITRATE;
+    let mut remote_wants = RemoteWantsTracker::default();
+    let mut offscreen = crate::video::camera_wants::Offscreen::new(credentials.stage);
     let mut video_request_seen = 0u32;
     let mut camera_wish: Option<String> = None;
     let mut camera: Option<Camera> = None;
@@ -889,6 +1209,7 @@ pub(crate) async fn run(
     let mut video_announced = false;
     let mut secure = false;
     let mut was_secure = false;
+    let mut stage_switch = CallStageSwitch::default();
     let mut camera_sent_keyframe = false;
     // The server's keyframe interval (op 4 or 14), for the camera sender.
     let mut keyframe_interval = 0u64;
@@ -1142,24 +1463,35 @@ pub(crate) async fn run(
                 }
                 if secured_at.is_some_and(|at| now >= at + PEER_GRACE) && !discovering && !resuming && dave.should_wait_for_peer() {
                     dave.enter_sole_member_waiting()?;
+                    let mut media = CallSwitchMedia {
+                        video_sender: &mut video_sender,
+                        camera_frames: &mut camera_frames,
+                        camera_sent_keyframe: &mut camera_sent_keyframe,
+                        capture: &capture,
+                        playout: &playout,
+                        session_gen,
+                        remote_speaking: &mut remote_speaking,
+                        receivers: &mut receivers,
+                        decoders: &mut decoders,
+                        secure: &mut secure,
+                        was_secure: &mut was_secure,
+                        transport_ready: transport.is_some() && !discovering,
+                    };
+                    let _ = stage_switch.finish(&dave, &mut media);
                 }
                 // Media (UDP + DAVE) stays live while the control WebSocket resumes in the background (`921747.js`).
-                let enabled = dave.media_ready() && transport.is_some() && !discovering;
-                let waiting = dave.waiting && transport.is_some() && !discovering;
-                if (!enabled && ready_announced) || (!waiting && waiting_announced) {
-                    ready_announced = false;
-                    waiting_announced = false;
-                }
-                if waiting && !waiting_announced {
-                    deadline = None;
-                    waiting_announced = true;
-                }
-                if enabled && !ready_announced {
-                    deadline = None;
-                    ready_announced = true;
-                    if let Some(code) = dave.session.voice_privacy_code() {
-                        emit(&events, Event::PrivacyCode(code.to_owned()));
-                    }
+                let transport_ready = transport.is_some() && !discovering;
+                let enabled = dave.media_ready() && transport_ready;
+                let waiting = dave.waiting && transport_ready;
+                if update_negotiation_state(
+                    &dave,
+                    transport_ready,
+                    resuming,
+                    &mut ready_announced,
+                    &mut deadline,
+                ) && let Some(code) = dave.session.voice_privacy_code()
+                {
+                    emit(&events, Event::PrivacyCode(code.to_owned()));
                 }
                 if (enabled || waiting) && !connected {
                     connected = true;
@@ -1296,10 +1628,9 @@ pub(crate) async fn run(
                     sequence = sequence.wrapping_add(1);
                 }
                 let playout_active = enabled && !control.self_deaf;
-                if was_playout_active && !playout_active {
-                    playout.clear();
+                if was_playout_active && !playout_active && playout.clear_for(session_gen) {
                     remote_speaking.clear();
-                    playout.clear_all_streams();
+                    let _ = playout.clear_all_streams_for(session_gen);
                     hub.clear_stream_audio();
                 }
                 was_playout_active = playout_active;
@@ -1322,11 +1653,32 @@ pub(crate) async fn run(
                     }
                     camera_sent_keyframe = false;
                 }
-                let wants = hub.has_sink() && server_version >= 5 && transport.is_some() && !discovering && !resuming;
-                if ws.is_some() && !resuming && (wants != wants_video || (wants && now >= wants_video_at)) {
-                    wants_video = wants;
-                    wants_video_at = now + SINK_WANTS_INTERVAL;
-                    text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::media_sink_wants(if wants { 100 } else { 0 })).await?;
+                let visible = !offscreen.expired(hub.decode_paused(), now);
+                let sink = hub.has_sink();
+                let cameras = visible && sink;
+                let refresh = now >= wants_video_at;
+                // Keep the media default positive for speech even with no visible
+                // cameras. Visibility can no longer be inferred from the default.
+                if ws.is_some() && !resuming && !discovering && server_version >= 5
+                    && transport.is_some() && (sink || sent_wants.is_some())
+                    && (refresh || sources_changed || cameras != cameras_visible
+                        || (cameras && hub.take_camera_change())) {
+                    sources_changed = false;
+                    let request = if cameras {
+                        hub.camera_wants(&receivers)
+                    } else {
+                        receivers.offscreen_camera_wants()
+                    };
+                    receivers.apply_camera_wants(&request, |user| decoders.remove(user));
+                    if cameras != cameras_visible {
+                        debug!(cameras, default_level = request.any, overrides = request.overrides.len(), "call camera subscription");
+                        cameras_visible = cameras;
+                    }
+                    if refresh || sent_wants.as_ref() != Some(&request) {
+                        text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::camera_sink_wants(&request)).await?;
+                        wants_video_at = now + SINK_WANTS_INTERVAL;
+                        sent_wants = Some(request);
+                    }
                 }
                 if secure {
                     // Repairs that expired since the last packet; arrivals are handed over as they come.
@@ -1374,7 +1726,10 @@ pub(crate) async fn run(
                         );
                         camera_task = Some(tokio::task::spawn_blocking(move || {
                             let device = (!device.is_empty()).then_some(device);
-                            Camera::start(device.as_deref(), move |frame: CameraFrame| {
+                            // This worker is the only producer. Once it sees a
+                            // free slot, only the receiver can change capacity.
+                            let queue = frames.clone();
+                            Camera::start_paced(device.as_deref(), camera::Target::DEFAULT, move || queue.capacity() > 0, move |frame: CameraFrame| {
                                 dims.0.store(frame.preview.width, Ordering::Relaxed);
                                 dims.1.store(frame.preview.height, Ordering::Relaxed);
                                 frames_count.fetch_add(1, Ordering::Relaxed);
@@ -1418,6 +1773,7 @@ pub(crate) async fn run(
                     camera = None;
                     video_sender = None;
                     camera_sent_keyframe = false;
+                    remote_wants.reset();
                     camera_dims.0.store(0, Ordering::Relaxed);
                     camera_dims.1.store(0, Ordering::Relaxed);
                     while camera_frames.try_recv().is_ok() {}
@@ -1439,6 +1795,7 @@ pub(crate) async fn run(
                         );
                     }
                     sender.set_framerate(camera::FPS);
+                    sender.set_camera_limit(camera_limit);
                     sender.set_keyframe_interval(keyframe_interval);
                     sender.set_round_trip(
                         loss_tracker
@@ -1527,8 +1884,16 @@ pub(crate) async fn run(
                         }
                     }
                 }
-                if let Some(percent) = loss_tracker.poll_emit(now, false) {
-                    emit(&events, Event::OutboundLoss { percent });
+                if let Some(update) = loss_tracker.poll_emit(now, false) {
+                    emit(&events, Event::OutboundLoss { percent: update.percent });
+                }
+                if now >= inbound_loss_at {
+                    inbound_loss_at = now + Duration::from_secs(1);
+                    let percent = receivers.sample_inbound_audio_loss(now);
+                    if inbound_loss != percent {
+                        inbound_loss = percent;
+                        emit(&events, Event::InboundAudioLoss { percent });
+                    }
                 }
                 if now >= tally_at {
                     let (numbered, unnumbered) = receivers.transport_counts();
@@ -1594,6 +1959,9 @@ pub(crate) async fn run(
                         known = tally[2],
                         decrypted = tally[3],
                         sent = tally[4],
+                        outbound_loss_pct = ?loss_tracker.current_percent(now),
+                        inbound_audio_loss_pct = ?inbound_loss,
+                        outbound_feedback = transport.as_ref().map_or(0, |t| t.sent.reports),
                         ready = dave.ready,
                         // Alone in a DAVE call nothing is keyed or sent until a peer joins: `waiting`, not stuck.
                         waiting = dave.waiting,
@@ -1629,6 +1997,12 @@ pub(crate) async fn run(
                     arrival_gap_max = Duration::ZERO;
                     tally_at = now + Duration::from_secs(5);
                 }
+                receive_drops.maybe_log(
+                    now,
+                    clients.len() + 1,
+                    playout.known_ssrc_count(),
+                    dave.decryptor_count(),
+                );
                 let local_speaking_changed = (local_activity > 0) != last_speakers.contains(&own);
                 if local_speaking_changed || now >= speakers_at {
                     playout.speaking_users(&mut speaking_buf);
@@ -1802,6 +2176,9 @@ pub(crate) async fn run(
                         height: cam_h,
                         fps_encoded: encoded_fps,
                         frames_encoded: vs.frames_encoded,
+                        frames_delivered: cam_captured,
+                        encode_busy_us: camera.as_ref().map_or(0, Camera::encode_busy_us),
+                        sampled_at: Some(now.into_std()),
                         frames_dropped: est.as_ref().map_or(0, |e| e.dropped_pictures),
                         key_frames_encoded: vs.keyframes_encoded,
                         qp_sum: 0,
@@ -1833,8 +2210,10 @@ pub(crate) async fn run(
                         .map(|a| a.to_string());
                     let mode_str = transport.as_ref().map(|t| t.mode_name().to_string());
 
-                    shared.rtc_stats.update(|snap| {
+                    if playout.is_current_session(session_gen) {
+                        shared.rtc_stats.update(|snap| {
                         snap.connected = enabled || waiting;
+                        snap.remote_video_wants = remote_wants.state();
                         snap.transport = TransportStats {
                             hostname: Some(diag_host.clone()),
                             local_address,
@@ -1863,7 +2242,8 @@ pub(crate) async fn run(
                         };
                         snap.camera = camera_stat;
                         snap.inbound = inbound;
-                    });
+                        });
+                    }
                     stats_at = now + Duration::from_millis(250);
                 }
             },
@@ -1940,8 +2320,8 @@ pub(crate) async fn run(
                                 }
                             }
                         }
-                        if saw_rr && let Some(percent) = loss_tracker.poll_emit(now, true) {
-                            emit(&events, Event::OutboundLoss { percent });
+                        if saw_rr && let Some(update) = loss_tracker.poll_emit(now, true) {
+                            emit(&events, Event::OutboundLoss { percent: update.percent });
                         }
                         // A viewer of our camera: keyframe requests, repairs and rate hints; and the transport-wide
                         // feedback of everything this connection sent.
@@ -1979,7 +2359,7 @@ pub(crate) async fn run(
                 receivers.observe_transport(rtp.ssrc, rtp.transport_sequence, arrived);
                 if rtp.payload_type != rtp::OPUS_PAYLOAD_TYPE {
                     // Video and its retransmissions; ignored while nobody wants pictures.
-                    if dave.media_ready() && hub.has_sink() {
+                    if dave.media_ready() && (dave.media_secure() || !dave.unencrypted()) && hub.has_sink() {
                         video_tally[0] += 1;
                         let now = arrived;
                         receivers.push(rtp, now);
@@ -2009,18 +2389,31 @@ pub(crate) async fn run(
                 *inbound_audio_packets.entry(rtp.ssrc).or_default() += 1;
                 *inbound_audio_bytes.entry(rtp.ssrc).or_default() += rtp.payload.len() as u64;
                 tally[1] += 1;
-                let Some(user) = playout.user_for_ssrc(rtp.ssrc) else { continue };
+                let Some(user) = playout.user_for_ssrc(rtp.ssrc) else {
+                    if !controls.borrow().self_deaf {
+                        receive_drops.record_unknown_ssrc(rtp.ssrc);
+                    }
+                    continue;
+                };
                 tally[2] += 1;
-                if !dave.media_ready() || !dave.contains(user) || controls.borrow().self_deaf {
+                if controls.borrow().self_deaf || !dave.media_ready() {
                     continue;
                 }
-                let Ok(opus) = dave.decrypt(user, davey::MediaType::AUDIO, &rtp.payload) else {
-                    decryption_failures += 1;
+                if !dave.admits(user) {
+                    receive_drops.record_not_dave_member();
                     continue;
+                }
+                let opus = match dave.decrypt(user, davey::MediaType::AUDIO, &rtp.payload) {
+                    Ok(opus) => opus,
+                    Err(reason) => {
+                        decryption_failures += 1;
+                        receive_drops.record_decrypt_failure(reason);
+                        continue;
+                    }
                 };
                 tally[3] += 1;
                 remote_speaking.on_audio_packet(user, &opus, arrived);
-                playout.push_packet(rtp.ssrc, rtp.sequence, rtp.timestamp, &opus);
+                let _ = playout.push_packet_for(session_gen, rtp.ssrc, rtp.sequence, rtp.timestamp, &opus);
             },
             event = async {
                 match ws.as_mut() {
@@ -2134,6 +2527,8 @@ pub(crate) async fn run(
                                 );
                                 ssrc = ready.ssrc;
                                 video_ssrc = ready.video_ssrc;
+                                camera_limit = CAMERA_MAX_BITRATE;
+                                remote_wants.reset();
                                 rtx_ssrc = ready.rtx_ssrc;
                                 mode = Some(ready.mode);
                                 if server_version >= 6 {
@@ -2197,15 +2592,13 @@ pub(crate) async fn run(
                                     // A Stage channel without end-to-end encryption: no key package, media passes through.
                                     debug!("DAVE protocol version 0: media is not end-to-end encrypted");
                                     dave.start_unencrypted();
+                                    stage_switch.note_unencrypted(&dave);
                                 } else {
                                     send_or_resume(&mut ws, &mut reconnect, transport.is_some(), Message::Binary(dave.key_package()?.into())).await?;
                                 }
-                                // Ask for pictures from the start when someone is listening for them.
-                                if hub.has_sink() && server_version >= 5 {
-                                    text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::media_sink_wants(100)).await?;
-                                    wants_video = true;
-                                    wants_video_at = Instant::now() + SINK_WANTS_INTERVAL;
-                                }
+                                // Use the same visibility and per-camera policy on the first tick.
+                                sent_wants = None;
+                                wants_video_at = Instant::now();
                             }
                             Some(VoiceOp::SessionUpdate) => {
                                 if let Some(interval) = signal::keyframe_interval(data) {
@@ -2219,9 +2612,15 @@ pub(crate) async fn run(
                             Some(VoiceOp::Speaking) => {
                                 debug!(ssrc = data["ssrc"].as_u64(), "voice speaking op");
                                 let user = signal::id(data, "user_id")?;
-                                if user != own && dave.contains(user) {
+                                if user != own && dave.admits(user) {
                                     let value = u32::try_from(signal::number(data, "ssrc")?).map_err(|_| "Invalid voice SSRC")?;
-                                    playout.announce(user, value)?;
+                                    if value != 0
+                                        && let Err(error) = playout.announce_for(session_gen, user, value)
+                                    {
+                                        // Modules 510098 `createUser` and 695212 `UPDATE_SSRC`: refuse a colliding
+                                        // audio SSRC without ending the call.
+                                        warn!(error, "voice source refused");
+                                    }
                                     if !controls.borrow().self_deaf
                                         && let Some(voice_speaking) = activity::parse_speaking_voice(&data["speaking"])
                                     {
@@ -2240,7 +2639,7 @@ pub(crate) async fn run(
                                         consented_clips.remove(&user_id);
                                         dc_clips::recorder().push_speaking(user_id, false);
                                     }
-                                    playout.set_user_clips(user_id, allow);
+                                    let _ = playout.set_user_clips_for(session_gen, user_id, allow);
                                     emit(&events, Event::Flags { user_id, flags });
                                 }
                             }
@@ -2257,19 +2656,20 @@ pub(crate) async fn run(
                                         dave.ready = true;
                                     } else {
                                         deadline = Some(Instant::now() + NEGOTIATION);
-                                        playout.clear();
+                                        let _ = playout.clear_for(session_gen);
                                         remote_speaking.clear();
                                     }
                                 }
                             }
                             Some(VoiceOp::ClientDisconnect) => {
                                 let user = signal::id(data, "user_id")?;
-                                playout.remove(user);
+                                let _ = playout.remove_for(session_gen, user);
                                 remote_speaking.remove(user);
                                 consented_clips.remove(&user);
                                 dc_clips::recorder().push_speaking(user, false);
-                                playout.set_user_clips(user, false);
+                                let _ = playout.set_user_clips_for(session_gen, user, false);
                                 receivers.remove(user);
+                                sources_changed = true;
                                 decoders.remove(user);
                                 if clients.remove(&user) {
                                     emit(&events, Event::ClientDisconnected { user_id: user });
@@ -2280,10 +2680,12 @@ pub(crate) async fn run(
                                     if was_ready {
                                         // The rest still share the current epoch until the SFU commits removal (including 2 -> 1).
                                         dave.ready = true;
-                                        deadline = None;
+                                        if dave.settled() && !resuming {
+                                            deadline = None;
+                                        }
                                     } else if was_group_member {
                                         deadline = Some(Instant::now() + RENEGOTIATION);
-                                        playout.clear();
+                                        let _ = playout.clear_for(session_gen);
                                         remote_speaking.clear();
                                     }
                                 }
@@ -2297,35 +2699,96 @@ pub(crate) async fn run(
                                     return Ok(refuse(&mut ws, close::DAVE_DOWNGRADE_REFUSED, DaveAt::Transition.as_str()).await);
                                 }
                                 let id = signal::transition(data)?;
-                                dave.prepare_protocol(id);
-                                if id == 0 {
-                                    if dave.session.is_ready() {
-                                        dave.execute(0)?;
-                                    } else if dave.alone() {
-                                        dave.enter_sole_member_waiting()?;
-                                        deadline = None;
-                                        waiting_announced = true;
-                                        ready_announced = false;
-                                    } else {
-                                        dave.pending_protocol = None;
-                                        dave.ready = false;
+                                let now = Instant::now();
+                                let mut media = CallSwitchMedia {
+                                    video_sender: &mut video_sender,
+                                    camera_frames: &mut camera_frames,
+                                    camera_sent_keyframe: &mut camera_sent_keyframe,
+                                    capture: &capture,
+                                    playout: &playout,
+                                    session_gen,
+                                    remote_speaking: &mut remote_speaking,
+                                    receivers: &mut receivers,
+                                    decoders: &mut decoders,
+                                    secure: &mut secure,
+                                    was_secure: &mut was_secure,
+                                    transport_ready: transport.is_some() && !discovering,
+                                };
+                                let effect = apply_call_prepare_transition(
+                                    &mut stage_switch,
+                                    &mut dave,
+                                    id,
+                                    CallTransitionState {
+                                        resuming,
+                                        ready_announced: &mut ready_announced,
+                                        deadline: &mut deadline,
+                                        now,
+                                    },
+                                    &mut media,
+                                )?;
+                                if effect.force_keyframe && let Some(started) = &camera {
+                                    started.force_keyframe();
+                                }
+                                if effect.send_pli && let (Some(crypto), Some(socket)) = (transport.as_mut(), udp.as_ref()) {
+                                    for (header, body) in receivers.feedback(ssrc, now) {
+                                        if let Ok(wire) = crypto.seal_rtcp(&header, &body)
+                                            && socket.try_send(&wire).is_ok()
+                                        {
+                                            udp_failures.sent_packets += 1;
+                                            udp_failures.sent_bytes += wire.len() as u64;
+                                        }
                                     }
-                                } else {
+                                }
+                                if effect.send_ready {
                                     text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::transition_ready(id)).await?;
                                 }
                             }
                             Some(VoiceOp::DaveExecuteTransition) => {
                                 let id = signal::transition(data)?;
-                                if dave.execute(id).is_err() {
-                                    ready_announced = false;
-                                    waiting_announced = false;
-                                    playout.clear();
-                                    remote_speaking.clear();
+                                let now = Instant::now();
+                                let mut media = CallSwitchMedia {
+                                    video_sender: &mut video_sender,
+                                    camera_frames: &mut camera_frames,
+                                    camera_sent_keyframe: &mut camera_sent_keyframe,
+                                    capture: &capture,
+                                    playout: &playout,
+                                    session_gen,
+                                    remote_speaking: &mut remote_speaking,
+                                    receivers: &mut receivers,
+                                    decoders: &mut decoders,
+                                    secure: &mut secure,
+                                    was_secure: &mut was_secure,
+                                    transport_ready: transport.is_some() && !discovering,
+                                };
+                                let effect = apply_call_execute_transition(
+                                    &mut stage_switch,
+                                    &mut dave,
+                                    id,
+                                    CallTransitionState {
+                                        resuming,
+                                        ready_announced: &mut ready_announced,
+                                        deadline: &mut deadline,
+                                        now,
+                                    },
+                                    &mut media,
+                                )?;
+                                if effect.force_keyframe && let Some(started) = &camera {
+                                    started.force_keyframe();
+                                }
+                                if effect.send_pli && let (Some(crypto), Some(socket)) = (transport.as_mut(), udp.as_ref()) {
+                                    for (header, body) in receivers.feedback(ssrc, now) {
+                                        if let Ok(wire) = crypto.seal_rtcp(&header, &body)
+                                            && socket.try_send(&wire).is_ok()
+                                        {
+                                            udp_failures.sent_packets += 1;
+                                            udp_failures.sent_bytes += wire.len() as u64;
+                                        }
+                                    }
+                                }
+                                if effect.reset_invalid {
                                     if id != 0 {
                                         text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::invalid_commit_welcome(id)).await?;
                                     }
-                                    dave.reset()?;
-                                    deadline = Some(Instant::now() + RENEGOTIATION);
                                     send_or_resume(&mut ws, &mut reconnect, transport.is_some(), Message::Binary(dave.key_package()?.into())).await?;
                                 }
                             }
@@ -2338,8 +2801,27 @@ pub(crate) async fn run(
                                     return Ok(refuse(&mut ws, close::DAVE_DOWNGRADE_REFUSED, DaveAt::Epoch.as_str()).await);
                                 }
                                 if signal::number(data, "epoch")? == 1 {
-                                    dave.reinitialize()?;
-                                    deadline = Some(Instant::now() + RENEGOTIATION);
+                                    let mut media = CallSwitchMedia {
+                                        video_sender: &mut video_sender,
+                                        camera_frames: &mut camera_frames,
+                                        camera_sent_keyframe: &mut camera_sent_keyframe,
+                                        capture: &capture,
+                                        playout: &playout,
+                                        session_gen,
+                                        remote_speaking: &mut remote_speaking,
+                                        receivers: &mut receivers,
+                                        decoders: &mut decoders,
+                                        secure: &mut secure,
+                                        was_secure: &mut was_secure,
+                                        transport_ready: transport.is_some() && !discovering,
+                                    };
+                                    let _ = apply_call_prepare_epoch(
+                                        &mut stage_switch,
+                                        &mut dave,
+                                        &mut deadline,
+                                        Instant::now(),
+                                        &mut media,
+                                    )?;
                                     send_or_resume(&mut ws, &mut reconnect, transport.is_some(), Message::Binary(dave.key_package()?.into())).await?;
                                 }
                             }
@@ -2351,29 +2833,34 @@ pub(crate) async fn run(
                                 resuming = false;
                                 resume_attempts = 0;
                                 last_healthy_at = Instant::now();
-                                if dave.ready || dave.waiting {
+                                wants_video_at = Instant::now();
+                                if dave.settled() || dave.waiting {
                                     deadline = None;
                                 }
                                 text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::speaking(send_pacer.speaking(), ssrc)).await?;
+                            }
+                            Some(VoiceOp::MediaSinkWants) => {
+                                remote_wants.observe(data, std::time::Instant::now());
+                                camera_limit = crate::video::camera_wants::encoder_limit(
+                                    signal::camera_level(data, video_ssrc), CAMERA_MIN_BITRATE, CAMERA_MAX_BITRATE,
+                                );
+                                if let Some(sender) = video_sender.as_mut() {
+                                    sender.set_camera_limit(camera_limit);
+                                }
                             }
                             Some(VoiceOp::Video) => {
                                 // Another participant's sources: their audio SSRC, and their camera if they send one.
                                 let remote = signal::remote_video(data)?;
                                 if remote.user != own {
-                                    if remote.audio_ssrc != 0 && dave.contains(remote.user) {
-                                        playout.announce(remote.user, remote.audio_ssrc)?;
+                                    if remote.audio_ssrc != 0
+                                        && dave.admits(remote.user)
+                                        && let Err(error) = playout.announce_for(session_gen, remote.user, remote.audio_ssrc)
+                                    {
+                                        warn!(error, "voice source refused");
                                     }
-                                    match remote.video {
-                                        Some((video, rtx)) => {
-                                            // A bad assignment from one sender costs only that picture.
-                                            if let Err(error) = receivers.announce(remote.user, video, rtx) {
-                                                debug!(error, "video source refused");
-                                            }
-                                        }
-                                        None => {
-                                            receivers.remove(remote.user);
-                                            decoders.remove(remote.user);
-                                        }
+                                    sources_changed = true;
+                                    if let Err(error) = receivers.announce_camera(&remote, |user| decoders.remove(user)) {
+                                        debug!(error, "video source refused");
                                     }
                                 }
                             }
@@ -2397,7 +2884,7 @@ pub(crate) async fn run(
                                 }
                                 _ => debug!("SFU update ignored"),
                             },
-                            // Session updates, sink wants, versions, flags, platform: logged (`Unhandled op`).
+                            // Session updates, versions, flags, platform: logged (`Unhandled op`).
                             _ => debug!(op = message.raw_op, "voice signaling op ignored"),
                         }
                     }
@@ -2420,8 +2907,7 @@ pub(crate) async fn run(
                                     Ok(None) => {}
                                     Err(_) => {
                                         ready_announced = false;
-                                        waiting_announced = false;
-                                        playout.clear();
+                                        let _ = playout.clear_for(session_gen);
                                         remote_speaking.clear();
                                         dave.reset()?;
                                         deadline = Some(Instant::now() + RENEGOTIATION);
@@ -2430,15 +2916,62 @@ pub(crate) async fn run(
                                 }
                             }
                             op if op == VoiceOp::MlsPrepareCommitTransition as u8 || op == VoiceOp::MlsWelcome as u8 => {
-                                ready_announced = false;
-                                waiting_announced = false;
                                 match dave.group_changed(op, frame.payload) {
-                                    Ok(id) => {
+                                    Ok(None) => {
+                                        debug!(op, "DAVE commit ignored while awaiting welcome");
+                                        if !dave.settled() {
+                                            deadline.get_or_insert_with(|| Instant::now() + RENEGOTIATION);
+                                        }
+                                    }
+                                    Ok(Some(id)) => {
+                                        ready_announced = false;
                                         if id != 0 {
                                             text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::transition_ready(id)).await?;
                                         }
+                                        let now = Instant::now();
+                                        let mut media = CallSwitchMedia {
+                                            video_sender: &mut video_sender,
+                                            camera_frames: &mut camera_frames,
+                                            camera_sent_keyframe: &mut camera_sent_keyframe,
+                                            capture: &capture,
+                                            playout: &playout,
+                                            session_gen,
+                                            remote_speaking: &mut remote_speaking,
+                                            receivers: &mut receivers,
+                                            decoders: &mut decoders,
+                                            secure: &mut secure,
+                                            was_secure: &mut was_secure,
+                                            transport_ready: transport.is_some() && !discovering,
+                                        };
+                                        if stage_switch.finish(&dave, &mut media) && secure {
+                                            if let Some(started) = &camera {
+                                                started.force_keyframe();
+                                            }
+                                            if let (Some(crypto), Some(socket)) = (transport.as_mut(), udp.as_ref()) {
+                                                for (header, body) in receivers.feedback(ssrc, now) {
+                                                    if let Ok(wire) = crypto.seal_rtcp(&header, &body)
+                                                        && socket.try_send(&wire).is_ok()
+                                                    {
+                                                        udp_failures.sent_packets += 1;
+                                                        udp_failures.sent_bytes += wire.len() as u64;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if dave.settled() {
+                                            if !resuming {
+                                                deadline = None;
+                                            }
+                                        } else {
+                                            if !dave.media_ready() {
+                                                let _ = playout.clear_for(session_gen);
+                                                remote_speaking.clear();
+                                            }
+                                            deadline = Some(now + RENEGOTIATION);
+                                        }
                                     }
                                     Err(_) => {
+                                        ready_announced = false;
                                         let [first, second, ..] = *frame.payload else {
                                             return Err("Truncated DAVE transition");
                                         };
@@ -2446,14 +2979,10 @@ pub(crate) async fn run(
                                         text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::invalid_commit_welcome(id)).await?;
                                         dave.reset()?;
                                         send_or_resume(&mut ws, &mut reconnect, transport.is_some(), Message::Binary(dave.key_package()?.into())).await?;
+                                        let _ = playout.clear_for(session_gen);
+                                        remote_speaking.clear();
+                                        deadline = Some(Instant::now() + RENEGOTIATION);
                                     }
-                                }
-                                if dave.ready {
-                                    deadline = None;
-                                } else {
-                                    playout.clear();
-                                    remote_speaking.clear();
-                                    deadline = Some(Instant::now() + RENEGOTIATION);
                                 }
                             }
                             // `Unhandled op`: logged, never fatal.
@@ -2674,5 +3203,1254 @@ mod tests {
                 "leaked sensitive string {forbidden} in {joined}"
             );
         }
+    }
+
+    #[test]
+    fn ignored_commit_without_welcome_keeps_deadline_armed_during_stage_upgrade() {
+        let mut dave = Dave::new(2, 9).unwrap();
+        dave.start_unencrypted();
+        let mut ready_announced = false;
+        let mut deadline = Some(Instant::now() + RENEGOTIATION);
+
+        // Initial unencrypted stage call settles and clears the negotiation deadline.
+        assert!(update_negotiation_state(
+            &dave,
+            true,
+            false,
+            &mut ready_announced,
+            &mut deadline,
+        ));
+        assert!(deadline.is_none());
+
+        // Op 24 initiates v0 -> v1 upgrade: v0 media stays ready, but DAVE is no longer settled.
+        dave.reinitialize().unwrap();
+        assert!(dave.media_ready());
+        assert!(!dave.settled());
+        let armed = Instant::now() + RENEGOTIATION;
+        deadline = Some(armed);
+
+        // An ignored Op 29 commit arrives while PENDING with no Welcome after it.
+        assert_eq!(dave.group_changed(29, &[0, 5, 1, 2, 3]), Ok(None));
+
+        // Subsequent 20 ms ticks must keep the deadline armed so recovery triggers if no Welcome arrives.
+        assert!(!update_negotiation_state(
+            &dave,
+            true,
+            false,
+            &mut ready_announced,
+            &mut deadline,
+        ));
+        assert_eq!(deadline, Some(armed));
+        assert!(!update_negotiation_state(
+            &dave,
+            true,
+            false,
+            &mut ready_announced,
+            &mut deadline,
+        ));
+        assert_eq!(deadline, Some(armed));
+    }
+
+    #[test]
+    fn unexecuted_transition_keeps_call_deadline_armed_until_executed() {
+        let (_alice, mut dave) = Dave::test_established_pair(9);
+        let mut ready_announced = false;
+        let mut deadline = Some(Instant::now() + RENEGOTIATION);
+
+        assert!(update_negotiation_state(
+            &dave,
+            true,
+            false,
+            &mut ready_announced,
+            &mut deadline,
+        ));
+        assert!(deadline.is_none());
+
+        // Preparing a transition arms the deadline; ticks must not wipe it while unexecuted.
+        dave.prepare_protocol(5);
+        assert!(dave.transitioning());
+        assert!(!dave.settled());
+        let armed = Instant::now() + RENEGOTIATION;
+        deadline = Some(armed);
+        assert!(!update_negotiation_state(
+            &dave,
+            true,
+            false,
+            &mut ready_announced,
+            &mut deadline,
+        ));
+        assert_eq!(deadline, Some(armed));
+
+        // Preparing 6 and executing only 6 retires both 5 and 6 and settles the deadline.
+        dave.prepare_protocol(6);
+        assert_eq!(dave.execute(6), Ok(true));
+        assert!(!dave.transitioning() && dave.settled());
+        assert!(update_negotiation_state(
+            &dave,
+            true,
+            false,
+            &mut ready_announced,
+            &mut deadline,
+        ));
+        assert!(deadline.is_none());
+    }
+
+    #[test]
+    fn healthy_call_never_hits_dave_deadline_after_reinit_quick_peer_or_zero_transition() {
+        // 1. Op 24 epoch 1 while alone past PEER_GRACE.
+        {
+            let mut dave = Dave::new(1, 9).unwrap();
+            dave.session
+                .set_external_sender(&Dave::test_external_sender())
+                .unwrap();
+            let secured_at = Instant::now();
+            let mut now = secured_at + PEER_GRACE + Duration::from_millis(20);
+            assert!(dave.should_wait_for_peer());
+            dave.enter_sole_member_waiting().unwrap();
+            let mut ready_announced = false;
+            let mut deadline = Some(now + NEGOTIATION);
+            assert!(!update_negotiation_state(
+                &dave,
+                true,
+                false,
+                &mut ready_announced,
+                &mut deadline,
+            ));
+            assert!(deadline.is_none());
+
+            // Op 24 (epoch: 1) reinitializes and arms RENEGOTIATION while alone.
+            dave.reinitialize().unwrap();
+            deadline = Some(now + RENEGOTIATION);
+
+            // Next 20 ms tick re-enters sole-member waiting before updating negotiation state.
+            now += Duration::from_millis(20);
+            assert!(now >= secured_at + PEER_GRACE && dave.should_wait_for_peer());
+            dave.enter_sole_member_waiting().unwrap();
+            assert!(!update_negotiation_state(
+                &dave,
+                true,
+                false,
+                &mut ready_announced,
+                &mut deadline,
+            ));
+
+            // More than 30 simulated seconds pass: healthy lone call must never time out.
+            now += Duration::from_secs(35);
+            assert!(
+                !deadline.is_some_and(|d| now >= d),
+                "Op 24 epoch 1 while alone must not leave DAVE deadline armed"
+            );
+        }
+
+        // 2. Peer joins (Op 11) and leaves (Op 13) inside one tick while alone.
+        {
+            let mut dave = Dave::new(1, 9).unwrap();
+            dave.session
+                .set_external_sender(&Dave::test_external_sender())
+                .unwrap();
+            let secured_at = Instant::now();
+            let mut now = secured_at + PEER_GRACE + Duration::from_millis(20);
+            dave.enter_sole_member_waiting().unwrap();
+            let mut ready_announced = false;
+            let mut deadline = Some(now + NEGOTIATION);
+            update_negotiation_state(&dave, true, false, &mut ready_announced, &mut deadline);
+            assert!(deadline.is_none());
+
+            // Op 11 [2] then Op 13 (2) within the same 20 ms tick.
+            assert!(dave.connect(&[2]).unwrap());
+            deadline = Some(now + NEGOTIATION);
+            assert!(dave.disconnect(2).unwrap());
+
+            now += Duration::from_millis(20);
+            assert!(now >= secured_at + PEER_GRACE && dave.should_wait_for_peer());
+            dave.enter_sole_member_waiting().unwrap();
+            update_negotiation_state(&dave, true, false, &mut ready_announced, &mut deadline);
+
+            now += Duration::from_secs(35);
+            assert!(
+                !deadline.is_some_and(|d| now >= d),
+                "join and leave within one tick while alone must not leave DAVE deadline armed"
+            );
+        }
+
+        // 3. Op 21 with non-zero id followed by Op 21 id 0 inside one tick on an established call.
+        {
+            let (mut dave, _peer) = Dave::test_established_pair(9);
+            let mut now = Instant::now();
+            let mut ready_announced = false;
+            let mut deadline = Some(now + NEGOTIATION);
+            assert!(update_negotiation_state(
+                &dave,
+                true,
+                false,
+                &mut ready_announced,
+                &mut deadline,
+            ));
+            assert!(deadline.is_none());
+
+            // Op 21 id 5 arms deadline, then Op 21 id 0 executes before the next tick.
+            dave.prepare_protocol(5);
+            deadline.get_or_insert_with(|| now + RENEGOTIATION);
+            dave.prepare_protocol(0);
+            assert!(dave.session.is_ready());
+            assert_eq!(dave.execute(0), Ok(true));
+            assert!(dave.settled());
+
+            now += Duration::from_millis(20);
+            assert!(
+                !update_negotiation_state(
+                    &dave,
+                    true,
+                    false,
+                    &mut ready_announced,
+                    &mut deadline,
+                ),
+                "already-announced privacy code must not re-emit"
+            );
+
+            now += Duration::from_secs(35);
+            assert!(
+                !deadline.is_some_and(|d| now >= d),
+                "Op 21 id 5 followed by Op 21 id 0 within one tick must not leave DAVE deadline armed"
+            );
+
+            // While Resume is under way, the deadline must stay armed even though DAVE is settled.
+            let resume_deadline = now + RENEGOTIATION;
+            deadline = Some(resume_deadline);
+            assert!(!update_negotiation_state(
+                &dave,
+                true,
+                true,
+                &mut ready_announced,
+                &mut deadline,
+            ));
+            assert_eq!(deadline, Some(resume_deadline));
+        }
+    }
+
+    #[test]
+    fn call_recoveries_still_hit_deadline_after_30s() {
+        // Recovery 1: ignored commit with no Welcome after it.
+        {
+            let mut dave = Dave::new(2, 9).unwrap();
+            dave.start_unencrypted();
+            let mut now = Instant::now();
+            let mut ready_announced = false;
+            let mut deadline = Some(now + RENEGOTIATION);
+            update_negotiation_state(&dave, true, false, &mut ready_announced, &mut deadline);
+            dave.reinitialize().unwrap();
+            deadline = Some(now + RENEGOTIATION);
+            assert_eq!(dave.group_changed(29, &[0, 5, 1, 2, 3]), Ok(None));
+
+            now += Duration::from_millis(20);
+            update_negotiation_state(&dave, true, false, &mut ready_announced, &mut deadline);
+            now += Duration::from_secs(35);
+            assert!(
+                deadline.is_some_and(|d| now >= d),
+                "ignored commit with no Welcome must still expire the recovery deadline"
+            );
+        }
+
+        // Recovery 2: prepared transition that never executes.
+        {
+            let (mut dave, _peer) = Dave::test_established_pair(9);
+            let mut now = Instant::now();
+            let mut ready_announced = false;
+            let mut deadline = Some(now + RENEGOTIATION);
+            update_negotiation_state(&dave, true, false, &mut ready_announced, &mut deadline);
+            dave.prepare_protocol(5);
+            deadline = Some(now + RENEGOTIATION);
+
+            now += Duration::from_millis(20);
+            update_negotiation_state(&dave, true, false, &mut ready_announced, &mut deadline);
+            now += Duration::from_secs(35);
+            assert!(
+                deadline.is_some_and(|d| now >= d),
+                "prepared transition that never executes must still expire the recovery deadline"
+            );
+        }
+    }
+
+    #[test]
+    fn rejoin_resets_playout_roster_preserves_mix_and_ignores_stale_session_drop() {
+        let shared = Shared::default();
+        let playout = Arc::clone(&shared.playout);
+        let rtc_stats = Arc::clone(&shared.rtc_stats);
+        let (mut reader, _) = playout.open_reader();
+
+        // Watched stream audio on the shared playout must survive a voice rejoin.
+        let stream_gen = playout.begin_stream_session(99);
+        assert!(playout.announce_stream_for(stream_gen, 99, 9901, 1.0));
+        // Saved user mixes: user 10 at 25% volume, user 11 locally muted.
+        playout.set_user_mix(10, 0.25, false);
+        playout.set_user_mix(11, 1.0, true);
+
+        // Session 1 starts and announces user 10 on SSRC 1001.
+        let guard1 = SessionGuard::enter(Arc::clone(&playout), Arc::clone(&rtc_stats));
+        let gen1 = guard1.generation();
+        assert_eq!(playout.announce_for(gen1, 10, 1001), Ok(true));
+        let mut half = [0.0f32; 960];
+        let _ = reader.pull_10ms(&mut half, true);
+
+        // Session 2 starts (voice server change / rejoin) BEFORE Session 1 finishes dropping.
+        let guard2 = SessionGuard::enter(Arc::clone(&playout), Arc::clone(&rtc_stats));
+        let gen2 = guard2.generation();
+        rtc_stats.update(|snap| snap.connected = true);
+
+        // The new server assigns SSRC 1001 to user 20 (previously user 10's SSRC) and new SSRCs to 10 and 11.
+        assert_eq!(
+            playout.announce_for(gen2, 20, 1001),
+            Ok(true),
+            "rejoin must clear old SSRC roster so new server can reuse SSRC 1001"
+        );
+        assert_eq!(playout.announce_for(gen2, 10, 2002), Ok(true));
+        assert_eq!(playout.announce_for(gen2, 11, 2003), Ok(true));
+
+        // Late roster mutations from old Session 1 while winding down must be refused.
+        assert_eq!(playout.announce_for(gen1, 10, 1001), Ok(false));
+        assert_eq!(playout.announce_for(gen1, 10, 3003), Ok(false));
+        assert!(!playout.remove_for(gen1, 20));
+        assert!(!playout.clear_for(gen1));
+
+        // Now old Session 1 finishes winding down and drops its guard.
+        drop(guard1);
+
+        // Session 2's state must remain intact: roster, rtc_stats, and audio playout.
+        assert_eq!(playout.user_for_ssrc(1001), Some(20));
+        assert_eq!(playout.user_for_ssrc(2002), Some(10));
+        assert_eq!(playout.user_for_ssrc(2003), Some(11));
+        assert_eq!(playout.user_for_ssrc(3003), None);
+        assert!(
+            rtc_stats.snapshot(Vec::new()).connected,
+            "stale session guard must not wipe new session rtc_stats"
+        );
+
+        // Encode 6 continuous frames of a tone and send on user 11 (muted) -> output stays silent.
+        let mut enc = Encoder::new(48_000, Channels::Mono, Application::Voip).unwrap();
+        let pkts: Vec<Vec<u8>> = (0..6)
+            .map(|k| {
+                let pcm: Frame =
+                    std::array::from_fn(|i| ((k * 960 + i) as f32 * 0.05).sin() * 0.4);
+                let mut out = [0u8; 1275];
+                let len = enc.encode_float(&pcm, &mut out).unwrap();
+                out[..len].to_vec()
+            })
+            .collect();
+        for (seq, pkt) in pkts.iter().enumerate() {
+            assert!(playout.push_packet_for(gen2, 2003, seq as u16, seq as u32 * 960, pkt));
+        }
+        for _ in 0..6 {
+            let _ = reader.pull_10ms(&mut half, true);
+            assert!(
+                half.iter().all(|&s| s == 0.0),
+                "muted user 11 must remain muted after rejoin"
+            );
+        }
+
+        // Send the same tone on user 10 (25% volume) vs user 20 (100% volume): user 10 must be quieter.
+        let rms = |buf: &[f32]| (buf.iter().map(|s| s * s).sum::<f32>() / buf.len() as f32).sqrt();
+        for (seq, pkt) in pkts.iter().enumerate() {
+            assert!(playout.push_packet_for(gen2, 2002, seq as u16, seq as u32 * 960, pkt));
+        }
+        let mut rms_10 = 0.0f32;
+        for _ in 0..6 {
+            if reader.pull_10ms(&mut half, true) {
+                rms_10 = rms_10.max(rms(&half));
+            }
+        }
+        assert!(rms_10 > 0.01 && rms_10 < 0.15, "user 10 volume 0.25 rms={rms_10}");
+
+        // Flush user 10's buffered audio then test user 20 at unity volume.
+        assert!(playout.clear_for(gen2));
+        for (seq, pkt) in pkts.iter().enumerate() {
+            assert!(playout.push_packet_for(gen2, 1001, seq as u16, seq as u32 * 960, pkt));
+        }
+        let mut rms_20 = 0.0f32;
+        for _ in 0..6 {
+            if reader.pull_10ms(&mut half, true) {
+                rms_20 = rms_20.max(rms(&half));
+            }
+        }
+        assert!(
+            rms_20 > rms_10 * 2.5,
+            "user 20 at unity ({rms_20}) must be much louder than user 10 at 0.25 ({rms_10})"
+        );
+
+        // Watched stream 99 audio must have survived both Session 2's rejoin reset and Session 1's drop.
+        assert!(playout.clear_for(gen2));
+        for (seq, pkt) in pkts.iter().enumerate() {
+            assert!(playout.push_stream_packet_for(
+                stream_gen,
+                99,
+                9901,
+                seq as u16,
+                seq as u32 * 960,
+                pkt
+            ));
+        }
+        let mut rms_stream = 0.0f32;
+        for _ in 0..20 {
+            if reader.pull_10ms(&mut half, true) {
+                rms_stream = rms_stream.max(rms(&half));
+            }
+        }
+        assert!(
+            rms_stream > 0.05,
+            "watched stream audio must survive voice rejoin (rms={rms_stream})"
+        );
+        assert_eq!(
+            playout.stats_snapshot().stream_speakers.len(),
+            1,
+            "watched stream speaker slot must survive voice rejoin"
+        );
+
+        // Dropping the active session's guard cleans up voice state while leaving watched stream audio intact.
+        drop(guard2);
+        assert_eq!(playout.user_for_ssrc(1001), None);
+        assert!(!rtc_stats.snapshot(Vec::new()).connected);
+        for (seq, pkt) in pkts.iter().enumerate() {
+            assert!(playout.push_stream_packet_for(
+                stream_gen,
+                99,
+                9901,
+                (seq + 10) as u16,
+                (seq as u32 + 10) * 960,
+                pkt
+            ));
+        }
+        let mut rms_stream_after = 0.0f32;
+        for _ in 0..20 {
+            if reader.pull_10ms(&mut half, true) {
+                rms_stream_after = rms_stream_after.max(rms(&half));
+            }
+        }
+        assert!(
+            rms_stream_after > 0.05,
+            "watched stream audio must survive voice session drop (rms={rms_stream_after})"
+        );
+        assert_eq!(playout.stats_snapshot().stream_speakers.len(), 1);
+    }
+
+    #[test]
+    fn receive_drop_diagnostics_log_at_info_rate_limited_without_identifiers() {
+        struct InfoCapture(Arc<Mutex<Vec<String>>>);
+        impl tracing::Subscriber for InfoCapture {
+            fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+                *meta.level() == tracing::Level::INFO
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                if *event.metadata().level() != tracing::Level::INFO {
+                    return;
+                }
+                struct Visitor(String);
+                impl tracing::field::Visit for Visitor {
+                    fn record_debug(
+                        &mut self,
+                        field: &tracing::field::Field,
+                        value: &dyn std::fmt::Debug,
+                    ) {
+                        use std::fmt::Write;
+                        let _ = write!(self.0, "{}={:?} ", field.name(), value);
+                    }
+                }
+                let mut visitor = Visitor(String::new());
+                event.record(&mut visitor);
+                self.0.lock().unwrap().push(visitor.0);
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let _guard = tracing::subscriber::set_default(InfoCapture(Arc::clone(&captured)));
+
+        let t0 = Instant::now();
+        let mut diag = ReceiveDropDiag::new(t0);
+
+        // Nothing dropped -> never logs even after 10 s.
+        assert!(!diag.maybe_log(t0 + Duration::from_secs(10), 4, 3, 3));
+        assert!(captured.lock().unwrap().is_empty());
+
+        // Record drops with distinctive SSRC values that must never appear in logs.
+        diag.record_unknown_ssrc(777_888_999);
+        diag.record_unknown_ssrc(777_888_999);
+        diag.record_unknown_ssrc(666_555_444);
+        diag.record_not_dave_member();
+        diag.record_decrypt_failure(DecryptFailure::NoDecryptor);
+        diag.record_decrypt_failure(DecryptFailure::UnencryptedFrame);
+        diag.record_decrypt_failure(DecryptFailure::NoValidCryptor);
+        diag.record_decrypt_failure(DecryptFailure::NoValidCryptor);
+
+        // Before 10 s -> rate-limited, no log yet.
+        assert!(!diag.maybe_log(t0 + Duration::from_secs(9), 4, 2, 1));
+        assert!(captured.lock().unwrap().is_empty());
+
+        // At 10 s -> emits one INFO line with all counts.
+        assert!(diag.maybe_log(t0 + Duration::from_secs(10), 4, 2, 1));
+        assert_eq!(captured.lock().unwrap().len(), 1);
+
+        // Within the next 10 s -> suppressed even if new drops arrive.
+        diag.record_unknown_ssrc(555_444_333);
+        assert!(!diag.maybe_log(t0 + Duration::from_secs(19), 4, 2, 1));
+        assert_eq!(captured.lock().unwrap().len(), 1);
+
+        // At 20 s -> new drop causes a second INFO line.
+        assert!(diag.maybe_log(t0 + Duration::from_secs(20), 4, 2, 1));
+        assert_eq!(captured.lock().unwrap().len(), 2);
+
+        // At 30 s with no new drops -> suppressed even when call_users changes.
+        assert!(!diag.maybe_log(t0 + Duration::from_secs(30), 3, 2, 1));
+        assert_eq!(captured.lock().unwrap().len(), 2);
+
+        let lines = captured.lock().unwrap();
+        let first = &lines[0];
+        for expected in [
+            "unknown_ssrc=3",
+            "unknown_ssrc_distinct=2",
+            "not_dave_member=1",
+            "decrypt_no_decryptor=1",
+            "decrypt_unencrypted=1",
+            "decrypt_no_cryptor=2",
+            "call_users=4",
+            "known_ssrcs=2",
+            "decryptors=1",
+        ] {
+            assert!(first.contains(expected), "missing {expected} in {first}");
+        }
+        for forbidden in ["777888999", "666555444", "555444333"] {
+            assert!(
+                !lines.iter().any(|l| l.contains(forbidden)),
+                "leaked SSRC {forbidden} in {lines:?}"
+            );
+        }
+    }
+
+    fn test_h264_keyframe(bytes: usize) -> EncodedFrame {
+        let mut data = vec![0u8, 0, 0, 1, 0x65];
+        data.resize(bytes.max(16), 0x5a);
+        EncodedFrame {
+            data,
+            keyframe: true,
+            timestamp: 90_000,
+            codec: dc_media::VideoCodec::H264,
+        }
+    }
+
+    fn test_h264_delta(timestamp: u32) -> EncodedFrame {
+        EncodedFrame {
+            data: vec![0, 0, 0, 1, 0x41, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x11, 0x22, 0x33, 0x44, 0x55],
+            keyframe: false,
+            timestamp,
+            codec: dc_media::VideoCodec::H264,
+        }
+    }
+
+    #[test]
+    fn call_stage_upgrade_sequences_a_to_d_require_encryption() {
+        let now = Instant::now();
+        let playout = CallPlayout::new(Arc::new(AtomicU32::new(0)));
+        let session_gen = playout.begin_session();
+
+        // Sequence A: Op 21 (v1, id=5) -> Op 22 (5) before MLS group is ready.
+        {
+            let mut dave = Dave::new(1, 9).unwrap().with_stage(true);
+            dave.start_unencrypted();
+            let mut stage_switch = CallStageSwitch::default();
+            stage_switch.note_unencrypted(&dave);
+            let mut ready_announced = true;
+            let mut deadline = None;
+            let mut video_sender = None;
+            let (_tx, mut camera_frames) = mpsc::channel(4);
+            let mut camera_sent_keyframe = true;
+            let (_cap_tx, capture) = std_mpsc::channel();
+            let mut remote_speaking = activity::RemoteSpeaking::default();
+            let mut receivers = Receivers::default();
+            let mut decoders = Decoders::new(VideoHub::new(), |_| VideoSource::Camera);
+            let mut secure = true;
+            let mut was_secure = true;
+
+            let mut media = CallSwitchMedia {
+                video_sender: &mut video_sender,
+                camera_frames: &mut camera_frames,
+                camera_sent_keyframe: &mut camera_sent_keyframe,
+                capture: &capture,
+                playout: &playout,
+                session_gen,
+                remote_speaking: &mut remote_speaking,
+                receivers: &mut receivers,
+                decoders: &mut decoders,
+                secure: &mut secure,
+                was_secure: &mut was_secure,
+                transport_ready: true,
+            };
+            let prep = apply_call_prepare_transition(
+                &mut stage_switch,
+                &mut dave,
+                5,
+                CallTransitionState {
+                    resuming: false,
+                    ready_announced: &mut ready_announced,
+                    deadline: &mut deadline,
+                    now,
+                },
+                &mut media,
+            )
+            .unwrap();
+            assert!(prep.send_ready);
+            assert!(!prep.force_keyframe, "prepare before switch must not force a premature keyframe");
+            assert!(deadline.is_some());
+
+            let exec = apply_call_execute_transition(
+                &mut stage_switch,
+                &mut dave,
+                5,
+                CallTransitionState {
+                    resuming: false,
+                    ready_announced: &mut ready_announced,
+                    deadline: &mut deadline,
+                    now,
+                },
+                &mut media,
+            )
+            .unwrap();
+            assert!(!exec.force_keyframe, "switch while MLS unready must not force a premature keyframe");
+            assert!(!secure && !was_secure);
+            assert_eq!(dave.protocol(), 1, "call Sequence A must set protocol to 1");
+            assert!(!dave.media_ready() && !dave.media_secure());
+            assert!(
+                deadline.is_some(),
+                "call Sequence A must keep recovery deadline armed"
+            );
+            update_negotiation_state(&dave, true, false, &mut ready_announced, &mut deadline);
+            assert!(
+                deadline.is_some(),
+                "call Sequence A must not clear deadline on tick while group is unready"
+            );
+        }
+
+        // Sequence B: Op 21 (v1, id=0) while alone in a Stage v0 call.
+        {
+            let mut dave = Dave::new(1, 9).unwrap().with_stage(true);
+            dave.start_unencrypted();
+            dave.session
+                .set_external_sender(&Dave::test_external_sender())
+                .unwrap();
+            let mut stage_switch = CallStageSwitch::default();
+            stage_switch.note_unencrypted(&dave);
+            let mut ready_announced = true;
+            let mut deadline = Some(now + RENEGOTIATION);
+            let mut video_sender = None;
+            let (_tx, mut camera_frames) = mpsc::channel(4);
+            let mut camera_sent_keyframe = true;
+            let (_cap_tx, capture) = std_mpsc::channel();
+            let mut remote_speaking = activity::RemoteSpeaking::default();
+            let mut receivers = Receivers::default();
+            let mut decoders = Decoders::new(VideoHub::new(), |_| VideoSource::Camera);
+            let mut secure = true;
+            let mut was_secure = true;
+
+            let mut media = CallSwitchMedia {
+                video_sender: &mut video_sender,
+                camera_frames: &mut camera_frames,
+                camera_sent_keyframe: &mut camera_sent_keyframe,
+                capture: &capture,
+                playout: &playout,
+                session_gen,
+                remote_speaking: &mut remote_speaking,
+                receivers: &mut receivers,
+                decoders: &mut decoders,
+                secure: &mut secure,
+                was_secure: &mut was_secure,
+                transport_ready: true,
+            };
+            apply_call_prepare_transition(
+                &mut stage_switch,
+                &mut dave,
+                0,
+                CallTransitionState {
+                    resuming: false,
+                    ready_announced: &mut ready_announced,
+                    deadline: &mut deadline,
+                    now,
+                },
+                &mut media,
+            )
+            .unwrap();
+            assert_eq!(dave.protocol(), 1, "call Sequence B must set protocol to 1");
+            assert!(!dave.unencrypted());
+            assert!(!dave.media_ready() && !dave.media_secure());
+            assert!(dave.waiting);
+            assert!(deadline.is_none());
+        }
+
+        // Sequence C: Op 21 (v1, id=0) while not alone before MLS group is ready.
+        {
+            let mut dave = Dave::new(1, 9).unwrap().with_stage(true);
+            dave.start_unencrypted();
+            assert!(dave.connect(&[2]).unwrap());
+            dave.ready = true;
+            let mut stage_switch = CallStageSwitch::default();
+            stage_switch.note_unencrypted(&dave);
+            let mut ready_announced = true;
+            let mut deadline = None;
+            let mut video_sender = None;
+            let (_tx, mut camera_frames) = mpsc::channel(4);
+            let mut camera_sent_keyframe = true;
+            let (_cap_tx, capture) = std_mpsc::channel();
+            let mut remote_speaking = activity::RemoteSpeaking::default();
+            let mut receivers = Receivers::default();
+            let mut decoders = Decoders::new(VideoHub::new(), |_| VideoSource::Camera);
+            let mut secure = true;
+            let mut was_secure = true;
+
+            let mut media = CallSwitchMedia {
+                video_sender: &mut video_sender,
+                camera_frames: &mut camera_frames,
+                camera_sent_keyframe: &mut camera_sent_keyframe,
+                capture: &capture,
+                playout: &playout,
+                session_gen,
+                remote_speaking: &mut remote_speaking,
+                receivers: &mut receivers,
+                decoders: &mut decoders,
+                secure: &mut secure,
+                was_secure: &mut was_secure,
+                transport_ready: true,
+            };
+            apply_call_prepare_transition(
+                &mut stage_switch,
+                &mut dave,
+                0,
+                CallTransitionState {
+                    resuming: false,
+                    ready_announced: &mut ready_announced,
+                    deadline: &mut deadline,
+                    now,
+                },
+                &mut media,
+            )
+            .unwrap();
+            assert_eq!(dave.protocol(), 1, "call Sequence C must set protocol to 1");
+            assert!(!dave.unencrypted());
+            assert!(!dave.media_ready() && !dave.media_secure());
+            assert!(deadline.is_some(), "call Sequence C must arm recovery deadline");
+            update_negotiation_state(&dave, true, false, &mut ready_announced, &mut deadline);
+            assert!(deadline.is_some());
+        }
+
+        // Sequence D: Op 21 (v1, id=5), then MLS Welcome (id=6), then Op 22 (5).
+        {
+            let (mut dave, _peer) = Dave::test_established_pair_for_stage_sequence_d(9);
+            let mut stage_switch = CallStageSwitch::default();
+            stage_switch.note_unencrypted(&dave);
+            let mut ready_announced = false;
+            let mut deadline = Some(now + RENEGOTIATION);
+            let mut video_sender = None;
+            let (_tx, mut camera_frames) = mpsc::channel(4);
+            let mut camera_sent_keyframe = true;
+            let (_cap_tx, capture) = std_mpsc::channel();
+            let mut remote_speaking = activity::RemoteSpeaking::default();
+            let mut receivers = Receivers::default();
+            let mut decoders = Decoders::new(VideoHub::new(), |_| VideoSource::Camera);
+            let mut secure = true;
+            let mut was_secure = true;
+
+            let mut media = CallSwitchMedia {
+                video_sender: &mut video_sender,
+                camera_frames: &mut camera_frames,
+                camera_sent_keyframe: &mut camera_sent_keyframe,
+                capture: &capture,
+                playout: &playout,
+                session_gen,
+                remote_speaking: &mut remote_speaking,
+                receivers: &mut receivers,
+                decoders: &mut decoders,
+                secure: &mut secure,
+                was_secure: &mut was_secure,
+                transport_ready: true,
+            };
+            apply_call_execute_transition(
+                &mut stage_switch,
+                &mut dave,
+                5,
+                CallTransitionState {
+                    resuming: false,
+                    ready_announced: &mut ready_announced,
+                    deadline: &mut deadline,
+                    now,
+                },
+                &mut media,
+            )
+            .unwrap();
+            assert_eq!(dave.protocol(), 1, "call Sequence D must set protocol to 1");
+            assert!(!dave.unencrypted());
+            assert!(dave.transitioning() && !dave.media_secure());
+            assert!(deadline.is_some(), "call Sequence D must keep deadline until 6 executes");
+        }
+    }
+
+    #[test]
+    fn call_stage_upgrade_clears_waiting_video_rtx_history_inbound_video_and_mic_queue_once() {
+        let now = Instant::now();
+        let is_pli = |(header, _): &([u8; 8], Vec<u8>)| header[1] == 206 && header[0] & 31 == 1;
+        let playout = CallPlayout::new(Arc::new(AtomicU32::new(0)));
+        let session_gen = playout.begin_session();
+        let (mut dave, _peer) = Dave::test_stage_upgrade_prepared_pair(9, 7);
+        let mut stage_switch = CallStageSwitch::default();
+        stage_switch.note_unencrypted(&dave);
+
+        // Media was sent unencrypted before the upgrade completed.
+        let mut v0 = Dave::new(2, 9).unwrap().with_stage(true);
+        v0.start_unencrypted();
+        let mut sender = VideoSender::new(100, 101, 150_000, 500_000, 2_500_000);
+        let keyframe = test_h264_keyframe(12_000);
+        assert_eq!(sender.offer(&keyframe, &mut v0, now), Ok(true));
+
+        let mut transport = Transport::new(Mode::Aes256GcmRtpSize, &[7u8; 32]);
+        let mut sent_before = Vec::new();
+        sender
+            .flush(now, &mut transport, |pkt| {
+                sent_before.push(pkt.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        assert!(!sent_before.is_empty(), "need packets in RTX history");
+        let first_seq = u16::from_be_bytes([sent_before[0][2], sent_before[0][3]]);
+
+        let mut frame2 = test_h264_keyframe(12_000);
+        frame2.timestamp = 93_000;
+        assert_eq!(sender.offer(&frame2, &mut v0, now), Ok(true));
+        assert!(!sender.idle(), "need waiting unencrypted packets in pacer");
+
+        let mut video_sender = Some(sender);
+        let (cam_tx, mut camera_frames) = mpsc::channel(4);
+        cam_tx.try_send(test_h264_keyframe(64)).unwrap();
+        let mut camera_sent_keyframe = true;
+        let (cap_tx, capture) = std_mpsc::channel();
+        cap_tx
+            .send(Captured {
+                frame: [0.25f32; rtp::FRAME_SAMPLES as usize],
+                open: true,
+            })
+            .unwrap();
+        let mut remote_speaking = activity::RemoteSpeaking::default();
+        // Inbound camera video: buffered unencrypted RTP + active decoder slot.
+        let hub = VideoHub::new();
+        hub.set_sink(Some(Arc::new(|_| {})));
+        let mut receivers = Receivers::default();
+        receivers.announce(1, 300, 301).unwrap();
+        receivers.push(
+            rtp::Rtp {
+                payload_type: rtp::H264_PAYLOAD_TYPE,
+                marker: true,
+                ssrc: 300,
+                sequence: 1,
+                timestamp: 3000,
+                transport_sequence: None,
+                payload: vec![0x65, 0x88, 0x99],
+            },
+            now,
+        );
+        let mut decoders = Decoders::new(hub, |_| VideoSource::Camera);
+        let _ = decoders.offer(1, VideoCodec::H264, vec![0, 0, 0, 1, 0x65, 0x88], 3000, now);
+        assert_eq!(decoders.active_slots(), 1);
+
+        let mut ready_announced = false;
+        let mut deadline = Some(now + RENEGOTIATION);
+        let mut secure = false;
+        let mut was_secure = false;
+
+        let mut media = CallSwitchMedia {
+            video_sender: &mut video_sender,
+            camera_frames: &mut camera_frames,
+            camera_sent_keyframe: &mut camera_sent_keyframe,
+            capture: &capture,
+            playout: &playout,
+            session_gen,
+            remote_speaking: &mut remote_speaking,
+            receivers: &mut receivers,
+            decoders: &mut decoders,
+            secure: &mut secure,
+            was_secure: &mut was_secure,
+            transport_ready: true,
+        };
+        let effect = apply_call_execute_transition(
+            &mut stage_switch,
+            &mut dave,
+            7,
+            CallTransitionState {
+                resuming: false,
+                ready_announced: &mut ready_announced,
+                deadline: &mut deadline,
+                now,
+            },
+            &mut media,
+        )
+        .unwrap();
+        assert_eq!(dave.protocol(), 1);
+        assert!(effect.force_keyframe, "switch must force a fresh keyframe");
+        assert!(effect.send_pli, "switch must request inbound keyframes immediately");
+        assert!(!camera_sent_keyframe, "next camera picture must be a keyframe");
+        assert!(camera_frames.try_recv().is_err(), "stale pre-switch camera frames must be drained");
+        assert!(capture.try_recv().is_err(), "queued pre-switch microphone frames must be drained");
+        assert_eq!(decoders.active_slots(), 0, "switch must drop inbound camera decoders");
+        assert_eq!(receive::hand_over(&mut receivers, &mut decoders, &mut dave, now), 0);
+        assert_eq!(
+            receivers.tally().dave_failures,
+            0,
+            "buffered pre-switch unencrypted RTP must not arm decrypt_held"
+        );
+        assert!(
+            receivers.feedback(7, now).iter().any(is_pli),
+            "inbound camera must emit PLI immediately after switch"
+        );
+
+        // Calling finish a second time after switching must be a no-op (happens at most once).
+        let mut second_media = CallSwitchMedia {
+            video_sender: &mut video_sender,
+            camera_frames: &mut camera_frames,
+            camera_sent_keyframe: &mut camera_sent_keyframe,
+            capture: &capture,
+            playout: &playout,
+            session_gen,
+            remote_speaking: &mut remote_speaking,
+            receivers: &mut receivers,
+            decoders: &mut decoders,
+            secure: &mut secure,
+            was_secure: &mut was_secure,
+            transport_ready: true,
+        };
+        assert!(!stage_switch.finish(&dave, &mut second_media));
+
+        let sender = video_sender.as_mut().unwrap();
+        assert!(sender.idle(), "waiting unencrypted pacer packets must be thrown away");
+
+        let packets_before = sender.stats_snapshot().packets_sent;
+        let after = now + Duration::from_secs(1);
+        let feedback = rtp::Feedback {
+            nacks: vec![first_seq],
+            ..rtp::Feedback::default()
+        };
+        assert!(
+            sender.feedback_resolved(&feedback, &[], after),
+            "NACK for cleared history must request a fresh keyframe instead of resending plaintext"
+        );
+        let mut sent_after = Vec::new();
+        sender
+            .flush(after, &mut transport, |pkt| {
+                sent_after.push(pkt.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            sender.stats_snapshot().packets_sent,
+            packets_before,
+            "must neither flush queued unencrypted packets nor resend unencrypted RTX after switch"
+        );
+        for pkt in &sent_after {
+            let opened = transport.open(pkt).expect("probe packet must open");
+            assert!(
+                opened.payload.is_empty(),
+                "only empty RTP padding probes may leave before the first encrypted keyframe"
+            );
+        }
+    }
+
+    #[test]
+    fn call_stage_switch_drops_pre_switch_audio_still_waiting_in_playout_ingress() {
+        // Unencrypted packets already queued in playout.ingress.packets before the RT
+        // callback drains them must not play out after the v0 -> v1 switch executes.
+        let now = Instant::now();
+        let playout = CallPlayout::new(Arc::new(AtomicU32::new(0)));
+        let (mut reader, _) = playout.open_reader();
+        let session_gen = playout.begin_session();
+        assert_eq!(playout.announce_for(session_gen, 1, 1001), Ok(true));
+
+        let mut enc = opus2::Encoder::new(
+            48_000,
+            opus2::Channels::Stereo,
+            opus2::Application::Audio,
+        )
+        .unwrap();
+        let mut opus_out = vec![0u8; 4000];
+        let mut tone = [0.0f32; 960 * 2];
+        for i in 0..960 {
+            let s = (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin() * 0.5;
+            tone[i * 2] = s;
+            tone[i * 2 + 1] = s;
+        }
+        let mut pkts = Vec::new();
+        for _ in 0..6 {
+            let len = enc.encode_float(&tone, &mut opus_out).unwrap();
+            pkts.push(opus_out[..len].to_vec());
+        }
+        for (i, p) in pkts.iter().enumerate() {
+            assert!(playout.push_packet_for(session_gen, 1001, i as u16, i as u32 * 960, p));
+        }
+
+        let (mut dave, _peer) = Dave::test_stage_upgrade_prepared_pair(9, 7);
+        let mut stage_switch = CallStageSwitch::default();
+        stage_switch.note_unencrypted(&dave);
+        let mut ready_announced = false;
+        let mut deadline = Some(now + RENEGOTIATION);
+        let mut video_sender = None;
+        let (_tx, mut camera_frames) = mpsc::channel(4);
+        let mut camera_sent_keyframe = true;
+        let (_cap_tx, capture) = std_mpsc::channel();
+        let mut remote_speaking = activity::RemoteSpeaking::default();
+        let mut receivers = Receivers::default();
+        let mut decoders = Decoders::new(VideoHub::new(), |_| VideoSource::Camera);
+        let mut secure = false;
+        let mut was_secure = false;
+        let mut media = CallSwitchMedia {
+            video_sender: &mut video_sender,
+            camera_frames: &mut camera_frames,
+            camera_sent_keyframe: &mut camera_sent_keyframe,
+            capture: &capture,
+            playout: &playout,
+            session_gen,
+            remote_speaking: &mut remote_speaking,
+            receivers: &mut receivers,
+            decoders: &mut decoders,
+            secure: &mut secure,
+            was_secure: &mut was_secure,
+            transport_ready: true,
+        };
+        apply_call_execute_transition(
+            &mut stage_switch,
+            &mut dave,
+            7,
+            CallTransitionState {
+                resuming: false,
+                ready_announced: &mut ready_announced,
+                deadline: &mut deadline,
+                now,
+            },
+            &mut media,
+        )
+        .unwrap();
+
+        let mut half = [0.0f32; 960];
+        let mut max_rms = 0.0f32;
+        for _ in 0..12 {
+            if reader.pull_10ms(&mut half, true) {
+                let rms = (half.iter().map(|s| s * s).sum::<f32>() / half.len() as f32).sqrt();
+                max_rms = max_rms.max(rms);
+            }
+        }
+        assert!(
+            max_rms < 1e-4,
+            "pre-switch unencrypted audio queued in playout ingress must not play after v1 switch (rms={max_rms})"
+        );
+    }
+
+    #[test]
+    fn normal_v1_call_joins_and_leaves_match_d75e1891_keyframes_and_dropped_pictures() {
+        // An ordinary v1 call (protocol 1 from start) over 3 joins and 2 leaves must
+        // behave identically to d75e1891: 0 forced keyframes and 0 dropped pictures on fast
+        // Op 11/13 + Op 27 + Op 29 + Op 22 transitions (and Op 21/Op 22).
+        let server = crate::dave::tests::TestDelivery::new();
+        let mut alice = Dave::new(1, 9).unwrap();
+        let mut bob = Dave::new(2, 9).unwrap();
+        alice.session.set_external_sender(&server.external).unwrap();
+        bob.session.set_external_sender(&server.external).unwrap();
+        alice.connect(&[1, 2]).unwrap();
+        bob.connect(&[1, 2]).unwrap();
+        let bob_pkg = bob.key_package().unwrap();
+        let (commit1, welcome1) = server.add(&mut alice, &bob_pkg);
+        let id1 = 1u16.to_be_bytes();
+        assert_eq!(bob.group_changed(30, &[&id1[..], &welcome1].concat()), Ok(Some(1)));
+        assert_eq!(alice.group_changed(29, &[&id1[..], &commit1].concat()), Ok(Some(1)));
+        alice.execute(1).unwrap();
+        bob.execute(1).unwrap();
+        assert_eq!(alice.protocol(), 1);
+
+        let now = Instant::now();
+        let playout = CallPlayout::new(Arc::new(AtomicU32::new(0)));
+        let session_gen = playout.begin_session();
+        let mut stage_switch = CallStageSwitch::default();
+        let mut sender = VideoSender::new(100, 101, 150_000, 500_000, 2_500_000);
+        assert_eq!(sender.offer(&test_h264_keyframe(12_000), &mut alice, now), Ok(true));
+        let mut video_sender = Some(sender);
+        let (cam_tx, mut camera_frames) = mpsc::channel(4);
+        cam_tx.try_send(test_h264_delta(93_000)).unwrap();
+        let mut camera_sent_keyframe = true;
+        let (_cap_tx, capture) = std_mpsc::channel();
+        let mut remote_speaking = activity::RemoteSpeaking::default();
+        let mut receivers = Receivers::default();
+        let mut decoders = Decoders::new(VideoHub::new(), |_| VideoSource::Camera);
+        let mut secure = true;
+        let mut was_secure = true;
+        let mut ready_announced = true;
+        let mut deadline = None;
+
+        let mut forced_keyframes = 0usize;
+        let mut dropped_pictures = 0usize;
+        let mut ts = 96_000u32;
+
+        // 3 joins (users 3, 4, 5) and 2 leaves (users 3, 4) — 5 real MLS commits + Op 22 executes.
+        let steps: [(bool, u64, u16); 5] = [
+            (true, 3, 2),
+            (true, 4, 3),
+            (false, 3, 4),
+            (true, 5, 5),
+            (false, 4, 6),
+        ];
+        for (is_join, user, tid) in steps {
+            let was_ready = alice.ready;
+            let commit = if is_join {
+                assert!(alice.connect(&[user]).unwrap());
+                if was_ready {
+                    alice.ready = true;
+                }
+                let mut joiner = Dave::new(user, 9).unwrap();
+                joiner.session.set_external_sender(&server.external).unwrap();
+                let pkg = joiner.key_package().unwrap();
+                server.add(&mut alice, &pkg).0
+            } else {
+                assert!(alice.disconnect(user).unwrap());
+                if was_ready {
+                    alice.ready = true;
+                }
+                server.remove(&mut alice, user)
+            };
+            let id_bytes = tid.to_be_bytes();
+            assert_eq!(
+                alice.group_changed(29, &[&id_bytes[..], &commit].concat()),
+                Ok(Some(tid))
+            );
+            {
+                let mut media = CallSwitchMedia {
+                    video_sender: &mut video_sender,
+                    camera_frames: &mut camera_frames,
+                    camera_sent_keyframe: &mut camera_sent_keyframe,
+                    capture: &capture,
+                    playout: &playout,
+                    session_gen,
+                    remote_speaking: &mut remote_speaking,
+                    receivers: &mut receivers,
+                    decoders: &mut decoders,
+                    secure: &mut secure,
+                    was_secure: &mut was_secure,
+                    transport_ready: true,
+                };
+                if stage_switch.finish(&alice, &mut media) && *media.secure {
+                    forced_keyframes += 1;
+                }
+            }
+            // Fast transition (<20 ms tick): tick-cached `secure` stays true, so a frame arriving
+            // between Op 29 and Op 22 is NOT dropped and forces 0 keyframes (exact d75e1891).
+            let delta = test_h264_delta(ts);
+            ts += 3_000;
+            if !secure || (!camera_sent_keyframe && !delta.keyframe) {
+                dropped_pictures += 1;
+                forced_keyframes += 1;
+            } else {
+                assert_eq!(
+                    video_sender.as_mut().unwrap().offer(&delta, &mut alice, now),
+                    Ok(true)
+                );
+            }
+            {
+                let mut media = CallSwitchMedia {
+                    video_sender: &mut video_sender,
+                    camera_frames: &mut camera_frames,
+                    camera_sent_keyframe: &mut camera_sent_keyframe,
+                    capture: &capture,
+                    playout: &playout,
+                    session_gen,
+                    remote_speaking: &mut remote_speaking,
+                    receivers: &mut receivers,
+                    decoders: &mut decoders,
+                    secure: &mut secure,
+                    was_secure: &mut was_secure,
+                    transport_ready: true,
+                };
+                let exec = apply_call_execute_transition(
+                    &mut stage_switch,
+                    &mut alice,
+                    tid,
+                    CallTransitionState {
+                        resuming: false,
+                        ready_announced: &mut ready_announced,
+                        deadline: &mut deadline,
+                        now,
+                    },
+                    &mut media,
+                )
+                .unwrap();
+                if exec.force_keyframe {
+                    forced_keyframes += 1;
+                }
+            }
+        }
+        assert_eq!(forced_keyframes, 0, "normal v1 call matches d75e1891: 0 forced keyframes");
+        assert_eq!(dropped_pictures, 0, "normal v1 call matches d75e1891: 0 dropped pictures");
+        assert!(camera_sent_keyframe);
+        assert!(camera_frames.try_recv().is_ok(), "normal v1 call must not drain camera_frames");
+    }
+
+    #[test]
+    fn lone_stage_v0_call_upgraded_via_op24_stays_connected_past_30s() {
+        // Lone user in Stage v0 receiving Op 24 (epoch 1, v1) switches to v1, enters
+        // sole-member waiting on tick, and clears deadline instead of dropping after 30 s.
+        let mut now = Instant::now();
+        let secured_at = now;
+        let playout = CallPlayout::new(Arc::new(AtomicU32::new(0)));
+        let session_gen = playout.begin_session();
+        let mut dave = Dave::new(1, 9).unwrap().with_stage(true);
+        dave.start_unencrypted();
+        dave.session
+            .set_external_sender(&Dave::test_external_sender())
+            .unwrap();
+        let mut stage_switch = CallStageSwitch::default();
+        stage_switch.note_unencrypted(&dave);
+        let mut ready_announced = true;
+        let mut deadline = None;
+        let mut video_sender = None;
+        let (_tx, mut camera_frames) = mpsc::channel(4);
+        let mut camera_sent_keyframe = true;
+        let (_cap_tx, capture) = std_mpsc::channel();
+        let mut remote_speaking = activity::RemoteSpeaking::default();
+        let mut receivers = Receivers::default();
+        let mut decoders = Decoders::new(VideoHub::new(), |_| VideoSource::Camera);
+        let mut secure = true;
+        let mut was_secure = true;
+
+        let mut media = CallSwitchMedia {
+            video_sender: &mut video_sender,
+            camera_frames: &mut camera_frames,
+            camera_sent_keyframe: &mut camera_sent_keyframe,
+            capture: &capture,
+            playout: &playout,
+            session_gen,
+            remote_speaking: &mut remote_speaking,
+            receivers: &mut receivers,
+            decoders: &mut decoders,
+            secure: &mut secure,
+            was_secure: &mut was_secure,
+            transport_ready: true,
+        };
+        assert!(apply_call_prepare_epoch(&mut stage_switch, &mut dave, &mut deadline, now, &mut media).unwrap());
+        assert_eq!(dave.protocol(), 1);
+        assert!(!dave.media_ready() && !dave.media_secure());
+
+        now = secured_at + PEER_GRACE;
+        assert!(dave.should_wait_for_peer());
+        dave.enter_sole_member_waiting().unwrap();
+        update_negotiation_state(&dave, true, false, &mut ready_announced, &mut deadline);
+        assert!(dave.waiting);
+        assert!(deadline.is_none());
+
+        now += Duration::from_secs(35);
+        assert!(
+            !deadline.is_some_and(|d| now >= d),
+            "lone Stage v0 call upgraded via Op 24 must not time out after 30 s"
+        );
     }
 }

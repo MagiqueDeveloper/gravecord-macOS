@@ -68,9 +68,9 @@ pub(crate) fn intercept(request: Request, updates: &UnboundedSender<Update>) -> 
             generation,
         } => {
             tap(&sim, &controls.hub());
+            let (task, mut events) = dc_voice::connect(join, &controls);
             let updates = updates.clone();
             tokio::spawn(async move {
-                let (task, mut events) = dc_voice::connect(join, &controls);
                 while let Some(event) = events.recv().await {
                     if updates.send(Update::Voice(generation, event)).is_err() {
                         break;
@@ -88,9 +88,9 @@ pub(crate) fn intercept(request: Request, updates: &UnboundedSender<Update>) -> 
         } => {
             tap(&sim, &hub);
             let key = join.key;
+            let (task, mut events) = dc_voice::connect_stream(join, source, &hub, &controls);
             let updates = updates.clone();
             tokio::spawn(async move {
-                let (task, mut events) = dc_voice::connect_stream(join, source, &hub, &controls);
                 while let Some(event) = events.recv().await {
                     // Previews would be uploaded to Discord: here they are only counted.
                     if let dc_voice::StreamEvent::Preview { jpeg } = &event {
@@ -183,11 +183,12 @@ fn shape(words: &[&str]) -> Option<Shape> {
 
 impl Root {
     /// The `callsim` steps:
-    /// `start dm|guild|group`, `join`, `leave`, `watch <peer>`, `watch-also <peer>`, `watch-joining <peer>`, `unwatch <peer>`,
+    /// `start dm|guild|group`, `mic-tone on|off` (before join), `join`, `leave`, `watch <peer>`, `watch-also <peer>`, `watch-joining <peer>`, `unwatch <peer>`,
     /// `golive <quality> motion|static|text`, `golive stop`, `camera`, `volume <peer> <percent>`,
     /// `peer add <name> [same-account]`, `peer <name> camera on|off`, `peer <name> stream start <quality> <content>`,
     /// `peer <name> stream stop`, `peer <name> watch me|<other>`, `peer <name> unwatch me|<other>`,
-    /// `peer <name> leave`, `peer <name> shot <owner> camera|stream <png>`, `link <name> ...` (see [`shape`]),
+    /// `peer <name> leave`, `peer <name> shot <owner> camera|stream <png>`, `viewers <owner> [name...]`,
+    /// `link <name> ...` (see [`shape`]),
     /// `sfu twcc on|off remb on|off rr on|off`, `server move`, `kick [stay|moved|gone]`, `stats [seconds]`,
     /// `reset`, `state`, `log`.
     pub(crate) fn script_callsim(&mut self, words: &[&str], cx: &mut Context<Self>) -> String {
@@ -206,6 +207,14 @@ impl Root {
             }
         };
         let said = match words {
+            // Select a synthetic source before joining to exercise uplink loss without an input device.
+            ["mic-tone", mode @ ("on" | "off")] => {
+                let mut plan = dc_voice::sim::plan(&setup.my_session);
+                plan.tone_hz = (*mode == "on").then_some(660.);
+                plan.level = if plan.tone_hz.is_some() { 0.5 } else { 0. };
+                dc_voice::sim::set_plan(&setup.my_session, plan);
+                format!("local simulated tone {mode}")
+            }
             ["join"] => {
                 if setup.guild == 0 {
                     // The header's call button: start or join the DM's call, without ringing anyone.
@@ -272,6 +281,21 @@ impl Root {
                 }
                 None => format!("no participant {name}"),
             },
+            // `viewers <owner> [name...]`: the stream of `owner` is watched by those peers as far as `STREAM_UPDATE`
+            // says; nobody connects to it.
+            ["viewers", owner, names @ ..] => {
+                let Some(owner) = user_of(owner) else {
+                    return format!("no participant {owner}");
+                };
+                let mut viewers = Vec::new();
+                for name in names {
+                    match user_of(name) {
+                        Some(user) => viewers.push(user),
+                        None => return format!("no participant {name}"),
+                    }
+                }
+                sim.stream_viewers(owner, viewers)
+            }
             ["golive", "stop"] => {
                 self.stream_stop(cx);
                 "our stream stops".to_owned()
@@ -302,6 +326,8 @@ impl Root {
                         bitrate,
                     },
                     super::voice_video::Started {
+                        #[cfg(target_os = "linux")]
+                        _pick: None,
                         name: "Simulated Screen".to_owned(),
                         info: dc_media::screen::Source {
                             id: dc_media::screen::SourceId::Display(1),
@@ -322,6 +348,33 @@ impl Root {
                 self.voice_camera_clicked(cx);
                 "the camera button".to_owned()
             }
+            ["camera-background"] => {
+                self.open_camera_preview(cx);
+                "video background dialog".to_owned()
+            }
+            ["camera-preview-state"] => {
+                use dc_media::background::{self, Background};
+                let effect = match background::background() {
+                    Background::None => "none",
+                    Background::Blur => "blur",
+                    Background::Image(_) => "image",
+                    Background::Animated(_) => "animated",
+                };
+                format!(
+                    "camera={} preview={} effect={effect} models={}",
+                    self.call.as_ref().is_some_and(|call| call.camera),
+                    self.camera_test_image().is_some(),
+                    background::model_paths().len(),
+                )
+            }
+            ["user-video", name, mode @ ("on" | "off")] => match user_of(name) {
+                Some(user) => {
+                    self.set_video_disabled(user, *mode == "off");
+                    cx.notify();
+                    format!("receiving {name}'s camera: {}", !super::call_menus::video_disabled(user))
+                }
+                None => format!("no peer named {name}"),
+            },
             ["volume", name, percent] => match (user_of(name), percent.parse::<f32>()) {
                 (Some(owner), Ok(percent)) => {
                     super::stream_volume::set_percent(owner, percent);
@@ -365,6 +418,11 @@ impl Root {
             ["peer", "add", name, "same-account"] => sim.peer_add(name, true),
             ["peer", name, "camera", "on"] => sim.peer_camera(name, true),
             ["peer", name, "camera", "off"] => sim.peer_camera(name, false),
+            ["peer", name, "hide-camera", "none"] => sim.peer_disabled_cameras(name, &[]),
+            ["peer", name, "hide-camera", source] => match user_of(source) {
+                Some(user) => sim.peer_disabled_cameras(name, &[user]),
+                None => format!("no peer named {source}"),
+            },
             ["peer", name, "stream", "start", quality_text, content] => {
                 match (quality(quality_text), dc_media::sim::Content::parse(content)) {
                     (Some((width, height, fps)), Some(content)) => {
@@ -514,7 +572,7 @@ impl Root {
         let sink: dc_callsim::Sink = Arc::new(move |name, data| {
             let _ = updates.send(Update::Dispatch { name, data });
         });
-        // Our microphone sends nothing; our speaker listens for every participant's voice and stream tone.
+        // By default our microphone sends nothing; our speaker listens for every participant's voice and stream tone.
         dc_voice::sim::set_plan(
             &my_session,
             dc_voice::sim::Plan {

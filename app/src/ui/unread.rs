@@ -40,7 +40,7 @@ impl Root {
             .unwrap_or_else(|| dc_state::read_state::snowflake_at(now_ms()))
     }
 
-    fn send_channel_ack(&mut self, channel: Id, message: Id) {
+    pub(super) fn send_channel_ack(&mut self, channel: Id, message: Id) {
         self.stores.read_states.ack_local(channel, message, false);
         super::plugin_hooks::unread_count_badge::on_local_ack(channel, message);
         self.data_revision += 1;
@@ -51,6 +51,71 @@ impl Root {
             mention_count: 0,
             last_viewed: days_since_epoch(now_ms()),
         });
+        // Module 218461 `ack`: a forum post read with every other post opened or older than the forum's ack
+        // (`ACK_FORUM_CHANNEL_NO_UNREAD_POSTS`) reads the forum at its newest post too.
+        if let Some(forum) = self.stores.forum_to_ack_after(channel)
+            && self.has_unread_or_mentions(forum)
+        {
+            let latest = self.ack_target_id(forum);
+            self.send_channel_ack(forum, latest);
+        }
+    }
+
+    /// Module 435470 `V3`: the forum's list on screen acks the forum at the current moment (334738 `hS`) once after
+    /// each channel selection, and again when one of its posts becomes unread past the forum's ack.
+    pub(super) fn ack_shown_forum(&mut self, forum: Id) {
+        let Some(guild) = self.guild else {
+            return;
+        };
+        let wanted = self.forum_can_ack(forum)
+            || self
+                .stores
+                .forum_unread_post_count(guild, forum, chrono::Utc::now())
+                > 0;
+        if !self.forum_ack_turned_on(forum, wanted) {
+            return;
+        }
+        self.forum_acked(forum);
+        self.send_channel_ack(forum, dc_state::read_state::snowflake_at(now_ms()));
+    }
+
+    /// The count module 616740 `sg` shows beside a forum's row, with its colour: "N New" (`GkAbqY`, `text-brand`)
+    /// for posts by others not seen yet when the row is not muted and its unreads count every message, else the
+    /// forum's unread posts (`text-muted`). `None` for any other channel, or when both are zero.
+    pub(super) fn forum_row_count(
+        &self,
+        channel: &dc_state::Channel,
+        muted: bool,
+    ) -> Option<(String, &'static str)> {
+        let guild = self.guild?;
+        if muted || !channel.is_forum() {
+            return None;
+        }
+        let text =
+            |count: u64| super::channel_browser::customize::number_badge_text(count as usize);
+        if self.stores.channel_counts_all_unreads(guild, channel.id) {
+            let new = self
+                .stores
+                .new_thread_count(guild, channel.id, self.channel, now_ms());
+            if new > 0 {
+                let label =
+                    dc_intl::format("GkAbqY", &[("count", dc_intl::Arg::Str(text(new).into()))]);
+                return Some((dc_intl::uppercase(&label), "--text-brand"));
+            }
+        }
+        let unread = self
+            .stores
+            .forum_unread_post_count(guild, channel.id, chrono::Utc::now());
+        (unread > 0).then(|| (text(unread), "--text-muted"))
+    }
+
+    /// `CHANNEL_SELECT` keeps the selected channel's ack (`ackMessageIdAtChannelSelect`, module 218461).
+    pub(super) fn note_channel_selected(&mut self, guild: Id, channel: Id) {
+        let joined = self
+            .stores
+            .guild(guild)
+            .map_or(0, dc_state::Guild::joined_snowflake);
+        self.stores.read_states.channel_selected(channel, joined);
     }
 
     /// Acks the newest message of the open channel, unless Mark Unread holds it, and keeps where the unread
@@ -62,10 +127,23 @@ impl Root {
         let Some(channel) = self.channel else {
             return;
         };
-        self.notification_runtime.clear(channel);
+        if self
+            .keys
+            .pending_live_read
+            .is_some_and(|(_, open)| open == channel)
+            && !self.is_at_bottom()
+        {
+            return;
+        }
+        self.keys.pending_live_read = None;
+        self.clear_channel_notifications(channel);
         self.view_new_channel(channel);
+        // `shouldAutomaticallyAck` (module 218461 `eM`): a forum post this account never opened is acked when shown,
+        // read or not, so it stops counting as new.
+        let unopened_post = self.stores.is_forum_post(channel)
+            && !self.stores.read_states.has_opened(channel);
         // A window that stops short of the newest message is not the end of the channel: nothing is read there.
-        if self.window_detached() || !self.has_unread_or_mentions(channel) {
+        if self.window_detached() || !(self.has_unread_or_mentions(channel) || unopened_post) {
             return;
         }
         let state = self.stores.read_states.states.get(&channel).copied();
@@ -73,28 +151,53 @@ impl Root {
             return;
         }
         let latest = self.ack_target_id(channel);
-        let joined = self
-            .current_guild()
-            .map_or(0, dc_state::Guild::joined_snowflake);
-        if self.stores.is_unread(channel)
-            && self.unread_from.is_none_or(|(open, _)| open != channel)
-        {
-            self.unread_from = Some((channel, self.stores.read_states.acked(channel, joined)));
-        }
+        self.remember_unread_start(channel);
         self.send_channel_ack(channel, latest);
     }
 
-    /// Acks a live message arriving in the already-focused, bottom-scrolled channel without creating a NEW divider.
-    pub(super) fn read_current_channel_live(&mut self) {
-        if !self.notification_focused {
-            return;
+    fn remember_unread_start(&mut self, channel: Id) {
+        if self.stores.is_unread(channel)
+            && self.unread_from.is_none_or(|(open, _)| open != channel)
+        {
+            let joined = self
+                .current_guild()
+                .map_or(0, dc_state::Guild::joined_snowflake);
+            self.unread_from = Some((channel, self.stores.read_states.acked(channel, joined)));
         }
+    }
+
+    /// A loaded last page can still be scrolled up. Keep its unread marker
+    /// until the message list actually reaches the bottom. Messages already
+    /// in view are read without adding a NEW divider.
+    pub(super) fn read_current_channel_live(&mut self) {
         let Some(channel) = self.channel else {
             return;
         };
-        self.notification_runtime.clear(channel);
+        if self.window_detached() {
+            return;
+        }
+        let at_bottom = self.is_at_bottom();
+        if !self.notification_focused || !at_bottom {
+            if self.has_unread_or_mentions(channel)
+                && let Some(user) = self.stores.current_user.as_ref()
+                && !self
+                    .stores
+                    .read_states
+                    .states
+                    .get(&channel)
+                    .is_some_and(|state| state.manual)
+            {
+                self.keys.pending_live_read = Some((user.id, channel));
+                if !at_bottom {
+                    self.remember_unread_start(channel);
+                }
+            }
+            return;
+        }
+        self.keys.pending_live_read = None;
+        self.clear_channel_notifications(channel);
         self.view_new_channel(channel);
-        if self.window_detached() || !self.has_unread_or_mentions(channel) {
+        if !self.has_unread_or_mentions(channel) {
             return;
         }
         let state = self.stores.read_states.states.get(&channel).copied();
@@ -113,6 +216,10 @@ impl Root {
             .get(&channel)
             .and_then(|list| list.iter().rev().find(|known| known.id < message))
             .map_or(message.saturating_sub(1), |known| known.id);
+        self.keys.pending_live_read = self
+            .keys
+            .pending_live_read
+            .filter(|(_, open)| *open != channel);
         self.stores.read_states.ack_local(channel, before, true);
         self.data_revision += 1;
         self.unread_from = Some((channel, before));
@@ -162,22 +269,28 @@ impl Root {
     /// from the right, 8px into the gap above the group, with the NEW pill at its end.
     pub(super) fn new_divider(&self) -> AnyElement {
         let red = color("--background-feedback-notification");
+        let width = super::theme_layout()
+            .and_then(|layout| layout.shell.divider_thickness)
+            .unwrap_or(1.);
+        // Keep the centre of the 13px NEW pill at the original row position.
+        let center = (width - 1.) * 0.5;
         div()
             .relative()
             .h(px(0.))
             .child(
                 div()
                     .absolute()
-                    .top(px(8.))
+                    .top(px(8. - center))
                     .left(px(16.))
                     .right(px(14.))
-                    .h(px(1.))
+                    .h(px(width))
+                    .when(width > 1., |line| line.rounded(px(width)))
                     .bg(red)
                     .child(
                         div()
                             .absolute()
                             .right(px(0.))
-                            .top(px(-6.))
+                            .top(px(-6. + center))
                             .h(px(13.))
                             .flex()
                             .child(

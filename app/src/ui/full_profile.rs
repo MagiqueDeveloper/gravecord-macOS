@@ -3390,7 +3390,7 @@ impl Root {
                             .child(dc_intl::t!("w5uwoI")),
                     )
                     .on_click(
-                        cx.listener(move |this, _, _, cx| this.set_relationship(id, Some(0), cx)),
+                        cx.listener(move |this, _, _, cx| this.add_friend(id, super::relationship_write::location::USER_PROFILE_MODAL_V2, cx)),
                     )
                     .into_any_element(),
             ),

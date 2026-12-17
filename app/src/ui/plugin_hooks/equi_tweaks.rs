@@ -17,7 +17,7 @@ fn flag(key: &str) -> bool {
     on() && crate::plugins::with(|s| s.value(ID, key) == Value::Bool(true))
 }
 
-#[allow(dead_code)] // Gravecord does not mirror self-camera feeds by default.
+/// Our own camera is drawn unmirrored (`video_tiles::mirrored`).
 pub(in crate::ui) fn no_mirrored_camera() -> bool {
     flag("noMirroredCamera")
 }

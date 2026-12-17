@@ -119,7 +119,10 @@ impl Root {
         } else {
             pending_incoming_friend_count(&self.stores.relationships)
         };
-        let popout_h = (self.viewport.1 * 0.80).clamp(260., 560.);
+        let top = self.title_popout_top();
+        let popout_h = (self.viewport.1 * 0.80)
+            .clamp(260., 560.)
+            .min((self.viewport.1 - top - 8.).max(1.));
 
         let mut rows_data: Vec<_> = self
             .stores
@@ -373,14 +376,9 @@ impl Root {
                                             .child(icon("friend_accept", 16., "--text-strong"))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
-                                                let _ = this.requests.send(Request::Rest {
-                                                    key: Some(format!("friend-accept:{uid}")),
-                                                    method: reqwest::Method::PUT,
-                                                    route: format!(
-                                                        "/users/@me/relationships/{uid}"
-                                                    ),
-                                                    body: Some(serde_json::json!({})),
-                                                });
+                                                // `ACCEPT_FRIEND_REQUEST` of module 824042: `addRelationship`.
+                                                this.put_relationship(uid, super::relationship_write::location::FRIENDS_POPOUT);
+                                                cx.notify();
                                             })),
                                     )
                                     .child(
@@ -467,7 +465,7 @@ impl Root {
             .occlude()
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .absolute()
-            .top(px(36.))
+            .top(px(top))
             .right(px(56.))
             .w(px(350.))
             .h(px(popout_h))

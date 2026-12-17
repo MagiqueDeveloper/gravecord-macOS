@@ -16,8 +16,6 @@ use gpui::{
     rgba,
 };
 
-/// `RELATIONSHIP_TYPES.BLOCKED`.
-const BLOCKED: u64 = 2;
 /// `MVz.STEALTH_REMEDIATION_FEATURE_GUIDE` through `getArticleURL` on support.discord.com in the en-US locale.
 const FEATURE_GUIDE: &str = "https://support.discord.com/hc/en-us/articles/28084948873623";
 
@@ -56,14 +54,14 @@ impl Root {
 
     /// Block (`blockUser`) and `showBlockSuccessToast`.
     pub(super) fn block_user(&mut self, user: Id, cx: &mut Context<Self>) {
-        self.set_relationship(user, Some(BLOCKED), cx);
+        self.set_relationship(user, true, cx);
         let name = self.user_name(user);
         self.show_success_toast(format!("{name} blocked"), cx);
     }
 
     /// Unblock from a menu: the DELETE and `showUnblockSuccessToast`.
     pub(super) fn unblock_user(&mut self, user: Id, cx: &mut Context<Self>) {
-        self.set_relationship(user, None, cx);
+        self.set_relationship(user, false, cx);
         let name = self.user_name(user);
         self.show_success_toast(format!("{name} unblocked"), cx);
     }

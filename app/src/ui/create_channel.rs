@@ -239,6 +239,7 @@ impl Root {
     ) {
         let name = cx.new(|cx| {
             let mut editor = Editor::new(editor_style(), cx);
+            editor.set_scrolling_single_line();
             editor.set_placeholder(
                 if category {
                     "New Category"
@@ -506,7 +507,13 @@ impl Root {
                                 )
                             })
                             .when(category, |this| this.pl(px(12.)))
-                            .child(div().flex_1().min_w(px(0.)).child(form.name.clone()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .child(form.name.clone()),
+                            )
                             // The emoji button, grey until hovered (`spriteGreyscale_SjG8Ug`).
                             .children(self.images.get("emoji_button").cloned().map(|image| {
                                 let field = form.name.clone();

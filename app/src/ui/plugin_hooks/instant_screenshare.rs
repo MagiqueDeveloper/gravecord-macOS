@@ -230,6 +230,8 @@ impl Root {
                         root.stream_start(
                             dc_voice::StreamSource::Screen(screen_settings),
                             super::super::voice_video::Started {
+                                #[cfg(target_os = "linux")]
+                                _pick: None,
                                 name: source.name.clone(),
                                 info: source,
                                 quality: (res_used, fps_used),

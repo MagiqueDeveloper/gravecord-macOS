@@ -99,6 +99,29 @@ fn sessions() -> &'static Mutex<HashMap<String, Session>> {
     SESSIONS.get_or_init(Mutex::default)
 }
 
+pub use crate::video::receive::ReceiveTally;
+
+fn stream_receipts() -> &'static Mutex<HashMap<(String, u64), ReceiveTally>> {
+    static RECEIPTS: OnceLock<Mutex<HashMap<(String, u64), ReceiveTally>>> = OnceLock::new();
+    RECEIPTS.get_or_init(Mutex::default)
+}
+
+/// What the watch of `owner`'s stream by `session` received so far, as its loop last published it (every 250 ms).
+pub fn stream_received(session: &str, owner: u64) -> Option<ReceiveTally> {
+    stream_receipts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(session.to_owned(), owner))
+        .copied()
+}
+
+pub(crate) fn publish_stream_received(session: &str, owner: u64, tally: ReceiveTally) {
+    stream_receipts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((session.to_owned(), owner), tally);
+}
+
 /// Sets the plan of a voice session (the session id of its `Join` or `StreamJoin`). Takes effect for the devices
 /// opened after this; a session without a plan is silent and measured all the same.
 pub fn set_plan(session: &str, plan: Plan) {

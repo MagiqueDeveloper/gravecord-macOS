@@ -392,8 +392,10 @@ impl Root {
             Layer::ForumMenu => {
                 self.close_forum_menu();
             }
+            // Escape and presses that close a chain reach the activity popout as its `onRequestClose`, which only a
+            // popout shown in keyboard mode obeys (289287).
             Layer::InventoryPopout => {
-                self.close_inventory_popout();
+                self.request_close_inventory_popout(cx);
             }
             Layer::AddGame => self.close_add_popout(cx),
             Layer::SettingsSelect => self.close_settings_selects(),
@@ -652,6 +654,7 @@ impl Root {
             self.hovered = None;
             self.hovered_rail_dm = None;
             self.hovered_nameplate = None;
+            self.hovered_group_member = None;
             self.account_panel_hovered = false;
             self.group_header_hover = false;
             self.hovered_welcome = false;
@@ -758,6 +761,11 @@ impl Root {
     /// Window focus loss (`blur` / Alt-Tab): dismiss transient menus, tooltips, and dropdowns so none stay stuck open.
     pub(in crate::ui) fn dismiss_transient_on_blur(&mut self, cx: &mut Context<Self>) {
         self.dismiss_route_layers(cx);
+        self.dismiss_tips_on_blur();
+        self.call_cameras.cancel();
+        self.av_errors.dismiss();
+        // A release over the next application won't come back to this window.
+        self.selection.borrow_mut().end();
         self.guild_menu = false;
         self.profile_menu = None;
         self.audio_menu = None;

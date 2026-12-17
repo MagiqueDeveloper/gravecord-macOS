@@ -205,6 +205,12 @@ pub(super) fn bind(
         id: state.binding,
     })
 }
+impl Binding {
+    pub(super) fn foreground(&self) -> bool {
+        // The activation callback can run after an already queued gateway event.
+        unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() == self.hwnd }
+    }
+}
 impl Drop for Binding {
     fn drop(&mut self) {
         let mut pointer = 0;

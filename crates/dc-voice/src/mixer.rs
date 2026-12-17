@@ -340,6 +340,18 @@ impl Mixer {
     pub fn remove(&mut self, user: u64) {
         self.remove_with(user, drop);
     }
+    /// Removes every speaker without dropping decoders on the caller thread; keeps per-user volume and mute.
+    pub(crate) fn remove_all_with(&mut self, mut retire: impl FnMut(Box<NetEq>)) {
+        let mut retired = self.retired;
+        for speaker in self.speakers.drain(..) {
+            retired = add(retired, speaker.neteq.stats());
+            retire(speaker.neteq);
+        }
+        self.retired = retired;
+        self.slots_in_use = 0;
+        self.next_slot_cursor = 0;
+        self.clips_allowed.clear();
+    }
     pub fn user(&self, ssrc: u32) -> Option<u64> {
         self.speakers
             .iter()

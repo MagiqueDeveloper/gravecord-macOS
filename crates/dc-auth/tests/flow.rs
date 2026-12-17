@@ -322,6 +322,45 @@ async fn mfa_totp_with_a_wrong_then_the_right_code() {
 }
 
 #[tokio::test]
+async fn mfa_backup_strips_hyphen_and_omits_missing_login_instance_id() {
+    let rest = rest_server(|seen| match seen.path.as_str() {
+        "/auth/login" => (
+            200,
+            json!({"mfa": true, "ticket": "TEST-TICKET", "totp": true, "sms": false, "backup": true,
+                   "webauthn": null, "user_id": "1"}),
+        ),
+        "/auth/mfa/backup" if seen.body["code"] == "abcd1234" => {
+            (200, json!({"token": "TEST.BACKUP.TOKEN"}))
+        }
+        "/auth/mfa/backup" => (
+            400,
+            json!({"code": 60008, "message": "Invalid two-factor code"}),
+        ),
+        _ => default_routes(seen),
+    })
+    .await;
+    let (commands, mut events) = spawn(config(&rest, None)).unwrap();
+    login(&commands, false);
+    assert!(matches!(outcome(&mut events).await, Event::Mfa(_)));
+    commands
+        .send(Command::Mfa {
+            kind: MfaKind::Backup,
+            code: "abcd-1234".into(),
+        })
+        .unwrap();
+    let Event::Success(token) = outcome(&mut events).await else {
+        panic!("backup code with hyphen failed")
+    };
+    assert_eq!(token.expose(), "TEST.BACKUP.TOKEN");
+    let sent = &rest.requests_to("/auth/mfa/backup")[0];
+    assert_eq!(sent.body["code"], "abcd1234");
+    assert!(
+        sent.body.get("login_instance_id").is_none(),
+        "missing login_instance_id should be omitted, not null"
+    );
+}
+
+#[tokio::test]
 async fn mfa_sms_and_backup_code() {
     let rest = rest_server(mfa_login).await;
     let (commands, mut events) = spawn(config(&rest, None)).unwrap();

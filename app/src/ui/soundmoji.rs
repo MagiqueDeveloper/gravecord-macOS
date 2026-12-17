@@ -179,6 +179,14 @@ fn decoded() -> &'static DecodedSounds {
     DECODED.get_or_init(Mutex::default)
 }
 
+/// Stops the soundmoji playing now, if any (the account session ended).
+pub(super) fn stop_playing() {
+    if let Some((_, handle)) = PLAYING.with(|playing| playing.borrow_mut().take()) {
+        handle.stop();
+    }
+    SOUNDING.with(|sounding| sounding.borrow_mut().take());
+}
+
 /// Whether the chip of this sound plays now (`isPlaying` of module 584014: from the audio's `play` event until it
 /// pauses or ends).
 pub(super) fn playing(sound: &str) -> bool {
@@ -289,7 +297,8 @@ impl Root {
                 }),
             _ => false,
         };
-        let everywhere = dc_state::premium::PremiumType::from_wire(self.premium_wire())
+        let everywhere = self
+            .account_premium()
             .has(dc_state::premium::Feature::SoundboardEverywhere);
         let allowed = can_render(
             store.as_ref().map(|known| known.guild.as_str()),

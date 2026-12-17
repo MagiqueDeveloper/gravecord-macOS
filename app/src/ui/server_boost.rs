@@ -193,6 +193,7 @@ impl Root {
             let uses = report["body"]["uses"].as_u64().unwrap_or(0);
             let field = cx.new(|cx| {
                 let mut editor = Editor::new(super::editor_style(), cx);
+                editor.set_scrolling_single_line();
                 editor.set_text(&code);
                 editor
             });
@@ -716,7 +717,13 @@ impl Root {
                                 .text_color(color("--text-muted"))
                                 .child("discord.gg/"),
                         )
-                        .children(vanity_field.map(|field| div().flex_1().child(field))),
+                        .children(vanity_field.map(|field| {
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .child(field)
+                        })),
                 )
                 .when(!state.saved.vanity.is_empty(), |this| {
                     this.child(

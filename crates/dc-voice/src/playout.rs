@@ -9,6 +9,7 @@
 use crate::dave::MAX_PARTICIPANTS;
 use crate::mixer::{Mixer, Report, SpeakerStatsSnapshot};
 use crate::neteq::{NetEq, OUTPUT_SIZE};
+use crate::rtp::MAX_OPUS_PACKET;
 use crate::{Frame, Stereo};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -39,7 +40,7 @@ pub(crate) struct IngressPacket {
     pub sequence: u16,
     pub timestamp: u32,
     pub len: u16,
-    pub opus: [u8; 1275],
+    pub opus: [u8; MAX_OPUS_PACKET],
 }
 
 /// Control messages processed before mixing each 10 ms block. Constructed off-RT so RT never allocates.
@@ -54,6 +55,7 @@ enum PlayoutControl {
         user: u64,
     },
     ClearVoices,
+    ResetVoices,
     SetUserMix {
         user: u64,
         volume: f32,
@@ -105,14 +107,14 @@ impl PlayoutIngress {
         timestamp: u32,
         opus: &[u8],
     ) {
-        if opus.is_empty() || opus.len() > 1275 {
+        if opus.is_empty() || opus.len() > MAX_OPUS_PACKET {
             return;
         }
         if self.packets.len() >= INGRESS_PACKET_CAP {
             let _ = self.packets.pop_front();
             self.dropped_packets += 1;
         }
-        let mut buf = [0u8; 1275];
+        let mut buf = [0u8; MAX_OPUS_PACKET];
         buf[..opus.len()].copy_from_slice(opus);
         self.packets.push_back(IngressPacket {
             stream_owner,
@@ -153,6 +155,9 @@ impl PlayoutIngress {
 struct RosterShadow {
     ssrc_to_user: HashMap<u32, u64>,
     user_to_ssrc: HashMap<u64, u32>,
+    session_gen: u64,
+    stream_gens: HashMap<u64, u64>,
+    next_stream_gen: u64,
 }
 
 /// Non-allocating snapshot copied periodically off the playback path for telemetry and logging.
@@ -250,6 +255,11 @@ impl PlayoutCore {
             PlayoutControl::ClearVoices => {
                 self.voice_mixer.clear();
                 self.speaking_mask.store(0, Ordering::Release);
+            }
+            PlayoutControl::ResetVoices => {
+                self.voice_mixer.remove_all_with(retire);
+                self.speaking_mask.store(0, Ordering::Release);
+                self.slot_occupied.store(0, Ordering::Release);
             }
             PlayoutControl::SetUserMix {
                 user,
@@ -636,16 +646,46 @@ impl CallPlayout {
             .copied()
     }
 
-    pub(crate) fn announce(&self, user: u64, ssrc: u32) -> Result<(), &'static str> {
+    pub(crate) fn known_ssrc_count(&self) -> usize {
+        self.roster
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ssrc_to_user
+            .len()
+    }
+
+    pub(crate) fn is_current_session(&self, generation: u64) -> bool {
+        self.roster
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .session_gen
+            == generation
+    }
+
+    pub(crate) fn announce_for(
+        &self,
+        generation: u64,
+        user: u64,
+        ssrc: u32,
+    ) -> Result<bool, &'static str> {
         self.reap_garbage();
+        // Hold `roster` across the `ingress` push (lock order: roster -> mix_shadow -> ingress)
+        // so `begin_session` cannot interleave and leave `voice_mixer` out of sync with `roster`.
         let mut roster = self.roster.lock().unwrap_or_else(|e| e.into_inner());
+        if roster.session_gen != generation {
+            return Ok(false);
+        }
+        // SSRC 0 is never a real media stream (modules 31595, 510098 `createUser`, 695212 `UPDATE_SSRC`).
+        if ssrc == 0 {
+            return Ok(true);
+        }
         if let Some(&owner) = roster.ssrc_to_user.get(&ssrc)
             && owner != user
         {
             return Err("Voice SSRC belongs to another participant");
         }
         if roster.user_to_ssrc.get(&user).copied() == Some(ssrc) {
-            return Ok(());
+            return Ok(true);
         }
         if !roster.user_to_ssrc.contains_key(&user)
             && roster.user_to_ssrc.len() >= MAX_PARTICIPANTS - 1
@@ -657,7 +697,6 @@ impl CallPlayout {
             roster.ssrc_to_user.remove(&old_ssrc);
         }
         roster.ssrc_to_user.insert(ssrc, user);
-        drop(roster);
 
         let saved_mix = self
             .mix_shadow
@@ -678,30 +717,107 @@ impl CallPlayout {
                 muted,
             });
         }
-        Ok(())
+        Ok(true)
     }
 
-    pub(crate) fn remove(&self, user: u64) {
+    #[cfg(test)]
+    pub(crate) fn announce(&self, user: u64, ssrc: u32) -> Result<(), &'static str> {
+        self.announce_for(0, user, ssrc).map(|_| ())
+    }
+
+    pub(crate) fn remove_for(&self, generation: u64, user: u64) -> bool {
         self.reap_garbage();
         let mut roster = self.roster.lock().unwrap_or_else(|e| e.into_inner());
+        if roster.session_gen != generation {
+            return false;
+        }
         if let Some(ssrc) = roster.user_to_ssrc.remove(&user) {
             roster.ssrc_to_user.remove(&ssrc);
         }
-        drop(roster);
-
         self.ingress
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push_control(PlayoutControl::RemoveVoice { user });
+        true
     }
 
-    pub(crate) fn clear(&self) {
+    #[cfg(test)]
+    pub(crate) fn remove(&self, user: u64) {
+        let _ = self.remove_for(0, user);
+    }
+
+    pub(crate) fn clear_for(&self, generation: u64) -> bool {
         self.reap_garbage();
+        let roster = self.roster.lock().unwrap_or_else(|e| e.into_inner());
+        if roster.session_gen != generation {
+            return false;
+        }
         self.speaking_mask.store(0, Ordering::Release);
         self.ingress
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push_control(PlayoutControl::ClearVoices);
+        true
+    }
+
+    /// Clears voice playout for a Stage v0 -> v1 encryption switch, also dropping pre-switch
+    /// voice packets still queued in `ingress.packets` before the audio callback drains them.
+    /// Watched stream packets remain untouched.
+    pub(crate) fn clear_for_switch(&self, generation: u64) -> bool {
+        self.reap_garbage();
+        let roster = self.roster.lock().unwrap_or_else(|e| e.into_inner());
+        if roster.session_gen != generation {
+            return false;
+        }
+        self.speaking_mask.store(0, Ordering::Release);
+        let mut ing = self.ingress.lock().unwrap_or_else(|e| e.into_inner());
+        ing.packets.retain(|p| p.stream_owner.is_some());
+        ing.push_control(PlayoutControl::ClearVoices);
+        true
+    }
+
+    fn reset_voices_locked(&self, roster: &mut RosterShadow) {
+        roster.ssrc_to_user.clear();
+        roster.user_to_ssrc.clear();
+        self.speaking_mask.store(0, Ordering::Release);
+        self.slot_occupied.store(0, Ordering::Release);
+        let mut ing = self.ingress.lock().unwrap_or_else(|e| e.into_inner());
+        ing.packets.retain(|p| p.stream_owner.is_some());
+        ing.controls.retain(|c| {
+            !matches!(
+                c,
+                PlayoutControl::AnnounceVoice { .. }
+                    | PlayoutControl::RemoveVoice { .. }
+                    | PlayoutControl::ClearVoices
+                    | PlayoutControl::ResetVoices
+                    | PlayoutControl::SetUserClips { .. }
+            )
+        });
+        ing.push_control(PlayoutControl::ResetVoices);
+    }
+
+    /// Starts a new voice session on this playout: clears the voice SSRC roster, speaking slots,
+    /// and queued voice decoders while keeping per-user mix (volume/mute) and watched streams.
+    /// Returns a generation token so an earlier session's drop cannot clear this session's state.
+    pub(crate) fn begin_session(&self) -> u64 {
+        self.reap_garbage();
+        let mut roster = self.roster.lock().unwrap_or_else(|e| e.into_inner());
+        roster.session_gen = roster.session_gen.wrapping_add(1).max(1);
+        let generation = roster.session_gen;
+        self.reset_voices_locked(&mut roster);
+        generation
+    }
+
+    /// Ends the voice session identified by `generation`. Returns `false` without touching playout
+    /// when a newer session has already begun.
+    pub(crate) fn end_session(&self, generation: u64) -> bool {
+        self.reap_garbage();
+        let mut roster = self.roster.lock().unwrap_or_else(|e| e.into_inner());
+        if roster.session_gen != generation {
+            return false;
+        }
+        self.reset_voices_locked(&mut roster);
+        true
     }
 
     pub(crate) fn set_user_mix(&self, user: u64, volume: f32, muted: bool) {
@@ -739,11 +855,21 @@ impl CallPlayout {
         }
     }
 
-    pub(crate) fn set_user_clips(&self, user: u64, allow: bool) {
+    pub(crate) fn set_user_clips_for(&self, generation: u64, user: u64, allow: bool) -> bool {
+        let roster = self.roster.lock().unwrap_or_else(|e| e.into_inner());
+        if roster.session_gen != generation {
+            return false;
+        }
         self.ingress
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push_control(PlayoutControl::SetUserClips { user, allow });
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_user_clips(&self, user: u64, allow: bool) {
+        let _ = self.set_user_clips_for(0, user, allow);
     }
 
     #[cfg(test)]
@@ -770,17 +896,86 @@ impl CallPlayout {
         while urx.pop().is_ok() {}
     }
 
-    pub(crate) fn push_packet(&self, ssrc: u32, sequence: u16, timestamp: u32, opus: &[u8]) {
+    pub(crate) fn push_packet_for(
+        &self,
+        generation: u64,
+        ssrc: u32,
+        sequence: u16,
+        timestamp: u32,
+        opus: &[u8],
+    ) -> bool {
+        let roster = self.roster.lock().unwrap_or_else(|e| e.into_inner());
+        if roster.session_gen != generation {
+            return false;
+        }
         self.ingress
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push_packet(None, ssrc, sequence, timestamp, opus);
+        true
     }
 
-    pub(crate) fn announce_stream(&self, owner: u64, ssrc: u32, volume: f32) {
+    #[cfg(test)]
+    pub(crate) fn push_packet(&self, ssrc: u32, sequence: u16, timestamp: u32, opus: &[u8]) {
+        let _ = self.push_packet_for(0, ssrc, sequence, timestamp, opus);
+    }
+
+    fn reset_stream_locked(&self, owner: u64) {
+        let mut ing = self.ingress.lock().unwrap_or_else(|e| e.into_inner());
+        ing.packets.retain(|p| p.stream_owner != Some(owner));
+        ing.controls.retain(|c| {
+            !matches!(
+                c,
+                PlayoutControl::AnnounceStream { owner: o, .. }
+                    | PlayoutControl::RemoveStream { owner: o }
+                    | PlayoutControl::ClearStream { owner: o }
+                    if *o == owner
+            )
+        });
+        ing.push_control(PlayoutControl::RemoveStream { owner });
+    }
+
+    /// Starts a new watched stream session for `owner`, resetting any queued stream controls and
+    /// packets for `owner` while returning a generation token that refuses older connections.
+    pub(crate) fn begin_stream_session(&self, owner: u64) -> u64 {
         self.reap_garbage();
+        let mut roster = self.roster.lock().unwrap_or_else(|e| e.into_inner());
+        roster.next_stream_gen = roster.next_stream_gen.wrapping_add(1).max(1);
+        let generation = roster.next_stream_gen;
+        roster.stream_gens.insert(owner, generation);
+        self.reset_stream_locked(owner);
+        generation
+    }
+
+    /// Ends the watched stream session for `owner` if `generation` is still current.
+    pub(crate) fn end_stream_session(&self, owner: u64, generation: u64) -> bool {
+        self.reap_garbage();
+        let mut roster = self.roster.lock().unwrap_or_else(|e| e.into_inner());
+        if roster.stream_gens.get(&owner).copied() != Some(generation) {
+            return false;
+        }
+        roster.stream_gens.remove(&owner);
+        self.reset_stream_locked(owner);
+        true
+    }
+
+    pub(crate) fn announce_stream_for(
+        &self,
+        generation: u64,
+        owner: u64,
+        ssrc: u32,
+        volume: f32,
+    ) -> bool {
+        self.reap_garbage();
+        let roster = self.roster.lock().unwrap_or_else(|e| e.into_inner());
+        if roster.stream_gens.get(&owner).copied().unwrap_or(0) != generation {
+            return false;
+        }
+        if ssrc == 0 {
+            return true;
+        }
         let Ok(neteq) = Mixer::new_speaker_decoder(true) else {
-            return;
+            return false;
         };
         let decoder = PreparedDecoder(neteq);
         self.ingress
@@ -792,29 +987,64 @@ impl CallPlayout {
                 volume,
                 decoder,
             });
+        true
     }
 
-    pub(crate) fn remove_stream(&self, owner: u64) {
+    #[cfg(test)]
+    pub(crate) fn announce_stream(&self, owner: u64, ssrc: u32, volume: f32) {
+        let _ = self.announce_stream_for(0, owner, ssrc, volume);
+    }
+
+    pub(crate) fn remove_stream_for(&self, generation: u64, owner: u64) -> bool {
         self.reap_garbage();
+        let roster = self.roster.lock().unwrap_or_else(|e| e.into_inner());
+        if roster.stream_gens.get(&owner).copied().unwrap_or(0) != generation {
+            return false;
+        }
         self.ingress
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push_control(PlayoutControl::RemoveStream { owner });
+        true
     }
 
-    pub(crate) fn clear_stream(&self, owner: u64) {
+    pub(crate) fn clear_stream_for(&self, generation: u64, owner: u64) -> bool {
+        let roster = self.roster.lock().unwrap_or_else(|e| e.into_inner());
+        if roster.stream_gens.get(&owner).copied().unwrap_or(0) != generation {
+            return false;
+        }
         self.ingress
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push_control(PlayoutControl::ClearStream { owner });
+        true
     }
 
-    pub(crate) fn clear_all_streams(&self) {
+    /// Clears watched stream `owner` for a Stage v0 -> v1 encryption switch, also dropping
+    /// pre-switch packets for `owner` still queued in `ingress.packets` before the audio callback
+    /// drains them. Voice packets and other streams remain untouched.
+    pub(crate) fn clear_stream_for_switch(&self, generation: u64, owner: u64) -> bool {
+        let roster = self.roster.lock().unwrap_or_else(|e| e.into_inner());
+        if roster.stream_gens.get(&owner).copied().unwrap_or(0) != generation {
+            return false;
+        }
+        let mut ing = self.ingress.lock().unwrap_or_else(|e| e.into_inner());
+        ing.packets.retain(|p| p.stream_owner != Some(owner));
+        ing.push_control(PlayoutControl::ClearStream { owner });
+        true
+    }
+
+    pub(crate) fn clear_all_streams_for(&self, generation: u64) -> bool {
         self.reap_garbage();
+        let roster = self.roster.lock().unwrap_or_else(|e| e.into_inner());
+        if roster.session_gen != generation {
+            return false;
+        }
         self.ingress
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push_control(PlayoutControl::ClearAllStreams);
+        true
     }
 
     pub(crate) fn set_stream_volume(&self, owner: u64, volume: f32) {
@@ -824,6 +1054,27 @@ impl CallPlayout {
             .push_control(PlayoutControl::SetStreamVolume { owner, volume });
     }
 
+    pub(crate) fn push_stream_packet_for(
+        &self,
+        generation: u64,
+        owner: u64,
+        ssrc: u32,
+        sequence: u16,
+        timestamp: u32,
+        opus: &[u8],
+    ) -> bool {
+        let roster = self.roster.lock().unwrap_or_else(|e| e.into_inner());
+        if roster.stream_gens.get(&owner).copied().unwrap_or(0) != generation {
+            return false;
+        }
+        self.ingress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_packet(Some(owner), ssrc, sequence, timestamp, opus);
+        true
+    }
+
+    #[cfg(test)]
     pub(crate) fn push_stream_packet(
         &self,
         owner: u64,
@@ -832,10 +1083,7 @@ impl CallPlayout {
         timestamp: u32,
         opus: &[u8],
     ) {
-        self.ingress
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push_packet(Some(owner), ssrc, sequence, timestamp, opus);
+        let _ = self.push_stream_packet_for(0, owner, ssrc, sequence, timestamp, opus);
     }
 
     /// Populates `out` with currently speaking user IDs read lock-free from the `AtomicU64` slot bitmask.
@@ -979,6 +1227,31 @@ mod tests {
                 out[..n].to_vec()
             })
             .collect()
+    }
+
+    /// A sender at Opus's top rate (patched clients send 512 kb/s stereo) fills a 20 ms packet with 1276 bytes: the
+    /// longest frame, 1275, and the byte that names its kind.
+    #[test]
+    fn a_speaker_at_the_top_opus_rate_is_heard() {
+        let mut encoder = Encoder::new(48_000, Channels::Stereo, Application::Audio).unwrap();
+        encoder.set_bitrate(opus2::Bitrate::Max).unwrap();
+        encoder.set_vbr(false).unwrap();
+        let playout = CallPlayout::new(Arc::new(AtomicU32::new(0)));
+        playout.announce(1, 11).unwrap();
+        for k in 0..50usize {
+            let pcm: Stereo = std::array::from_fn(|i| {
+                ((k * 960 + i / 2) as f32 * 0.05).sin() * 0.3
+            });
+            let mut out = [0u8; 1500];
+            let n = encoder.encode_float(&pcm, &mut out).unwrap();
+            assert_eq!(n, 1276);
+            playout.push_packet(11, k as u16, (k * 960) as u32, &out[..n]);
+            let _ = playout.pull_20ms(true);
+        }
+        let report = playout.take_voice_report();
+        assert_eq!(report.since.packets_received, 50);
+        let level = report.mix.db();
+        assert!((-18.0..-10.0).contains(&level), "mix level {level}");
     }
 
     #[test]
@@ -1222,5 +1495,196 @@ mod tests {
                 "0% user volume must remain silent even after 320 queued mix controls"
             );
         }
+    }
+
+    #[test]
+    fn announcing_zero_ssrc_keeps_known_ssrc_and_never_collides() {
+        let playout = CallPlayout::new(Arc::new(AtomicU32::new(0)));
+        playout.announce(1, 1001).unwrap();
+        // Op 5 with ssrc == 0 must not overwrite the known SSRC or claim 0 for user 1.
+        playout.announce(1, 0).unwrap();
+        assert_eq!(playout.user_for_ssrc(1001), Some(1));
+        assert_eq!(playout.user_for_ssrc(0), None);
+        // A second user announcing ssrc == 0 must not collide with user 1.
+        playout.announce(2, 0).unwrap();
+        assert_eq!(playout.user_for_ssrc(1001), Some(1));
+        assert_eq!(playout.user_for_ssrc(0), None);
+    }
+
+    #[test]
+    fn stale_session_roster_changes_are_refused_for_calls_and_streams() {
+        let playout = CallPlayout::new(Arc::new(AtomicU32::new(0)));
+        let (mut reader, _) = playout.open_reader();
+        let pkts = opus_sine(0.05, 6);
+        let rms = |buf: &[f32]| (buf.iter().map(|s| s * s).sum::<f32>() / buf.len() as f32).sqrt();
+        let mut half = [0.0f32; 960];
+
+        // Voice sessions: gen 2 replaces gen 1.
+        let gen1 = playout.begin_session();
+        assert_eq!(playout.announce_for(gen1, 10, 1001), Ok(true));
+        let gen2 = playout.begin_session();
+        assert_eq!(playout.announce_for(gen2, 20, 1001), Ok(true));
+
+        // Every roster mutation from older gen 1 must be refused without touching gen 2.
+        assert_eq!(playout.announce_for(gen1, 10, 1001), Ok(false));
+        assert_eq!(playout.announce_for(gen1, 10, 2002), Ok(false));
+        assert!(!playout.remove_for(gen1, 20));
+        assert!(!playout.clear_for(gen1));
+        assert!(!playout.set_user_clips_for(gen1, 20, true));
+        assert!(!playout.clear_all_streams_for(gen1));
+        assert!(!playout.push_packet_for(gen1, 1001, 0, 0, &pkts[0]));
+        assert!(!playout.end_session(gen1));
+
+        assert_eq!(playout.user_for_ssrc(1001), Some(20));
+        assert_eq!(playout.user_for_ssrc(2002), None);
+        for (i, p) in pkts.iter().enumerate() {
+            assert!(playout.push_packet_for(gen2, 1001, i as u16, i as u32 * 960, p));
+        }
+        let mut voice_rms = 0.0f32;
+        for _ in 0..8 {
+            if reader.pull_10ms(&mut half, true) {
+                voice_rms = voice_rms.max(rms(&half));
+            }
+        }
+        assert!(voice_rms > 0.05, "gen2 voice audio must play (rms={voice_rms})");
+
+        // Stream sessions: sgen 2 replaces sgen 1 for owner 99.
+        let sgen1 = playout.begin_stream_session(99);
+        assert!(playout.announce_stream_for(sgen1, 99, 9901, 1.0));
+        let sgen2 = playout.begin_stream_session(99);
+        assert!(playout.announce_stream_for(sgen2, 99, 9902, 1.0));
+
+        // Older stream generation must be refused on announce, remove, clear, push, and end.
+        assert!(!playout.announce_stream_for(sgen1, 99, 9901, 1.0));
+        assert!(!playout.remove_stream_for(sgen1, 99));
+        assert!(!playout.clear_stream_for(sgen1, 99));
+        assert!(!playout.push_stream_packet_for(sgen1, 99, 9901, 0, 0, &pkts[0]));
+        assert!(!playout.end_stream_session(99, sgen1));
+
+        // Flush voice so only stream 99 audio is measured.
+        assert!(playout.clear_for(gen2));
+        for (i, p) in pkts.iter().enumerate() {
+            assert!(playout.push_stream_packet_for(sgen2, 99, 9902, i as u16, i as u32 * 960, p));
+        }
+        let mut stream_rms = 0.0f32;
+        for _ in 0..20 {
+            if reader.pull_10ms(&mut half, true) {
+                stream_rms = stream_rms.max(rms(&half));
+            }
+        }
+        assert!(stream_rms > 0.05, "sgen2 stream audio must play (rms={stream_rms})");
+        assert_eq!(playout.stats_snapshot().stream_speakers.len(), 1);
+
+        // Ending the current stream session removes it cleanly.
+        assert!(playout.end_stream_session(99, sgen2));
+        for _ in 0..20 {
+            let _ = reader.pull_10ms(&mut half, true);
+        }
+        assert_eq!(playout.stats_snapshot().stream_speakers.len(), 0);
+    }
+
+    #[test]
+    fn clear_for_switch_drops_queued_ingress_packets_while_clear_for_keeps_existing_behavior() {
+        let playout = CallPlayout::new(Arc::new(AtomicU32::new(0)));
+        let (mut reader, _) = playout.open_reader();
+        let pkts = opus_sine(0.05, 6);
+        let rms = |buf: &[f32]| (buf.iter().map(|s| s * s).sum::<f32>() / buf.len() as f32).sqrt();
+        let mut half = [0.0f32; 960];
+
+        let vgen = playout.begin_session();
+        assert_eq!(playout.announce_for(vgen, 10, 1001), Ok(true));
+        let sgen = playout.begin_stream_session(99);
+        assert!(playout.announce_stream_for(sgen, 99, 9901, 1.0));
+        // Drain announce controls into the mixers before queueing test packets.
+        let _ = reader.pull_10ms(&mut half, true);
+
+        // 1. Existing clear_for keeps packets queued in ingress.packets before the callback runs.
+        for (i, p) in pkts.iter().enumerate() {
+            assert!(playout.push_packet_for(vgen, 1001, i as u16, i as u32 * 960, p));
+        }
+        assert!(playout.clear_for(vgen));
+        let mut ordinary_rms = 0.0f32;
+        for _ in 0..10 {
+            if reader.pull_10ms(&mut half, true) {
+                ordinary_rms = ordinary_rms.max(rms(&half));
+            }
+        }
+        assert!(
+            ordinary_rms > 0.05,
+            "ordinary clear_for must keep existing behavior (rms={ordinary_rms})"
+        );
+        // Drain mixer back to silence.
+        assert!(playout.clear_for_switch(vgen));
+        for _ in 0..4 {
+            let _ = reader.pull_10ms(&mut half, true);
+        }
+
+        // 2. clear_for_switch drops queued voice packets without dropping watched stream packets.
+        for (i, p) in pkts.iter().enumerate() {
+            assert!(playout.push_packet_for(vgen, 1001, (i + 20) as u16, (i as u32 + 20) * 960, p));
+            assert!(playout.push_stream_packet_for(
+                sgen,
+                99,
+                9901,
+                i as u16,
+                i as u32 * 960,
+                p
+            ));
+        }
+        assert!(playout.clear_for_switch(vgen));
+        // Remove the stream so we can verify voice alone was dropped first, after checking stream survived.
+        let mut stream_survived_rms = 0.0f32;
+        for _ in 0..12 {
+            if reader.pull_10ms(&mut half, true) {
+                stream_survived_rms = stream_survived_rms.max(rms(&half));
+            }
+        }
+        assert!(
+            stream_survived_rms > 0.05,
+            "clear_for_switch must preserve watched stream audio (rms={stream_survived_rms})"
+        );
+        assert!(playout.clear_stream_for_switch(sgen, 99));
+        for _ in 0..4 {
+            let _ = reader.pull_10ms(&mut half, true);
+        }
+
+        // Voice packets queued right before clear_for_switch produce pure silence.
+        for (i, p) in pkts.iter().enumerate() {
+            assert!(playout.push_packet_for(vgen, 1001, (i + 40) as u16, (i as u32 + 40) * 960, p));
+        }
+        assert!(playout.clear_for_switch(vgen));
+        let mut voice_after_switch_rms = 0.0f32;
+        for _ in 0..12 {
+            if reader.pull_10ms(&mut half, true) {
+                voice_after_switch_rms = voice_after_switch_rms.max(rms(&half));
+            }
+        }
+        assert!(
+            voice_after_switch_rms < 1e-4,
+            "clear_for_switch must drop queued voice ingress packets (rms={voice_after_switch_rms})"
+        );
+
+        // 3. clear_stream_for_switch drops queued stream packets for owner while preserving voice.
+        for (i, p) in pkts.iter().enumerate() {
+            assert!(playout.push_stream_packet_for(
+                sgen,
+                99,
+                9901,
+                (i + 20) as u16,
+                (i as u32 + 20) * 960,
+                p
+            ));
+        }
+        assert!(playout.clear_stream_for_switch(sgen, 99));
+        let mut stream_after_switch_rms = 0.0f32;
+        for _ in 0..12 {
+            if reader.pull_10ms(&mut half, true) {
+                stream_after_switch_rms = stream_after_switch_rms.max(rms(&half));
+            }
+        }
+        assert!(
+            stream_after_switch_rms < 1e-4,
+            "clear_stream_for_switch must drop queued stream ingress packets (rms={stream_after_switch_rms})"
+        );
     }
 }

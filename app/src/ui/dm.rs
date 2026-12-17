@@ -400,7 +400,7 @@ impl Root {
                     Tone::Secondary,
                     true,
                 )
-                .on_click(cx.listener(move |this, _, _, cx| this.set_relationship(id, None, cx)))
+                .on_click(cx.listener(move |this, _, _, cx| this.set_relationship(id, false, cx)))
                 .into_any_element(),
             ),
             // Not in the pinned client: CancelFriendRequest's button (`plugin_hooks.rs`).
@@ -411,7 +411,7 @@ impl Root {
                     Tone::CriticalPrimary,
                     true,
                 )
-                .on_click(cx.listener(move |this, _, _, cx| this.set_relationship(id, None, cx)))
+                .on_click(cx.listener(move |this, _, _, cx| this.set_relationship(id, false, cx)))
                 .into_any_element(),
             ),
             4 => list.push(
@@ -430,7 +430,7 @@ impl Root {
                     Tone::Primary,
                     true,
                 )
-                .on_click(cx.listener(move |this, _, _, cx| this.set_relationship(id, Some(0), cx)))
+                .on_click(cx.listener(move |this, _, _, cx| this.add_friend(id, super::relationship_write::location::DM_CHANNEL, cx)))
                 .into_any_element(),
             ),
         }
@@ -438,7 +438,7 @@ impl Root {
             list.push(
                 small_button("welcome-block", dc_intl::tr("Block"), Tone::Secondary, true)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_relationship(id, Some(2), cx);
+                        this.set_relationship(id, true, cx);
                         this.show_success_toast(dc_intl::t!("XXPrIs", username = &name), cx);
                     }))
                     .into_any_element(),
@@ -556,8 +556,17 @@ impl Root {
     /// Module 117096 `tK`: the "Wave to say hi!" button shows under a join message of a server when the account may
     /// send here (not a media post, not a locked archived thread it cannot manage), has passed the rules screening,
     /// the newcomer is not a bot, and the server does not suppress join replies.
-    fn welcome_cta_shown(&self, message: &Message) -> bool {
-        let (Some(guild), Some(channel)) = (self.current_guild(), self.current_channel()) else {
+    pub(super) fn welcome_cta_shown(&self, message: &Message) -> bool {
+        // Search can show a join from a different channel. A writable channel
+        // underneath the results must not grant permission to wave there.
+        let Some(guild) = self.stores.guild_of_channel(message.channel_id) else {
+            return false;
+        };
+        let Some(channel) = guild
+            .channels
+            .iter()
+            .find(|channel| channel.id == message.channel_id)
+        else {
             return false;
         };
         let send = self.can_in_channel(channel, dc_state::permissions::SEND_MESSAGES);
@@ -594,7 +603,8 @@ impl Root {
             false,
             cx,
         );
-        let (channel, guild, reply_to) = (message.channel_id, self.guild, message.id);
+        let (channel, reply_to) = (message.channel_id, message.id);
+        let guild = self.stores.guild_of_channel(channel).map(|guild| guild.id);
         Some(
             div()
                 .pb(px(2.))
@@ -693,21 +703,18 @@ impl Root {
             .track(&[sticker], super::picker::now_ms());
     }
 
-    /// `getSystemMessageUserJoin` in module 779014: one of thirteen lines, picked by the message's snowflake time
-    /// modulo 13, as (before, after) around the name.
-    pub(super) fn join_line(message: &Message) -> (String, String) {
+    /// Module 779014 picks one of thirteen lines by snowflake time. Module
+    /// 117096 uses a separate line for an app and the person who added it.
+    fn join_key(id: Id, bot: bool, has_actor: bool) -> &'static str {
+        if bot {
+            return if has_actor { "/qIck6" } else { "LlJum4" };
+        }
         const LINES: [&str; 13] = [
             "0cuj7l", "MuW+CN", "osqpHX", "5ToSh2", "JEB8ps", "pkOV5T", "kRb1J+", "EmKLY+",
             "rPtBnb", "5B/ekS", "ESNC3Y", "Iw6d8w", "WecSZ/",
         ];
-        let timestamp = (message.id >> 22) + 1_420_070_400_000;
-        let key = LINES[(timestamp % LINES.len() as u64) as usize];
-        // The message around its `usernameHook`, split where the name goes.
-        let text = dc_intl::format(key, &[("username", "\u{1}".into())]);
-        match text.split_once('\u{1}') {
-            Some((before, after)) => (before.to_owned(), after.to_owned()),
-            None => (text, String::new()),
-        }
+        let timestamp = (id >> 22) + 1_420_070_400_000;
+        LINES[(timestamp % LINES.len() as u64) as usize]
     }
 
     /// THREAD_CREATED: "name started a thread: **thread**. See all **threads**." and the thread's card
@@ -867,34 +874,105 @@ impl Root {
             .into_any_element()
     }
 
-    /// USER_JOIN's line with the green arrow in the gutter.
-    fn join_message_line(&self, message: &Message, cx: &mut Context<Self>) -> AnyElement {
-        let (before, after) = Self::join_line(message);
-        div()
+    pub(super) fn join_arrow(&self) -> AnyElement {
+        if let Some(image) = self.images.get("inbox:join") {
+            img(image.clone()).size(px(16.)).into_any_element()
+        } else {
+            icon("arrow_large_right", 16., "--status-positive").into_any_element()
+        }
+    }
+
+    /// Shared by chat, search and unread cards. Keep localized text on the
+    /// correct side of each interactive name, even when the user left.
+    pub(super) fn join_message_line(
+        &self,
+        message: &Message,
+        scope: &'static str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let author = &message.author;
+        let guild = self
+            .stores
+            .guild_of_channel(message.channel_id)
+            .map(|guild| guild.id)
+            .or(self.guild);
+        let actor = message
+            .extra
+            .actor_id
+            .and_then(|id| self.stores.users.get(&id));
+        let key = Self::join_key(message.id, author.bot, actor.is_some());
+        let user = if author.bot {
+            actor.unwrap_or(author)
+        } else {
+            author
+        };
+        let runs = dc_intl::format_runs(
+            key,
+            &[
+                ("username", user.username.as_str().into()),
+                ("appName", author.username.as_str().into()),
+            ],
+        );
+        let mut line = div()
             .py(px(2.))
             .flex()
             .flex_wrap()
+            .items_center()
             .line_height(px(22.))
-            .text_color(color("--channels-default"))
-            .child(spaced(&before))
-            .child(self.system_username_in(
-                format!("join-name-{}", message.id),
-                self.stores
-                    .guild_of_channel(message.channel_id)
-                    .map(|guild| guild.id)
-                    .or(self.guild),
-                &message.author,
-                cx,
-            ))
-            .child(spaced(&after))
-            .child(
-                div()
-                    .ml(px(4.))
-                    .text_size(px(12.))
-                    .font_weight(FontWeight(500.))
-                    .child(header_time(message.local_time(), chrono::Local::now())),
-            )
-            .into_any_element()
+            .text_color(color("--channels-default"));
+        let mut runs = runs.into_iter().peekable();
+        while let Some((text, tag)) = runs.next() {
+            let (who, name_key) = match tag.as_deref() {
+                Some("usernameHook") => (user, "name"),
+                Some("appNameHook") => (author, "app"),
+                _ => {
+                    // A search card is narrow. Let individual words wrap
+                    // rather than pushing an entire sentence down a line.
+                    line = line.children(
+                        text.split_inclusive(' ')
+                            .map(|word| div().child(spaced(word))),
+                    );
+                    continue;
+                }
+            };
+            let tag = super::message_header::app_tag(who.bot, who.flags | who.public_flags, false);
+            let mut name = div()
+                .flex()
+                .items_center()
+                .child(self.system_username_in(
+                    format!("{scope}-{name_key}-{}", message.id),
+                    guild,
+                    who,
+                    cx,
+                ))
+                .children(tag.map(|tag| {
+                    div()
+                        .ml(px(4.))
+                        .child(self.app_tag_chip(tag, message.id, cx))
+                }));
+            // Keep punctuation with the name, e.g. "Welcome, Ada.".
+            if let Some((suffix, None)) = runs.peek_mut() {
+                let end = suffix
+                    .find(|c: char| {
+                        !c.is_ascii_punctuation()
+                            && !"\u{3002}\u{3001}\u{ff01}\u{ff1f}\u{2026}\u{061f}".contains(c)
+                    })
+                    .unwrap_or(suffix.len());
+                if end != 0 {
+                    name = name.child(suffix.drain(..end).collect::<String>());
+                }
+            }
+            line = line.child(name);
+        }
+        line.child(
+            div()
+                .ml(px(4.))
+                .text_size(px(12.))
+                .font_weight(FontWeight(500.))
+                .text_color(color("--text-muted"))
+                .child(header_time(message.local_time(), chrono::Local::now())),
+        )
+        .into_any_element()
     }
 
     pub(super) fn system_message(&self, message: &Message, cx: &mut Context<Self>) -> AnyElement {
@@ -928,14 +1006,7 @@ impl Root {
                             .when(message.kind != USER_JOIN, |this| {
                                 this.child(icon(icon_name, 18., tint))
                             })
-                            .when(message.kind == USER_JOIN, |this| {
-                                this.children(
-                                    self.images
-                                        .get("inbox:join")
-                                        .cloned()
-                                        .map(|image| img(image).size(px(16.))),
-                                )
-                            }),
+                            .when(message.kind == USER_JOIN, |this| this.child(self.join_arrow())),
                     )
                     .when(message.kind == CHANNEL_PINNED_MESSAGE, |this| {
                         this.child(self.pin_notice(message, cx))
@@ -944,7 +1015,7 @@ impl Root {
                         this.child(self.thread_created_line(message, cx))
                     })
                     .when(message.kind == USER_JOIN, |this| {
-                        this.child(self.join_message_line(message, cx))
+                        this.child(self.join_message_line(message, "join", cx))
                             .children(self.welcome_cta(message, cx))
                     })
                     .when(
@@ -986,7 +1057,44 @@ impl Root {
 
 #[cfg(test)]
 mod tests {
-    use super::welcome_sticker;
+    use super::{Root, welcome_sticker};
+
+    #[test]
+    fn all_join_lines_have_a_name_and_localized_text_even_with_no_content() {
+        let mut keys = std::collections::HashSet::new();
+        for tick in 0..13 {
+            let key = Root::join_key(tick << 22, false, false);
+            keys.insert(key);
+            let runs = dc_intl::format_runs(key, &[("username", "member".into())]);
+            assert_eq!(
+                runs.iter()
+                    .filter(|(_, tag)| tag.as_deref() == Some("usernameHook"))
+                    .count(),
+                1
+            );
+            assert!(
+                runs.iter()
+                    .any(|(text, tag)| tag.is_none() && !text.trim().is_empty())
+            );
+        }
+        assert_eq!(keys.len(), 13);
+        for has_actor in [false, true] {
+            let key = Root::join_key(1, true, has_actor);
+            let runs = dc_intl::format_runs(
+                key,
+                &[("username", "member".into()), ("appName", "app".into())],
+            );
+            assert!(
+                runs.iter()
+                    .any(|(_, tag)| tag.as_deref() == Some("appNameHook"))
+            );
+            assert_eq!(
+                runs.iter()
+                    .any(|(_, tag)| tag.as_deref() == Some("usernameHook")),
+                has_actor
+            );
+        }
+    }
 
     #[test]
     fn the_wave_sticker_is_module_117096s_pick() {

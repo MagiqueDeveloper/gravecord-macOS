@@ -304,8 +304,16 @@ impl Root {
             input.set_keeps_text(true);
             input.set_reports_all_edits(true);
             input.set_max_utf16(REASON_LIMIT);
-            if kind != Kind::Nickname {
+            if kind == Kind::Nickname {
+                input.set_scrolling_single_line();
+            } else {
+                let rows = match kind {
+                    Kind::Kick => 2.,
+                    Kind::Ban => 5.,
+                    _ => 4.,
+                };
                 input.set_enter_inserts_newline(true);
+                input.set_max_height(px(rows * 21.));
             }
             if kind == Kind::Timeout {
                 input.set_placeholder(
@@ -386,7 +394,7 @@ impl Root {
             route: format!("/channels/{channel}/invites"),
             body: Some(json!({
                 "validate": null,
-                "max_age": 2_592_000,
+                "max_age": 604_800,
                 "max_uses": 0,
                 "target_type": null,
                 "temporary": false,
@@ -704,7 +712,9 @@ impl Root {
             }))
             .rule(crate::ui::motion::Rule::TextField)
             .when(line, |d| {
-                d.px(px(if focused { 10. } else { 11. }))
+                d.min_w(px(0.))
+                    .overflow_hidden()
+                    .px(px(if focused { 10. } else { 11. }))
                     .flex()
                     .items_center()
             })

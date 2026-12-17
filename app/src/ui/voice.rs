@@ -324,6 +324,7 @@ impl Root {
     /// hub and playout that running Go Live streams were given (a fresh one left their sound on a playout no longer
     /// played).
     fn open_call_with(&mut self, guild: Id, channel: Id, controls: dc_voice::Controls) {
+        self.clips_stop_mic();
         controls.set_self_mute(self.engine_mute());
         controls.set_self_deaf(self.self_deaf);
         self.give_call_the_mix(&controls);
@@ -483,6 +484,7 @@ impl Root {
     /// for frames of the in-call screens. Nothing leaves the process.
     #[cfg(feature = "capture")]
     pub(super) fn fake_dm_call(&mut self, channel: Id, cx: &mut Context<Self>) {
+        self.clips_stop_mic();
         let rtc_users = self.fake_call_rtc_users(0, channel);
         self.call = Some(Call {
             stats: Default::default(),
@@ -516,6 +518,7 @@ impl Root {
     /// process (`ch call <channel>`).
     #[cfg(feature = "capture")]
     pub(super) fn fake_guild_call(&mut self, guild: Id, channel: Id) {
+        self.clips_stop_mic();
         let rtc_users = self.fake_call_rtc_users(guild, channel);
         let dave_version = u16::from(!self.is_stage_voice_channel(guild, channel));
         self.call = Some(Call {
@@ -620,6 +623,12 @@ impl Root {
         }
     }
 
+    /// The account session ends while in a call: `CONNECTION_CLOSED` after `LOGOUT` destroys the RTC connection
+    /// (module 495867 `w()`). No voice state is sent from here; the gateway sends its leave as it shuts down.
+    pub(super) fn end_voice_for_session_end(&mut self, cx: &mut Context<Self>) {
+        self.end_voice(false, cx);
+    }
+
     /// Ends the call here; `tell` sends the voice state that leaves the channel.
     #[track_caller]
     fn end_voice(&mut self, tell: bool, cx: &mut Context<Self>) {
@@ -666,6 +675,7 @@ impl Root {
         self.close_rtc_debug(cx);
         super::voice_panel::rtc_debug::clear_live_rtc_stats(cx);
         self.sync_dm_call_idle_timer(cx);
+        self.clips_sync_mic(cx);
         self.sync_ptt_hook();
         cx.notify();
     }
@@ -693,6 +703,7 @@ impl Root {
     /// call (`inVoiceChannel` in `Sa`).
     fn after_voice_toggle(&mut self, before: (bool, bool), cx: &mut Context<Self>) {
         super::local_audio::save_self_voice(self.self_mute, self.self_deaf);
+        self.clips_sync_mic_muted();
         // Deafened, nothing the soundboard plays is heard.
         if self.self_deaf {
             self.soundboard_stop();
@@ -874,6 +885,11 @@ impl Root {
             dc_voice::Event::OutboundLoss { percent } => {
                 if let Some(call) = self.call.as_mut() {
                     call.stats.set_loss(percent);
+                }
+            }
+            dc_voice::Event::InboundAudioLoss { percent } => {
+                if let Some(call) = self.call.as_mut() {
+                    call.stats.set_inbound_loss(percent);
                 }
             }
             dc_voice::Event::PrivacyCode(code) => {
@@ -1599,19 +1615,7 @@ impl Root {
                             .top(px(20.))
                             .child(super::icon("voice_member_camera", 14., "--text-strong")),
                     );
-                let icon_cell = if let Some(tip_text) =
-                    super::plugin_hooks::whos_watching::tooltip_text(&self.stores, &info.viewer_ids)
-                {
-                    self.with_tip(
-                        "whos-watching-icon-tip",
-                        Tip::body(Body::Text(tip_text.into()), Side::Top),
-                        icon_box,
-                        cx,
-                    )
-                    .into_any_element()
-                } else {
-                    icon_box.into_any_element()
-                };
+                let icon_cell = self.whos_watching_icon(Some(&info.viewer_ids), icon_box, cx);
                 div()
                     .ml(px(-1.))
                     .h(px(57.))
@@ -1665,9 +1669,9 @@ impl Root {
                     )
                     .child(stop)
             });
+        // A detected game replaces the source card, not the spectators.
         let whos_watching = own_stream
             .as_ref()
-            .filter(|_| self.panel_running_game().is_none())
             .and_then(|info| self.whos_watching_panel(&info.viewer_ids, cx));
         Some(
             div()

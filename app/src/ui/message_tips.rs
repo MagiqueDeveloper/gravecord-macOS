@@ -29,54 +29,86 @@ pub(super) fn stamp_tip(unix: i64) -> Option<Tip> {
     ))
 }
 
+/// The tooltip of an emoji (module 930101, `{delay: 300, position: "top"}` of module 188645).
+pub(super) fn emoji_tip(kind: super::emoji_popout::Kind) -> Tip {
+    Tip::body(Body::MessageEmoji(kind), Side::Top).after(300)
+}
+
 impl Root {
     /// The pointer moved onto a piece that has a tooltip (`Some`), or off every piece of the block `base` (`None`).
-    /// Opens after the tip's delay, closes on leave, as `with_tip` does for elements.
+    /// Opens after the tip's delay, closes on leave, as `with_tip` does for elements. The same report can come again
+    /// after a repaint, and a second copy of the message (search results beside the chat) reports `None` while the
+    /// pointer (`at`) is on the first, so neither may disturb the tip that is open or waiting.
     pub(super) fn message_tip(
         &mut self,
         base: String,
+        window: gpui::WindowId,
         over: Option<(usize, Tip, Bounds<Pixels>)>,
+        at: gpui::Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        let mine = |key: &str| key.starts_with(&base);
+        let mine = |key: &str| {
+            key.strip_prefix(&base)
+                .is_some_and(|rest| rest.starts_with('-'))
+        };
         let Some((piece, tip, anchor)) = over else {
-            if self.tip_pending.as_ref().is_some_and(|key| mine(key)) {
+            if self.tip_pending.as_ref().is_some_and(|pending| {
+                pending.window == window
+                    && mine(&pending.key)
+                    && !pending.anchor.is_some_and(|anchor| anchor.contains(&at))
+            }) {
                 self.tip_pending = None;
             }
-            if self.tip.as_ref().is_some_and(|tip| mine(tip.key())) {
+            if self.tip.as_ref().is_some_and(|tip| {
+                tip.window == Some(window) && mine(tip.key()) && !tip.anchor.contains(&at)
+            }) {
                 self.tip = None;
+                cx.notify();
             }
-            cx.notify();
             return;
         };
-        let key = SharedString::from(format!("{base}-{piece}"));
-        if tip.delay == 0 {
-            self.tip = Some(Active::new(key, tip, anchor));
-            cx.notify();
+        // Module 930101 `shouldShow: !f`: no tooltip while an emoji's popout is open.
+        let covered = matches!(tip.body, Body::MessageEmoji(_)) && self.emoji_popout.is_some();
+        if covered || self.selection.borrow().is_dragging() {
             return;
         }
-        self.tip_pending = Some(key.clone());
-        let wait = tip.delay;
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(wait))
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if this.tip_pending.as_ref() != Some(&key) {
-                    return;
-                }
-                this.tip_pending = None;
-                this.tip = Some(Active::new(key.clone(), tip.clone(), anchor));
-                cx.notify();
-            });
-        })
-        .detach();
+        let key = SharedString::from(format!("{base}-{piece}"));
+        let waiting = self.tip_pending.as_ref().is_some_and(|pending| {
+            pending.window == window && pending.key == key && pending.anchor == Some(anchor)
+        });
+        let open = self.tip.as_ref().is_some_and(|tip| {
+            tip.window == Some(window) && tip.key() == key.as_ref() && tip.anchor == anchor
+        });
+        if waiting || open {
+            return;
+        }
+        if tip.delay == 0 {
+            self.tip_pending = None;
+            self.tip = Some(Active::new(key, tip, anchor).in_window(window));
+            cx.notify();
+        } else {
+            self.delay_tip(key, tip, window, Some(anchor), cx);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_emoji_names_itself_with_colons_after_300ms() {
+        use crate::ui::emoji_popout::Kind;
+        let custom = Kind::Custom {
+            id: 9,
+            name: "wave".into(),
+        };
+        assert_eq!(custom.label(), ":wave:");
+        assert_eq!(Kind::Standard("\u{1f602}".into()).label(), ":joy:");
+        let tip = emoji_tip(custom);
+        assert_eq!(tip.delay, 300);
+        assert!(matches!(tip.body, Body::MessageEmoji(_)));
+    }
 
     #[test]
     fn the_edited_mark_names_the_edit_time_after_the_times_own_delay() {

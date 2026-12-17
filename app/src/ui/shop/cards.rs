@@ -359,7 +359,7 @@ impl Root {
 
     /// Whether the account has Nitro (the Nitro price list applies).
     pub(in crate::ui) fn shop_has_nitro(&self) -> bool {
-        self.premium_wire() == Some(2)
+        self.account_premium_wire() == Some(2)
     }
 
     /// The card's art by product kind: bundle backdrop and cut-out, avatar with its decoration, the nameplate strip on a

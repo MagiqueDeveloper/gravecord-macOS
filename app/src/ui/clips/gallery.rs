@@ -134,6 +134,14 @@ pub(super) fn sections(clips: &[&Clip], now: chrono::DateTime<chrono::Local>) ->
 const PAD: f32 = 24.;
 const GAP: f32 = 20.;
 
+/// Keep one row on each side of the viewport ready for wheel scrolling.
+/// A distant row keeps its exact layout height without building any cards.
+pub(super) fn near_row(y: f32, height: f32, top: f32, viewport: f32) -> bool {
+    let top = top.max(0.);
+    let buffer = height + GAP;
+    y + height > top - buffer && y < top + viewport.max(0.) + buffer
+}
+
 /// Columns for a content width: `max(1, floor((w - 48 + 20) / 340))`.
 pub(super) fn columns(width: f32) -> usize {
     (((width - 2. * PAD + GAP) / 340.).floor() as i64).max(1) as usize
@@ -240,6 +248,40 @@ mod tests {
         let found = games(&library());
         assert_eq!(found.len(), 2);
         assert!(found.iter().all(|game| game.count == 1));
+    }
+
+    #[test]
+    fn lazy_rows_cover_the_viewport_and_one_row_of_slack_for_any_gallery_width() {
+        for width in [342., 720., 1127., 1327.] {
+            let columns = columns(width);
+            let height = tile_height(tile_width(width, columns));
+            for viewport in [320., 640., 1200.] {
+                // Two date sections. The first has the extra auto-clips caption.
+                let starts: Vec<f32> = (0..48)
+                    .map(|i| 66. + (height + GAP) * i as f32 + if i >= 6 { 44. } else { 0. })
+                    .collect();
+                for top in [
+                    0.,
+                    180.,
+                    starts[5],
+                    starts[6] - 13.,
+                    starts[20] + height,
+                    starts[46],
+                ] {
+                    let mut count = 0;
+                    for &y in &starts {
+                        let near = near_row(y, height, top, viewport);
+                        if y < top + viewport && y + height > top {
+                            assert!(near);
+                        }
+                        count += usize::from(near);
+                    }
+                    assert!(count > 0 && count <= (viewport / (height + GAP)).ceil() as usize + 3);
+                }
+            }
+        }
+        assert!(near_row(304., 240., 0., 260.));
+        assert!(!near_row(564., 240., 0., 260.));
     }
 
     #[test]

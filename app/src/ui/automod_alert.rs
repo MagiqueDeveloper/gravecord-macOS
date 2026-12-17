@@ -1,5 +1,6 @@
-//! AutoMod's raid notification in the safety alerts channel (module 117096 `iC` around `ix`, its `raid` card `iE`):
-//! a type 24 message whose embed is `auto_moderation_notification` with `notification_type` `raid` (or none).
+//! AutoMod action cards and safety notifications in chat and search (module 117096).
+//! A type 24 action's author is the moderated member. Its visible sender is AutoMod.
+//! Notifications present a safety update instead of an attributed message.
 //!
 //! The row (cozy) is the system line shell of module 888675 (`mainContainer_q-l2Gj`) with AutoMod's 40px avatar in the
 //! gutter (`/assets/32336875baac6ac1.png`, the gif while hovered), "AutoMod" (`text-brand`, semibold), the SYSTEM tag,
@@ -18,13 +19,10 @@
 //!   then the resolved reason (`Oj` of module 233444, Mark as resolved while none), which opens "What happened?"
 //!   (module 580812).
 //!
-//! GAP: the compact layout (`compact_q-l2Gj`) and the other notification types (`mention_raid`, `activity_alerts_enabled`,
-//! `interaction_blocked`, the fallback) are not drawn here; they keep the ordinary message row.
-
 use super::chat_notices::{Alert, AlertButton, Content, Then};
 use super::modal::Tone;
 use super::{Root, color, icon};
-use dc_state::{Id, Message, message_kinds};
+use dc_state::{Embed, Id, Message};
 use gpui::{AnyElement, Context, FontWeight, IntoElement, SharedString, div, img, prelude::*, px};
 
 const AVATAR: &str = "https://discord.com/assets/32336875baac6ac1.png";
@@ -80,16 +78,80 @@ pub(super) fn raid_fields(message: &Message) -> RaidFields {
     }
 }
 
-/// `de` of module 233444 and the `raid` branch of `ix`: an AutoMod notification whose type is `raid` or unset.
-pub(super) fn is_raid_card(message: &Message) -> bool {
-    message.kind == message_kinds::AUTO_MODERATION_ACTION
-        && message
-            .embeds
-            .iter()
-            .any(|embed| embed.kind == "auto_moderation_notification")
-        && raid_fields(message)
-            .notification_type
-            .is_none_or(|kind| kind == "raid")
+/// The displayed content is the raw description. Only the matched text is
+/// highlighted. The configured keyword may be a wildcard or a label.
+fn field<'a>(embed: &'a Embed, name: &str) -> Option<&'a str> {
+    embed
+        .fields
+        .iter()
+        .find(|f| f.name == name)
+        .map(|f| f.value.as_str())
+        .filter(|s| !s.is_empty())
+}
+
+fn matches_in(text: &str, matched: Option<&str>) -> Vec<std::ops::Range<usize>> {
+    let Some(matched) = matched.filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    text.match_indices(matched)
+        .map(|(start, s)| start..start + s.len())
+        .collect()
+}
+
+/// Module 233444, fu. Missing channel access should still leave a readable
+/// decision, without a link leaking a hidden channel's name.
+fn decision_key(embed: &Embed, has_channel: bool) -> &'static str {
+    let value = |key| field(embed, key);
+    if let Some(outcome) = value("voice_channel_status_outcome") {
+        return if outcome == "blocked" {
+            "cLQrqz"
+        } else {
+            "bma6cs"
+        };
+    }
+    if let Some(outcome) = value("guild_room_note_outcome") {
+        return if outcome == "blocked" {
+            "9x7Jdd"
+        } else {
+            "srla2+"
+        };
+    }
+    match (
+        value("quarantine_user_action"),
+        value("quarantine_event"),
+        value("block_profile_update_type"),
+    ) {
+        (Some("block_profile_update"), _, Some("nickname_update")) => "t98DPb",
+        (Some("block_profile_update"), _, Some("nickname_reset")) => "7u/rlU",
+        (Some("quarantine_user"), Some("message_send"), _) => "PmSMMS",
+        (Some("quarantine_user"), Some("guild_join"), _) => "m9wWzo",
+        (Some("quarantine_user"), Some("username_update"), _) => "KNSkC6",
+        (Some("quarantine_user"), Some("clan_tag_update"), _) => "qV4K6j",
+        (Some("block_guest_join"), _, _) => "MrYeyS",
+        _ => match (value("decision_outcome") == Some("blocked"), has_channel) {
+            (true, true) => "lOIOSK",
+            (true, false) => "VE0z52",
+            (false, true) => "IZg0VQ",
+            (false, false) => "LiSEp5",
+        },
+    }
+}
+
+fn action_channel<'a>(
+    guild: &'a dc_state::Guild,
+    embed: &Embed,
+    me: dc_state::permissions::Me,
+) -> Option<&'a dc_state::Channel> {
+    let channel = field(embed, "channel_id")?.parse::<Id>().ok()?;
+    guild.channels.iter().find(|ch| {
+        ch.id == channel
+            && dc_state::permissions::can_in_channel(
+                guild,
+                ch,
+                me,
+                dc_state::permissions::VIEW_CHANNEL,
+            )
+    })
 }
 
 /// `Oj` of module 233444: the footer's second button.
@@ -282,24 +344,11 @@ impl Root {
             })
     }
 
-    /// The line of `iC` for a raid card, for the system row.
-    pub(super) fn automod_raid_line(
-        &self,
-        message: &Message,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    /// The body of `iC` for a raid card, for the system row.
+    fn automod_raid_card(&self, message: &Message, cx: &mut Context<Self>) -> AnyElement {
         let fields = raid_fields(message);
         let guild = self.guild_of_channel(message.channel_id);
         let id = message.id;
-        let hover_key = format!("automod-avatar:{id}");
-        let animated = self.avatar_hovered(&hover_key) && !super::motion::reduced();
-        let avatar = self
-            .images
-            .get(if animated { AVATAR_ANIMATED } else { AVATAR })
-            .or_else(|| self.images.get(AVATAR))
-            .cloned();
-        let local = message.timestamp.with_timezone(&chrono::Local);
-        let time = super::header_time(local, chrono::Local::now());
         let dm_raid = fields.raid_type.as_deref() == Some(DM_RAID);
         let title = if dm_raid {
             dc_intl::t("8+lHUb")
@@ -423,7 +472,7 @@ impl Root {
                         ))
                     })
             });
-        let card = div()
+        div()
             .mt(px(4.))
             .mb(px(12.))
             .rounded(px(8.))
@@ -471,20 +520,397 @@ impl Root {
                     )
                     .children(content),
             )
-            .children(footer);
+            .children(footer)
+            .into_any_element()
+    }
+
+    fn automod_action(
+        &self,
+        message: &Message,
+        embed: &Embed,
+        cx: &mut Context<Self>,
+    ) -> (Option<AnyElement>, AnyElement) {
+        let id = message.id;
+        let source = message.channel_id;
+        let author = message.author.id;
+        let guild = self.guild_of_channel(source);
+        let target = guild
+            .and_then(|id| self.stores.guild(id))
+            .zip(self.stores.me())
+            .and_then(|(known, me)| action_channel(known, embed, me));
+        let channel = target.map(|ch| ch.id);
+        let flagged = field(embed, "flagged_message_id")
+            .and_then(|s| s.parse::<Id>().ok())
+            .filter(|id| *id != 0);
+        let title_key = decision_key(embed, target.is_some());
+        let channel_label = target
+            .map(|ch| format!("#{}", ch.name))
+            .unwrap_or_else(|| dc_intl::t("J90oLW").to_owned());
+        let title = dc_intl::format(title_key, &[("channelName", channel_label.as_str().into())]);
+        let mut heading = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.))
+            .text_color(color("--text-strong"));
+        if let (Some((guild_id, channel)), Some((before, after))) =
+            (guild.zip(channel), title.split_once(&channel_label))
+        {
+            heading = heading
+                .child(before.trim_end().to_owned())
+                .child(
+                    div()
+                        .id(("automod-source", id))
+                        .cursor_pointer()
+                        .text_color(color("--text-brand"))
+                        .bg(color("--mention-background"))
+                        .rounded(px(4.))
+                        .px(px(2.))
+                        .font_weight(FontWeight(500.))
+                        .hover(|s| s.underline())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.select(guild_id, Some(channel));
+                            cx.notify();
+                        }))
+                        .child(channel_label),
+                )
+                .child(after.trim_start().to_owned());
+        } else {
+            heading = heading.child(title);
+        }
+        let message_text = embed.description.as_deref().unwrap_or_default();
+        let highlights = matches_in(message_text, field(embed, "keyword_matched_content"))
+            .into_iter()
+            .map(|range| {
+                (
+                    range,
+                    gpui::HighlightStyle {
+                        background_color: Some(gpui::rgba(0xf0b23247).into()),
+                        ..Default::default()
+                    },
+                )
+            });
+        let mut info = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .text_size(px(12.))
+            .line_height(px(16.))
+            .text_color(color("--text-muted"));
+        let mut first = true;
+        for (name, key, arg) in [
+            ("keyword", "SYIUTR", "keyword"),
+            ("rule_name", "ZoOyKB", "ruleName"),
+        ] {
+            if let Some(value) = field(embed, name) {
+                if !first {
+                    info = info.child(dot());
+                }
+                first = false;
+                info = info.child(dc_intl::format(key, &[(arg, value.into())]));
+            }
+        }
+        let nick = self.profile_trigger(
+            format!("automod-author-{id}"),
+            author,
+            self.author_name(format!("automod-name-{id}"), &message.author),
+            cx,
+        );
+        let mut body = div()
+            .min_w_0()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_start()
+            .text_size(px(16.))
+            .line_height(px(22.))
+            .text_color(color("--text-default"))
+            .child(nick);
+        if !message_text.is_empty() {
+            body =
+                body.child(div().w_full().child(
+                    gpui::StyledText::new(message_text.to_owned()).with_highlights(highlights),
+                ));
+        }
+        if !first {
+            body = body.child(info);
+        }
+        if let Some(reason) = field(embed, "decision_reason") {
+            body = body.child(
+                div()
+                    .text_size(px(12.))
+                    .line_height(px(16.))
+                    .child(reason.to_owned()),
+            );
+        }
+        let face = self.automod_user_avatar(&message.author, 40.);
+        let mut original = div()
+            .id(("automod-message", id))
+            .px(px(16.))
+            .py(px(12.))
+            .flex()
+            .gap(px(16.))
+            .items_start()
+            .child(self.profile_trigger(format!("automod-who-{id}"), author, face, cx))
+            .child(body);
+        if let Some((channel, original_id)) = channel.zip(flagged) {
+            original = original
+                .cursor_pointer()
+                .hover(|s| s.bg(color("--background-mod-subtle")))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.jump_to_message_in(guild, channel, original_id, true, None);
+                    cx.notify();
+                }));
+        }
+        let mut card = div()
+            .w_full()
+            .max_w(px(448.))
+            .mt(px(4.))
+            .mb(px(4.))
+            .rounded(px(8.))
+            .bg(color("--background-base-lower"))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(original);
+        if let Some(guild) = guild {
+            let button = |key: &'static str, label: &'static str| {
+                div()
+                    .id((key, id))
+                    .cursor_pointer()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .text_size(px(12.))
+                    .line_height(px(16.))
+                    .text_color(color("--text-brand"))
+                    .hover(|s| s.underline())
+                    .when(key == "automod-actions", |el| {
+                        el.child(icon("guild_menu_privacy", 14., "--brand-500"))
+                    })
+                    .child(dc_intl::t(label))
+            };
+            let mut footer = div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .pl(px(10.))
+                .pr(px(18.))
+                .pt(px(2.))
+                .pb(px(4.))
+                .rounded_b(px(8.))
+                .bg(color("--background-base-lowest"))
+                .child(button("automod-actions", "DEoVWZ").on_click(cx.listener(
+                    move |this, click: &gpui::ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.open_context_menu(
+                            super::context_menu::Target::ModerationUser {
+                                user: author,
+                                guild,
+                                channel: Some(source),
+                                alert_id: Some(id),
+                                show_transfer_ownership: true,
+                            },
+                            click.position(),
+                            cx,
+                        );
+                    },
+                )));
+            if let Some(channel) = channel {
+                footer = footer
+                    .child(dot())
+                    .child(button("automod-jump", "jtkj06").on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            // A blocked message has no id in the original channel. Its alert's
+                            // snowflake is the timestamp around which to load that channel.
+                            this.jump_to_message_in(Some(guild), channel, id, false, None);
+                            cx.notify();
+                        },
+                    )));
+            }
+            footer = footer
+                .child(dot())
+                .child(button("automod-feedback", "94JbM3").on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.open_automod_feedback(guild, source, id, cx);
+                    },
+                )));
+            card = card.child(footer);
+        }
+        (Some(heading.into_any_element()), card.into_any_element())
+    }
+
+    fn automod_user_avatar(&self, user: &dc_state::User, size: f32) -> gpui::Div {
+        let image = self
+            .images
+            .get(&self.guild_avatar_source(user).0)
+            .or_else(|| self.images.get(&super::avatar_source(user).0))
+            .cloned();
+        let face = div()
+            .flex_none()
+            .size(px(size))
+            .rounded_full()
+            .overflow_hidden()
+            .bg(color("--background-mod-subtle"));
+        match image {
+            Some(image) => face.child(img(image).size(px(size))),
+            None => face
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(size * 0.5))
+                .line_height(px(size))
+                .text_color(self.guild_author_color(user.id, "--text-strong"))
+                .child(user.display_name().chars().take(1).collect::<String>()),
+        }
+    }
+
+    fn automod_notification(
+        &self,
+        message: &Message,
+        embed: &Embed,
+        kind: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (title, detail, tone, glyph) = match kind {
+            "activity_alerts_enabled" => {
+                ("lVLiFp", "QV/8u5", "--text-feedback-positive", "settings")
+            }
+            "mention_raid" => (
+                "C2uIXE",
+                "SWIWEV",
+                "--text-feedback-critical",
+                "inbox_overdue",
+            ),
+            "interaction_blocked" => ("2qTBw/", "Dc9wCp", "--text-default", "inbox_overdue"),
+            _ => ("VdZCcC", "NxHYX/", "--text-default", "inbox_overdue"),
+        };
+        let enabled = kind == "activity_alerts_enabled";
+        let mut card = div()
+            .mt(px(4.))
+            .mb(px(12.))
+            .p(px(12.))
+            .flex()
+            .flex_col()
+            .text_size(px(16.))
+            .line_height(px(20.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .font_weight(FontWeight(600.))
+                    .text_color(color(tone))
+                    .child(icon(glyph, 12., tone))
+                    .child(dc_intl::t(title)),
+            );
+        let mut sub = div()
+            .mt(px(2.))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.))
+            .text_size(px(12.))
+            .line_height(px(16.))
+            .font_weight(FontWeight(500.))
+            .text_color(color("--text-default"));
+        if enabled {
+            if let Some(user) = field(embed, "action_by_user_id")
+                .and_then(|id| id.parse::<Id>().ok())
+                .and_then(|id| {
+                    self.stores
+                        .users
+                        .get(&id)
+                        .or_else(|| self.stores.current_user.as_ref().filter(|me| me.id == id))
+                        .or_else(|| {
+                            self.stores
+                                .members
+                                .get(self.guild_of_channel(message.channel_id)?, id)
+                                .map(|m| &m.user)
+                        })
+                })
+            {
+                sub = sub
+                    .child(dc_intl::t("qlFrXW"))
+                    .child(
+                        self.profile_trigger(
+                            format!("automod-actor-{}", message.id),
+                            user.id,
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(2.))
+                                .text_color(self.guild_author_color(user.id, "--text-brand"))
+                                .child(self.automod_user_avatar(user, 12.))
+                                .child(format!("@{}", self.guild_display_name(user))),
+                            cx,
+                        ),
+                    )
+                    .child(dot());
+            }
+            card = card.child(sub.child(from_now(message.timestamp, chrono::Utc::now())));
+        } else if kind == "mention_raid"
+            && let Some(date) = raid_fields(message).raid_datetime
+        {
+            card = card.child(sub.child(from_now(date, chrono::Utc::now())));
+        }
+        card.child(
+            div()
+                .mt(px(8.))
+                .text_color(color("--text-muted"))
+                .child(dc_intl::t(detail)),
+        )
+        .into_any_element()
+    }
+
+    pub(super) fn automod_line(
+        &self,
+        message: &Message,
+        embed: &Embed,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let compact = self.compact_messages();
+        let (heading, card) = if embed.kind == "auto_moderation_message" {
+            self.automod_action(message, embed, cx)
+        } else {
+            match field(embed, "notification_type") {
+                None | Some("raid") => (
+                    Some(div().child(dc_intl::t("ufawcw")).into_any_element()),
+                    self.automod_raid_card(message, cx),
+                ),
+                Some(other) => (None, self.automod_notification(message, embed, other, cx)),
+            }
+        };
+        let id = message.id;
+        let hover_key = format!("automod-avatar:{id}");
+        let animated = self.avatar_hovered(&hover_key) && !super::motion::reduced();
+        let avatar = self
+            .images
+            .get(if animated { AVATAR_ANIMATED } else { AVATAR })
+            .or_else(|| self.images.get(AVATAR))
+            .cloned();
+        let local = message.timestamp.with_timezone(&chrono::Local);
+        let time = super::header_time(local, chrono::Local::now());
         let alert_msg_id = message.id;
         let alert_channel = message.channel_id;
-        let alert_guild = self.guild.unwrap_or(0);
+        let alert_guild = self.guild_of_channel(alert_channel);
         let alert_author = message.author.id;
         div()
             .relative()
-            .pl(px(72.))
+            .pl(px(if compact { 16. } else { 72. }))
             .pr(px(48.))
             .py(px(2.))
             .on_mouse_down(
                 gpui::MouseButton::Right,
                 cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                    if alert_guild != 0 {
+                    if let Some(alert_guild) = alert_guild {
                         cx.stop_propagation();
                         this.open_context_menu(
                             super::context_menu::Target::ModerationUser {
@@ -500,18 +926,20 @@ impl Root {
                     }
                 }),
             )
-            .child(
-                div()
-                    .id(SharedString::from(hover_key.clone()))
-                    .on_hover(self.avatar_hover(hover_key, cx))
-                    .absolute()
-                    .left(px(16.))
-                    .top(px(2.))
-                    .size(px(40.))
-                    .rounded_full()
-                    .overflow_hidden()
-                    .children(avatar.map(|avatar| img(avatar).size(px(40.)))),
-            )
+            .when(!compact, |el| {
+                el.child(
+                    div()
+                        .id(SharedString::from(hover_key.clone()))
+                        .on_hover(self.avatar_hover(hover_key, cx))
+                        .absolute()
+                        .left(px(16.))
+                        .top(px(2.))
+                        .size(px(40.))
+                        .rounded_full()
+                        .overflow_hidden()
+                        .children(avatar.map(|avatar| img(avatar).size(px(40.)))),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -536,12 +964,12 @@ impl Root {
                                 format!("automod-tag-{id}"),
                                 cx,
                             )))
-                            .child(
+                            .children(heading.map(|title| {
                                 div()
                                     .ml(px(2.))
                                     .text_color(color("--text-strong"))
-                                    .child(dc_intl::t("ufawcw")),
-                            )
+                                    .child(title)
+                            }))
                             .child(
                                 div()
                                     .ml(px(8.))
@@ -594,6 +1022,47 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn action_copy_tracks_the_decision_and_channel_visibility() {
+        let mut embed = Embed {
+            kind: "auto_moderation_message".into(),
+            ..Default::default()
+        };
+        embed.fields.push(dc_state::EmbedField {
+            name: "decision_outcome".into(),
+            value: "blocked".into(),
+            inline: false,
+        });
+        assert_eq!(decision_key(&embed, true), "lOIOSK");
+        assert_eq!(
+            dc_intl::format(
+                decision_key(&embed, true),
+                &[("channelName", "#fruit".into())]
+            ),
+            "has blocked a message in #fruit"
+        );
+        assert_eq!(decision_key(&embed, false), "VE0z52");
+        embed.fields[0].value = "flagged".into();
+        assert_eq!(decision_key(&embed, true), "IZg0VQ");
+        assert_eq!(decision_key(&embed, false), "LiSEp5");
+        embed.fields[0].name = "quarantine_user_action".into();
+        embed.fields[0].value = "block_guest_join".into();
+        assert_eq!(decision_key(&embed, true), "MrYeyS");
+    }
+
+    #[test]
+    fn highlight_uses_literal_byte_ranges_in_the_raw_description() {
+        let text = "🐬 çilek + çilek";
+        let found = matches_in(text, Some("çilek"));
+        assert_eq!(
+            found.iter().map(|r| &text[r.clone()]).collect::<Vec<_>>(),
+            ["çilek", "çilek"]
+        );
+        for absent in [None, Some(""), Some("çile*")] {
+            assert!(matches_in(text, absent).is_empty());
+        }
+    }
 
     #[test]
     fn the_resolution_reason_follows_the_first_chosen_kind() {

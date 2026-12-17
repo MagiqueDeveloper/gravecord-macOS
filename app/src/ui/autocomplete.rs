@@ -339,9 +339,11 @@ impl Root {
                 out.push((member.user.clone(), member.nick.clone()));
             }
         } else if let Some(dm) = self.current_dm() {
+            // `queryChannelUsers` in a DM or group DM: each recipient is ranked by the friend nickname given to
+            // them (`RelationshipStore.getNickname`) as well as by their own names.
             for id in &dm.recipients {
                 if let Some(user) = self.stores.users.get(id) {
-                    out.push((user.clone(), None));
+                    out.push((user.clone(), self.nickname_for(*id).map(str::to_owned)));
                 }
             }
         }
@@ -413,9 +415,13 @@ impl Root {
                     super::plugin_hooks::show_me_your_name::Place::SearchAutocomplete,
                 )
                 .unwrap_or_else(|| {
-                    nick.clone()
-                        .or_else(|| user.global_name.clone())
-                        .unwrap_or_else(|| user.username.clone())
+                    // In a server the candidate's name is the server nickname; in a DM it is already the friend
+                    // nickname, and the row looks the friend nickname up for anyone else the list holds.
+                    let (server_nick, friend_nick) = match self.guild {
+                        Some(_) => (nick.as_deref(), None),
+                        None => (None, nick.as_deref().or(self.nickname_for(user.id))),
+                    };
+                    ac::user_row_name(user, server_nick, friend_nick, self.guild.is_some())
                 });
             entries.push(Entry::User {
                 user: user.clone(),
@@ -530,15 +536,18 @@ impl Root {
             ));
         }
         // Custom emoji: this server's, and every other server's with Nitro + USE_EXTERNAL_EMOJIS.
-        let tier = dc_state::premium::PremiumType::from_wire(self.premium_wire());
+        let tier = self.account_premium();
         let channel_allows_external = self.guild.is_none()
             || self
                 .autocomplete_channel()
                 .as_ref()
                 .is_none_or(|ch| self.can_in_channel(ch, permissions::USE_EXTERNAL_EMOJIS));
-        let can_external =
-            tier.has(dc_state::premium::Feature::EmojisEverywhere) && channel_allows_external;
-        let can_animated = tier.has(dc_state::premium::Feature::AnimatedEmojis);
+        // FakeNitro's emoji bypass lets the `CHAT` intention past the external, premium and animated checks of
+        // `getEmojiUnavailableReason`; `preSend` then sends the ones the account may not use as links.
+        let fake_nitro = super::plugin_hooks::fake_nitro::emoji_bypass();
+        let can_external = fake_nitro
+            || (tier.has(dc_state::premium::Feature::EmojisEverywhere) && channel_allows_external);
+        let can_animated = fake_nitro || tier.has(dc_state::premium::Feature::AnimatedEmojis);
         for guild in &self.stores.guilds {
             if Some(guild.id) != self.guild && !can_external {
                 continue;
@@ -662,13 +671,10 @@ impl Root {
                 }
                 Entry::Sticker { sticker, .. } => self.request_sticker_art(sticker),
                 Entry::Emoji { item, .. } => match item {
-                    picker::Item::Custom { id, animated, .. } => {
-                        let ext = if *animated { "gif" } else { "webp" };
-                        self.request_image(
-                            format!("custom:{id}"),
-                            format!("https://cdn.discordapp.com/emojis/{id}.{ext}?size=48"),
-                        );
-                    }
+                    picker::Item::Custom { id, .. } => self.request_image(
+                        item.image_key(0),
+                        super::media_image::custom_reaction_emoji_url(*id, false, false),
+                    ),
                     picker::Item::Unicode(index) => {
                         let emoji = &EMOJIS[usize::from(*index)];
                         if emoji.sprite.is_none() {
@@ -932,7 +938,7 @@ impl Root {
                         Some(avatar.into_any_element()),
                         name,
                         None,
-                        user.username.clone(),
+                        ac::user_row_tag(user).to_owned(),
                         selected,
                     ),
                 )
@@ -994,23 +1000,11 @@ impl Root {
                 ),
             ),
             Entry::Emoji { item, name, .. } => {
-                let picture = match item {
-                    picker::Item::Unicode(at) => {
-                        self.images.get(&item.image_key(0)).or_else(|| {
-                            self.images
-                                .get(&format!("emoji:{}", EMOJIS[usize::from(*at)].surrogates))
-                        })
-                    }
-                    picker::Item::Custom { .. } => self.images.get(&item.image_key(0)),
-                };
-                let image = div()
-                    .size(px(20.))
-                    .flex_none()
-                    .children(picture.map(|image| img(image.clone()).size(px(20.))));
+                let image = self.emoji_preview(item, 0, 20., selected, false);
                 (
                     4.,
                     self.row_content(
-                        Some(image.into_any_element()),
+                        Some(image),
                         &format!(":{name}:"),
                         None,
                         String::new(),
@@ -1137,6 +1131,10 @@ impl Root {
                 .occlude()
                 .rounded(px(5.))
                 .bg(color("--background-surface-high"))
+                .when_some(
+                    super::theme_interactions::Popup::Autocomplete.surface(),
+                    |panel, surface| surface.paint(panel),
+                )
                 .shadow(vec![
                     gpui::BoxShadow {
                         color: gpui::hsla(0., 0., 1., 0.08),

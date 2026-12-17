@@ -754,12 +754,8 @@ impl Root {
                 let left = expires_in(created, invite["max_age"].as_i64().unwrap_or(0), now);
                 let group = SharedString::from(format!("invite-row-{code}"));
                 let revoke = code.clone();
-                div()
-                    .group(group.clone())
-                    .relative()
-                    .h(px(62.))
-                    .border_b_1()
-                    .border_color(color("--border-subtle"))
+                let revoke_id = SharedString::from(format!("invite-revoke-{code}"));
+                let content = div()
                     .flex()
                     .items_center()
                     .child(
@@ -796,38 +792,32 @@ impl Root {
                             &invite,
                         ),
                         cx,
-                    )))
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("invite-revoke-{code}")))
-                            .absolute()
-                            .right(px(-31.))
-                            .top(px(-12.))
-                            .size(px(16.))
-                            .cursor_pointer()
-                            .opacity(0.)
-                            .group_hover(group, |style| style.opacity(1.))
-                            .child(icon("modal_close", 16., "--icon-subtle"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let _ = this.requests.send(Request::Rest {
-                                    key: None,
-                                    method: reqwest::Method::DELETE,
-                                    route: format!("/invites/{revoke}"),
-                                    body: None,
-                                });
-                                let key = format!("channel-invites:{channel}");
-                                if let Some(list) = this
-                                    .fetched
-                                    .get_mut(&key)
-                                    .and_then(|body| body.as_array_mut())
-                                {
-                                    list.retain(|invite| {
-                                        invite["code"].as_str() != Some(revoke.as_str())
-                                    });
-                                }
-                                cx.notify();
-                            })),
-                    )
+                    )));
+                self.invite_settings_row(
+                    group,
+                    revoke_id,
+                    content,
+                    move |this, _, _, cx| {
+                        let _ = this.requests.send(Request::Rest {
+                            key: None,
+                            method: reqwest::Method::DELETE,
+                            route: format!("/invites/{revoke}"),
+                            body: None,
+                        });
+                        let key = format!("channel-invites:{channel}");
+                        if let Some(list) = this
+                            .fetched
+                            .get_mut(&key)
+                            .and_then(|body| body.as_array_mut())
+                        {
+                            list.retain(|invite| {
+                                invite["code"].as_str() != Some(revoke.as_str())
+                            });
+                        }
+                        cx.notify();
+                    },
+                    cx,
+                )
             })
             .collect::<Vec<_>>();
         div()
@@ -1906,6 +1896,7 @@ impl Root {
         }
         let field = cx.new(|cx| {
             let mut editor = crate::editor::Editor::new(super::editor_style(), cx);
+            editor.set_scrolling_single_line();
             editor.set_placeholder("Role/Member".to_owned());
             editor
         });
@@ -2111,7 +2102,13 @@ impl Root {
                             .pr(px(8.))
                             .flex()
                             .items_center()
-                            .child(div().flex_1().min_w(px(0.)).child(field.clone())),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .child(field.clone()),
+                            ),
                     ),
             )
             .child(

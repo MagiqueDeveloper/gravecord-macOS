@@ -22,7 +22,7 @@ static THREAD: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::n
 
 /// Starts the thread, once.
 pub(crate) fn start() {
-    #[cfg(feature = "capture")]
+    #[cfg(all(windows, feature = "capture"))]
     if crate::perf::legacy("heaptrim") {
         return;
     }

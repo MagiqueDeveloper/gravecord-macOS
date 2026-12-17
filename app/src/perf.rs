@@ -487,6 +487,41 @@ pub fn legacy(name: &str) -> bool {
         .any(|item| item == name)
 }
 
+static TALLIES: std::sync::Mutex<std::collections::BTreeMap<&'static str, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Counts one occurrence of `name`; `perf ticks` reports each name's rate as `why_<name>_per_s`.
+pub fn tally(name: &'static str) {
+    *TALLIES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(name)
+        .or_default() += 1;
+}
+
+/// Counts one occurrence under `<what>@<file>:<line>` of the caller's caller: which line of the program woke a view.
+pub fn tally_at(what: &'static str, at: &'static std::panic::Location<'static>) {
+    static NAMES: std::sync::Mutex<
+        std::collections::BTreeMap<(&'static str, &'static str, u32), &'static str>,
+    > = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let name = *NAMES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry((what, at.file(), at.line()))
+        .or_insert_with(|| {
+            let file = at.file().rsplit(['/', '\\']).next().unwrap_or_default();
+            Box::leak(format!("{what}@{file}:{}", at.line()).into_boxed_str())
+        });
+    tally(name);
+}
+
+pub fn tallies() -> std::collections::BTreeMap<&'static str, u64> {
+    TALLIES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
 #[cfg(windows)]
 fn ticks(time: FILETIME) -> u64 {
     (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)

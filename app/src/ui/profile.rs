@@ -699,7 +699,13 @@ impl Root {
                 ))
             })
             // Module 646986: the live activity cards (the Spotify track among them) come before the voice card.
-            .children(self.game_collection("popout", user.id, &palette, cx))
+            .children(self.game_collection(
+                "popout",
+                super::dm_profile::BreadcrumbSurface::Popout,
+                user.id,
+                &palette,
+                cx,
+            ))
             .children(self.live_activity_cards(
                 user.id,
                 super::live_activity::Surface::Popout,
@@ -866,6 +872,10 @@ impl Root {
             )
         };
         let card = card.child(self.popout_card_probe(super::keyboard::Layer::Profile));
+        // A user popout opened from the activity popout's header is one of its portals.
+        let card = card.when(self.inventory_profile_child(), |card| {
+            card.child(self.inventory_child_probe(cx))
+        });
         let card = super::keyboard::outside(card, super::keyboard::Layer::Profile, cx);
         Some(
             deferred(

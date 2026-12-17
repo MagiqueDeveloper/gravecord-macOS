@@ -70,7 +70,7 @@ pub(super) fn age_gate_for(code: Option<u64>, experiment: bool) -> Option<AgeGro
 /// Confirm Age (`secondary`) before Go Back (`primary`); an unverified account Go Back (`secondary`) before Confirm Age.
 pub(super) fn age_restricted_alert(
     group: AgeGroup,
-    on_confirm: Option<(String, Id)>,
+    on_confirm: Option<(String, Id, serde_json::Value)>,
 ) -> super::chat_notices::Alert {
     use super::chat_notices::{Alert, AlertButton, Then};
     use super::modal::Tone;
@@ -91,9 +91,10 @@ pub(super) fn age_restricted_alert(
         id: "age-restricted-continue",
         label: dc_intl::t("wVq7uo").to_owned(),
         tone: Tone::Primary,
-        then: on_confirm.map_or(Then::Close, |(code, guild)| Then::AcceptInvite {
+        then: on_confirm.map_or(Then::Close, |(code, guild, context)| Then::AcceptInvite {
             code,
             guild,
+            context,
         }),
     };
     let back = |tone| AlertButton {
@@ -115,18 +116,104 @@ pub(super) fn age_restricted_alert(
     }
 }
 
+/// `INVITE_ACCEPT_FAILURE`'s error (module 574332): the answer's `code` and `message`, both absent for a captcha closed
+/// unsolved.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct InviteAcceptError {
+    pub code: Option<u64>,
+    pub message: Option<String>,
+}
+
+impl InviteAcceptError {
+    /// From `Request::Rest`'s envelope of a failed accept.
+    pub(super) fn from_answer(report: &serde_json::Value) -> Self {
+        Self {
+            code: report["body"]["code"].as_u64(),
+            message: report["body"]["message"].as_str().map(str::to_owned),
+        }
+    }
+}
+
+/// `g` of module 4274: the title and description some error codes give an invite card; none for the rest.
+pub(super) fn card_error_text(code: Option<u64>, increased_cap: bool) -> Option<(String, String)> {
+    let text = match code? {
+        30_001 => (
+            dc_intl::format(
+                "ttJ/hj",
+                &[(
+                    "quantity",
+                    dc_intl::Arg::Num(if increased_cap { 200. } else { 100. }),
+                )],
+            ),
+            dc_intl::t("iLyuDO").to_owned(),
+        ),
+        30_019 => (
+            dc_intl::t("ZZlox4").to_owned(),
+            dc_intl::t("ZUEGFn").to_owned(),
+        ),
+        400_002 => (
+            dc_intl::t("kJwpBW").to_owned(),
+            dc_intl::t("ZUEGFn").to_owned(),
+        ),
+        700_000 => (
+            dc_intl::t("u/xsK9").to_owned(),
+            dc_intl::t("SxY4IW").to_owned(),
+        ),
+        UNDER_MINIMUM_AGE => (
+            dc_intl::t("2yTd7D").to_owned(),
+            dc_intl::t("vRw5lm").to_owned(),
+        ),
+        AGE_GROUP_UNVERIFIED => (
+            dc_intl::t("TCXgZL").to_owned(),
+            dc_intl::t("8Ow7Xi").to_owned(),
+        ),
+        _ => return None,
+    };
+    Some(text)
+}
+
+/// `dg` of module 679636: "You sent an invite, but..." on the account's own message, else "You received an invite,
+/// but...", then 4274 `g`'s title and description, or "Invalid Invite" and the answer's message.
+pub(super) fn card_error_lines(
+    own: bool,
+    error: &InviteAcceptError,
+    increased_cap: bool,
+) -> (String, String, String) {
+    let header = dc_intl::t(if own { "C89OLE" } else { "YVub5y" }).to_owned();
+    match card_error_text(error.code, increased_cap) {
+        Some((title, description)) => (header, title, description),
+        None => (
+            header,
+            dc_intl::t("Jhx/ud").to_owned(),
+            error.message.clone().unwrap_or_default(),
+        ),
+    }
+}
+
 impl Root {
-    /// Sends `POST /invites/{code}` and marks `guild` as pending join (`acceptInvite`). `code` may be an invite key
-    /// (`code?event=...`); the route takes its base code.
-    pub(super) fn accept_invite_code(&mut self, code: &str, guild: Id) {
-        let base = dc_state::coded_links::split_invite_key(code).base_code;
-        let _ = self.requests.send(Request::Rest {
-            key: Some(format!("{ACCEPT_KEY}{code}")),
-            method: reqwest::Method::POST,
-            route: format!("/invites/{base}"),
-            body: Some(serde_json::json!({})),
-        });
+    /// `acceptInvite` of `code` with `context` (`guild_join.rs`), marking `guild` as pending join. `code` may be an
+    /// invite key (`code?event=...`); the route takes its base code.
+    pub(super) fn accept_invite_code(&mut self, code: &str, guild: Id, context: serde_json::Value) {
+        let session = self.stores.session_id.clone();
+        let pending = super::guild_join::accept_write(code, context, session.as_deref());
+        self.chat_extra.invite_accept_errors.remove(code);
+        self.send_guild_join(format!("{ACCEPT_KEY}{code}"), pending);
         self.pending_join = Some(guild);
+    }
+
+    /// The context an invite card in `message` accepts `code` with: the message's place and the invite's event.
+    pub(super) fn card_accept_context(
+        &self,
+        code: &str,
+        channel: Id,
+        message: Id,
+    ) -> serde_json::Value {
+        let place = self.card_place(channel, message);
+        let invite = self.fetched.get(&format!("invite:{code}"));
+        super::guild_join::with_event(
+            super::guild_join::card_context(place, code),
+            super::guild_join::invite_event(code, invite),
+        )
     }
 
     fn pre_join_age_gate(&self, nsfw_level: u64, joined: bool) -> bool {
@@ -151,17 +238,25 @@ impl Root {
         let Some(code) = key.strip_prefix(ACCEPT_KEY) else {
             return false;
         };
-        let pending = self.pending_invite_joins.remove(code);
         if report["ok"].as_bool() != Some(true) {
-            self.pending_join = None;
-            let experiment = self.stores.experiments.variant(AGE_ERRORS_EXPERIMENT) == Some(1);
-            if let Some(group) = age_gate_for(report["body"]["code"].as_u64(), experiment) {
-                self.chat_extra.alert = Some(age_restricted_alert(group, None));
-            }
+            self.invite_join_failed(code, report);
             cx.notify();
             return true;
         }
+        let pending = self.pending_invite_joins.remove(code);
+        self.chat_extra.invite_accept_errors.remove(code);
+        // Module 972387 closes the invite dialog once its accept succeeded.
+        if self
+            .invite_accept
+            .as_ref()
+            .is_some_and(|modal| modal.code == code)
+        {
+            self.invite_accept = None;
+        }
         self.onboarding_invite_accepted(code, &report["body"]);
+        if self.follow_application(&report["body"], None, Some(code), cx) {
+            return true;
+        }
         if let Some(settings) = pending
             && let Some(gid) = report["body"]["guild"]["id"]
                 .as_str()
@@ -178,6 +273,28 @@ impl Root {
             self.apply_guild_join_privacy(gid, settings.allow_dms, settings.show_activity);
         }
         true
+    }
+
+    /// A failed accept of `code` from a card or the invite dialog: `INVITE_ACCEPT_FAILURE` keeps the error for the
+    /// invite's cards (module 299091), the dialog shows `s` of module 4274 and stays open (module 972387), and a
+    /// refusal for the account's age group opens module 656's dialog.
+    pub(super) fn invite_join_failed(&mut self, code: &str, report: &serde_json::Value) {
+        self.pending_invite_joins.remove(code);
+        self.pending_join = None;
+        let error = InviteAcceptError::from_answer(report);
+        if let Some(modal) = self.invite_accept.as_mut()
+            && modal.code == code
+        {
+            modal.accepting = false;
+            modal.error = Some(super::accept_invite::accept_error_message(error.code));
+        }
+        let experiment = self.stores.experiments.variant(AGE_ERRORS_EXPERIMENT) == Some(1);
+        if let Some(group) = age_gate_for(error.code, experiment) {
+            self.chat_extra.alert = Some(age_restricted_alert(group, None));
+        }
+        self.chat_extra
+            .invite_accept_errors
+            .insert(code.to_owned(), error);
     }
 
     /// Capture only: `invite-error <code>` answers a Join as Discord refuses it, or `adult` opens the pre-join adult
@@ -442,7 +559,9 @@ pub(super) fn invite_cta_kind(
         return InviteCta::ViewApplicationStatus;
     }
     let has = |feature: &str| features.iter().any(|known| known == feature);
-    let bypass = (invite_flags & super::invite::IS_APPLICATION_BYPASS) != 0;
+    let bypass = (invite_flags
+        & (super::invite::IS_APPLICATION_BYPASS | super::invite::IS_GUEST_INVITE))
+        != 0;
     if has("MEMBER_VERIFICATION_GATE_ENABLED")
         && has("MEMBER_VERIFICATION_MANUAL_APPROVAL")
         && !bypass
@@ -664,6 +783,10 @@ impl Root {
         let Some(body) = self.fetched.get(key).cloned() else {
             return;
         };
+        // `INVITE_RESOLVE` starts the invite over (module 299091): an earlier accept's error goes.
+        if let Some(code) = key.strip_prefix("invite:") {
+            self.chat_extra.invite_accept_errors.remove(code);
+        }
         // `INVITE_RESOLVE_SUCCESS` of GuildScheduledEventStore (module 698441): the invite's event is kept.
         if let Some(event_id) = super::coded_link_cards::invite_event(&body) {
             let event = body["guild_scheduled_event"].clone();
@@ -1113,6 +1236,86 @@ impl Root {
             .into_any_element()
     }
 
+    /// `dg` of module 679636 on module 529200's parts, with the classes of module 548648: the header
+    /// (`heading-sm/semibold`, `.header`: bold, `--interactive-text-default`, 12px under it, one line), then the
+    /// expired icon beside the title (`heading-sm/semibold`, `.inviteDestination` and `Expired`) and the detail
+    /// (`body-sm/normal`, `.guildDetail`) in a row 16px apart (`.content`).
+    fn accept_error_card(&self, message: &Message, error: &InviteAcceptError) -> AnyElement {
+        let own = self
+            .stores
+            .current_user
+            .as_ref()
+            .is_some_and(|me| me.id == message.author.id);
+        let (header, title, detail) = card_error_lines(own, error, self.increased_guild_cap());
+        let info = div()
+            .flex_1()
+            .min_w(px(1.))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .child(
+                div()
+                    .text_size(px(16.))
+                    .line_height(px(20.))
+                    .font_weight(FontWeight(600.))
+                    .text_color(color("--text-feedback-critical"))
+                    .truncate()
+                    .mb(px(2.))
+                    .child(title),
+            )
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .line_height(px(16.))
+                    .font_weight(FontWeight(400.))
+                    .text_color(color("--interactive-text-default"))
+                    .child(detail),
+            );
+        div()
+            .w_full()
+            .max_w(px(432.))
+            .min_w(px(160.))
+            .p(px(16.))
+            .border_1()
+            .border_color(color("--border-subtle"))
+            .rounded(px(12.))
+            .bg(color("--background-surface-high"))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .text_size(px(16.))
+                    .line_height(px(20.))
+                    .font_weight(FontWeight(700.))
+                    .text_color(color("--interactive-text-default"))
+                    .truncate()
+                    .mb(px(12.))
+                    .child(header),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(16.))
+                    .child(
+                        div()
+                            .size(px(48.))
+                            .flex_none()
+                            .rounded(px(12.))
+                            .border_1()
+                            .border_color(color("--opacity-red-12"))
+                            .bg(color("--opacity-red-12"))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon("access_envelope", 26., "--icon-feedback-critical")),
+                    )
+                    .child(info),
+            )
+            .into_any_element()
+    }
+
     pub(super) fn invite_card(
         &self,
         code: &str,
@@ -1143,6 +1346,10 @@ impl Root {
             let probe = false;
             return Some(self.invalid_invite_card(message, body["banned"] == true, probe));
         }
+        // `case elq.ERROR` of module 679636: the last accept of this invite failed (`dg`).
+        if let Some(error) = self.chat_extra.invite_accept_errors.get(code) {
+            return Some(self.accept_error_card(message, error));
+        }
         // Module 679636 `cr`: an invite that carries a scheduled event (`ly`, the invite key's `?event=`) is the event
         // card (module 427080), whose Join accepts the invite.
         if let Some(event) = super::coded_link_cards::invite_event(body).and_then(|event| {
@@ -1150,7 +1357,8 @@ impl Root {
                 .scheduled_events
                 .get_guild_scheduled_event(event)
         }) {
-            return Some(self.scheduled_event_card(event, Some(code.to_owned()), Some(body), cx));
+            let invite = (code.to_owned(), message.channel_id, message.id);
+            return Some(self.scheduled_event_card(event, Some(invite), Some(body), cx));
         }
         // Module 679636 `cr`: a guild invite to a voice channel the account can see is drawn as the channel (`dX`).
         if let Some((guild, channel)) = self.voice_invite_channel(body) {
@@ -1163,7 +1371,7 @@ impl Root {
         let online = profile.online;
         let members = profile.members;
         let known = self.stores.guild(id);
-        let joined = known.is_some();
+        let joined = known.is_some() && !self.is_lurking_guild(id);
         let founded = super::message_header::established(id);
         let icon = self.images.get(&format!("guild:{id}")).cloned();
         let acronym = dc_state::Guild::acronym_of(&name);
@@ -1182,6 +1390,8 @@ impl Root {
                 )
         };
         let code_owned = code.to_owned();
+        // Built on a press only: `getAcceptInviteContext` runs in the button's handler.
+        let (message_channel, message_id) = (message.channel_id, message.id);
         let nsfw_level = guild["nsfw_level"].as_u64().unwrap_or(0);
         let target_channel = body["channel"]["id"]
             .as_str()
@@ -1190,7 +1400,8 @@ impl Root {
         let missing_invite_role = known.is_some_and(|known| {
             !roles.is_empty() && roles.iter().any(|role| !known.my_roles.contains(&role.id))
         });
-        let has_pending_application = self.stores.join_requests.get_request(id).is_some();
+        let has_pending_application = self.own_application(id).is_some();
+        let application_name = has_pending_application.then(|| profile.name.clone());
         let invite_flags = body["flags"].as_u64().unwrap_or(0);
         let cta = invite_cta_kind(
             joined,
@@ -1386,22 +1597,24 @@ impl Root {
                         this.select(id, target_channel);
                     }
                     InviteCta::AcceptRoles => {
-                        this.accept_invite_code(&code_owned, id);
+                        let context =
+                            this.card_accept_context(&code_owned, message_channel, message_id);
+                        this.accept_invite_code(&code_owned, id, context);
                     }
                     InviteCta::ViewApplicationStatus => {
-                        if this.stores.guild(id).is_some() {
-                            this.select(id, target_channel);
-                        } else {
-                            this.open_invite_accept(code_owned.clone(), cx);
-                        }
+                        this.show_application_status(id, application_name.clone(), cx);
                     }
                     InviteCta::ApplyToJoin | InviteCta::Join => {
                         if this.pre_join_age_gate(nsfw_level, joined) {
                             // `qC` of module 963055: an age-restricted server warns before joining (module 656 `DO`); adults
                             // can continue into the guild cap check and `POST /invites/{code}`.
                             let group = account_age_group(this.stores.account.age_verification_status);
-                            this.chat_extra.alert =
-                                Some(age_restricted_alert(group, Some((code_owned.clone(), id))));
+                            let context =
+                                this.card_accept_context(&code_owned, message_channel, message_id);
+                            this.chat_extra.alert = Some(age_restricted_alert(
+                                group,
+                                Some((code_owned.clone(), id, context)),
+                            ));
                         } else if this.birthday_invite_gate(nsfw_level, joined) {
                             // `N` of module 963055: an age-restricted server asks an account without a date of birth for one
                             // (module 189282, `NSFW_SERVER_INVITE_EMBED`); nothing is joined.
@@ -1414,7 +1627,9 @@ impl Root {
                             this.open_guild_cap_upsell(cx);
                         } else {
                             // `acceptInvite`: POST /invites/{code}, then the server opens when it arrives.
-                            this.accept_invite_code(&code_owned, id);
+                            let context =
+                                this.card_accept_context(&code_owned, message_channel, message_id);
+                            this.accept_invite_code(&code_owned, id, context);
                         }
                     }
                 }
@@ -1779,9 +1994,11 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::{
-        AgeGroup, InviteCta, account_age_group, age_gate_for, age_restricted_alert, brighten,
-        guild_banner_cdn_url, invite_codes, invite_cta_kind, invite_profile_from_body,
-        invite_roles, member_count_label, online_count_label, pre_join_age_gate_shown,
+        AGE_GROUP_UNVERIFIED, AgeGroup, InviteAcceptError, InviteCta, UNDER_MINIMUM_AGE,
+        account_age_group, age_gate_for, age_restricted_alert, brighten, card_error_lines,
+        card_error_text, guild_banner_cdn_url, invite_codes, invite_cta_kind,
+        invite_profile_from_body, invite_roles, member_count_label, online_count_label,
+        pre_join_age_gate_shown,
     };
 
     /// Module 897288 sorts the granted roles by `d6`: position high to low, then id.
@@ -1803,6 +2020,60 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_accept_turns_the_card_into_module_679636s_error() {
+        // The server limit: 4274 `g`'s title and description.
+        let limit = InviteAcceptError::from_answer(&serde_json::json!({
+            "ok": false, "status": 400, "body": {"code": 30001, "message": "Maximum number of guilds reached (100)"}
+        }));
+        let (header, title, detail) = card_error_lines(false, &limit, false);
+        assert_eq!(header, "You received an invite, but...");
+        assert!(title.contains("100"), "{title}");
+        assert_eq!(detail, dc_intl::t("iLyuDO"));
+        assert!(card_error_lines(false, &limit, true).1.contains("200"));
+        // A ban or an unknown invite: "Invalid Invite" and the server's message.
+        let banned = InviteAcceptError::from_answer(&serde_json::json!({
+            "ok": false, "status": 403, "body": {"code": 40007, "message": "The user is banned from this guild."}
+        }));
+        assert_eq!(
+            card_error_lines(true, &banned, false),
+            (
+                "You sent an invite, but...".to_owned(),
+                "Invalid Invite".to_owned(),
+                "The user is banned from this guild.".to_owned()
+            )
+        );
+        let unknown = InviteAcceptError::from_answer(&serde_json::json!({
+            "ok": false, "status": 404, "body": {"code": 10006, "message": "Unknown Invite"}
+        }));
+        assert_eq!(card_error_lines(false, &unknown, false).2, "Unknown Invite");
+        // A full server and the age refusals have their own lines.
+        assert_eq!(
+            card_error_text(Some(30019), false),
+            Some((
+                dc_intl::t("ZZlox4").to_owned(),
+                dc_intl::t("ZUEGFn").to_owned()
+            ))
+        );
+        assert_eq!(
+            card_error_text(Some(UNDER_MINIMUM_AGE), false).map(|(title, _)| title),
+            Some(dc_intl::t("2yTd7D").to_owned())
+        );
+        assert_eq!(
+            card_error_text(Some(AGE_GROUP_UNVERIFIED), false).map(|(title, _)| title),
+            Some(dc_intl::t("TCXgZL").to_owned())
+        );
+        // A captcha closed unsolved rejects without a body: "Invalid Invite" with nothing under it.
+        let cancelled =
+            InviteAcceptError::from_answer(&super::super::guild_join::cancelled_answer());
+        assert_eq!(cancelled, InviteAcceptError::default());
+        assert_eq!(
+            card_error_lines(false, &cancelled, false).1,
+            "Invalid Invite"
+        );
+        assert_eq!(card_error_lines(false, &cancelled, false).2, "");
+    }
+
+    #[test]
     fn age_refusals_open_the_gate_only_inside_the_experiment() {
         assert_eq!(age_gate_for(Some(20024), true), Some(AgeGroup::Teen));
         assert_eq!(age_gate_for(Some(20086), true), Some(AgeGroup::Unverified));
@@ -1814,9 +2085,19 @@ mod tests {
         assert_eq!(teen.buttons[0].label, "Confirm Age");
         let unverified = age_restricted_alert(AgeGroup::Unverified, None);
         assert_eq!(unverified.buttons[0].label, "Go Back");
-        let adult = age_restricted_alert(AgeGroup::Adult, Some(("abc".to_owned(), 42)));
+        let context = serde_json::json!({"location": "Invite Button Embed"});
+        let adult = age_restricted_alert(
+            AgeGroup::Adult,
+            Some(("abc".to_owned(), 42, context.clone())),
+        );
         assert_eq!(adult.buttons[0].label, "Go Back");
         assert_eq!(adult.buttons[1].label, "Continue");
+        // Continue accepts with the card's context.
+        assert!(matches!(
+            &adult.buttons[1].then,
+            super::super::chat_notices::Then::AcceptInvite { code, guild: 42, context: sent }
+                if code == "abc" && *sent == context
+        ));
         assert_eq!(account_age_group(Some(2)), AgeGroup::Teen);
         assert_eq!(account_age_group(Some(5)), AgeGroup::Teen);
         assert_eq!(account_age_group(Some(3)), AgeGroup::Adult);

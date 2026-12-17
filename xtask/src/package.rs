@@ -513,12 +513,28 @@ fn refresh_portable(dist: &Path, app_exe: &Path, assets: &Path) -> Result<Portab
     }
 }
 
-/// A nightly's version: the app's, a pre-release of it stamped with this minute.
+/// Windows and Linux can finish minutes apart. Give both packagers
+/// the same start time when they are building one release.
 pub(crate) fn nightly_version(base: &str) -> Result<String> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .context("the clock is before 1970")?;
-    Ok(format!("{base}-nightly.{}", nightly_stamp(now.as_secs())))
+    let epoch = std::env::var_os("GRAVECORD_NIGHTLY_EPOCH");
+    let start = epoch.as_deref().map(|s| s.to_string_lossy());
+    nightly_version_at(base, now.as_secs(), start.as_deref())
+}
+
+fn nightly_version_at(base: &str, now: u64, start: Option<&str>) -> Result<String> {
+    let time = match start {
+        None => now,
+        Some(value) => value
+            .parse::<u64>()
+            .context("GRAVECORD_NIGHTLY_EPOCH must be a Unix time in seconds")?,
+    };
+    if time > now {
+        bail!("GRAVECORD_NIGHTLY_EPOCH is in the future");
+    }
+    Ok(format!("{base}-nightly.{}", nightly_stamp(time)))
 }
 
 /// `YYYYMMDDHHMM` in UTC: the nightly build number. Later builds sort higher as numbers, which is how the updater
@@ -626,12 +642,9 @@ pub fn run(repo: &Path, nightly: bool, allow_dirty: bool, zip: bool) -> Result<(
     );
 
     if nightly {
-        println!(
-            "publish: the `nightly` pre-release of the update repository, its name `{version}`, gravecord-setup.exe as \
-             its only file"
-        );
+        println!("publish: gravecord-setup.exe on the `nightly` pre-release named `{version}`");
     } else {
-        println!("publish: a release tagged v{version} with gravecord-setup.exe as its only file");
+        println!("publish: gravecord-setup.exe on the release tagged v{version}");
     }
 
     // The portable folder. The exe may be locked because it is running; the setup is written either way.
@@ -834,6 +847,22 @@ mod tests {
         assert!(readme.contains("gravecord 0.3.1"));
         assert!(readme.contains("does not update itself"));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn related_nightly_packages_use_the_same_start_minute() {
+        let start = 1_794_940_200;
+        let windows = nightly_version_at("0.6.0", start, None).unwrap();
+        let linux = nightly_version_at("0.6.0", start + 900, Some("1794940200")).unwrap();
+        assert_eq!(windows, "0.6.0-nightly.202611171830");
+        assert_eq!(windows, linux);
+        assert_ne!(
+            linux,
+            nightly_version_at("0.6.0", start + 900, None).unwrap()
+        );
+        for bad in ["", "-1", "nan", "1794940201", "1794940200000"] {
+            assert!(nightly_version_at("0.6.0", start, Some(bad)).is_err());
+        }
     }
 
     #[test]

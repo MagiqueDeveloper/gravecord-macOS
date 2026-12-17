@@ -222,16 +222,17 @@ fn listener(state: Shared) -> impl IntoElement {
         move |_, (), window, cx| {
             let down = state.clone();
             window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-                if phase != DispatchPhase::Capture {
+                // Cancel before dispatch so the dismissing click cannot activate a control.
+                // Start on bubble, after tabs, links and other middle-click actions have
+                // had the chance to consume the press.
+                if phase == DispatchPhase::Capture {
+                    if down.borrow_mut().take().is_some() {
+                        cx.stop_propagation();
+                        window.refresh();
+                    }
                     return;
                 }
-                let on = down.borrow().is_some();
-                if on {
-                    // Any press ends it and does nothing else.
-                    *down.borrow_mut() = None;
-                    cx.stop_propagation();
-                    window.refresh();
-                } else if event.button == MouseButton::Middle
+                if event.button == MouseButton::Middle
                     && !crate::inline::middle_press_on_link(event.position)
                 {
                     *down.borrow_mut() = Some(Autoscroll {
@@ -369,6 +370,72 @@ fn listener(state: Shared) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "capture")]
+    #[gpui::test]
+    fn middle_clicking_a_tab_only_closes_it_and_an_active_pan_still_consumes_dismissal(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{Context, Render, Window, div, size};
+        use std::cell::Cell;
+        struct Probe(Shared, Rc<Cell<usize>>);
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let closed = self.1.clone();
+                div()
+                    .size_full()
+                    .child(layer(self.0.clone(), (300., 200.)))
+                    .child(div().h(px(32.)).w_full().occlude().on_mouse_down(
+                        MouseButton::Middle,
+                        move |_, _, cx| {
+                            closed.set(closed.get() + 1);
+                            cx.stop_propagation();
+                        },
+                    ))
+            }
+        }
+        let state = Shared::default();
+        let closed = Rc::new(Cell::new(0));
+        let window = cx.open_window(size(px(300.), px(200.)), |_, _| {
+            Probe(state.clone(), closed.clone())
+        });
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, cx| {
+                let mut press = |y| {
+                    let position = point(px(24.), px(y));
+                    window.simulate_mouse_move(position, cx);
+                    window.dispatch_event(
+                        PlatformInput::MouseDown(MouseDownEvent {
+                            button: MouseButton::Middle,
+                            position,
+                            modifiers: Default::default(),
+                            click_count: 1,
+                            first_mouse: false,
+                        }),
+                        cx,
+                    );
+                    window.dispatch_event(
+                        PlatformInput::MouseUp(MouseUpEvent {
+                            button: MouseButton::Middle,
+                            position,
+                            modifiers: Default::default(),
+                            click_count: 1,
+                        }),
+                        cx,
+                    );
+                };
+                press(16.);
+                assert_eq!(closed.get(), 1);
+                assert!(!active(&state));
+                press(90.);
+                assert!(active(&state));
+                press(16.);
+                assert!(!active(&state));
+                assert_eq!(closed.get(), 1);
+            })
+            .unwrap();
+    }
 
     const BOTH: Axes = Axes {
         vertical: true,

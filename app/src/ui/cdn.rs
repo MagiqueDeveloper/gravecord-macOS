@@ -337,6 +337,28 @@ fn signed_attachment(url: &url::Url) -> bool {
             .any(|path| url.path().starts_with(path))
 }
 
+/// `URLSearchParams.set` on a query read as pairs: the value in place of the first pair of that name (the other pairs
+/// of that name dropped), else a new pair at the end.
+fn search_params_set(pairs: &mut Vec<(String, String)>, name: &str, value: &str) {
+    match pairs.iter().position(|(known, _)| known == name) {
+        Some(at) => {
+            pairs[at].1 = value.to_owned();
+            let mut seen = 0;
+            pairs.retain(|(known, _)| {
+                seen += usize::from(known == name);
+                known != name || seen == 1
+            });
+        }
+        None => pairs.push((name.to_owned(), value.to_owned())),
+    }
+}
+
+fn query_pairs(url: &url::Url) -> Vec<(String, String)> {
+    url.query_pairs()
+        .map(|(name, value)| (name.into_owned(), value.into_owned()))
+        .collect()
+}
+
 /// Module 884037 `b`: the address a GIF picker tile asks for. A GIF or an animated picture the image proxy serves (an
 /// outside picture's copy, or an attachment) is asked for as an animated WebP: `format=webp` for a `.gif`, then
 /// `animated=true`, set as `URLSearchParams.set` does (in place when present, else at the end). Anything else is asked
@@ -353,28 +375,39 @@ pub(crate) fn picker_picture_url(src: &str) -> String {
     if !(gif || path.ends_with(".webp") || path.ends_with(".avif")) {
         return src.to_owned();
     }
-    let mut pairs: Vec<(String, String)> = url
-        .query_pairs()
-        .map(|(name, value)| (name.into_owned(), value.into_owned()))
-        .collect();
-    let mut set = |name: &str, value: &str| {
-        match pairs.iter().position(|(known, _)| known == name) {
-            Some(at) => {
-                pairs[at].1 = value.to_owned();
-                // `set` keeps the first and drops the other pairs of that name.
-                let mut seen = 0;
-                pairs.retain(|(known, _)| {
-                    seen += usize::from(known == name);
-                    known != name || seen == 1
-                });
-            }
-            None => pairs.push((name.to_owned(), value.to_owned())),
-        }
-    };
+    let mut pairs = query_pairs(&url);
     if gif {
-        set("format", "webp");
+        search_params_set(&mut pairs, "format", "webp");
     }
-    set("animated", "true");
+    search_params_set(&mut pairs, "animated", "true");
+    url.query_pairs_mut().clear().extend_pairs(pairs);
+    url.to_string()
+}
+
+/// Module 534573 `Ec` with only a size (`side`, already `kr(size * devicePixelRatio)`): an image proxy copy gets
+/// `width` and `height`; a CDN address gets `size`, unless it already names a smaller one than `side`; any other
+/// address (or one that does not parse) is used as it is.
+pub(super) fn sized_picture(src: &str, side: u32) -> String {
+    let Ok(mut url) = url::Url::parse(src) else {
+        return src.to_owned();
+    };
+    let mut pairs = query_pairs(&url);
+    if image_proxy_copy(&url) {
+        search_params_set(&mut pairs, "width", &side.to_string());
+        search_params_set(&mut pairs, "height", &side.to_string());
+    } else if url.host_str() == CDN.strip_prefix("https://") {
+        let current = pairs
+            .iter()
+            .find(|(name, _)| name == "size")
+            .and_then(|(_, value)| value.parse::<f64>().ok())
+            .unwrap_or(0.);
+        if current > 0. && f64::from(side) > current {
+            return src.to_owned();
+        }
+        search_params_set(&mut pairs, "size", &side.to_string());
+    } else {
+        return src.to_owned();
+    }
     url.query_pairs_mut().clear().extend_pairs(pairs);
     url.to_string()
 }
@@ -642,5 +675,36 @@ mod tests {
         // An unknown scheme, or an id with no application, has no picture.
         assert_eq!(activity_asset(Some("1"), "steam:1", 160), None);
         assert_eq!(activity_asset(None, "565945770067623946", 160), None);
+    }
+
+    #[test]
+    fn sized_pictures_follow_module_534573() {
+        // An image proxy copy: `width` and `height`, in place when present.
+        assert_eq!(
+            sized_picture(
+                "https://images-ext-1.discordapp.net/external/x/https/images.igdb.com/i.jpg?width=10",
+                48
+            ),
+            "https://images-ext-1.discordapp.net/external/x/https/images.igdb.com/i.jpg?width=48&height=48"
+        );
+        // A CDN address: `size`, unless it already asks for a smaller picture.
+        assert_eq!(
+            sized_picture("https://cdn.discordapp.com/app-icons/1/h.png", 48),
+            "https://cdn.discordapp.com/app-icons/1/h.png?size=48"
+        );
+        assert_eq!(
+            sized_picture("https://cdn.discordapp.com/app-icons/1/h.png?size=128", 48),
+            "https://cdn.discordapp.com/app-icons/1/h.png?size=48"
+        );
+        assert_eq!(
+            sized_picture("https://cdn.discordapp.com/app-icons/1/h.png?size=32", 48),
+            "https://cdn.discordapp.com/app-icons/1/h.png?size=32"
+        );
+        // Anything else, as it is.
+        assert_eq!(
+            sized_picture("https://images.igdb.com/i.jpg", 48),
+            "https://images.igdb.com/i.jpg"
+        );
+        assert_eq!(sized_picture("not a url", 48), "not a url");
     }
 }

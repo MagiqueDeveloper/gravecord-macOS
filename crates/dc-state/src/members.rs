@@ -89,15 +89,67 @@ pub struct GuildMembers {
     guilds: HashMap<Id, Vec<Member>>,
     /// Guild to user id to the member's position in `guilds`, so an upsert or lookup is not a scan.
     index: HashMap<Id, HashMap<Id, usize>>,
+    /// Counts the members added, changed or removed that something asked for (`revision`).
+    revision: u64,
+    asked: Asked,
+}
+
+/// The members something asked for (`GuildMembers::get`, found or not) and the guilds whose whole list was read
+/// (`GuildMembers::of`): a change of any other member shows nowhere. Not part of the store's value.
+#[derive(Debug, Default)]
+struct Asked {
+    members: std::sync::Mutex<std::collections::HashSet<(Id, Id)>>,
+    guilds: std::sync::Mutex<std::collections::HashSet<Id>>,
+}
+
+impl Asked {
+    fn members(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<(Id, Id)>> {
+        self.members
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn guilds(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<Id>> {
+        self.guilds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn has(&self, guild: Id, user: Id) -> bool {
+        self.guilds().contains(&guild) || self.members().contains(&(guild, user))
+    }
+}
+
+impl Clone for Asked {
+    fn clone(&self) -> Self {
+        Self {
+            members: std::sync::Mutex::new(self.members().clone()),
+            guilds: std::sync::Mutex::new(self.guilds().clone()),
+        }
+    }
+}
+
+impl PartialEq for Asked {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 impl GuildMembers {
-    /// The guild's members in arrival order.
+    /// The guild's members in arrival order. Every member of the guild counts as asked for from here on.
     pub fn of(&self, guild: Id) -> &[Member] {
+        self.asked.guilds().insert(guild);
         self.guilds.get(&guild).map_or(&[], Vec::as_slice)
     }
 
+    /// The member, remembered as asked for whether known or not (`revision`).
     pub fn get(&self, guild: Id, user: Id) -> Option<&Member> {
+        self.asked.members().insert((guild, user));
+        self.find(guild, user)
+    }
+
+    /// `get` for the store's own use: it does not count as asking.
+    pub(super) fn find(&self, guild: Id, user: Id) -> Option<&Member> {
         let at = *self.index.get(&guild)?.get(&user)?;
         self.guilds.get(&guild)?.get(at)
     }
@@ -107,52 +159,52 @@ impl GuildMembers {
         if let Some(mut member) = Member::from_value(value, user) {
             if value.get("joined_at").is_none() {
                 member.joined_at = self
-                    .get(guild, member.user.id)
+                    .find(guild, member.user.id)
                     .and_then(|known| known.joined_at.clone());
             }
             // An object without a `roles` key says nothing about roles (it is not "no roles"): keep the known ones.
             if value.get("roles").is_none()
-                && let Some(known) = self.get(guild, member.user.id)
+                && let Some(known) = self.find(guild, member.user.id)
             {
                 member.roles = known.roles.clone();
             }
             if value.get("avatar").is_none() {
                 member.avatar = self
-                    .get(guild, member.user.id)
+                    .find(guild, member.user.id)
                     .and_then(|known| known.avatar.clone());
             }
             if value.get("avatar_decoration_data").is_none() {
                 member.avatar_decoration = self
-                    .get(guild, member.user.id)
+                    .find(guild, member.user.id)
                     .and_then(|known| known.avatar_decoration.clone());
             }
             if value.get("premium_since").is_none() {
                 member.premium_since = self
-                    .get(guild, member.user.id)
+                    .find(guild, member.user.id)
                     .and_then(|known| known.premium_since.clone());
             }
             if value.get("nick").is_none() {
                 member.nick = self
-                    .get(guild, member.user.id)
+                    .find(guild, member.user.id)
                     .and_then(|known| known.nick.clone());
             }
             if value.get("display_name_styles").is_none() {
                 member.display_name_styles = self
-                    .get(guild, member.user.id)
+                    .find(guild, member.user.id)
                     .and_then(|known| known.display_name_styles.clone());
             }
             if value.get("flags").is_none()
-                && let Some(known) = self.get(guild, member.user.id)
+                && let Some(known) = self.find(guild, member.user.id)
             {
                 member.flags = known.flags;
             }
             if value.get("communication_disabled_until").is_none() {
                 member.timeout_until = self
-                    .get(guild, member.user.id)
+                    .find(guild, member.user.id)
                     .and_then(|known| known.timeout_until.clone());
             }
             let user_value = user.unwrap_or(&value["user"]);
-            if let Some(known) = self.get(guild, member.user.id) {
+            if let Some(known) = self.find(guild, member.user.id) {
                 if user_value.get("display_name_styles").is_none() {
                     member.user.display_name_styles = known.user.display_name_styles.clone();
                 }
@@ -172,15 +224,28 @@ impl GuildMembers {
 
     /// Adds the member, or replaces the one already known (keeping its place).
     pub fn upsert(&mut self, guild: Id, member: Member) {
+        let asked = self.asked.has(guild, member.user.id);
         let list = self.guilds.entry(guild).or_default();
         let index = self.index.entry(guild).or_default();
         match index.get(&member.user.id) {
-            Some(at) => list[*at] = member,
+            Some(at) => {
+                if list[*at] != member {
+                    list[*at] = member;
+                    self.revision += u64::from(asked);
+                }
+            }
             None => {
                 index.insert(member.user.id, list.len());
                 list.push(member);
+                self.revision += u64::from(asked);
             }
         }
+    }
+
+    /// Goes up each time a member that something asked for (`get`, `of`) is added, changed or removed: the same
+    /// number before and after an event means the event left every member that can be on screen as it was.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn remove(&mut self, guild: Id, user: Id) {
@@ -189,6 +254,7 @@ impl GuildMembers {
         {
             // Later members shift down one place, keeping arrival order.
             list.remove(at);
+            self.revision += u64::from(self.asked.has(guild, user));
             for position in index.values_mut().filter(|position| **position > at) {
                 *position -= 1;
             }
@@ -198,11 +264,18 @@ impl GuildMembers {
     pub fn drop_guild(&mut self, guild: Id) {
         self.guilds.remove(&guild);
         self.index.remove(&guild);
+        self.asked.guilds().remove(&guild);
+        self.asked.members().retain(|(asked, _)| *asked != guild);
     }
 
     /// Total cached member entries across all guilds.
     pub fn total_len(&self) -> usize {
         self.guilds.values().map(Vec::len).sum()
+    }
+
+    /// Backing slots reserved by member vectors, including unused capacity.
+    pub fn total_capacity(&self) -> usize {
+        self.guilds.values().map(Vec::capacity).sum()
     }
 
     /// Every user id present in any cached guild member list.
@@ -240,6 +313,10 @@ impl GuildMembers {
             }
             let mut empty_guilds = Vec::new();
             for (guild, users) in drop_by_guild {
+                // What is evicted is on no screen (`is_protected`): it comes back as a member nobody asked for.
+                self.asked
+                    .members()
+                    .retain(|(asked, user)| *asked != guild || !users.contains(user));
                 if let (Some(list), Some(index)) =
                     (self.guilds.get_mut(&guild), self.index.get_mut(&guild))
                 {
@@ -253,14 +330,27 @@ impl GuildMembers {
                         for (pos, member) in list.iter().enumerate() {
                             index.insert(member.user.id, pos);
                         }
-                        crate::shrink_vec_if_sparse(list);
-                        crate::shrink_map_if_sparse(index);
+                        // A single member page is often just 100 rows. Even
+                        // below the generic 256-slot threshold, the spare
+                        // capacity can span many pages for every visited guild.
+                        let spare = list.capacity() - list.len();
+                        if !active_guilds.contains(&guild)
+                            && spare > list.len()
+                            && spare.saturating_mul(size_of::<Member>()) >= 4096
+                        {
+                            list.shrink_to(4);
+                            index.shrink_to(4);
+                        } else {
+                            crate::shrink_vec_if_sparse(list);
+                            crate::shrink_map_if_sparse(index);
+                        }
                     }
                 }
             }
             for guild in empty_guilds {
                 self.guilds.remove(&guild);
                 self.index.remove(&guild);
+                self.asked.guilds().remove(&guild);
             }
         }
         crate::shrink_map_if_sparse(&mut self.guilds);
@@ -370,6 +460,45 @@ impl GuildMembers {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_revision_counts_changes_of_members_that_were_asked_for() {
+        let mut store = GuildMembers::default();
+        let message = |nick: &str| json!({"guild_id": "9", "author": {"id": "3", "username": "cy"}, "member": {"roles": [], "nick": nick}});
+        // Nobody asked for the member: it arrives and changes unseen.
+        store.dispatch("MESSAGE_CREATE", &message("a"));
+        store.dispatch("MESSAGE_CREATE", &message("b"));
+        assert_eq!(store.revision(), 0);
+        // Asked for, the same member again changes nothing; another nick does.
+        assert_eq!(store.get(9, 3).unwrap().nick.as_deref(), Some("b"));
+        store.dispatch("MESSAGE_CREATE", &message("b"));
+        assert_eq!(store.revision(), 0);
+        store.dispatch("MESSAGE_CREATE", &message("c"));
+        assert_eq!(store.revision(), 1);
+        // A member asked for before it is known counts when it arrives.
+        assert!(store.get(9, 4).is_none());
+        store.dispatch(
+            "MESSAGE_CREATE",
+            &json!({"guild_id": "9", "author": {"id": "4", "username": "di"}, "member": {"roles": []}}),
+        );
+        assert_eq!(store.revision(), 2);
+        // A whole list read asks for every member of that guild, and of no other.
+        assert_eq!(store.of(8).len(), 0);
+        store.dispatch(
+            "MESSAGE_CREATE",
+            &json!({"guild_id": "8", "author": {"id": "5", "username": "ed"}, "member": {"roles": []}}),
+        );
+        store.dispatch(
+            "MESSAGE_CREATE",
+            &json!({"guild_id": "7", "author": {"id": "5", "username": "ed"}, "member": {"roles": []}}),
+        );
+        assert_eq!(store.revision(), 3);
+        // An evicted member is forgotten: back again, nobody has asked for it.
+        let none = std::collections::HashSet::new();
+        assert_eq!(store.prune_to(0, &none, |guild, _| guild != 9), 2);
+        store.dispatch("MESSAGE_CREATE", &message("d"));
+        assert_eq!(store.revision(), 3);
+    }
 
     #[test]
     fn a_member_object_without_roles_keeps_the_known_roles() {
@@ -657,6 +786,32 @@ mod tests {
             Some(&user),
         );
         assert!(store.get(9, 77).unwrap().premium_since.is_none());
+    }
+
+    #[test]
+    fn pruning_frees_spare_member_pages_only_in_inactive_guilds() {
+        let mut store = GuildMembers::default();
+        for guild in [10, 20] {
+            for user in 1..=100_u64 {
+                let u = json!({"id": user.to_string(), "username": format!("u{user}")});
+                store.apply_member(guild, &json!({"roles": ["1"]}), Some(&u));
+            }
+        }
+        let active = std::collections::HashSet::from([10]);
+        let before = store.total_capacity();
+        let live = store.guilds[&10].capacity();
+        let old_index = store.index[&20].capacity();
+        assert_eq!(store.prune_to(4, &active, |_, user| user <= 2), 196);
+        assert_eq!(store.total_len(), 4);
+        assert_eq!(store.guilds[&10].capacity(), live);
+        assert!(store.total_capacity() < before);
+        assert!(store.guilds[&20].capacity() <= 4);
+        assert!(store.index[&20].capacity() < old_index);
+        let u = json!({"id": "101", "username": "new"});
+        store.apply_member(20, &json!({"roles": ["2"]}), Some(&u));
+        for (pos, user) in [1, 2, 101].into_iter().enumerate() {
+            assert_eq!(store.get(20, user), Some(&store.of(20)[pos]));
+        }
     }
 
     #[test]

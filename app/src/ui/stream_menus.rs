@@ -749,7 +749,7 @@ impl Root {
                     .text_size(px(14.))
                     .line_height(px(18.))
                     .text_color(color("--text-muted"))
-                    .child("No Camera Detected")
+                    .child(super::settings::voice_camera::no_cameras_label())
                     .into_any_element(),
             );
         }

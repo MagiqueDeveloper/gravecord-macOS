@@ -31,10 +31,38 @@ const COMMUNITY_STAGE_MAX: u64 = 10_000;
 /// Other guilds below Boost level 3 may grow past this many (`S<=150`).
 const PLAIN_STAGE_MAX: u64 = 150;
 
+/// Windows reports the same failure for a denied permission and a system policy.
+fn capture_permission_text(locale: &str) -> &'static str {
+    match locale.split('-').next().unwrap_or(locale) {
+        "tr" => {
+            "Windows bu ekranın veya pencerenin paylaşılmasına izin vermedi. Windows ayarlarında ekran yakalama izinlerini kontrol edip tekrar dene."
+        }
+        "ru" => {
+            "Windows не разрешила захват экрана или окна. Проверьте разрешения на захват экрана в параметрах Windows и повторите попытку."
+        }
+        "de" => {
+            "Windows hat die Aufnahme dieses Bildschirms oder Fensters blockiert. Prüfe die Berechtigungen für Bildschirmaufnahmen in den Windows-Einstellungen und versuche es erneut."
+        }
+        "fr" => {
+            "Windows a bloqué la capture de cet écran ou de cette fenêtre. Vérifie les autorisations de capture d’écran dans les paramètres de Windows, puis réessaie."
+        }
+        "es" => {
+            "Windows ha bloqueado la captura de esta pantalla o ventana. Revisa los permisos de captura de pantalla en la configuración de Windows e inténtalo de nuevo."
+        }
+        "pt" => {
+            "O Windows bloqueou a captura desta tela ou janela. Verifique as permissões de captura de tela nas configurações do Windows e tente novamente."
+        }
+        _ => {
+            "Windows blocked access to this screen or window. Check your screen capture permissions in Windows Settings, then try sharing again."
+        }
+    }
+}
+
 /// One open alert.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum VoiceAlert {
     StreamFull,
+    CaptureDenied,
     StageFull {
         guild: Id,
         channel: Id,
@@ -594,6 +622,15 @@ impl Root {
         }
     }
 
+    pub(super) fn screen_capture_denied(&mut self, cx: &mut Context<Self>) {
+        if self.voice_alert.is_some() {
+            self.put_critical_toast(capture_permission_text(dc_intl::locale()).to_owned(), cx);
+        } else {
+            self.voice_alert = Some(VoiceAlert::CaptureDenied);
+            cx.notify();
+        }
+    }
+
     /// `handleStreamDelete` of module 505293 with `reason: stream_full`: the alert, once per stream.
     pub(super) fn stream_was_full(&mut self, key: String, cx: &mut Context<Self>) {
         if self.stream_full_seen.insert(key) {
@@ -693,6 +730,36 @@ impl Root {
                     modal::Tone::Primary,
                     |this, _, _| this.voice_alert = None,
                 )],
+                close: close(),
+            },
+            VoiceAlert::CaptureDenied => modal::Spec {
+                id: "screen-capture-permission",
+                title: dc_intl::t("X+mXeq").into(),
+                subtitle: Some(
+                    div()
+                        .child(capture_permission_text(dc_intl::locale()))
+                        .into_any_element(),
+                ),
+                body: None,
+                buttons: vec![
+                    modal::button(
+                        "capture-permission-cancel",
+                        dc_intl::tr("Cancel"),
+                        modal::Tone::Secondary,
+                        |this, _, _| this.voice_alert = None,
+                    ),
+                    modal::button(
+                        "capture-permission-settings",
+                        dc_intl::tr("Open Settings"),
+                        modal::Tone::Primary,
+                        |this, _, cx| {
+                            this.voice_alert = None;
+                            if !cfg!(test) && !crate::storage::is_capture_run() {
+                                cx.open_url("ms-settings:privacy-graphicscaptureprogrammatic");
+                            }
+                        },
+                    ),
+                ],
                 close: close(),
             },
             VoiceAlert::StreamFull => modal::Spec {
@@ -1173,6 +1240,10 @@ impl Root {
     #[cfg(feature = "capture")]
     pub(crate) fn script_voice_alert(&mut self, name: &str) -> String {
         match name {
+            "capture-denied" if crate::inert::on() => {
+                self.voice_alert = Some(VoiceAlert::CaptureDenied);
+                "voice alert: capture denied".to_owned()
+            }
             "reload-activity" => {
                 self.voice_alert = Some(VoiceAlert::ReloadActivity {
                     dont_show: false,
@@ -1199,7 +1270,9 @@ impl Root {
                 });
                 "voice alert: stage full".to_owned()
             }
-            _ => "usage: voice-alert reload-activity|end-event|stage-full".to_owned(),
+            _ => {
+                "usage: voice-alert reload-activity|end-event|stage-full|capture-denied".to_owned()
+            }
         }
     }
 }

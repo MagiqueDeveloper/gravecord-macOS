@@ -55,6 +55,8 @@ pub struct DecisionContext {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Decision {
+    /// A notification event (534765 RPC_NOTIFICATION_CREATE), before presentation settings.
+    pub notification: bool,
     pub desktop: bool,
     pub sound: Option<&'static str>,
     pub flash: bool,
@@ -212,6 +214,30 @@ pub fn message_decision(
     )
 }
 
+/// 348639 MESSAGE_CREATE uses the message rules (411238 `$`) independently of
+/// desktop banners, desktop focus and the selected-channel sound. Preserve the
+/// privacy, status, mute and voice-channel checks for the in-game surface.
+pub fn overlay_text_notifies(
+    stores: &Stores,
+    message: &Value,
+    device: DeviceSettings,
+    now: DateTime<Utc>,
+) -> bool {
+    message_decision(
+        stores,
+        message,
+        None,
+        false,
+        DeviceSettings {
+            desktop: true,
+            overlay_handles_notifications: false,
+            ..device
+        },
+        now,
+    )
+    .desktop
+}
+
 /// `lx(message, channel, true, true)` (411238 `$`), as the overlay's activity toasts ask it: whatever the status, and
 /// a message in the open channel counts too.
 pub fn activity_should_notify(stores: &Stores, message: &Value, now: DateTime<Utc>) -> bool {
@@ -228,6 +254,70 @@ pub fn activity_should_notify(stores: &Stores, message: &Value, now: DateTime<Ut
         },
     )
     .desktop
+}
+
+/// Module 534765 `THREAD_CREATE` with 411238 `z` (`q1`): whether a post just created in a forum or media channel
+/// raises a desktop notification. It is silent with desktop notifications off, Do Not Disturb, quiet mode or
+/// restricted hours (`t_`); for a post the account made itself, or one by a spammer, a blocked or ignored user, or a
+/// user not in the user store (`K`, `tY`); in a server the account lurks in; when the server, the forum's category or
+/// the forum is muted; and for the forum the focused window has open. Otherwise the forum's "New Posts Created"
+/// setting decides, whatever its message level (`ignoreNoMessagesSetting`). The notification plays no sound.
+pub fn forum_post_notifies(
+    stores: &Stores,
+    thread: &Value,
+    selected: Option<Id>,
+    focused: bool,
+    device: DeviceSettings,
+    now: DateTime<Utc>,
+) -> bool {
+    if !device.desktop
+        || device.streamer_notifications
+        || stores.status == "dnd"
+        || device.quiet_mode
+        || device.restricted_hours
+        || thread["newly_created"].as_bool() != Some(true)
+    {
+        return false;
+    }
+    let (Some(me), Some(parent), Some(owner)) = (
+        stores.current_user.as_ref(),
+        crate::id(&thread["parent_id"]),
+        crate::id(&thread["owner_id"]),
+    ) else {
+        return false;
+    };
+    let Some(guild) = stores.guild_of_channel(parent) else {
+        return false;
+    };
+    let Some(forum) = guild.channels.iter().find(|known| known.id == parent) else {
+        return false;
+    };
+    if !forum.kind.is_forum_like() {
+        return false;
+    }
+    let Some(user) = stores.users.get(&owner) else {
+        return false;
+    };
+    if user.has_flag(USER_FLAG_SPAMMER)
+        || stores.lurking_guilds.contains(&guild.id)
+        || owner == me.id
+        || blocked_or_ignored(stores, owner)
+    {
+        return false;
+    }
+    let settings = &stores.guild_settings;
+    if settings.is_guild_muted(guild.id, now)
+        || forum
+            .parent_id
+            .is_some_and(|category| settings.channel_muted(guild.id, category, now))
+        || settings.channel_muted(guild.id, forum.id, now)
+    {
+        return false;
+    }
+    if focused && selected == Some(forum.id) {
+        return false;
+    }
+    stores.new_forum_threads_created(guild.id, forum.id, forum.parent_id)
 }
 
 pub fn message_decision_with(
@@ -377,7 +467,8 @@ pub fn message_decision_with(
         return decision;
     }
     decision.sound = sound_enabled.then_some("message1");
-    decision.desktop = device.desktop && !device.streamer_notifications;
+    decision.notification = !device.streamer_notifications;
+    decision.desktop = device.desktop && decision.notification;
     decision.flash = decision.desktop && device.taskbar_flash;
     decision
 }
@@ -404,12 +495,92 @@ mod tests {
         message_decision(stores, message, None, true, device, Utc::now())
     }
     #[test]
+    fn game_messages_follow_chat_rules_without_requiring_a_desktop_banner() {
+        let (mut stores, mut message) = setup();
+        message["channel_id"] = json!("40");
+        let device = DeviceSettings {
+            desktop: false,
+            message_sound: false,
+            selected_channel_sound: true,
+            ..DeviceSettings::default()
+        };
+        let now = Utc::now();
+        // The DM qualifies for notification even with both presentation switches off.
+        assert_eq!(
+            decide(&stores, &message, device),
+            Decision {
+                notification: true,
+                ..Decision::default()
+            }
+        );
+        assert!(overlay_text_notifies(&stores, &message, device, now));
+        for disabled in [
+            DeviceSettings {
+                quiet_mode: true,
+                ..device
+            },
+            DeviceSettings {
+                streamer_notifications: true,
+                ..device
+            },
+            DeviceSettings {
+                restricted_hours: true,
+                ..device
+            },
+            DeviceSettings {
+                required_action: true,
+                ..device
+            },
+        ] {
+            assert!(!overlay_text_notifies(&stores, &message, disabled, now));
+        }
+        stores.status = "dnd".into();
+        assert!(!overlay_text_notifies(&stores, &message, device, now));
+        stores.status = "online".into();
+        message["flags"] = json!(4096);
+        assert!(!overlay_text_notifies(&stores, &message, device, now));
+        message["flags"] = json!(0);
+        message["author"]["id"] = json!("1");
+        assert!(!overlay_text_notifies(&stores, &message, device, now));
+        message["author"]["id"] = json!("2");
+        assert!(overlay_text_notifies(&stores, &message, device, now));
+        stores.guild_settings.update(
+            &json!({"guild_id":null,"channel_overrides":[{"channel_id":"40","muted":true}]}),
+        );
+        assert!(!overlay_text_notifies(&stores, &message, device, now));
+    }
+
+    #[test]
+    fn plugins_only_receive_eligible_notification_events_even_without_sound_or_toasts() {
+        let (stores, mut message) = setup();
+        let device = DeviceSettings {
+            desktop: false,
+            message_sound: false,
+            ..DeviceSettings::default()
+        };
+        let event = |message: &Value| {
+            message_decision(&stores, message, None, false, device, Utc::now()).notification
+        };
+        assert!(event(&message));
+        message["flags"] = json!(4096);
+        assert!(!event(&message));
+        message["flags"] = json!(0);
+        message["mentions"] = json!([]);
+        assert!(!event(&message), "ordinary post in a mentions-only server");
+        message["channel_id"] = json!("40");
+        assert!(event(&message), "a normal DM");
+        message["author"]["id"] = json!("1");
+        assert!(!event(&message));
+    }
+
+    #[test]
     fn desktop_and_sound_switches_are_independent() {
         let (stores, message) = setup();
         let settings = DeviceSettings::default();
         assert_eq!(
             decide(&stores, &message, settings),
             Decision {
+                notification: true,
                 desktop: true,
                 sound: Some("message1"),
                 flash: true
@@ -425,6 +596,7 @@ mod tests {
                 }
             ),
             Decision {
+                notification: true,
                 sound: Some("message1"),
                 ..Decision::default()
             }
@@ -876,5 +1048,133 @@ mod tests {
             &json!({"declarative_settings_proto":null}),
         );
         assert_eq!(stores.notification_flags, 48);
+    }
+
+    /// The fixture plus a forum (21, type 15) under category 30, and a post (61) in it by user 2.
+    fn with_forum() -> (Stores, Value) {
+        let (mut stores, _) = setup();
+        stores.dispatch(
+            "CHANNEL_CREATE",
+            &json!({"id":"21","guild_id":"10","name":"ideas","type":15,"parent_id":"30"}),
+        );
+        (
+            stores,
+            json!({"id":"61","guild_id":"10","parent_id":"21","type":11,"name":"new idea","owner_id":"2",
+                "newly_created":true,"member_count":1,"message_count":0,
+                "thread_metadata":{"archived":false,"locked":false,"auto_archive_duration":4320}}),
+        )
+    }
+
+    fn forum_settings(stores: &mut Stores, forum: Value) {
+        stores.guild_settings.update(
+            &json!({"guild_id":"10","message_notifications":1,"channel_overrides":[forum]}),
+        );
+    }
+
+    #[test]
+    fn a_new_forum_post_notifies_by_the_forums_new_posts_setting() {
+        let device = DeviceSettings::default();
+        let now = Utc::now();
+        let (mut stores, post) = with_forum();
+        let notifies = |stores: &Stores, post: &Value| {
+            forum_post_notifies(stores, post, None, true, device, now)
+        };
+        // The server only notifies on mentions (its default): no post notification without the setting.
+        assert!(!notifies(&stores, &post));
+        forum_settings(
+            &mut stores,
+            json!({"channel_id":"21","flags":guild_settings::NEW_FORUM_THREADS_ON}),
+        );
+        assert!(notifies(&stores, &post));
+        // `ignoreNoMessagesSetting`: a forum set to Nothing still notifies of new posts when asked to.
+        forum_settings(
+            &mut stores,
+            json!({"channel_id":"21","message_notifications":NO_MESSAGES,"flags":guild_settings::NEW_FORUM_THREADS_ON}),
+        );
+        assert!(notifies(&stores, &post));
+        // All Messages turns it on unless it was switched off.
+        forum_settings(
+            &mut stores,
+            json!({"channel_id":"21","message_notifications":ALL_MESSAGES}),
+        );
+        assert!(notifies(&stores, &post));
+        forum_settings(
+            &mut stores,
+            json!({"channel_id":"21","message_notifications":ALL_MESSAGES,"flags":guild_settings::NEW_FORUM_THREADS_OFF}),
+        );
+        assert!(!notifies(&stores, &post));
+        // With no settings saved for the server, its default level answers.
+        let (mut stores, post) = with_forum();
+        stores.guilds[0].default_message_notifications = ALL_MESSAGES;
+        assert!(notifies(&stores, &post));
+    }
+
+    #[test]
+    fn a_new_forum_post_is_silent_for_its_own_author_and_muted_or_open_forums() {
+        let device = DeviceSettings::default();
+        let now = Utc::now();
+        let (mut stores, post) = with_forum();
+        forum_settings(
+            &mut stores,
+            json!({"channel_id":"21","flags":guild_settings::NEW_FORUM_THREADS_ON}),
+        );
+        let notifies =
+            |stores: &Stores, post: &Value, selected: Option<Id>, focused: bool, device| {
+                forum_post_notifies(stores, post, selected, focused, device, now)
+            };
+        assert!(notifies(&stores, &post, None, true, device));
+        // A post the account made itself never notifies it.
+        let mut own = post.clone();
+        own["owner_id"] = json!("1");
+        assert!(!notifies(&stores, &own, None, true, device));
+        // Only a post just created counts; a thread arriving again (an unarchive, a sync) does not.
+        let mut old = post.clone();
+        old["newly_created"] = json!(false);
+        assert!(!notifies(&stores, &old, None, true, device));
+        // A thread under a text channel is not a post.
+        let mut thread = post.clone();
+        thread["parent_id"] = json!("20");
+        assert!(!notifies(&stores, &thread, None, true, device));
+        // An author the client does not know.
+        let mut stranger = post.clone();
+        stranger["owner_id"] = json!("3");
+        assert!(!notifies(&stores, &stranger, None, true, device));
+        // The forum open in the focused window; open but unfocused still notifies.
+        assert!(!notifies(&stores, &post, Some(21), true, device));
+        assert!(notifies(&stores, &post, Some(21), false, device));
+        assert!(notifies(&stores, &post, Some(20), true, device));
+        // Device and status switches.
+        let off = DeviceSettings {
+            desktop: false,
+            ..device
+        };
+        assert!(!notifies(&stores, &post, None, true, off));
+        let quiet = DeviceSettings {
+            quiet_mode: true,
+            ..device
+        };
+        assert!(!notifies(&stores, &post, None, true, quiet));
+        stores.status = "dnd".to_owned();
+        assert!(!notifies(&stores, &post, None, true, device));
+        stores.status = "online".to_owned();
+        // A blocked author.
+        stores.relationships.insert(2, 2);
+        assert!(!notifies(&stores, &post, None, true, device));
+        stores.relationships.remove(&2);
+        // The forum muted, its category muted, the server muted.
+        forum_settings(
+            &mut stores,
+            json!({"channel_id":"21","flags":guild_settings::NEW_FORUM_THREADS_ON,"muted":true}),
+        );
+        assert!(!notifies(&stores, &post, None, true, device));
+        stores.guild_settings.update(
+            &json!({"guild_id":"10","message_notifications":1,"channel_overrides":[
+            {"channel_id":"21","flags":guild_settings::NEW_FORUM_THREADS_ON},
+            {"channel_id":"30","muted":true}]}),
+        );
+        assert!(!notifies(&stores, &post, None, true, device));
+        stores.guild_settings.update(&json!({"guild_id":"10","message_notifications":1,"muted":true,
+            "channel_overrides":[{"channel_id":"21","flags":guild_settings::NEW_FORUM_THREADS_ON}]}));
+        assert!(!notifies(&stores, &post, None, true, device));
     }
 }

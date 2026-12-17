@@ -936,6 +936,7 @@ impl Root {
             let mut style = super::editor_style();
             style.line_height = 21.;
             let mut editor = Editor::new(style, cx);
+            editor.set_max_height(px(3. * 21.));
             editor.set_placeholder("Tell the world a bit about this server.".to_owned());
             editor.set_text(bits.description.as_deref().unwrap_or_default());
             editor
@@ -981,6 +982,7 @@ impl Root {
         let meta = Meta::from_body(body);
         let editor = cx.new(|cx| {
             let mut editor = Editor::new(super::editor_style(), cx);
+            editor.set_scrolling_single_line();
             editor.set_placeholder(String::new());
             editor
         });
@@ -1003,6 +1005,7 @@ impl Root {
         });
         let filter = cx.new(|cx| {
             let mut editor = Editor::new(super::editor_style(), cx);
+            editor.set_scrolling_single_line();
             editor.set_placeholder("Select...".to_owned());
             editor
         });

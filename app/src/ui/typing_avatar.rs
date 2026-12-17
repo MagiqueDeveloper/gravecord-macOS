@@ -128,6 +128,30 @@ pub(super) fn spring_dot(index: usize, now_ms: f64, focused: bool) -> (f32, f32)
     (ramp(wave, 0.8, 1.) as f32, ramp(wave, 0.3, 1.) as f32)
 }
 
+/// How many milliseconds from `now_ms` all three spring dots stay as they are: each one moves only while its wave is
+/// between the stops .4 and .8, and for a part of every 1200 ms none of them is. `None` while one moves.
+pub(super) fn spring_dots_still_for(now_ms: f64) -> Option<f64> {
+    let cycle = 2.8 + now_ms / 600.;
+    let mut still = f64::INFINITY;
+    for index in 0..3 {
+        let at = (cycle - 0.25 * index as f64).rem_euclid(2.);
+        // The wave rises over 0..1 and falls over 1..2, so it crosses the moving span twice.
+        let next = if at <= 0.4 {
+            0.4 - at
+        } else if at < 0.8 {
+            return None;
+        } else if at <= 1.2 {
+            1.2 - at
+        } else if at < 1.6 {
+            return None;
+        } else {
+            2.4 - at
+        };
+        still = still.min(next);
+    }
+    Some(still * 600.)
+}
+
 /// Whether the account is in the CSS dots variation.
 pub(super) fn css_dots(experiments: &dc_state::experiments::Assignments) -> bool {
     experiments.variant(CSS_DOTS_EXPERIMENT) == Some(1)
@@ -157,15 +181,18 @@ fn dots(r: f32, tint: &str, css: bool, enter: f32) -> AnyElement {
         .w(px(2. * r * 3. + r))
         .h(px(2. * r))
         .opacity(if css { 1. } else { enter.clamp(0., 1.) });
+    if focused && !css {
+        match spring_dots_still_for(now) {
+            Some(still) => motion::keep_animating_here_from(now + still),
+            None => motion::keep_animating_here(),
+        }
+    }
     for index in 0..3 {
         let home = r + r * 2.5 * index as f32;
         let (scale, opacity) = if css {
             let (opacity, scale) = motion::typing_dot(index, focused);
             (scale, opacity)
         } else {
-            if focused {
-                motion::keep_animating_here();
-            }
             spring_dot(index, now, focused)
         };
         let centre = if css { home } else { lerp(middle, home, enter) };
@@ -328,6 +355,27 @@ fn status_corner_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_spring_dots_stay_as_they_are_for_as_long_as_they_say() {
+        let look = |ms: f64| [0, 1, 2].map(|index| spring_dot(index, ms, true));
+        let (mut ms, mut still_samples, mut samples) = (0., 0, 0);
+        while ms < 2400. {
+            samples += 1;
+            if let Some(still) = spring_dots_still_for(ms) {
+                still_samples += 1;
+                let mut later = ms;
+                while later < ms + still - 1e-6 {
+                    assert_eq!(look(later), look(ms), "{later} after {ms}");
+                    later += 0.5;
+                }
+            }
+            ms += 0.7;
+        }
+        // 180 of every 1200 ms.
+        let share = still_samples as f64 / samples as f64;
+        assert!((0.14..0.16).contains(&share), "{share}");
+    }
 
     #[test]
     fn the_32px_cutout_widens_from_the_status_hole_to_the_typing_pill() {

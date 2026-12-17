@@ -102,8 +102,14 @@ impl UploadError {
 #[derive(Default)]
 pub(crate) struct BulkUpload {
     queue: std::collections::VecDeque<std::path::PathBuf>,
-    posting: Option<String>,
+    posting: Option<PendingUpload>,
     errors: Vec<(UploadError, String)>,
+}
+
+struct PendingUpload {
+    key: String,
+    filename: String,
+    source: Vec<u8>,
 }
 
 impl EmojiState {
@@ -162,10 +168,12 @@ impl Root {
 
     /// The list arrived: images for the emoji and their uploaders, and a name field for each.
     pub(super) fn emojis_fetched(&mut self, key: &str, cx: &mut Context<Self>) {
-        if let Some(guild) = key.strip_prefix(UPLOADED_PREFIX) {
-            if let Ok(guild) = guild.parse::<Id>() {
-                let answer = self.fetched.get(key).cloned().unwrap_or(Value::Null);
-                self.emoji_upload_answered(guild, &answer, cx);
+        if let Some(suffix) = key.strip_prefix(UPLOADED_PREFIX) {
+            let answer = self.fetched.remove(key).unwrap_or(Value::Null);
+            if let Some((guild, _)) = suffix.split_once(':')
+                && let Ok(guild) = guild.parse::<Id>()
+            {
+                self.emoji_upload_answered(guild, key, &answer, cx);
                 self.request_emojis(guild);
             }
             return;
@@ -181,6 +189,19 @@ impl Root {
                     self.request_emojis(guild);
                 }
             }
+            cx.notify();
+            return;
+        }
+        // Studio can fetch another server's slot count while Settings is
+        // still editing the source. Never bind those rows to the source guild.
+        let destination = key
+            .strip_prefix(EMOJIS_PREFIX)
+            .and_then(|id| id.parse::<Id>().ok());
+        if self
+            .server_settings
+            .as_ref()
+            .is_none_or(|open| Some(open.guild) != destination)
+        {
             cx.notify();
             return;
         }
@@ -223,6 +244,7 @@ impl Root {
             }
             let field = cx.new(|cx| {
                 let mut editor = Editor::new(super::editor_style(), cx);
+                editor.set_scrolling_single_line();
                 editor.set_text(&name);
                 editor
             });
@@ -344,9 +366,10 @@ impl Root {
         .detach();
     }
 
-    fn bulk_upload(&mut self) -> Option<&mut BulkUpload> {
+    fn bulk_upload(&mut self, guild: Id) -> Option<&mut BulkUpload> {
         self.server_settings
             .as_mut()
+            .filter(|open| open.guild == guild)
             .map(|open| &mut open.emoji.get_or_insert_with(EmojiState::default).bulk)
     }
 
@@ -358,7 +381,7 @@ impl Root {
         paths: Vec<std::path::PathBuf>,
         cx: &mut Context<Self>,
     ) {
-        let Some(bulk) = self.bulk_upload() else {
+        let Some(bulk) = self.bulk_upload(guild) else {
             return;
         };
         bulk.queue.extend(paths);
@@ -369,7 +392,7 @@ impl Root {
 
     fn next_emoji_upload(&mut self, guild: Id, cx: &mut Context<Self>) {
         loop {
-            let Some(bulk) = self.bulk_upload() else {
+            let Some(bulk) = self.bulk_upload(guild) else {
                 return;
             };
             let Some(path) = bulk.queue.pop_front() else {
@@ -387,13 +410,14 @@ impl Root {
                 .unwrap_or_default()
                 .to_owned();
             // The image does not read as one: `WRONG_TYPE` before anything is posted.
-            let Some(image) = super::server_settings::data_uri(&path) else {
+            let Some((image, source)) = super::server_settings::data_uri_with_bytes(&path)
+            else {
                 bulk.errors.push((UploadError::WrongType, filename));
                 continue;
             };
             // `W`: a GIF, WebP or AVIF over 2 MiB is too big as it is. GAP: other images over 2 MiB are not resized
             // to 128x128 first (`h_`); they are posted as they are and the server's answer says why.
-            let size = std::fs::metadata(&path).map_or(0, |meta| meta.len());
+            let size = source.len() as u64;
             let animated_kind = image.starts_with("data:image/gif")
                 || image.starts_with("data:image/webp")
                 || image.starts_with("data:image/avif");
@@ -401,14 +425,19 @@ impl Root {
                 bulk.errors.push((UploadError::TooBig, filename));
                 continue;
             }
-            bulk.posting = Some(filename);
+            let key = format!("{UPLOADED_PREFIX}{guild}:{}", uuid::Uuid::new_v4());
+            bulk.posting = Some(PendingUpload {
+                key: key.clone(),
+                filename,
+                source,
+            });
             let stem = path
                 .file_stem()
                 .and_then(|stem| stem.to_str())
                 .unwrap_or_default();
             let name = sanitize_emoji_name(stem.split('.').next().unwrap_or_default());
             let _ = self.requests.send(Request::Rest {
-                key: Some(format!("{UPLOADED_PREFIX}{guild}")),
+                key: Some(key),
                 method: reqwest::Method::POST,
                 route: format!("/guilds/{guild}/emojis"),
                 body: Some(serde_json::json!({"image": image, "name": name})),
@@ -418,18 +447,27 @@ impl Root {
     }
 
     /// One file's answer (`Request::Rest`'s `{ok, status, body}`): a refusal becomes its row, then the next file goes.
-    fn emoji_upload_answered(&mut self, guild: Id, answer: &Value, cx: &mut Context<Self>) {
-        let Some(bulk) = self.bulk_upload() else {
+    fn emoji_upload_answered(
+        &mut self,
+        guild: Id,
+        key: &str,
+        answer: &Value,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bulk) = self.bulk_upload(guild) else {
             return;
         };
-        let Some(filename) = bulk.posting.take() else {
+        // Closing the processing dialog can leave an older request in flight.
+        let Some(upload) = bulk.posting.take_if(|pending| pending.key == key) else {
             return;
         };
-        if answer["ok"].as_bool() != Some(true)
+        if let Some(id) = super::emoji_studio::uploaded_id(answer) {
+            self.emoji_originals.insert(guild, id, upload.source);
+        } else if answer["ok"] != true
             && let Some(kind) =
                 UploadError::from_answer(answer["status"].as_u64().unwrap_or(0), &answer["body"])
         {
-            bulk.errors.push((kind, filename));
+            bulk.errors.push((kind, upload.filename));
         }
         self.next_emoji_upload(guild, cx);
     }
@@ -550,6 +588,17 @@ impl Root {
         };
         let target = id.clone();
         let edit = id.clone();
+        let animated = emoji["animated"] == true;
+        let original = id.parse::<Id>().ok().filter(|_| {
+            let Some(me) = self.stores.me() else { return false };
+            let Some(server) = self.stores.guild(guild) else { return false };
+            use dc_state::permissions::{can_in_guild, CREATE_GUILD_EXPRESSIONS, MANAGE_GUILD_EXPRESSIONS};
+            emoji["managed"] != true && emoji["available"] != false
+                && can_in_guild(server, me, CREATE_GUILD_EXPRESSIONS)
+                && (can_in_guild(server, me, MANAGE_GUILD_EXPRESSIONS)
+                    || user.as_ref().is_some_and(|u| u.id == me.id))
+        });
+        let original_name = name.clone();
         // `emojiAliasInputContainer`: colons 2px inside the field, the name 7px in; the field hugs the name.
         let name_field = if editing {
             div()
@@ -560,7 +609,7 @@ impl Root {
                 .bg(color("--input-background-default"))
                 .flex()
                 .items_center()
-                .child(div().flex_1().min_w(px(0.)).children(field))
+                .child(div().flex_1().min_w(px(0.)).overflow_hidden().children(field))
                 .into_any_element()
         } else {
             div()
@@ -646,6 +695,21 @@ impl Root {
                     .justify_end()
                     .opacity(0.)
                     .group_hover(group, |style| style.opacity(1.))
+                    .children(original.map(|original| {
+                        div()
+                            .id(SharedString::from(format!("server-emoji-edit-{id}")))
+                            .size(px(32.))
+                            .mr(px(4.))
+                            .rounded(px(8.))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon("settings_edit_pencil", 16., "--text-strong"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.edit_server_emoji(guild, original, original_name.clone(), animated, cx);
+                            }))
+                    }))
                     .child(
                         div()
                             .id(SharedString::from(format!("server-emoji-delete-{id}")))

@@ -2281,6 +2281,11 @@ impl Root {
             editor.set_text(text);
             editor.set_reports_all_edits(true);
             editor.set_enter_inserts_newline(multiline);
+            if multiline {
+                editor.set_max_height(px(3. * 21.));
+            } else {
+                editor.set_scrolling_single_line();
+            }
             editor
         });
         let events = cx.subscribe(&editor, move |this, editor, event: &EditorEvent, cx| {
@@ -5685,7 +5690,13 @@ impl Root {
             .bg(color("--input-background-default"))
             .flex()
             .items_center()
-            .child(div().flex_1().min_w(px(0.)).child(editor.clone()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .child(editor.clone()),
+            )
     }
 }
 
@@ -9042,6 +9053,7 @@ mod tests {
             features: Vec::new(),
             premium_tier: 0,
             premium_subscription_count: 0,
+            additional_sound_slots: 0,
             max_stage_video_channel_users: 0,
             max_video_channel_users: 0,
             max_members: None,

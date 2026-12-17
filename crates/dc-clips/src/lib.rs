@@ -8,6 +8,7 @@ pub mod library;
 pub mod metadata;
 pub mod mp4;
 pub mod preview;
+pub mod preview_audio;
 pub mod recorder;
 pub mod sps;
 

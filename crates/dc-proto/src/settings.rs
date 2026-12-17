@@ -359,18 +359,28 @@ pub fn notification_quiet_mode(settings: &[u8]) -> bool {
 
 /// [`notification_quiet_mode`] evaluated at `now_ms` (milliseconds since the Unix epoch).
 pub fn notification_quiet_mode_at(settings: &[u8], now_ms: u64) -> bool {
-    let Some((_, notifications)) = fields(settings).find(|(number, _)| *number == 7) else {
-        return false;
-    };
+    focus_mode_until(settings).is_some_and(|until| until == 0 || until > now_ms)
+}
+
+/// The account's Focus Mode deadline (modules 253932 and 873298).
+/// None is disabled, 0 stays on until the user turns it off.
+pub fn focus_mode_until(settings: &[u8]) -> Option<u64> {
+    let (_, notifications) = fields(settings).find(|(number, _)| *number == 7)?;
     let quiet = fields(notifications)
         .find(|(number, _)| *number == 5)
         .and_then(|(_, wrapper)| varint_of(wrapper, 1))
         .is_some_and(|value| value != 0);
-    if !quiet {
-        return false;
-    }
-    let expires_at_ms = fixed64_of(notifications, 6).unwrap_or(0);
-    expires_at_ms == 0 || expires_at_ms > now_ms
+    quiet.then(|| fixed64_of(notifications, 6).unwrap_or(0))
+}
+
+/// Module 970931 writes the quiet-mode wrapper and its fixed64 deadline in
+/// one notification settings patch. Preserve every other notification field.
+pub fn set_focus_mode(current: &[u8], until: Option<u64>) -> (String, Vec<u8>) {
+    let updated = with_varint(current, &[7, 5], 1, u64::from(until.is_some()));
+    let mut expiry = Vec::new();
+    push_fixed64_field(&mut expiry, 6, until.unwrap_or(0));
+    let updated = with_encoded(&updated, &[7], 6, &expiry);
+    whole_message_patch(updated, 7)
 }
 
 /// The varint at `field` of the message found by following `path` from the top: `None` when a message on the way is
@@ -424,6 +434,10 @@ pub const IGNORE_SPEEDBUMP_DISABLED: ProtoPref = pref(
 /// `debug.rtc_panel_show_voice_states` (field 9, then 1, a `BoolValue`): Show Voice Users of the voice panel's
 /// channel menu (`vL` of module 253932).
 pub const RTC_PANEL_SHOW_VOICE_STATES: ProtoPref = pref("rtc_panel_show_voice_states", &[9, 1], 1);
+/// `inbox.current_tab` (field 2, then 1, the `InboxTab` enum: UNSPECIFIED 0, MENTIONS 1, UNREADS 2, TODOS 3, FOR_YOU 4,
+/// GAME_INVITES 5, BOOKMARKS 6, SCHEDULED 7, REMINDERS 8): the Inbox popout's last tab
+/// (`settings.inbox?.currentTab ?? UNREADS`, written by `updateAsync("inbox", ...)` in module 938483).
+pub const INBOX_CURRENT_TAB: ProtoPref = pref("inbox_current_tab", &[2], 1);
 pub const THEME: ProtoPref = pref("appearance_theme", &[13], 1);
 /// `appearance.client_theme_settings.background_gradient_preset_id`: the Nitro colour theme (see `PROTO_PREFS`).
 pub const CLIENT_THEME_PRESET: ProtoPref = pref("appearance_client_theme_preset", &[13, 3, 2], 1);
@@ -467,6 +481,70 @@ pub fn set_diversity_surrogate(current: &[u8], surrogate: &str) -> (String, Vec<
     push_bytes_field(&mut encoded, DIVERSITY_SURROGATE, &value);
     let updated = with_encoded(current, &[TEXT_AND_IMAGES], DIVERSITY_SURROGATE, &encoded);
     whole_message_patch(updated, TEXT_AND_IMAGES)
+}
+
+/// Repeated string fields in PreloadedUserSettings.TextAndImages
+/// (modules 873298 and 253932). Emoji and sticker favorites have different IDs.
+#[derive(Clone, Copy)]
+pub enum PickerSections {
+    Emoji = 5,
+    Sticker = 6,
+}
+
+pub fn collapsed_sections(settings: &[u8], picker: PickerSections) -> impl Iterator<Item = &str> {
+    fields(settings)
+        .filter(|(number, _)| *number == TEXT_AND_IMAGES)
+        .flat_map(|(_, message)| fields(message))
+        .filter(move |(number, _)| *number == picker as u64)
+        .filter_map(|(_, value)| std::str::from_utf8(value).ok())
+}
+
+/// Change only the selected section. Other entries can include servers or
+/// packs which are not visible in the current channel or picker.
+pub fn set_section_collapsed(
+    settings: &[u8],
+    picker: PickerSections,
+    section: &str,
+    collapsed: bool,
+) -> Option<(String, Vec<u8>)> {
+    if section.is_empty() {
+        return None;
+    }
+    // A settings PATCH replaces the entire parent. Do not rewrite a
+    // partial or ambiguous message if our decoder cannot read it all.
+    let mut root = Reader { bytes: settings };
+    let mut text = None;
+    while !root.bytes.is_empty() {
+        let (number, value) = root.field()?;
+        if number == TEXT_AND_IMAGES && text.replace(value?).is_some() {
+            return None;
+        }
+    }
+    let field = picker as u64;
+    let mut encoded = Vec::new();
+    let mut found = false;
+    let mut reader = Reader {
+        bytes: text.unwrap_or_default(),
+    };
+    while !reader.bytes.is_empty() {
+        let (number, value) = reader.field()?;
+        if number == field {
+            let id = std::str::from_utf8(value?).ok()?;
+            if id == section {
+                found = true;
+            } else {
+                push_bytes_field(&mut encoded, field, id.as_bytes());
+            }
+        }
+    }
+    if found == collapsed {
+        return None;
+    }
+    if collapsed {
+        push_bytes_field(&mut encoded, field, section.as_bytes());
+    }
+    let updated = with_encoded(settings, &[TEXT_AND_IMAGES], field, &encoded);
+    Some(whole_message_patch(updated, TEXT_AND_IMAGES))
 }
 
 /// The fields of `bytes` as (number, the field's own bytes, tag included), in order. Stops at a malformed one.
@@ -2147,6 +2225,64 @@ mod tests {
     }
 
     #[test]
+    fn picker_section_changes_keep_the_other_picker_and_unknown_settings() {
+        use PickerSections::{Emoji, Sticker};
+        // A future option in text_and_images and an unrelated top-level message.
+        let base = [0x32, 0x03, 0xa0, 0x06, 0x01, 0x6a, 0x00];
+        let (_, data) = set_diversity_surrogate(&base, DIVERSITY_SURROGATES[3]);
+        let (_, data) = set_section_collapsed(&data, Sticker, "FAVORITE", true).unwrap();
+        let (_, data) = set_section_collapsed(&data, Emoji, "RECENT", true).unwrap();
+        let (_, data) = set_section_collapsed(&data, Emoji, "pack:mint", true).unwrap();
+        let (patch, data) = set_section_collapsed(&data, Emoji, "12345", true).unwrap();
+        assert!(data.windows(2).any(|part| part == [0x6a, 0]));
+        assert!(set_section_collapsed(&data, Emoji, "12345", true).is_none());
+        assert!(set_section_collapsed(&data, Sticker, "12345", false).is_none());
+        let sent = decode(&patch);
+        assert_eq!(fields(&sent).map(|(key, _)| key).collect::<Vec<_>>(), [6]);
+        assert_eq!(
+            collapsed_sections(&sent, Emoji).collect::<Vec<_>>(),
+            ["RECENT", "pack:mint", "12345"]
+        );
+        assert_eq!(
+            collapsed_sections(&sent, Sticker).collect::<Vec<_>>(),
+            ["FAVORITE"]
+        );
+        assert_eq!(diversity_surrogate_in(&sent), Some(DIVERSITY_SURROGATES[3]));
+        assert!(sent.windows(3).any(|part| part == [0xa0, 0x06, 1]));
+        let (_, data) = set_section_collapsed(&data, Emoji, "RECENT", false).unwrap();
+        assert_eq!(
+            collapsed_sections(&data, Emoji).collect::<Vec<_>>(),
+            ["pack:mint", "12345"]
+        );
+        let (patch, _) = set_section_collapsed(&data, Sticker, "FAVORITE", false).unwrap();
+        assert_eq!(collapsed_sections(&decode(&patch), Sticker).count(), 0);
+    }
+
+    #[test]
+    fn expanding_the_last_section_still_sends_the_parent_message() {
+        use PickerSections::Emoji;
+        let (_, updated) = set_section_collapsed(&[], Emoji, "people", true).unwrap();
+        assert_eq!(updated, b"\x32\x08\x2a\x06people");
+        let (patch, clean) = set_section_collapsed(&updated, Emoji, "people", false).unwrap();
+        assert_eq!(clean, [0x32, 0]);
+        assert_eq!(decode(&patch), clean);
+    }
+
+    #[test]
+    fn a_section_click_does_not_overwrite_unreadable_settings() {
+        use PickerSections::Emoji;
+        for data in [
+            &[0x32, 5, 0x2a][..],      // truncated text_and_images
+            &[0x32, 2, 0x2a, 5],       // truncated section id
+            &[0x32, 3, 0x2a, 1, 0xff], // invalid UTF-8
+            &[0x32, 0, 0x32, 0],       // duplicate parents
+            &[0x32, 0, 0x80],          // truncated following field
+        ] {
+            assert!(set_section_collapsed(data, Emoji, "people", true).is_none());
+        }
+    }
+
+    #[test]
     fn the_default_skin_tone_is_read_and_written_in_text_and_images() {
         assert_eq!(diversity_surrogate_in(&[]), None);
         let mut current = Vec::new();
@@ -2778,6 +2914,42 @@ mod focus_mode_tests {
     }
 
     #[test]
+    fn focus_mode_patch_carries_the_whole_notification_message_and_only_that_message() {
+        let mut notification = Vec::new();
+        push_bytes_field(&mut notification, 2, &[8, 1]);
+        push_bytes_field(&mut notification, 5, &[8, 0, 16, 9]);
+        push_fixed64_field(&mut notification, 6, 45);
+        push_bytes_field(&mut notification, 17, &[8, 3]);
+        let mut settings = Vec::new();
+        push_bytes_field(&mut settings, 7, &notification);
+        push_bytes_field(&mut settings, 13, &[8, 3]);
+        for until in [Some(86_400_123), Some(0), None] {
+            let (patch, updated) = set_focus_mode(&settings, until);
+            let partial = decode(&patch);
+            assert_eq!(raw_fields(&partial).len(), 1);
+            assert_eq!(raw_fields(&partial)[0].0, 7);
+            assert_eq!(varint_at(&patch, &[7, 2], 1), Some(1));
+            assert_eq!(varint_at(&patch, &[7, 17], 1), Some(3));
+            assert_eq!(varint_at(&patch, &[7, 5], 2), Some(9));
+            assert_eq!(
+                varint_at(&patch, &[7, 5], 1),
+                Some(u64::from(until.is_some()))
+            );
+            let (_, bytes) = fields(&partial).next().unwrap();
+            assert_eq!(fixed64_of(bytes, 6), Some(until.unwrap_or(0)));
+            assert_eq!(focus_mode_until(&partial), until);
+            assert_eq!(focus_mode_until(&updated), until);
+            assert_eq!(varint_at(&encode(&updated), &[13], 1), Some(3));
+            assert_eq!(
+                notification_quiet_mode_at(&updated, 86_400_123),
+                until == Some(0)
+            );
+            merge_update(&mut settings, &partial, true);
+            assert_eq!(focus_mode_until(&settings), until);
+        }
+    }
+
+    #[test]
     fn quiet_mode_respects_focus_mode_expiry() {
         assert!(!notification_quiet_mode_at(&[], 1_000));
         assert!(!notification_quiet_mode_at(
@@ -2848,5 +3020,34 @@ mod focus_mode_tests {
         assert_eq!(varint_in(&updated3, &[5, 10], 1), Some(1));
         assert_eq!(varint_in(&updated3, &[5, 5], 1), Some(1));
         assert_eq!(varint_in(&updated3, &[7, 2], 1), Some(1));
+    }
+}
+
+#[cfg(test)]
+mod inbox_tab_tests {
+    use super::*;
+
+    #[test]
+    fn the_inbox_tab_reads_and_writes_inbox_current_tab_keeping_viewed_tutorial() {
+        // The fixture account's READY starts with `versions` (1) and `inbox { current_tab: MENTIONS }` (2).
+        let ready = "CgIYVBICCAE=";
+        assert_eq!(pref_value(ready, &INBOX_CURRENT_TAB), Some(1));
+        // No `inbox` message: the account never chose a tab.
+        assert_eq!(pref_value("CgIYVA==", &INBOX_CURRENT_TAB), None);
+
+        // inbox { viewed_tutorial: true }, then BOOKMARKS chosen.
+        let mut inbox = Vec::new();
+        push_varint(&mut inbox, 2 << 3 | WIRE_VARINT);
+        push_varint(&mut inbox, 1);
+        let mut current = Vec::new();
+        push_bytes_field(&mut current, 2, &inbox);
+        let (patch, updated) = set_pref(&current, &INBOX_CURRENT_TAB, 6);
+        assert_eq!(varint_in(&updated, &[2], 1), Some(6));
+        assert_eq!(varint_in(&updated, &[2], 2), Some(1));
+        // The patch is the whole `inbox` message, so the server keeps `viewed_tutorial`.
+        assert_eq!(varint_at(&patch, &[2], 1), Some(6));
+        assert_eq!(varint_at(&patch, &[2], 2), Some(1));
+        let patch = STANDARD.decode(patch).unwrap();
+        assert!(fields(&patch).all(|(number, _)| number == 2));
     }
 }

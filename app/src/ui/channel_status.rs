@@ -437,8 +437,9 @@ impl Root {
             .to_owned();
         let field = cx.new(|cx| {
             let mut editor = Editor::new(editor_style(), cx);
-            // `allowNewLines: false`; the counter and the button follow every edit.
+            // `allowNewLines: false`; `.textArea_hg1IXG` caps height at 80px (minus 22px vertical padding).
             editor.set_single_line(true);
+            editor.set_max_height(px(58.));
             editor.set_reports_all_edits(true);
             editor.set_placeholder(dc_intl::format("DUXxBh", &[("channelName", name.into())]));
             editor.set_text(&initial);
@@ -611,7 +612,6 @@ impl Root {
                     .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .justify_end()
                     .child(div().flex_none().py(px(11.)).child(field)),
             )
             .child(

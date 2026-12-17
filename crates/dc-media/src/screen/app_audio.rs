@@ -360,12 +360,65 @@ impl Drop for EmbeddedProcess {
 }
 
 fn embedded_processes() -> Vec<u32> {
-    embedded().iter().map(|(pid, _)| *pid).collect()
+    let mut pids: Vec<u32> = embedded().iter().map(|(pid, _)| *pid).collect();
+    for child in launched_children() {
+        if !pids.contains(&child) {
+            pids.push(child);
+        }
+    }
+    pids
 }
 
-/// Captures of the embedded processes, each into a lane of its own, on a thread of their own (a capture can take
-/// seconds to start). A capture that could not start is not tried again while its process stays registered; one
-/// whose process is no longer registered stops.
+/// Programs this process started: a browser a link opened while none ran (`ShellExecuteW` makes it a child), a game
+/// started from here. Process loopback counts them in this process tree, so the share's excluding capture leaves
+/// their sound out, while the desktop client's whole-screen soundshare excludes only the process of its voice engine,
+/// which starts none of them. Each is captured on its own like an embedded web view. On Linux a share hears
+/// applications by the sound choice instead.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn launched_children() -> Vec<u32> {
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    // SAFETY: a process snapshot owned here and closed below; entries are sized as the API asks.
+    unsafe {
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return Vec::new();
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut entries = Vec::new();
+        let mut found = Process32FirstW(snapshot, &mut entry).is_ok();
+        while found {
+            entries.push((entry.th32ProcessID, entry.th32ParentProcessID));
+            found = Process32NextW(snapshot, &mut entry).is_ok();
+        }
+        let _ = windows::Win32::Foundation::CloseHandle(snapshot);
+        children_of(std::process::id(), &entries)
+    }
+}
+
+#[cfg(not(windows))]
+fn launched_children() -> Vec<u32> {
+    Vec::new()
+}
+
+/// The processes of `entries` (pid, parent pid) whose parent is `parent`; never `parent` itself, 0 or 1.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn children_of(parent: u32, entries: &[(u32, u32)]) -> Vec<u32> {
+    entries
+        .iter()
+        .filter(|(pid, of)| *of == parent && *pid != parent && *pid > 1)
+        .map(|(pid, _)| *pid)
+        .collect()
+}
+
+/// Captures of the embedded processes and of the programs this process started, each into a lane of its own, on a
+/// thread of their own (a capture can take seconds to start). A capture that could not start is not tried again while
+/// its process stays listed; one whose process is no longer listed stops.
 fn follow_embedded(stop: &std::sync::atomic::AtomicBool) {
     let mut running: Vec<(u32, Option<super::audio::AudioCapture>)> = Vec::new();
     while !stop.load(Ordering::Acquire) {
@@ -639,6 +692,38 @@ mod tests {
         assert!(merge.idle(start + ms(45)).is_none());
         // A quiet loopback hands the clock back to the app sound.
         assert_eq!(merge.idle(start + ms(60)).unwrap().samples.len(), STEP);
+    }
+
+    /// Only direct children are captured on their own: their children ride in their tree.
+    #[test]
+    fn programs_this_process_started_are_captured_on_their_own() {
+        let entries = [
+            (100, 4),
+            (200, 100),
+            (201, 100),
+            (300, 200),
+            (400, 7),
+            (100, 100),
+            (1, 100),
+        ];
+        assert_eq!(children_of(100, &entries), vec![200, 201]);
+        assert!(children_of(999, &entries).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_started_child_process_is_found() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "ping -n 4 127.0.0.1 >NUL"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        let found = launched_children().contains(&child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(found);
     }
 
     #[test]

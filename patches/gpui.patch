@@ -1,5 +1,5 @@
 diff --git a/crates/gpui/src/app.rs b/crates/gpui/src/app.rs
-index 75da2eb..55813d2 100644
+index 75da2eb..9d5ad66 100644
 --- a/crates/gpui/src/app.rs
 +++ b/crates/gpui/src/app.rs
 @@ -983,6 +983,8 @@ pub struct App {
@@ -55,7 +55,13 @@ index 75da2eb..55813d2 100644
      /// Switches the platform between headless and windowed modes.
      ///
      /// On Linux, headless means no display server: windows opened afterwards lay out and handle
-@@ -1421,6 +1439,30 @@ impl App {
+@@ -1417,10 +1435,36 @@ impl App {
+ 
+     /// Schedules all windows in the application to be redrawn. This can be called
+     /// multiple times in an update cycle and still result in a single redraw.
++    #[track_caller]
+     pub fn refresh_windows(&mut self) {
++        crate::window::note_refresh_windows(std::panic::Location::caller());
          self.pending_effects.push_back(Effect::RefreshWindows);
      }
  
@@ -86,7 +92,7 @@ index 75da2eb..55813d2 100644
      #[inline(always)]
      pub(crate) fn update<R>(&mut self, update: impl FnOnce(&mut Self) -> R) -> R {
          self.start_update();
-@@ -1866,6 +1908,9 @@ impl App {
+@@ -1866,6 +1910,9 @@ impl App {
  
      /// Writes data to the platform clipboard.
      pub fn write_to_clipboard(&self, item: ClipboardItem) {
@@ -96,7 +102,7 @@ index 75da2eb..55813d2 100644
          self.platform.write_to_clipboard(item)
      }
  
-@@ -1942,7 +1987,11 @@ impl App {
+@@ -1942,7 +1989,11 @@ impl App {
      }
  
      /// Directs the platform's default browser to open the given URL.
@@ -109,7 +115,7 @@ index 75da2eb..55813d2 100644
          self.platform.open_url(url);
      }
  
-@@ -2033,6 +2082,11 @@ impl App {
+@@ -2033,6 +2084,11 @@ impl App {
          &self,
          options: PathPromptOptions,
      ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
@@ -121,7 +127,7 @@ index 75da2eb..55813d2 100644
          self.platform.prompt_for_paths(options)
      }
  
-@@ -2047,16 +2101,27 @@ impl App {
+@@ -2047,16 +2103,27 @@ impl App {
          directory: &Path,
          suggested_name: Option<&str>,
      ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
@@ -149,7 +155,25 @@ index 75da2eb..55813d2 100644
          self.platform.open_with_system(path)
      }
  
-@@ -3126,12 +3191,50 @@ impl App {
+@@ -2281,12 +2348,17 @@ impl App {
+     }
+ 
+     fn apply_refresh_effect(&mut self) {
++        let previous =
++            crate::window::take_refresh_windows_caller().map(crate::window::begin_notify);
+         for window in self.windows.values_mut() {
+             if let Some(window) = window.as_deref_mut() {
+                 window.refreshing = true;
+                 window.invalidator.set_dirty(true);
+             }
+         }
++        if let Some(previous) = previous {
++            crate::window::end_notify(previous);
++        }
+     }
+ 
+     fn apply_notify_global_observers_effect(&mut self, type_id: TypeId) {
+@@ -3126,12 +3198,50 @@ impl App {
          self.loading_assets.remove(&asset_id);
      }
  
@@ -202,7 +226,22 @@ index 75da2eb..55813d2 100644
      }
  
      /// Starts loading an uncached asset and returns its result once available.
-@@ -3210,6 +3313,18 @@ impl App {
+@@ -3163,7 +3273,14 @@ impl App {
+     }
+ 
+     /// Tell GPUI that an entity has changed and observers of it should be notified.
++    #[track_caller]
+     pub fn notify(&mut self, entity_id: EntityId) {
++        let previous = crate::window::begin_notify(std::panic::Location::caller());
++        self.notify_entity(entity_id);
++        crate::window::end_notify(previous);
++    }
++
++    fn notify_entity(&mut self, entity_id: EntityId) {
+         let window_invalidators = mem::take(
+             self.window_invalidators_by_entity
+                 .entry(entity_id)
+@@ -3210,6 +3327,18 @@ impl App {
          self.platform.can_select_mixed_files_and_dirs()
      }
  
@@ -221,7 +260,7 @@ index 75da2eb..55813d2 100644
      /// Removes an image from the sprite atlas on all windows.
      ///
      /// If the current window is being updated, it will be removed from `App.windows`, you can use `current_window` to specify the current window.
-@@ -3888,3 +4003,50 @@ mod test {
+@@ -3888,3 +4017,50 @@ mod test {
          MissingGlyph::new(grapheme.into(), FallbackFontClass::Proportional)
      }
  }
@@ -272,6 +311,26 @@ index 75da2eb..55813d2 100644
 +    }
 +    true
 +}
+diff --git a/crates/gpui/src/app/context.rs b/crates/gpui/src/app/context.rs
+index aba7361..72b9628 100644
+--- a/crates/gpui/src/app/context.rs
++++ b/crates/gpui/src/app/context.rs
+@@ -213,6 +213,7 @@ impl<'a, T: 'static> Context<'a, T> {
+     }
+ 
+     /// Tell GPUI that this entity has changed and observers of it should be notified.
++    #[track_caller]
+     pub fn notify(&mut self) {
+         self.app.notify(self.entity_state.entity_id);
+     }
+@@ -280,6 +281,7 @@ impl<'a, T: 'static> Context<'a, T> {
+     }
+ 
+     /// Sets a given callback to be run on the next frame.
++    #[track_caller]
+     pub fn on_next_frame(
+         &self,
+         window: &mut Window,
 diff --git a/crates/gpui/src/arena.rs b/crates/gpui/src/arena.rs
 index ea5968f..a34d5f9 100644
 --- a/crates/gpui/src/arena.rs
@@ -1213,7 +1272,7 @@ index 9b34aa2..f7d28a0 100644
          }
  
 diff --git a/crates/gpui/src/elements/img.rs b/crates/gpui/src/elements/img.rs
-index a9878f4..8614830 100644
+index a9878f4..c654e86 100644
 --- a/crates/gpui/src/elements/img.rs
 +++ b/crates/gpui/src/elements/img.rs
 @@ -13,6 +13,7 @@ use image::{ImageError, ImageFormat};
@@ -1224,7 +1283,7 @@ index a9878f4..8614830 100644
      io::{self},
      ops::{Deref, DerefMut},
      path::{Path, PathBuf},
-@@ -20,10 +21,174 @@ use std::{
+@@ -20,10 +21,253 @@ use std::{
      sync::Arc,
      time::Duration,
  };
@@ -1251,6 +1310,85 @@ index a9878f4..8614830 100644
 +            .or_default()
 +            .insert(image.id, (image.clone(), data.clone()));
 +    });
++    if let Some(hooks) = IMAGE_TIMING_HOOKS.get() {
++        (hooks.painted)(window_id, image.id);
++    }
++}
++
++/// One decode of an [`Image`] by `img()`: when it was asked for, when a background thread started it and when it
++/// finished, and the decoded size of its first frame (zero when it failed).
++#[derive(Clone, Copy, Debug)]
++pub struct ImageDecodeTiming {
++    /// The image's id ([`Image::id`]).
++    pub image_id: u64,
++    /// The decode was asked for (the first draw that wanted it).
++    pub asked: std::time::Instant,
++    /// A background thread began decoding.
++    pub started: std::time::Instant,
++    /// The decode finished.
++    pub finished: std::time::Instant,
++    /// Width and height of the decoded first frame, and the frame count; zeros when the decode failed.
++    pub width: u32,
++    /// See [`Self::width`].
++    pub height: u32,
++    /// See [`Self::width`].
++    pub frames: usize,
++}
++
++/// Observers of `img()`'s decodes and paints, for an application that measures how long pictures take to appear.
++/// `decoded` runs on the decoding thread; `painted` runs on the main thread for every painted picture, every frame.
++#[derive(Clone, Copy)]
++pub struct ImageTimingHooks {
++    /// A decode of an encoded image finished.
++    pub decoded: fn(ImageDecodeTiming),
++    /// `window` (`WindowId::as_u64`) painted the image with this id.
++    pub painted: fn(window: u64, image_id: u64),
++}
++
++static IMAGE_TIMING_HOOKS: std::sync::OnceLock<ImageTimingHooks> = std::sync::OnceLock::new();
++
++/// Installs the observers of [`ImageTimingHooks`] for the life of the process. Without them each decode and paint
++/// costs one atomic load more. Whether they were installed (only the first call installs).
++pub fn set_image_timing_hooks(hooks: ImageTimingHooks) -> bool {
++    IMAGE_TIMING_HOOKS.set(hooks).is_ok()
++}
++
++/// Decodes through `decode`, reporting its times to the installed [`ImageTimingHooks`].
++fn timed_decode(
++    image_id: u64,
++    decode: impl FnOnce() -> Result<Arc<RenderImage>, ImageCacheError>,
++) -> impl FnOnce() -> Result<Arc<RenderImage>, ImageCacheError> {
++    let asked = IMAGE_TIMING_HOOKS
++        .get()
++        .map(|hooks| (hooks.decoded, std::time::Instant::now()));
++    move || {
++        let Some((report, asked)) = asked else {
++            return decode();
++        };
++        let started = std::time::Instant::now();
++        let result = decode();
++        let (width, height, frames) = match &result {
++            Ok(render) if render.frame_count() > 0 => {
++                let size = render.size(0);
++                (
++                    size.width.0.max(0) as u32,
++                    size.height.0.max(0) as u32,
++                    render.frame_count(),
++                )
++            }
++            _ => (0, 0, 0),
++        };
++        report(ImageDecodeTiming {
++            image_id,
++            asked,
++            started,
++            finished: std::time::Instant::now(),
++            width,
++            height,
++            frames,
++        });
++        result
++    }
 +}
 +
 +/// The pictures painted since the last call, by window id (`WindowId::as_u64`). An application uses it to learn
@@ -1399,7 +1537,7 @@ index a9878f4..8614830 100644
  /// The delay before showing the loading state.
  pub const LOADING_DELAY: Duration = Duration::from_millis(200);
  
-@@ -125,6 +290,7 @@ where
+@@ -125,6 +369,7 @@ where
  pub struct ImageStyle {
      grayscale: bool,
      object_fit: ObjectFit,
@@ -1407,7 +1545,7 @@ index a9878f4..8614830 100644
      loading: Option<Box<dyn Fn() -> AnyElement>>,
      fallback: Option<Box<dyn Fn() -> AnyElement>>,
  }
-@@ -134,6 +300,7 @@ impl Default for ImageStyle {
+@@ -134,6 +379,7 @@ impl Default for ImageStyle {
          Self {
              grayscale: false,
              object_fit: ObjectFit::Contain,
@@ -1415,7 +1553,7 @@ index a9878f4..8614830 100644
              loading: None,
              fallback: None,
          }
-@@ -157,6 +324,13 @@ pub trait StyledImage: Sized {
+@@ -157,6 +403,13 @@ pub trait StyledImage: Sized {
          self
      }
  
@@ -1429,7 +1567,7 @@ index a9878f4..8614830 100644
      /// Set a fallback function that will be invoked to render an error view should
      /// the image fail to load.
      fn with_fallback(mut self, fallback: impl Fn() -> AnyElement + 'static) -> Self {
-@@ -229,6 +403,12 @@ impl Img {
+@@ -229,6 +482,12 @@ impl Img {
              ..self
          }
      }
@@ -1442,7 +1580,7 @@ index a9878f4..8614830 100644
  }
  
  impl Deref for Stateful<Img> {
-@@ -256,6 +436,7 @@ struct ImgState {
+@@ -256,6 +515,7 @@ struct ImgState {
  pub struct ImgLayoutState {
      frame_index: usize,
      replacement: Option<AnyElement>,
@@ -1450,7 +1588,7 @@ index a9878f4..8614830 100644
  }
  
  impl Element for Img {
-@@ -280,6 +461,7 @@ impl Element for Img {
+@@ -280,6 +540,7 @@ impl Element for Img {
          let mut layout_state = ImgLayoutState {
              frame_index: 0,
              replacement: None,
@@ -1458,7 +1596,7 @@ index a9878f4..8614830 100644
          };
  
          window.with_optional_element_state(global_id, |state, window| {
-@@ -292,6 +474,7 @@ impl Element for Img {
+@@ -292,6 +553,7 @@ impl Element for Img {
              });
  
              let mut frame_index = state.as_ref().map(|state| state.frame_index).unwrap_or(0);
@@ -1466,7 +1604,7 @@ index a9878f4..8614830 100644
  
              let layout_id = self.interactivity.request_layout(
                  global_id,
-@@ -300,14 +483,25 @@ impl Element for Img {
+@@ -300,14 +562,25 @@ impl Element for Img {
                  cx,
                  |mut style, window, cx| {
                      let mut replacement_id = None;
@@ -1499,7 +1637,7 @@ index a9878f4..8614830 100644
                          Some(Ok(data)) => {
                              let frame_count = data.frame_count();
                              let max_frame_index = frame_count.saturating_sub(1);
-@@ -393,6 +587,7 @@ impl Element for Img {
+@@ -393,6 +666,7 @@ impl Element for Img {
                                  state.started_loading = None;
                              }
                          }
@@ -1507,7 +1645,7 @@ index a9878f4..8614830 100644
                          None => {
                              if let Some(state) = &mut state {
                                  if let Some((started_loading, _)) = state.started_loading {
-@@ -465,6 +660,8 @@ impl Element for Img {
+@@ -465,6 +739,8 @@ impl Element for Img {
          cx: &mut App,
      ) {
          let source = self.source.clone();
@@ -1516,7 +1654,7 @@ index a9878f4..8614830 100644
          self.interactivity.paint(
              global_id,
              inspector_id,
-@@ -473,16 +670,31 @@ impl Element for Img {
+@@ -473,16 +749,31 @@ impl Element for Img {
              window,
              cx,
              |style, window, cx| {
@@ -1555,7 +1693,7 @@ index a9878f4..8614830 100644
                      let new_bounds = self
                          .style
                          .object_fit
-@@ -498,8 +710,37 @@ impl Element for Img {
+@@ -498,8 +789,37 @@ impl Element for Img {
                              self.style.grayscale,
                          )
                          .log_err();
@@ -1595,7 +1733,7 @@ index a9878f4..8614830 100644
                  }
              },
          )
-@@ -529,11 +770,91 @@ impl IntoElement for Img {
+@@ -529,11 +849,91 @@ impl IntoElement for Img {
  impl StatefulInteractiveElement for Img {}
  
  impl ImageSource {
@@ -1687,7 +1825,7 @@ index a9878f4..8614830 100644
      ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
          match self {
              ImageSource::Resource(resource) => {
-@@ -545,7 +866,28 @@ impl ImageSource {
+@@ -545,7 +945,28 @@ impl ImageSource {
              }
              ImageSource::Custom(loading_fn) => loading_fn(window, cx),
              ImageSource::Render(data) => Some(Ok(data.to_owned())),
@@ -1717,7 +1855,7 @@ index a9878f4..8614830 100644
          }
      }
  
-@@ -576,7 +918,19 @@ impl ImageSource {
+@@ -576,7 +997,19 @@ impl ImageSource {
                  cx.remove_asset::<ImgResourceLoader>(resource);
              }
              ImageSource::Custom(_) | ImageSource::Render(_) => {}
@@ -1738,7 +1876,7 @@ index a9878f4..8614830 100644
          }
      }
  
-@@ -587,7 +941,58 @@ impl ImageSource {
+@@ -587,11 +1020,64 @@ impl ImageSource {
          match self {
              ImageSource::Resource(resource) => cx.has_asset::<ImgResourceLoader>(resource),
              ImageSource::Custom(_) | ImageSource::Render(_) => false,
@@ -1759,10 +1897,10 @@ index a9878f4..8614830 100644
 +                    })
 +                })
 +            }
-+        }
-+    }
-+}
-+
+         }
+     }
+ }
+ 
 +#[derive(Clone)]
 +struct ScaledImage {
 +    image: Arc<Image>,
@@ -1790,15 +1928,34 @@ index a9878f4..8614830 100644
 +        cx: &mut App,
 +    ) -> impl Future<Output = Self::Output> + Send + 'static {
 +        let renderer = cx.svg_renderer();
-+        async move {
++        let image_id = source.image.id;
++        let decode = timed_decode(image_id, move || {
 +            source
 +                .image
 +                .to_image_data_max_side(renderer, Some((source.max_side, source.cover)))
 +                .map_err(Into::into)
-         }
++        });
++        async move { decode() }
++    }
++}
++
+ #[derive(Clone)]
+ enum ImageDecoder {}
+ 
+@@ -604,7 +1090,11 @@ impl Asset for ImageDecoder {
+         cx: &mut App,
+     ) -> impl Future<Output = Self::Output> + Send + 'static {
+         let renderer = cx.svg_renderer();
+-        async move { source.to_image_data(renderer).map_err(Into::into) }
++        let image_id = source.id;
++        let decode = timed_decode(image_id, move || {
++            source.to_image_data(renderer).map_err(Into::into)
++        });
++        async move { decode() }
      }
  }
-@@ -738,7 +1143,6 @@ mod tests {
+ 
+@@ -738,7 +1228,6 @@ mod tests {
      use super::*;
      use crate::{ParentElement as _, TestAppContext, canvas, div, point, px, size};
      use image::{Frame, ImageBuffer, Rgba};
@@ -1806,7 +1963,7 @@ index a9878f4..8614830 100644
  
      const TEST_IMG_ID: &str = "test-img";
  
-@@ -915,4 +1319,178 @@ mod tests {
+@@ -915,4 +1404,178 @@ mod tests {
                  .into_any_element()
          });
      }
@@ -4611,7 +4768,7 @@ index 3741851..0f6d669 100644
                      },
                  )
 diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
-index 4e2e1a7..089e1c2 100644
+index 4e2e1a7..b3ad44d 100644
 --- a/crates/gpui/src/window.rs
 +++ b/crates/gpui/src/window.rs
 @@ -8,8 +8,8 @@ use crate::subscription::SingleSubscriberSet;
@@ -4625,7 +4782,130 @@ index 4e2e1a7..089e1c2 100644
      DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId, Edges, Effect, Entity,
      EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId, GlyphId, GpuSpecs,
      Hsla, InputHandler, InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent,
-@@ -805,6 +805,12 @@ impl HitboxId {
+@@ -132,6 +132,67 @@ struct WindowInvalidatorInner {
+     #[cfg(feature = "profiler")]
+     pub frame_dirty: FrameDirtyAccumulator,
+     pub platform_waker: Option<Rc<dyn Fn()>>,
++    /// When the window last turned dirty after a draw, while [`set_dirty_stamps`] is on.
++    pub became_dirty_at: Option<Instant>,
++    /// The caller of the notify that turned the window dirty, while [`set_dirty_stamps`] is on.
++    pub became_dirty_by: Option<&'static std::panic::Location<'static>>,
++}
++
++static DIRTY_STAMPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// Stamps the moment each window turns dirty after a draw ([`Window::became_dirty_at`]), for an application that
++/// measures what keeps a frame waiting once something changed. Off by default.
++pub fn set_dirty_stamps(on: bool) {
++    DIRTY_STAMPS.store(on, std::sync::atomic::Ordering::Relaxed);
++}
++
++fn dirty_stamps() -> bool {
++    DIRTY_STAMPS.load(std::sync::atomic::Ordering::Relaxed)
++}
++
++thread_local! {
++    /// While a next-frame callback runs, the caller that asked for it: the notifies it makes are its caller's.
++    static NEXT_FRAME_ORIGIN: std::cell::Cell<Option<&'static std::panic::Location<'static>>> =
++        const { std::cell::Cell::new(None) };
++    /// The caller of the notify or refresh being handled, while dirty stamps are on.
++    static NOTIFY_CALLER: std::cell::Cell<Option<&'static std::panic::Location<'static>>> =
++        const { std::cell::Cell::new(None) };
++    /// The caller of the latest `App::refresh_windows` whose effect is still pending.
++    static REFRESH_CALLER: std::cell::Cell<Option<&'static std::panic::Location<'static>>> =
++        const { std::cell::Cell::new(None) };
++}
++
++/// `App::refresh_windows` was called by `caller`: the windows its effect dirties record it.
++pub(crate) fn note_refresh_windows(caller: &'static std::panic::Location<'static>) {
++    if dirty_stamps() {
++        REFRESH_CALLER.with(|current| current.set(Some(caller)));
++    }
++}
++
++/// The caller of the pending `App::refresh_windows`, taken by its effect.
++pub(crate) fn take_refresh_windows_caller() -> Option<&'static std::panic::Location<'static>> {
++    REFRESH_CALLER.with(|current| current.take())
++}
++
++/// A notify by `caller` is being handled: a window it turns dirty records `caller` (or, inside a next-frame
++/// callback, the caller that asked for the callback). Returns the caller it replaced, for [`end_notify`].
++pub(crate) fn begin_notify(
++    caller: &'static std::panic::Location<'static>,
++) -> Option<&'static std::panic::Location<'static>> {
++    if !dirty_stamps() {
++        return None;
++    }
++    let caller = NEXT_FRAME_ORIGIN
++        .with(|origin| origin.get())
++        .unwrap_or(caller);
++    NOTIFY_CALLER.with(|current| current.replace(Some(caller)))
++}
++
++/// The notify started by [`begin_notify`] was handled.
++pub(crate) fn end_notify(previous: Option<&'static std::panic::Location<'static>>) {
++    if dirty_stamps() {
++        NOTIFY_CALLER.with(|current| current.set(previous));
++    }
+ }
+ 
+ /// Per-frame invalidation bookkeeping, drained at draw time and emitted to the
+@@ -164,6 +225,8 @@ impl WindowInvalidator {
+                 #[cfg(feature = "profiler")]
+                 frame_dirty: FrameDirtyAccumulator::default(),
+                 platform_waker: None,
++                became_dirty_at: None,
++                became_dirty_by: None,
+             })),
+         }
+     }
+@@ -177,7 +240,13 @@ impl WindowInvalidator {
+             let dirty_at = Self::record_frame_dirty(&mut inner);
+             let became_dirty = !inner.dirty;
+             inner.dirty = true;
+-            let waker = became_dirty.then(|| inner.platform_waker.clone()).flatten();
++            if became_dirty && dirty_stamps() {
++                inner.became_dirty_at = Some(Instant::now());
++                inner.became_dirty_by = NOTIFY_CALLER.with(|caller| caller.get());
++            }
++            // Every notify wakes the platform, not only the one that turned the window dirty: a frame request that
++            // ended without drawing leaves the window dirty with no frame asked for, and the next change asks again.
++            let waker = inner.platform_waker.clone();
+             #[cfg(feature = "profiler")]
+             let window_id = inner.window_id;
+             drop(inner);
+@@ -206,9 +275,14 @@ impl WindowInvalidator {
+         if dirty {
+             inner.update_count += 1;
+         }
++        if became_dirty && dirty_stamps() {
++            inner.became_dirty_at = Some(Instant::now());
++            inner.became_dirty_by = NOTIFY_CALLER.with(|caller| caller.get());
++        }
+         #[cfg(feature = "profiler")]
+         let dirty_at = dirty.then(|| Self::record_frame_dirty(&mut inner));
+-        let waker = became_dirty.then(|| inner.platform_waker.clone()).flatten();
++        // As in `invalidate_view`: a dirty window is woken on every change, not only on the first.
++        let waker = dirty.then(|| inner.platform_waker.clone()).flatten();
+         #[cfg(feature = "profiler")]
+         let window_id = inner.window_id;
+         drop(inner);
+@@ -249,6 +323,14 @@ impl WindowInvalidator {
+         self.inner.borrow().update_count
+     }
+ 
++    pub fn became_dirty_at(&self) -> Option<Instant> {
++        self.inner.borrow().became_dirty_at
++    }
++
++    pub fn became_dirty_by(&self) -> Option<&'static std::panic::Location<'static>> {
++        self.inner.borrow().became_dirty_by
++    }
++
+     #[cfg(feature = "profiler")]
+     fn record_frame_dirty(inner: &mut WindowInvalidatorInner) -> Instant {
+         let dirty_at = *inner.frame_dirty.dirty_at.get_or_insert_with(Instant::now);
+@@ -805,6 +887,12 @@ impl HitboxId {
          self.hit_test(window)
      }
  
@@ -4638,7 +4918,7 @@ index 4e2e1a7..089e1c2 100644
      fn hit_test(self, window: &Window) -> bool {
          let hit_test = &window.mouse_hit_test;
          for id in hit_test.ids.iter().take(hit_test.hover_hitbox_count) {
-@@ -1036,6 +1042,7 @@ pub(crate) struct DeferredDraw {
+@@ -1036,6 +1124,7 @@ pub(crate) struct DeferredDraw {
      /// The entities the deferred element accessed while it was last drawn, in
      /// any phase, restored when its prepaint is reused.
      accessed_entities: FxHashSet<EntityId>,
@@ -4646,7 +4926,7 @@ index 4e2e1a7..089e1c2 100644
  }
  
  pub(crate) struct Frame {
-@@ -1049,7 +1056,10 @@ pub(crate) struct Frame {
+@@ -1049,7 +1138,10 @@ pub(crate) struct Frame {
      pub(crate) hitboxes: Vec<Hitbox>,
      pub(crate) window_control_hitboxes: Vec<(WindowControlArea, Hitbox)>,
      pub(crate) deferred_draws: Vec<DeferredDraw>,
@@ -4657,7 +4937,7 @@ index 4e2e1a7..089e1c2 100644
      pub(crate) tooltip_requests: Vec<Option<TooltipRequest>>,
      pub(crate) cursor_styles: Vec<CursorStyleRequest>,
      #[cfg(any(test, feature = "test-support"))]
-@@ -1081,6 +1091,7 @@ pub(crate) struct PaintIndex {
+@@ -1081,6 +1173,7 @@ pub(crate) struct PaintIndex {
      mouse_listeners_index: usize,
      input_handlers_index: usize,
      cursor_styles_index: usize,
@@ -4665,7 +4945,7 @@ index 4e2e1a7..089e1c2 100644
      accessed_element_states_index: usize,
      tab_handle_index: usize,
      line_layout_index: LineLayoutIndex,
-@@ -1105,7 +1116,9 @@ impl Frame {
+@@ -1105,7 +1198,9 @@ impl Frame {
              hitboxes: Vec::new(),
              window_control_hitboxes: Vec::new(),
              deferred_draws: Vec::new(),
@@ -4675,7 +4955,7 @@ index 4e2e1a7..089e1c2 100644
              tooltip_requests: Vec::new(),
              cursor_styles: Vec::new(),
  
-@@ -1130,11 +1143,13 @@ impl Frame {
+@@ -1130,11 +1225,13 @@ impl Frame {
          self.dispatch_tree.clear();
          self.scene.clear();
          self.input_handlers.clear();
@@ -4689,7 +4969,7 @@ index 4e2e1a7..089e1c2 100644
          self.tab_stops.clear();
          self.focus = None;
  
-@@ -1151,6 +1166,44 @@ impl Frame {
+@@ -1151,6 +1248,44 @@ impl Frame {
          }
      }
  
@@ -4734,7 +5014,7 @@ index 4e2e1a7..089e1c2 100644
      pub(crate) fn cursor_style(&self, window: &Window) -> Option<CursorStyle> {
          self.cursor_styles
              .iter()
-@@ -1216,17 +1269,113 @@ enum InputModality {
+@@ -1216,17 +1351,113 @@ enum InputModality {
      Touch,
  }
  
@@ -4848,7 +5128,7 @@ index 4e2e1a7..089e1c2 100644
      text_system: Rc<WindowTextSystem>,
      text_rendering_mode: Rc<Cell<TextRenderingMode>>,
      rem_size: Pixels,
-@@ -1242,6 +1391,9 @@ pub struct Window {
+@@ -1242,6 +1473,9 @@ pub struct Window {
      pub(crate) text_style_stack: Vec<TextStyleRefinement>,
      pub(crate) rendered_entity_stack: Vec<EntityId>,
      pub(crate) element_offset_stack: Vec<Point<Pixels>>,
@@ -4858,7 +5138,7 @@ index 4e2e1a7..089e1c2 100644
      pub(crate) element_opacity: f32,
      pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
      pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
-@@ -1253,6 +1405,7 @@ pub struct Window {
+@@ -1253,6 +1487,7 @@ pub struct Window {
      pub(crate) image_cache_stack: Vec<AnyImageCache>,
      pub(crate) rendered_frame: Frame,
      pub(crate) next_frame: Frame,
@@ -4866,7 +5146,7 @@ index 4e2e1a7..089e1c2 100644
      next_hitbox_id: HitboxId,
      pub(crate) next_tooltip_id: TooltipId,
      pub(crate) tooltip_bounds: Option<TooltipBounds>,
-@@ -1267,6 +1420,9 @@ pub struct Window {
+@@ -1267,6 +1502,9 @@ pub struct Window {
      modifiers: Modifiers,
      capslock: Capslock,
      scale_factor: f32,
@@ -4876,7 +5156,7 @@ index 4e2e1a7..089e1c2 100644
      pub(crate) bounds_observers: SingleSubscriberSet<AnyObserver>,
      appearance: WindowAppearance,
      pub(crate) appearance_observers: SingleSubscriberSet<AnyObserver>,
-@@ -1288,6 +1444,7 @@ pub struct Window {
+@@ -1288,6 +1526,7 @@ pub struct Window {
      long_press_timer: Option<Task<()>>,
      long_press_capture: Option<EntityId>,
      pub(crate) refreshing: bool,
@@ -4884,7 +5164,16 @@ index 4e2e1a7..089e1c2 100644
      pub(crate) activation_observers: SingleSubscriberSet<AnyObserver>,
      pub(crate) focus: Option<FocusId>,
      focus_enabled: bool,
-@@ -1926,6 +2083,7 @@ impl Window {
+@@ -1919,6 +2158,8 @@ impl Window {
+                 if draw_in_progress() {
+                     log::debug!("deferring re-entrant window draw request");
+                     deferred_force_render |= request_frame_options.force_render;
++                    // The platform ends a request that neither drew nor was woken: ask for the frame again.
++                    invalidator.wake_platform();
+                     #[cfg(feature = "profiler")]
+                     profiler::journal::record_reentrant_frame_skipped(window_id, Instant::now());
+                     return;
+@@ -1926,6 +2167,7 @@ impl Window {
                  // Take the deferred flag first: `||` short-circuits, and leaving
                  // the flag set when this request already forces a render would
                  // force a second, redundant render on the next frame.
@@ -4892,7 +5181,7 @@ index 4e2e1a7..089e1c2 100644
                  let force_render =
                      mem::take(&mut deferred_force_render) || request_frame_options.force_render;
  
-@@ -2007,6 +2165,7 @@ impl Window {
+@@ -2007,6 +2249,7 @@ impl Window {
  
                  let pending_next_frame_callbacks = next_frame_callbacks.take();
                  if !pending_next_frame_callbacks.is_empty() {
@@ -4900,7 +5189,7 @@ index 4e2e1a7..089e1c2 100644
                      handle
                          .update(&mut cx, |_, window, cx| {
                              for callback in pending_next_frame_callbacks {
-@@ -2039,9 +2198,12 @@ impl Window {
+@@ -2039,9 +2282,16 @@ impl Window {
                                      // atlas tile references after a GPU device recovery.
                                      window.refresh();
                                  }
@@ -4909,11 +5198,15 @@ index 4e2e1a7..089e1c2 100644
 +                                let drawn_at = std::time::Instant::now();
                                  window.present();
                                  arena_clear_needed.clear(cx);
-+                                record_frame(frame_start, drawn_at, std::time::Instant::now());
++                                let presented_at = std::time::Instant::now();
++                                record_frame(frame_start, drawn_at, presented_at);
++                                if let Some(hook) = FRAME_PRESENTED_HOOK.get() {
++                                    hook(handle.window_id().as_u64(), drawn_at, presented_at);
++                                }
                              })
                              .with_context(|| {
                                  format!(
-@@ -2133,7 +2295,7 @@ impl Window {
+@@ -2133,7 +2383,7 @@ impl Window {
              let mut cx = cx.to_async();
              move || {
                  handle
@@ -4922,7 +5215,7 @@ index 4e2e1a7..089e1c2 100644
                      .with_context(|| format!("handling move for window {:?}", handle.window_id()))
                      .log_err();
              }
-@@ -2353,11 +2515,16 @@ impl Window {
+@@ -2353,11 +2603,16 @@ impl Window {
              invalidator,
              removed: false,
              platform_window,
@@ -4939,7 +5232,7 @@ index 4e2e1a7..089e1c2 100644
              text_system,
              text_rendering_mode: cx.text_rendering_mode.clone(),
              rem_size: px(16.),
-@@ -2369,6 +2536,8 @@ impl Window {
+@@ -2369,6 +2624,8 @@ impl Window {
              text_style_stack: Vec::new(),
              rendered_entity_stack: Vec::new(),
              element_offset_stack: Vec::new(),
@@ -4948,7 +5241,7 @@ index 4e2e1a7..089e1c2 100644
              content_mask_stack: Vec::new(),
              element_opacity: 1.0,
              requested_autoscroll: None,
-@@ -2376,6 +2545,7 @@ impl Window {
+@@ -2376,6 +2633,7 @@ impl Window {
              focused_text_input: None,
              rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
              next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
@@ -4956,7 +5249,7 @@ index 4e2e1a7..089e1c2 100644
              next_frame_callbacks,
              next_hitbox_id: HitboxId(0),
              next_tooltip_id: TooltipId::default(),
-@@ -2390,6 +2560,7 @@ impl Window {
+@@ -2390,6 +2648,7 @@ impl Window {
              modifiers,
              capslock,
              scale_factor,
@@ -4964,7 +5257,7 @@ index 4e2e1a7..089e1c2 100644
              bounds_observers: SingleSubscriberSet::new(),
              appearance,
              appearance_observers: SingleSubscriberSet::new(),
-@@ -2412,6 +2583,7 @@ impl Window {
+@@ -2412,6 +2671,7 @@ impl Window {
              long_press_timer: None,
              long_press_capture: None,
              refreshing: false,
@@ -4972,7 +5265,7 @@ index 4e2e1a7..089e1c2 100644
              activation_observers: SingleSubscriberSet::new(),
              focus: None,
              focus_enabled: true,
-@@ -2475,6 +2647,110 @@ impl ContentMask<Pixels> {
+@@ -2475,6 +2735,120 @@ impl ContentMask<Pixels> {
      }
  }
  
@@ -5059,6 +5352,16 @@ index 4e2e1a7..089e1c2 100644
 +    DRAW_PHASE_NS[6].fetch_add(1, Relaxed);
 +}
 +
++static FRAME_PRESENTED_HOOK: std::sync::OnceLock<fn(u64, std::time::Instant, std::time::Instant)> =
++    std::sync::OnceLock::new();
++
++/// Installs, for the life of the process, an observer of every frame a window draws and presents on its own: it gets
++/// the window's id (`WindowId::as_u64`), when the draw ended and when the present (and the clearing after it)
++/// returned. Whether it was installed (only the first call installs).
++pub fn set_frame_presented_hook(hook: fn(u64, std::time::Instant, std::time::Instant)) -> bool {
++    FRAME_PRESENTED_HOOK.set(hook).is_ok()
++}
++
 +/// Totals of the frames the window drew itself so far: (draw ns, present and clear ns, frames).
 +pub fn frame_totals() -> (u64, u64, u64) {
 +    use std::sync::atomic::Ordering::Relaxed;
@@ -5083,10 +5386,20 @@ index 4e2e1a7..089e1c2 100644
  impl Window {
      fn mark_view_dirty(&mut self, view_id: EntityId) {
          // Mark ancestor views as dirty. If already in the `dirty_views` set, then all its ancestors
-@@ -2595,11 +2871,155 @@ impl Window {
-         }
+@@ -2588,18 +2962,165 @@ impl Window {
      }
  
+     /// Mark the window as dirty, scheduling it to be redrawn on the next frame.
++    #[track_caller]
+     pub fn refresh(&mut self) {
+         if self.invalidator.not_drawing() {
+             self.refreshing = true;
++            let previous = begin_notify(std::panic::Location::caller());
+             self.invalidator.set_dirty(true);
++            end_notify(previous);
++        }
++    }
++
 +    /// The pointing-hand hitboxes of the last rendered frame that the pointer can reach at their centre: each is
 +    /// `(bounds, id)`. Used by the harness crawler.
 +    pub fn pointer_hitboxes(&self) -> Vec<(Bounds<Pixels>, u64)> {
@@ -5188,7 +5501,7 @@ index 4e2e1a7..089e1c2 100644
 +            if !covered {
 +                return true;
 +            }
-+        }
+         }
 +        false
 +    }
 +
@@ -5215,8 +5528,8 @@ index 4e2e1a7..089e1c2 100644
 +        feed!(&scene.subpixel_sprites);
 +        // Pictures (polychrome sprites, paths, surfaces) are left out: animated stickers and GIFs change by themselves.
 +        hasher.finish()
-+    }
-+
+     }
+ 
      /// Close this window.
      pub fn remove_window(&mut self) {
 +        #[cfg(any(test, feature = "test-support"))]
@@ -5239,7 +5552,36 @@ index 4e2e1a7..089e1c2 100644
      /// Obtain the currently focused [`FocusHandle`]. If no elements are focused, returns `None`.
      pub fn focused(&self, cx: &App) -> Option<FocusHandle> {
          self.focus
-@@ -2995,15 +3415,37 @@ impl Window {
+@@ -2919,8 +3440,19 @@ impl Window {
+     }
+ 
+     /// Schedule the given closure to be run directly after the current frame is rendered.
++    #[track_caller]
+     pub fn on_next_frame(&self, callback: impl FnOnce(&mut Window, &mut App) + 'static) {
+-        RefCell::borrow_mut(&self.next_frame_callbacks).push(Box::new(callback));
++        let callback: FrameCallback = if dirty_stamps() {
++            let origin = std::panic::Location::caller();
++            Box::new(move |window: &mut Window, cx: &mut App| {
++                let previous = NEXT_FRAME_ORIGIN.with(|current| current.replace(Some(origin)));
++                callback(window, cx);
++                NEXT_FRAME_ORIGIN.with(|current| current.set(previous));
++            })
++        } else {
++            Box::new(callback)
++        };
++        RefCell::borrow_mut(&self.next_frame_callbacks).push(callback);
+         self.platform_window.schedule_frame();
+         // Next-frame callbacks create frame demand without dirtying the
+         // window, so the platform's frame source must be woken explicitly.
+@@ -2939,6 +3471,7 @@ impl Window {
+     /// which automatically respects [`App::reduce_motion`]. When using this
+     /// method directly for decorative motion, check [`App::reduce_motion`]
+     /// and skip the frame request when it is set.
++    #[track_caller]
+     pub fn request_animation_frame(&self) {
+         let entity = self.current_view();
+         self.on_next_frame(move |_, cx| cx.notify(entity));
+@@ -2995,15 +3528,37 @@ impl Window {
          })
      }
  
@@ -5280,7 +5622,7 @@ index 4e2e1a7..089e1c2 100644
  
          self.refresh();
  
-@@ -3205,6 +3647,13 @@ impl Window {
+@@ -3205,6 +3760,13 @@ impl Window {
          self.active.get()
      }
  
@@ -5294,7 +5636,7 @@ index 4e2e1a7..089e1c2 100644
      /// Returns whether this window is considered to be the window
      /// that currently owns the mouse cursor.
      /// On mac, this is equivalent to `is_window_active`.
-@@ -3222,6 +3671,9 @@ impl Window {
+@@ -3222,6 +3784,9 @@ impl Window {
  
      /// Toggle zoom on the window.
      pub fn zoom_window(&self) {
@@ -5304,7 +5646,7 @@ index 4e2e1a7..089e1c2 100644
          self.platform_window.zoom();
      }
  
-@@ -3321,6 +3773,70 @@ impl Window {
+@@ -3321,6 +3886,70 @@ impl Window {
          self.platform_window.show_character_palette();
      }
  
@@ -5375,7 +5717,7 @@ index 4e2e1a7..089e1c2 100644
      /// The scale factor of the display associated with the window. For example, it could
      /// return 2.0 for a "retina" display, indicating that each logical pixel should actually
      /// be rendered as two pixels on screen.
-@@ -3507,6 +4023,12 @@ impl Window {
+@@ -3507,6 +4136,12 @@ impl Window {
      }
  
      fn underline(&self, origin: Point<Pixels>, width: Pixels, style: &UnderlineStyle) -> Underline {
@@ -5388,7 +5730,7 @@ index 4e2e1a7..089e1c2 100644
          Underline {
              order: 0,
              pad: 0,
-@@ -3683,18 +4205,28 @@ impl Window {
+@@ -3683,18 +4318,28 @@ impl Window {
          // cached paint_range indices in reuse_paint find the handler at the
          // expected position.
          if let Some(input_handler) = self.platform_window.take_input_handler() {
@@ -5424,7 +5766,7 @@ index 4e2e1a7..089e1c2 100644
          if !cx.mode.skip_drawing() {
              self.draw_roots(cx);
              #[cfg(feature = "profiler")]
-@@ -3716,19 +4248,21 @@ impl Window {
+@@ -3716,19 +4361,21 @@ impl Window {
          // paint_range indices remain valid for reuse_paint on the next frame.
          // Search backwards to find the last Some entry, since reuse_paint may
          // have copied None slots from the previous frame. (Fixes #50456)
@@ -5454,7 +5796,7 @@ index 4e2e1a7..089e1c2 100644
          self.apply_text_input_configuration(cx);
          let previous = mem::replace(&mut self.focused_text_input, focused_text_input);
          if previous.is_some() != focused_text_input.is_some() {
-@@ -3795,10 +4329,11 @@ impl Window {
+@@ -3795,10 +4442,11 @@ impl Window {
          // panel). `Window::focus` suppresses `refresh` while a draw is in progress, so
          // schedule another frame here to render the new focus state and dispatch the
          // resulting focus events.
@@ -5467,13 +5809,25 @@ index 4e2e1a7..089e1c2 100644
  
          #[cfg(feature = "profiler")]
          {
-@@ -3815,6 +4350,80 @@ impl Window {
+@@ -3815,6 +4463,92 @@ impl Window {
          arena_scope.exit(&cx.element_arena)
      }
  
 +    /// Timestamp of the most recent completed [`Self::draw`], if any.
 +    pub fn last_draw_at(&self) -> Option<std::time::Instant> {
 +        self.last_draw_at
++    }
++
++    /// When the window last turned dirty after a draw (only while [`set_dirty_stamps`] is on): during a draw, the
++    /// moment the change that asked for it came.
++    pub fn became_dirty_at(&self) -> Option<Instant> {
++        self.invalidator.became_dirty_at()
++    }
++
++    /// The caller of the notify or refresh that turned the window dirty, or of the next-frame request whose callback
++    /// did (only while [`set_dirty_stamps`] is on; `None` for a change that came another way).
++    pub fn became_dirty_by(&self) -> Option<&'static std::panic::Location<'static>> {
++        self.invalidator.became_dirty_by()
 +    }
 +
 +    /// Releases high-water backing capacity in idle frame and layout buffers (`next_frame`,
@@ -5548,7 +5902,7 @@ index 4e2e1a7..089e1c2 100644
      fn record_entities_accessed(&mut self, cx: &mut App) {
          let entities = cx.entities.take_accessed();
          let handle = self.handle;
-@@ -3910,6 +4519,16 @@ impl Window {
+@@ -3910,6 +4644,16 @@ impl Window {
              self.a11y.begin_frame();
          }
  
@@ -5565,7 +5919,7 @@ index 4e2e1a7..089e1c2 100644
          let _inspector_width: Pixels = rems(30.0).to_pixels(self.rem_size());
          let root_size = {
              #[cfg(any(feature = "inspector", debug_assertions))]
-@@ -3928,14 +4547,8 @@ impl Window {
+@@ -3928,14 +4672,8 @@ impl Window {
              }
          };
  
@@ -5581,7 +5935,7 @@ index 4e2e1a7..089e1c2 100644
          #[cfg(feature = "profiler")]
          let prepaint_start = Instant::now();
          self.layout_engine
-@@ -3974,6 +4587,7 @@ impl Window {
+@@ -3974,6 +4712,7 @@ impl Window {
  
          self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
  
@@ -5589,7 +5943,7 @@ index 4e2e1a7..089e1c2 100644
          // Now actually paint the elements.
          #[cfg(feature = "profiler")]
          let paint_start = Instant::now();
-@@ -3996,6 +4610,13 @@ impl Window {
+@@ -3996,6 +4735,13 @@ impl Window {
          #[cfg(any(feature = "inspector", debug_assertions))]
          self.paint_inspector_hitbox(cx);
  
@@ -5603,7 +5957,7 @@ index 4e2e1a7..089e1c2 100644
          #[cfg(feature = "profiler")]
          self.window_profiler
              .record_draw_phases(profiler::DrawPhases {
-@@ -4202,6 +4823,10 @@ impl Window {
+@@ -4202,6 +4948,10 @@ impl Window {
  
              let paint_start = self.paint_index();
              let content_mask = deferred_draw.content_mask;
@@ -5614,7 +5968,7 @@ index 4e2e1a7..089e1c2 100644
              if let Some(element) = deferred_draw.element.as_mut() {
                  let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
                      self.with_rendered_view(deferred_draw.current_view, |window| {
-@@ -4217,6 +4842,19 @@ impl Window {
+@@ -4217,6 +4967,19 @@ impl Window {
                  self.reuse_paint(deferred_draw.paint_range.clone());
              }
              let paint_end = self.paint_index();
@@ -5634,7 +5988,7 @@ index 4e2e1a7..089e1c2 100644
              deferred_draw.paint_range = paint_start..paint_end;
          }
          self.next_frame.deferred_draws = deferred_draws;
-@@ -4289,6 +4927,7 @@ impl Window {
+@@ -4289,6 +5052,7 @@ impl Window {
                      prepaint_range: deferred_draw.prepaint_range.clone(),
                      paint_range: deferred_draw.paint_range.clone(),
                      accessed_entities: deferred_draw.accessed_entities.clone(),
@@ -5642,7 +5996,7 @@ index 4e2e1a7..089e1c2 100644
                  }),
          );
      }
-@@ -4301,6 +4940,7 @@ impl Window {
+@@ -4301,6 +5065,7 @@ impl Window {
              mouse_listeners_index: self.next_frame.mouse_listeners.len(),
              input_handlers_index: self.next_frame.input_handlers.len(),
              cursor_styles_index: self.next_frame.cursor_styles.len(),
@@ -5650,7 +6004,7 @@ index 4e2e1a7..089e1c2 100644
              accessed_element_states_index: self.next_frame.accessed_element_states.len(),
              tab_handle_index: self.next_frame.tab_stops.paint_index(),
              line_layout_index: self.text_system.layout_index(),
-@@ -4328,6 +4968,14 @@ impl Window {
+@@ -4328,6 +5093,14 @@ impl Window {
                  .iter_mut()
                  .map(|handler| handler.take()),
          );
@@ -5665,7 +6019,7 @@ index 4e2e1a7..089e1c2 100644
          self.next_frame.mouse_listeners.extend(
              self.rendered_frame.mouse_listeners
                  [range.start.mouse_listeners_index..range.end.mouse_listeners_index]
-@@ -4416,6 +5064,9 @@ impl Window {
+@@ -4416,6 +5189,9 @@ impl Window {
      ) -> R {
          self.invalidator.debug_assert_paint_or_prepaint();
          if let Some(mask) = mask {
@@ -5675,7 +6029,7 @@ index 4e2e1a7..089e1c2 100644
              let mask = mask.intersect(&self.content_mask());
              self.content_mask_stack.push(mask);
              let result = f(self);
-@@ -4458,7 +5109,9 @@ impl Window {
+@@ -4458,7 +5234,9 @@ impl Window {
          result
      }
  
@@ -5686,18 +6040,19 @@ index 4e2e1a7..089e1c2 100644
          &mut self,
          opacity: Option<f32>,
          f: impl FnOnce(&mut Self) -> R,
-@@ -4772,6 +5425,7 @@ impl Window {
+@@ -4772,18 +5550,210 @@ impl Window {
              prepaint_range: PrepaintStateIndex::default()..PrepaintStateIndex::default(),
              paint_range: PaintIndex::default()..PaintIndex::default(),
              accessed_entities: FxHashSet::default(),
 +            layer_id: None,
-         });
-     }
- 
-@@ -4780,10 +5434,201 @@ impl Window {
-     /// for performance reasons.
-     ///
-     /// This method should only be called as part of the paint phase of element drawing.
++        });
++    }
++
++    /// Creates a new painting layer for the specified bounds. A "layer" is a batch
++    /// of geometry that are non-overlapping and have the same draw order. This is typically used
++    /// for performance reasons.
++    ///
++    /// This method should only be called as part of the paint phase of element drawing.
 +    /// Paints everything `f` paints scaled by `scale` about `origin` (a point in the current paint space), the way
 +    /// a CSS `transform: scale()` does. Every paint call made inside honours it: quads, shadows, paths, underlines,
 +    /// strikethroughs, images, SVGs, glyphs (rasterized at the scaled size, so text stays sharp) and content
@@ -5817,7 +6172,7 @@ index 4e2e1a7..089e1c2 100644
 +                inner_offset.x * outer.scale + outer.offset.x,
 +                inner_offset.y * outer.scale + outer.offset.y,
 +            ),
-+        });
+         });
 +        true
 +    }
 +
@@ -5829,8 +6184,13 @@ index 4e2e1a7..089e1c2 100644
 +    #[inline]
 +    fn paint_scale_factor(&self) -> f32 {
 +        self.paint_scale_stack.last().map_or(1., |t| t.scale)
-+    }
-+
+     }
+ 
+-    /// Creates a new painting layer for the specified bounds. A "layer" is a batch
+-    /// of geometry that are non-overlapping and have the same draw order. This is typically used
+-    /// for performance reasons.
+-    ///
+-    /// This method should only be called as part of the paint phase of element drawing.
 +    #[inline]
 +    fn paint_scale_point(&self, point: Point<Pixels>) -> Point<Pixels> {
 +        match self.paint_scale_stack.last() {
@@ -5896,7 +6256,7 @@ index 4e2e1a7..089e1c2 100644
          let clipped_bounds = bounds.intersect(&content_mask.bounds);
          if !clipped_bounds.is_empty() {
              self.next_frame
-@@ -4816,9 +5661,12 @@ impl Window {
+@@ -4816,9 +5786,12 @@ impl Window {
          let scale_factor = self.scale_factor();
          let content_mask = self.snapped_content_mask();
          let opacity = self.element_opacity();
@@ -5909,7 +6269,7 @@ index 4e2e1a7..089e1c2 100644
              if shadow.inset {
                  continue;
              }
-@@ -4838,6 +5686,55 @@ impl Window {
+@@ -4838,6 +5811,55 @@ impl Window {
          }
      }
  
@@ -5965,7 +6325,7 @@ index 4e2e1a7..089e1c2 100644
      /// Paint the inset shadows from `shadows` into the scene at the current z-index. Should
      /// be called after the element's background so the shadow layers on top of the fill.
      /// Drop shadows are skipped; paint those with [`Self::paint_drop_shadows`] before the background.
-@@ -4852,9 +5749,12 @@ impl Window {
+@@ -4852,9 +5874,12 @@ impl Window {
          let scale_factor = self.scale_factor();
          let content_mask = self.snapped_content_mask();
          let opacity = self.element_opacity();
@@ -5978,7 +6338,7 @@ index 4e2e1a7..089e1c2 100644
              if !shadow.inset {
                  continue;
              }
-@@ -4935,6 +5835,12 @@ impl Window {
+@@ -4935,6 +5960,12 @@ impl Window {
          self.invalidator.debug_assert_paint();
  
          let opacity = self.element_opacity();
@@ -5991,7 +6351,7 @@ index 4e2e1a7..089e1c2 100644
          let snapped_bounds = self.snap_bounds(quad.bounds);
          let snapped_border_widths = self.snap_border_widths(quad.border_widths);
          let quad = Quad {
-@@ -5009,6 +5915,11 @@ impl Window {
+@@ -5009,6 +6040,11 @@ impl Window {
          let content_mask = self.content_mask();
          let opacity = self.element_opacity();
          path.content_mask = content_mask;
@@ -6003,7 +6363,7 @@ index 4e2e1a7..089e1c2 100644
          let color: Background = color.into();
          path.color = color.opacity(opacity);
          self.next_frame
-@@ -5042,7 +5953,10 @@ impl Window {
+@@ -5042,7 +6078,10 @@ impl Window {
          self.invalidator.debug_assert_paint();
  
          let scale_factor = self.scale_factor();
@@ -6015,7 +6375,7 @@ index 4e2e1a7..089e1c2 100644
          let bounds = Bounds {
              origin: origin.map(|c| ScaledPixels(round_to_device_pixel(c.0, scale_factor))),
              size: size(self.snap_stroke(width), self.snap_stroke(height)),
-@@ -5054,7 +5968,7 @@ impl Window {
+@@ -5054,7 +6093,7 @@ impl Window {
              pad: 0,
              bounds,
              content_mask: self.snapped_content_mask(),
@@ -6024,7 +6384,7 @@ index 4e2e1a7..089e1c2 100644
              color: style.color.unwrap_or_default().opacity(opacity),
              wavy: false.into(),
          });
-@@ -5080,6 +5994,9 @@ impl Window {
+@@ -5080,6 +6119,9 @@ impl Window {
  
          let element_opacity = self.element_opacity();
          let scale_factor = self.scale_factor();
@@ -6034,7 +6394,7 @@ index 4e2e1a7..089e1c2 100644
          let glyph_origin = origin.scale(scale_factor);
  
          let quantized_origin = Point::new(
-@@ -5100,7 +6017,7 @@ impl Window {
+@@ -5100,7 +6142,7 @@ impl Window {
              glyph_id,
              font_size,
              subpixel_variant,
@@ -6043,7 +6403,7 @@ index 4e2e1a7..089e1c2 100644
              is_emoji: false,
              subpixel_rendering,
              dilation,
-@@ -5183,6 +6100,8 @@ impl Window {
+@@ -5183,6 +6225,8 @@ impl Window {
          self.invalidator.debug_assert_paint();
  
          let scale_factor = self.scale_factor();
@@ -6052,7 +6412,7 @@ index 4e2e1a7..089e1c2 100644
          let glyph_origin = origin.scale(scale_factor);
          let integer_origin = glyph_origin.map(|c| ScaledPixels(round_half_toward_zero(c.0)));
          let params = RenderGlyphParams {
-@@ -5190,7 +6109,7 @@ impl Window {
+@@ -5190,7 +6234,7 @@ impl Window {
              glyph_id,
              font_size,
              subpixel_variant: Default::default(),
@@ -6061,7 +6421,7 @@ index 4e2e1a7..089e1c2 100644
              is_emoji: true,
              subpixel_rendering: false,
              dilation: 0,
-@@ -5242,7 +6161,7 @@ impl Window {
+@@ -5242,7 +6286,7 @@ impl Window {
          self.invalidator.debug_assert_paint();
  
          let element_opacity = self.element_opacity();
@@ -6070,7 +6430,7 @@ index 4e2e1a7..089e1c2 100644
  
          let params = RenderSvgParams {
              path,
-@@ -5311,6 +6230,9 @@ impl Window {
+@@ -5311,6 +6355,9 @@ impl Window {
      ) -> Result<()> {
          self.invalidator.debug_assert_paint();
  
@@ -6080,7 +6440,7 @@ index 4e2e1a7..089e1c2 100644
          let visible_bounds = bounds.intersect(&image_bounds);
          if visible_bounds.size.width <= Pixels::ZERO || visible_bounds.size.height <= Pixels::ZERO {
              return Ok(());
-@@ -5319,23 +6241,78 @@ impl Window {
+@@ -5319,23 +6366,78 @@ impl Window {
              return Ok(());
          }
  
@@ -6168,7 +6528,7 @@ index 4e2e1a7..089e1c2 100644
  
          let visible_bounds_snapped = self.snap_bounds(visible_bounds);
  
-@@ -5411,7 +6388,7 @@ impl Window {
+@@ -5411,7 +6513,7 @@ impl Window {
  
          self.invalidator.debug_assert_paint();
  
@@ -6177,7 +6537,7 @@ index 4e2e1a7..089e1c2 100644
          let content_mask = self.snapped_content_mask();
          self.next_frame.scene.insert_primitive(PaintSurface {
              order: 0,
-@@ -5421,15 +6398,187 @@ impl Window {
+@@ -5421,15 +6523,187 @@ impl Window {
          });
      }
  
@@ -6365,7 +6725,7 @@ index 4e2e1a7..089e1c2 100644
          }
  
          Ok(())
-@@ -5444,6 +6593,7 @@ impl Window {
+@@ -5444,6 +6718,7 @@ impl Window {
                      &RenderImageParams {
                          image_id: data.id,
                          frame_index,
@@ -6373,7 +6733,7 @@ index 4e2e1a7..089e1c2 100644
                      }
                      .into(),
                  )
-@@ -5525,6 +6675,7 @@ impl Window {
+@@ -5525,6 +6800,7 @@ impl Window {
      pub fn layout_bounds(&mut self, layout_id: LayoutId) -> Bounds<Pixels> {
          self.invalidator.debug_assert_prepaint();
  
@@ -6381,7 +6741,7 @@ index 4e2e1a7..089e1c2 100644
          let scale_factor = self.scale_factor();
          let mut bounds = self
              .layout_engine
-@@ -5665,6 +6816,11 @@ impl Window {
+@@ -5665,6 +6941,11 @@ impl Window {
          }
      }
  
@@ -6393,7 +6753,7 @@ index 4e2e1a7..089e1c2 100644
      /// Notifies native text services that the focused component's selection changed.
      ///
      /// Text components should call this after application-driven selection changes,
-@@ -5864,6 +7020,7 @@ impl Window {
+@@ -5864,6 +7145,7 @@ impl Window {
      /// Dispatch a mouse, keyboard, or touch event on the window.
      #[profiling::function]
      pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
@@ -6401,7 +6761,7 @@ index 4e2e1a7..089e1c2 100644
          #[cfg(feature = "profiler")]
          self.window_profiler.begin_input(event.kind_name());
          let update_count_before = self.invalidator.update_count();
-@@ -5874,6 +7031,9 @@ impl Window {
+@@ -5874,6 +7156,9 @@ impl Window {
          self.last_input_modality = match &event {
              PlatformInput::KeyDown(_) => InputModality::Keyboard,
              PlatformInput::MouseMove(_) | PlatformInput::MouseDown(_) => InputModality::Mouse,
@@ -6411,7 +6771,7 @@ index 4e2e1a7..089e1c2 100644
              PlatformInput::Touch(_) => InputModality::Touch,
              _ => self.last_input_modality,
          };
-@@ -6918,6 +8078,13 @@ impl Window {
+@@ -6918,6 +8203,13 @@ impl Window {
          self.platform_window.activate();
      }
  
@@ -6425,7 +6785,7 @@ index 4e2e1a7..089e1c2 100644
      /// Requests that the operating system draw attention to this window.
      pub fn request_attention(&self) {
          self.platform_window.request_attention();
-@@ -6925,14 +8092,31 @@ impl Window {
+@@ -6925,14 +8217,31 @@ impl Window {
  
      /// Minimize the current window at the platform level.
      pub fn minimize_window(&self) {
@@ -6457,7 +6817,7 @@ index 4e2e1a7..089e1c2 100644
      /// Toggle simple (borderless) fullscreen, where the window covers the entire
      /// screen including the menu bar and, on notched displays, the area around the
      /// notch. Unlike [`Window::toggle_fullscreen`], this does not move the window
-@@ -7157,6 +8341,21 @@ impl Window {
+@@ -7157,6 +8466,21 @@ impl Window {
          }
      }
  
@@ -6479,7 +6839,7 @@ index 4e2e1a7..089e1c2 100644
      /// Register a callback that can interrupt the closing of the current window based the returned boolean.
      /// If the callback returns false, the window won't be closed.
      pub fn on_window_should_close(
-@@ -8163,6 +9362,37 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
+@@ -8163,6 +9487,37 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
      }
  }
  
@@ -6517,7 +6877,7 @@ index 4e2e1a7..089e1c2 100644
  #[cfg(test)]
  mod tests {
      use std::{
-@@ -8184,6 +9414,20 @@ mod tests {
+@@ -8184,6 +9539,20 @@ mod tests {
          size,
      };
  
@@ -6538,7 +6898,38 @@ index 4e2e1a7..089e1c2 100644
      #[gpui::test]
      async fn test_focus_handle_release(cx: &mut TestAppContext) {
          let (handle, survivor) = cx.update(|cx| (cx.focus_handle(), cx.focus_handle()));
-@@ -10517,6 +11761,69 @@ mod tests {
+@@ -8979,6 +10348,30 @@ mod tests {
+         );
+     }
+ 
++    /// A frame request can end without drawing a dirty window (one that came
++    /// while another draw was running): every later notify must wake the frame
++    /// source again, not only the one that turned the window dirty.
++    #[gpui::test]
++    fn test_every_notify_of_a_dirty_window_wakes_the_frame_source(cx: &mut TestAppContext) {
++        let window = cx.add_window(|_, _| EmptyView);
++        let test_window = cx.test_window(window.into());
++        test_window.simulate_active_status_change(true);
++        test_window.simulate_frame_request(RequestFrameOptions::default());
++
++        let (after_first, after_second) = window
++            .update(cx, |_, _, cx| {
++                cx.notify();
++                let after_first = test_window.frame_wake_count();
++                cx.notify();
++                (after_first, test_window.frame_wake_count())
++            })
++            .unwrap();
++        assert!(
++            after_second > after_first,
++            "a notify of a window that is already dirty must wake the frame source"
++        );
++    }
++
+     /// A frame request that arrives while next-frame callbacks are pending
+     /// must never strand them: either the frame runs them, or (when the
+     /// inactive-window frame-rate throttle defers the frame) the waker fires
+@@ -10517,6 +11910,69 @@ mod tests {
      }
  }
  
@@ -6608,7 +6999,7 @@ index 4e2e1a7..089e1c2 100644
  #[cfg(all(test, any(feature = "inspector", debug_assertions)))]
  mod inspector_tests {
      use super::*;
-@@ -10677,4 +11984,121 @@ mod inspector_tests {
+@@ -10677,4 +12133,121 @@ mod inspector_tests {
          })
          .expect("closed inspector has no bookkeeping and no style overrides");
      }
@@ -6792,6 +7183,130 @@ index 74cd7cc..5b8e2a7 100644
                      });
                      &mut runs.last_mut().unwrap().glyphs
                  }
+diff --git a/crates/gpui_linux/src/linux.rs b/crates/gpui_linux/src/linux.rs
+index c5afc4a..fdfb345 100644
+--- a/crates/gpui_linux/src/linux.rs
++++ b/crates/gpui_linux/src/linux.rs
+@@ -1,3 +1,5 @@
++#[cfg(any(feature = "wayland", feature = "x11"))]
++mod clipboard_files;
+ mod dispatcher;
+ mod display_connection;
+ mod headless;
+diff --git a/crates/gpui_linux/src/linux/clipboard_files.rs b/crates/gpui_linux/src/linux/clipboard_files.rs
+new file mode 100644
+index 0000000..83bc1a0
+--- /dev/null
++++ b/crates/gpui_linux/src/linux/clipboard_files.rs
+@@ -0,0 +1,108 @@
++//! Decode file-manager copy offers. Plain text, including a typed
++//! file URL, must never be interpreted as an attachment.
++use gpui::{ClipboardEntry, ClipboardItem, ExternalPaths};
++use url::Url;
++
++pub(crate) const GNOME_FILES: &str = "x-special/gnome-copied-files";
++pub(crate) const URI_LIST: &str = "text/uri-list";
++
++pub(crate) fn read(mime: &str, bytes: &[u8]) -> Option<ClipboardItem> {
++    let bytes = bytes.strip_suffix(&[0]).unwrap_or(bytes);
++    let mut lines = std::str::from_utf8(bytes).ok()?.lines();
++    match mime {
++        GNOME_FILES => match lines.next()? {
++            "copy" | "cut" => {}
++            _ => return None,
++        },
++        URI_LIST => {}
++        _ => return None,
++    }
++    let mut paths = ExternalPaths(Default::default());
++    for line in lines {
++        if line.is_empty() || (mime == URI_LIST && line.starts_with('#')) {
++            continue;
++        }
++        // Refuse the whole offer if any item isn't a local file.
++        // The source may also offer a normal link or some text.
++        if !line.starts_with("file:/")
++            || line.starts_with("file:////")
++            || line.chars().any(char::is_control)
++        {
++            return None;
++        }
++        let url = Url::parse(line).ok()?;
++        if url.host_str().is_some_and(|host| host != "localhost")
++            || url.query().is_some()
++            || url.fragment().is_some()
++            || url.path().starts_with("//")
++            || url
++                .path()
++                .as_bytes()
++                .windows(3)
++                .any(|s| s.eq_ignore_ascii_case(b"%2f"))
++        {
++            return None;
++        }
++        let path = url.to_file_path().ok()?;
++        if !path.is_absolute() || path.as_os_str().as_encoded_bytes().contains(&0) {
++            return None;
++        }
++        paths.0.push(path);
++    }
++    (!paths.0.is_empty()).then(|| ClipboardEntry::ExternalPaths(paths).into())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::path::PathBuf;
++
++    fn paths(mime: &str, data: &[u8]) -> Vec<PathBuf> {
++        let item = read(mime, data).expect("file list");
++        let [ClipboardEntry::ExternalPaths(files)] = item.entries() else {
++            panic!("expected a single file list");
++        };
++        files.paths().to_vec()
++    }
++
++    #[test]
++    fn local_files_keep_order_and_escapes() {
++        assert_eq!(
++            paths(URI_LIST,b"# clipboard\r\nfile:///tmp/a%20b%23c.txt\r\nfile://localhost/tmp/%C3%BC.png\r\n\0"),
++            [PathBuf::from("/tmp/a b#c.txt"),PathBuf::from("/tmp/ü.png")]
++        );
++        for action in ["cut", "copy"] {
++            assert_eq!(
++                paths(
++                    GNOME_FILES,
++                    format!("{action}\nfile:///tmp/a\nfile:///tmp/b").as_bytes()
++                ),
++                [PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")]
++            );
++        }
++    }
++
++    #[test]
++    fn ordinary_text_and_non_local_lists_are_not_files() {
++        assert!(read("text/plain", b"file:///tmp/test").is_none());
++        assert!(read(GNOME_FILES, b"file:///tmp/test").is_none());
++        assert!(read(GNOME_FILES, b"paste\nfile:///tmp/test").is_none());
++        for offer in [
++            "",
++            "# nothing\n",
++            "/tmp/a",
++            "file:relative",
++            "https://example.org/",
++            "file://server/share/report",
++            "file:////server/share",
++            "file:///tmp/a?b",
++            "file:///tmp/a#b",
++            "file:///tmp/a%00b",
++            "file:///tmp%2Fhidden",
++            "file:///tmp/ok\nhttps://example.org/",
++            "file:///tmp/a\0b",
++        ] {
++            assert!(read(URI_LIST, offer.as_bytes()).is_none(), "{offer:?}");
++        }
++    }
++}
 diff --git a/crates/gpui_linux/src/linux/platform.rs b/crates/gpui_linux/src/linux/platform.rs
 index b24300b..a8ff6de 100644
 --- a/crates/gpui_linux/src/linux/platform.rs
@@ -6835,6 +7350,50 @@ index cbc962b..ba36bd6 100644
 +        CursorStyle::PanSouthWest => Shape::SwResize,
      }
  }
+diff --git a/crates/gpui_linux/src/linux/wayland/clipboard.rs b/crates/gpui_linux/src/linux/wayland/clipboard.rs
+index 86dc7da..37bf060 100644
+--- a/crates/gpui_linux/src/linux/wayland/clipboard.rs
++++ b/crates/gpui_linux/src/linux/wayland/clipboard.rs
+@@ -10,13 +10,14 @@ use strum::IntoEnumIterator;
+ use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
+ use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
+ 
++use crate::linux::clipboard_files;
+ use crate::linux::platform::{PIPE_READ_TIMEOUT, read_fd_with_timeout};
+ use gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat, hash};
+ 
+ /// Text mime types that we'll offer to other programs.
+ pub(crate) const TEXT_MIME_TYPES: [&str; 3] =
+     ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
+-pub(crate) const FILE_LIST_MIME_TYPE: &str = "text/uri-list";
++pub(crate) const FILE_LIST_MIME_TYPE: &str = clipboard_files::URI_LIST;
+ 
+ /// Text mime types that we'll accept from other programs.
+ pub(crate) const ALLOWED_TEXT_MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "UTF8_STRING"];
+@@ -95,6 +96,13 @@ impl<T: ReceiveData> DataOffer<T> {
+         }
+     }
+ 
++    fn read_files(&self, connection: &Connection) -> Option<ClipboardItem> {
++        [clipboard_files::GNOME_FILES, clipboard_files::URI_LIST]
++            .into_iter()
++            .filter(|mime| self.has_mime_type(mime))
++            .find_map(|mime| clipboard_files::read(mime, &self.read_bytes(connection, mime)?))
++    }
++
+     fn read_text(&self, connection: &Connection) -> Option<ClipboardItem> {
+         let mime_type = self.mime_types.iter().find(|&mime_type| {
+             ALLOWED_TEXT_MIME_TYPES
+@@ -201,7 +209,8 @@ impl Clipboard {
+         }
+ 
+         let item = offer
+-            .read_text(&self.connection)
++            .read_files(&self.connection)
++            .or_else(|| offer.read_text(&self.connection))
+             .or_else(|| offer.read_image(&self.connection))?;
+ 
+         self.cached_read = Some(item.clone());
 diff --git a/crates/gpui_linux/src/linux/wayland/window.rs b/crates/gpui_linux/src/linux/wayland/window.rs
 index 6647a8e..8c02d12 100644
 --- a/crates/gpui_linux/src/linux/wayland/window.rs
@@ -6856,8 +7415,64 @@ index 6647a8e..8c02d12 100644
      fn request_attention(&self) {}
  
      fn is_active(&self) -> bool {
+diff --git a/crates/gpui_linux/src/linux/x11/clipboard.rs b/crates/gpui_linux/src/linux/x11/clipboard.rs
+index 9835786..530144d 100644
+--- a/crates/gpui_linux/src/linux/x11/clipboard.rs
++++ b/crates/gpui_linux/src/linux/x11/clipboard.rs
+@@ -47,6 +47,7 @@ use x11rb::{
+     wrapper::ConnectionExt as _,
+ };
+ 
++use crate::linux::clipboard_files;
+ use gpui::{ClipboardItem, Image, ImageFormat, hash};
+ use strum::IntoEnumIterator;
+ 
+@@ -78,7 +79,8 @@ x11rb::atom_manager! {
+         TEXT_MIME_UNKNOWN: b"text/plain",
+ 
+         // HTML: b"text/html",
+-        // URI_LIST: b"text/uri-list",
++        GNOME_FILES: clipboard_files::GNOME_FILES.as_bytes(),
++        URI_LIST: clipboard_files::URI_LIST.as_bytes(),
+ 
+         PNG__MIME: ImageFormat::mime_type(ImageFormat::Png ).as_bytes(),
+         JPEG_MIME: ImageFormat::mime_type(ImageFormat::Jpeg).as_bytes(),
+@@ -1037,13 +1039,29 @@ impl Clipboard {
+             self.inner.atoms.TEXT_MIME_UNKNOWN,
+         ];
+ 
+-        // image formats first, as they are more specific, and read will return the first
+-        // format that the contents can be converted to
+-        let mut format_atoms = Vec::with_capacity(image_entries.len() + text_format_atoms.len());
++        // A file manager often also offers a thumbnail or the paths as text.
++        // Keep the primary selection (middle-click) as text or an image.
++        let mut format_atoms = Vec::with_capacity(2 + image_entries.len() + text_format_atoms.len());
++        if matches!(selection, ClipboardKind::Clipboard) {
++            format_atoms.extend([self.inner.atoms.GNOME_FILES, self.inner.atoms.URI_LIST]);
++        }
++        let files_end = format_atoms.len();
+         format_atoms.extend(image_entries.iter().map(|(atom, _)| *atom));
+         format_atoms.extend_from_slice(text_format_atoms);
+ 
+-        let result = self.inner.read(&format_atoms, selection)?;
++        let mut result = self.inner.read(&format_atoms, selection)?;
++        if format_atoms[..files_end].contains(&result.format) {
++            let mime = if result.format == self.inner.atoms.GNOME_FILES {
++                clipboard_files::GNOME_FILES
++            } else {
++                clipboard_files::URI_LIST
++            };
++            if let Some(files) = clipboard_files::read(mime, &result.bytes) {
++                return Ok(files);
++            }
++            // A browser can advertise ordinary web links as text/uri-list.
++            result = self.inner.read(&format_atoms[files_end..], selection)?;
++        }
+ 
+         log::trace!(
+             "read clipboard as format {:?}",
 diff --git a/crates/gpui_macos/src/system_notifications.rs b/crates/gpui_macos/src/system_notifications.rs
-index 4bfd952..95af6f3 100644
+index 4bfd952..9802638 100644
 --- a/crates/gpui_macos/src/system_notifications.rs
 +++ b/crates/gpui_macos/src/system_notifications.rs
 @@ -130,12 +130,14 @@ impl NotificationCenter {
@@ -9046,10 +9661,18 @@ index 622c1cb..5e58981 100644
 +    }
  }
 diff --git a/crates/gpui_windows/src/directx_devices.rs b/crates/gpui_windows/src/directx_devices.rs
-index 8e65e6e..aa6c6ae 100644
+index 8e65e6e..c087949 100644
 --- a/crates/gpui_windows/src/directx_devices.rs
 +++ b/crates/gpui_windows/src/directx_devices.rs
-@@ -35,6 +35,12 @@ pub(crate) fn try_to_recover_from_device_lost<T>(mut f: impl FnMut() -> Result<T
+@@ -10,6 +10,7 @@ use windows::Win32::{
+         },
+         Direct3D11::{
+             D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_DEBUG,
++            D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
+             D3D11_FEATURE_D3D10_X_HARDWARE_OPTIONS, D3D11_FEATURE_DATA_D3D10_X_HARDWARE_OPTIONS,
+             D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
+         },
+@@ -35,6 +36,12 @@ pub(crate) fn try_to_recover_from_device_lost<T>(mut f: impl FnMut() -> Result<T
          .context("DirectXRenderer failed to recover from lost device after multiple attempts")
  }
  
@@ -9062,6 +9685,24 @@ index 8e65e6e..aa6c6ae 100644
  #[derive(Clone)]
  pub(crate) struct DirectXDevices {
      pub(crate) adapter: IDXGIAdapter1,
+@@ -147,11 +154,16 @@ fn get_device(
+     debug_layer_available: bool,
+ ) -> Result<ID3D11Device> {
+     let mut device: Option<ID3D11Device> = None;
+-    let device_flags = if debug_layer_available {
++    let mut device_flags = if debug_layer_available {
+         D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_DEBUG
+     } else {
+         D3D11_CREATE_DEVICE_BGRA_SUPPORT
+     };
++    // The driver starts no worker threads of its own for this device: the window is drawn from one thread, and
++    // some drivers start more than a dozen. `GRAVECORD_D3D_DRIVER_THREADS` leaves the driver its own choice.
++    if std::env::var_os("GRAVECORD_D3D_DRIVER_THREADS").is_none() {
++        device_flags |= D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
++    }
+     unsafe {
+         D3D11CreateDevice(
+             adapter,
 diff --git a/crates/gpui_windows/src/directx_renderer.rs b/crates/gpui_windows/src/directx_renderer.rs
 index 4cce3e0..b8b90cd 100644
 --- a/crates/gpui_windows/src/directx_renderer.rs
@@ -11422,10 +12063,10 @@ index 4dd0c38..1da9294 100644
  
 diff --git a/crates/gpui_windows/src/frame_demand.rs b/crates/gpui_windows/src/frame_demand.rs
 new file mode 100644
-index 0000000..384bea8
+index 0000000..6ca6249
 --- /dev/null
 +++ b/crates/gpui_windows/src/frame_demand.rs
-@@ -0,0 +1,438 @@
+@@ -0,0 +1,470 @@
 +//! Which windows the vsync thread invalidates.
 +//!
 +//! The vsync thread used to invalidate every window on every vsync, so an idle window still took a `WM_PAINT` and a
@@ -11538,6 +12179,15 @@ index 0000000..384bea8
 +            if prev || was_dirty {
 +                self.wake();
 +            }
++        }
++    }
++
++    /// The window was just added to the windows the vsync thread looks at. Its demand starts set, so its wakes
++    /// do not notify the gate: without this, a vsync thread asleep while no window wanted frames would not draw the
++    /// new window before its next idle sweep.
++    pub(crate) fn announce(&self) {
++        if self.wanted() {
++            self.gate.notify();
 +        }
 +    }
 +
@@ -11684,6 +12334,29 @@ index 0000000..384bea8
 +    fn demand() -> FrameDemand {
 +        static GATE: VsyncGate = VsyncGate::new();
 +        FrameDemand::with_gate(&GATE)
++    }
++
++    #[test]
++    fn a_new_window_wakes_a_sleeping_vsync_thread_once_announced() {
++        static GATE: VsyncGate = VsyncGate::new();
++        let demand = FrameDemand::with_gate(&GATE);
++        // Its own wakes do not reach the gate: the demand is already set.
++        demand.wake();
++        assert!(
++            !GATE.wait(Duration::ZERO),
++            "a wake of a new window is silent"
++        );
++        demand.announce();
++        assert!(
++            GATE.wait(Duration::ZERO),
++            "announcing it wakes the vsync thread"
++        );
++        demand.set_occluded(true);
++        demand.announce();
++        assert!(
++            !GATE.wait(Duration::ZERO),
++            "an occluded window wants no frames"
++        );
 +    }
 +
 +    #[test]
@@ -12159,7 +12832,7 @@ index 0000000..9f5b447
 +    }
 +}
 diff --git a/crates/gpui_windows/src/platform.rs b/crates/gpui_windows/src/platform.rs
-index 4cf4b6b..4e74532 100644
+index 4cf4b6b..b7da62f 100644
 --- a/crates/gpui_windows/src/platform.rs
 +++ b/crates/gpui_windows/src/platform.rs
 @@ -28,7 +28,9 @@ use windows::{
@@ -12415,7 +13088,19 @@ index 4cf4b6b..4e74532 100644
  fn encode_restart_arguments(arguments: &[OsString]) -> OsString {
      // `Start-Process` accepts a single native command line, so quote each argument according to
      // the Windows argv parsing rules before passing the complete string through the environment.
-@@ -597,6 +726,12 @@ impl Platform for WindowsPlatform {
+@@ -581,10 +710,7 @@ impl Platform for WindowsPlatform {
+         let mut msg = MSG::default();
+         unsafe {
+             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+-                if !self.inner.translate_accelerator(&msg) {
+-                    _ = TranslateMessage(&msg);
+-                    DispatchMessageW(&msg);
+-                }
++                self.inner.dispatch_message(&msg);
+             }
+         }
+ 
+@@ -597,6 +723,12 @@ impl Platform for WindowsPlatform {
      }
  
      fn quit(&self) {
@@ -12428,15 +13113,136 @@ index 4cf4b6b..4e74532 100644
          self.foreground_executor()
              .spawn(async { unsafe { PostQuitMessage(0) } })
              .detach();
-@@ -752,6 +887,7 @@ impl Platform for WindowsPlatform {
+@@ -752,7 +884,10 @@ impl Platform for WindowsPlatform {
          self.raw_window_handles.write().push(TrackedWindow {
              handle: handle.into(),
              frame_signal: window.state.frame_signal.clone(),
 +            frame_demand: window.state.frame_demand.clone(),
          });
++        // Now that the vsync thread can see the window, tell it the window wants frames.
++        window.state.frame_demand.announce();
  
          Ok(Box::new(window))
-@@ -1217,7 +1353,25 @@ impl WindowsPlatformInner {
+     }
+@@ -1152,6 +1287,84 @@ impl Platform for WindowsPlatform {
+     }
+ }
+ 
++/// TranslateMessage posts characters at the back of the queue. A burst of
++/// posted keys can therefore run Enter (or change the editor) before the
++/// characters from the preceding keys. Take just this translation, leaving
++/// any existing text, other windows, IME and quit messages in queue order.
++/// When text is already queued for the window (an IME's backspace and WM_CHAR
++/// replacement), the key is translated on the hidden `scratch_hwnd` of the same
++/// thread instead, so its characters neither fall behind nor mix with that text.
++fn translate_key_text(key: &MSG, scratch_hwnd: HWND) -> SmallVec<[MSG; 2]> {
++    let peek = |text: &mut MSG, hwnd: HWND, flags| unsafe {
++        PeekMessageW(
++            text,
++            Some(hwnd),
++            WM_CHAR,
++            WM_DEADCHAR,
++            flags | PM_QS_POSTMESSAGE,
++        )
++        .as_bool()
++    };
++    let mut out = SmallVec::new();
++    let mut text = MSG::default();
++    let mut target = key.hwnd;
++    let mut had_text = peek(&mut text, target, PM_NOREMOVE);
++    if had_text && scratch_hwnd != key.hwnd && !scratch_hwnd.is_invalid() {
++        target = scratch_hwnd;
++        had_text = peek(&mut text, target, PM_NOREMOVE);
++    }
++    let translated = MSG {
++        hwnd: target,
++        ..*key
++    };
++    // Its return value is true even for keys that produce no characters.
++    unsafe { _ = TranslateMessage(&translated) };
++    if !had_text {
++        // A single translation may include a surrogate pair or a dead
++        // key followed by a character. No dispatch between peek and take.
++        while peek(&mut text, target, PM_NOREMOVE)
++            && matches!(text.message, WM_CHAR | WM_DEADCHAR)
++            && text.hwnd == target
++            && text.lParam == key.lParam
++            && peek(&mut text, target, PM_REMOVE)
++        {
++            if text.message == WM_QUIT {
++                unsafe { PostQuitMessage(text.wParam.0 as i32) };
++                break;
++            }
++            text.hwnd = key.hwnd;
++            out.push(text);
++        }
++    }
++    out
++}
++
++// TranslateMessage posts text separately from the input that produced it.
++// The foreground pump's PM_QS_INPUT filter skips those posts. Yield to the
++// outer GetMessageW loop before a later Enter, shortcut or click changes the
++// target of that text. Leave the post (and any WM_QUIT) in normal queue order.
++fn posted_key_waiting() -> bool {
++    let mut pending = MSG::default();
++    unsafe {
++        PeekMessageW(
++            &mut pending,
++            None,
++            WM_KEYFIRST,
++            WM_IME_COMPOSITION,
++            PM_NOREMOVE | PM_QS_POSTMESSAGE,
++        )
++        .as_bool()
++            || PeekMessageW(
++                &mut pending,
++                None,
++                WM_IME_CHAR,
++                WM_IME_CHAR,
++                PM_NOREMOVE | PM_QS_POSTMESSAGE,
++            )
++            .as_bool()
++    }
++}
++
+ impl WindowsPlatformInner {
+     fn new(context: &mut PlatformWindowCreateContext) -> Result<Rc<Self>> {
+         let state = WindowsPlatformState::new(context.directx_devices.take());
+@@ -1180,13 +1393,26 @@ impl WindowsPlatformInner {
+             .and_then(|window| window_from_hwnd(window.as_raw()))
+     }
+ 
+-    fn translate_accelerator(&self, msg: &MSG) -> bool {
+-        if msg.message != WM_KEYDOWN && msg.message != WM_SYSKEYDOWN {
+-            return false;
++    fn dispatch_message(&self, msg: &MSG) {
++        if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)
++            && let Some(window) = self.window_from_hwnd(msg.hwnd)
++        {
++            if window.handle_keydown_msg(msg.wParam, msg.lParam) == Some(0) {
++                return;
++            }
++            if msg.message == WM_KEYDOWN && msg.wParam.0 != VK_PROCESSKEY.0 as usize {
++                let text = translate_key_text(msg, self.dispatcher.platform_window_handle.as_raw());
++                unsafe { DispatchMessageW(msg) };
++                for ch in &text {
++                    unsafe { DispatchMessageW(ch) };
++                }
++                return;
++            }
++        }
++        unsafe {
++            _ = TranslateMessage(msg);
++            DispatchMessageW(msg);
+         }
+-
+-        self.window_from_hwnd(msg.hwnd)
+-            .is_some_and(|window| window.handle_keydown_msg(msg.wParam, msg.lParam) == Some(0))
+     }
+ 
+     /// Calls `project` to project to the corresponding callback field, removes it from callbacks, calls `f` with the callback and then puts the callback back.
+@@ -1217,7 +1443,25 @@ impl WindowsPlatformInner {
              | WM_GPUI_DISPLAYS_CHANGED
              | WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(msg, wparam, lparam),
              WM_POWERBROADCAST => self.handle_power_broadcast(wparam, lparam),
@@ -12463,7 +13269,30 @@ index 4cf4b6b..4e74532 100644
              WM_QUERYENDSESSION => Some(1),
              WM_ENDSESSION if wparam.0 != 0 => self.handle_end_session(),
              _ => None,
-@@ -1401,12 +1555,20 @@ impl WindowsPlatformInner {
+@@ -1317,12 +1561,7 @@ impl WindowsPlatformInner {
+                     // then quit out of foreground work to allow us to process other gpui events first before returning back to foreground task work
+                     // if we don't we might not for example process window quit events
+                     let mut msg = MSG::default();
+-                    let process_message = |msg: &_| {
+-                        if !self.translate_accelerator(msg) {
+-                            _ = unsafe { TranslateMessage(msg) };
+-                            unsafe { DispatchMessageW(msg) };
+-                        }
+-                    };
++                    let process_message = |msg: &_| self.dispatch_message(msg);
+                     let peek_msg = |msg: &mut _, msg_kind| unsafe {
+                         PeekMessageW(msg, None, 0, 0, PM_REMOVE | msg_kind).as_bool()
+                     };
+@@ -1331,7 +1570,7 @@ impl WindowsPlatformInner {
+                     if peek_msg(&mut msg, PM_QS_PAINT) {
+                         process_message(&msg);
+                     }
+-                    while peek_msg(&mut msg, PM_QS_INPUT) {
++                    while !posted_key_waiting() && peek_msg(&mut msg, PM_QS_INPUT) {
+                         process_message(&msg);
+                     }
+                     // Allow the main loop to process other gpui events before going back into `run_foreground_task`
+@@ -1401,12 +1640,20 @@ impl WindowsPlatformInner {
      fn handle_power_broadcast(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
          match wparam.0 as u32 {
              PBT_APMSUSPEND => {
@@ -12484,7 +13313,7 @@ index 4cf4b6b..4e74532 100644
                  if let Some(enabled) = unsafe { power_saving_status(lparam) } {
                      if self.state.low_power_mode_enabled.replace(enabled) != enabled {
                          self.with_callback(
-@@ -1434,6 +1596,65 @@ impl WindowsPlatformInner {
+@@ -1434,6 +1681,65 @@ impl WindowsPlatformInner {
      }
  }
  
@@ -12550,7 +13379,7 @@ index 4cf4b6b..4e74532 100644
  unsafe fn power_saving_status(lparam: LPARAM) -> Option<bool> {
      let setting = unsafe { (lparam.0 as *const POWERBROADCAST_SETTING).as_ref()? };
      if setting.PowerSetting != GUID_POWER_SAVING_STATUS || setting.DataLength != 4 {
-@@ -1464,6 +1685,11 @@ impl Drop for WindowsPlatform {
+@@ -1464,6 +1770,11 @@ impl Drop for WindowsPlatform {
              if let Some(notification) = self.power_saving_notification.borrow_mut().take() {
                  UnregisterPowerSettingNotification(notification).log_err();
              }
@@ -12562,7 +13391,7 @@ index 4cf4b6b..4e74532 100644
              DestroyWindow(self.handle)
                  .context("Destroying platform window")
                  .log_err();
-@@ -1705,6 +1931,45 @@ fn should_auto_hide_scrollbars() -> Result<bool> {
+@@ -1705,6 +2016,45 @@ fn should_auto_hide_scrollbars() -> Result<bool> {
      Ok(ui_settings.AutoHideScrollBars()?)
  }
  
@@ -12608,7 +13437,7 @@ index 4cf4b6b..4e74532 100644
  fn check_device_lost(device: &ID3D11Device) -> bool {
      let device_state = unsafe { device.GetDeviceRemovedReason() };
      match device_state {
-@@ -1784,22 +2049,31 @@ fn handle_gpu_device_lost(
+@@ -1784,22 +2134,31 @@ fn handle_gpu_device_lost(
          );
      }
  
@@ -12646,7 +13475,7 @@ index 4cf4b6b..4e74532 100644
                      WM_GPUI_FORCE_UPDATE_WINDOW,
                      Some(WPARAM(validation_number)),
                      None,
-@@ -1807,6 +2081,10 @@ fn handle_gpu_device_lost(
+@@ -1807,6 +2166,10 @@ fn handle_gpu_device_lost(
              }
          }
      }
@@ -12657,10 +13486,131 @@ index 4cf4b6b..4e74532 100644
      Ok(())
  }
  
-@@ -1921,6 +2199,17 @@ mod tests {
+@@ -1921,6 +2284,138 @@ mod tests {
  
      use crate::{read_from_clipboard, write_to_clipboard};
      use gpui::ClipboardItem;
++
++    #[test]
++    fn translated_text_comes_before_the_next_posted_key() {
++        use windows::Win32::{Foundation::*, UI::WindowsAndMessaging::*};
++
++        std::thread::spawn(|| unsafe {
++            // A message-only window with its own queue. No keyboard state
++            // changes or input to a visible window. Space is layout-independent.
++            let hwnd = CreateWindowExW(
++                WINDOW_EX_STYLE(0),
++                windows::core::w!("STATIC"),
++                None,
++                WINDOW_STYLE(0),
++                0,
++                0,
++                0,
++                0,
++                Some(HWND_MESSAGE),
++                None,
++                None,
++                None,
++            )
++            .unwrap();
++            let scratch = CreateWindowExW(
++                WINDOW_EX_STYLE(0),
++                windows::core::w!("STATIC"),
++                None,
++                WINDOW_STYLE(0),
++                0,
++                0,
++                0,
++                0,
++                Some(HWND_MESSAGE),
++                None,
++                None,
++                None,
++            )
++            .unwrap();
++            let key = MSG {
++                hwnd,
++                message: WM_KEYDOWN,
++                wParam: WPARAM(32),
++                lParam: LPARAM(0x390001),
++                ..Default::default()
++            };
++            let mut next = MSG::default();
++            let pop = |m: &mut MSG| PeekMessageW(m, Some(hwnd), 0, 0, PM_REMOVE).as_bool();
++            PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(13), LPARAM(0x1c0001)).unwrap();
++            for _ in 0..6 {
++                let text = super::translate_key_text(&key, scratch);
++                assert_eq!(text.len(), 1);
++                assert_eq!(
++                    (text[0].hwnd, text[0].message, text[0].wParam.0),
++                    (hwnd, WM_CHAR, 32)
++                );
++            }
++            assert!(pop(&mut next));
++            assert_eq!((next.message, next.wParam.0), (WM_KEYDOWN, 13));
++            assert!(!pop(&mut next));
++
++            // A later backspace + posted WM_CHAR on `hwnd` must not defer `key`'s
++            // own translation behind them, nor be pulled ahead of the backspace.
++            PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(8), LPARAM(0x000e0001)).unwrap();
++            PostMessageW(Some(hwnd), WM_CHAR, WPARAM(0x00ea), LPARAM(1)).unwrap();
++            let text = super::translate_key_text(&key, scratch);
++            assert_eq!(text.len(), 1);
++            assert_eq!(
++                (text[0].hwnd, text[0].message, text[0].wParam.0),
++                (hwnd, WM_CHAR, 32)
++            );
++            assert!(pop(&mut next));
++            assert_eq!((next.message, next.wParam.0), (WM_KEYDOWN, 8));
++            assert!(pop(&mut next));
++            assert_eq!((next.message, next.wParam.0), (WM_CHAR, 0x00ea));
++            assert!(!pop(&mut next));
++
++            // Without a separate scratch window, do not pull pre-existing text ahead.
++            PostMessageW(Some(hwnd), WM_CHAR, WPARAM(65), key.lParam).unwrap();
++            assert!(super::translate_key_text(&key, hwnd).is_empty());
++            for c in [65, 32] {
++                assert!(pop(&mut next));
++                assert_eq!((next.message, next.wParam.0), (WM_CHAR, c));
++            }
++            assert!(!pop(&mut next));
++            DestroyWindow(scratch).unwrap();
++            DestroyWindow(hwnd).unwrap();
++        })
++        .join()
++        .unwrap();
++    }
++
++    #[test]
++    fn foreground_input_yields_to_posted_text_without_consuming_it() {
++        use windows::Win32::{Foundation::*, UI::WindowsAndMessaging::*};
++
++        // Own the queue. No window, keyboard layout or actual keystrokes involved.
++        std::thread::spawn(|| unsafe {
++            let mut msg = MSG::default();
++            assert!(!super::posted_key_waiting());
++            PostMessageW(None, WM_APP, WPARAM(0), LPARAM(0)).unwrap();
++            assert!(!super::posted_key_waiting());
++            for kind in [
++                WM_CHAR,
++                WM_DEADCHAR,
++                WM_SYSCHAR,
++                WM_SYSDEADCHAR,
++                WM_IME_COMPOSITION,
++                WM_IME_CHAR,
++            ] {
++                PostMessageW(None, kind, WPARAM(65), LPARAM(0)).unwrap();
++                assert!(super::posted_key_waiting());
++                assert!(PeekMessageW(&mut msg, None, kind, kind, PM_REMOVE).as_bool());
++                assert_eq!((msg.message, msg.wParam.0), (kind, 65));
++            }
++            assert!(!super::posted_key_waiting());
++            assert!(PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool());
++            assert_eq!(msg.message, WM_APP);
++        })
++        .join()
++        .unwrap();
++    }
 +
 +    #[test]
 +    fn device_recovery_backs_off_and_resets() {

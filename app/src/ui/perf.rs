@@ -176,6 +176,25 @@ impl Root {
                 cx.notify();
                 "dm opened".to_owned()
             }
+            // `go warm dm <index>`, `go warm dm-id <channel>`, `go warm guild <guild> <channel>`: what a press of that
+            // row, or a rest of the pointer on it, asks for ahead of its open (`open_intent`). The view is unchanged.
+            ["warm", rest @ ..] => {
+                let channel = match rest {
+                    ["dm", index] => index
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|index| self.stores.private_channels.get(index))
+                        .map(|dm| dm.id),
+                    ["dm-id", id] | ["guild", _, id] => id.parse::<dc_state::Id>().ok(),
+                    _ => None,
+                };
+                let Some(channel) = channel else {
+                    return "expected dm <index>, dm-id <channel> or guild <guild> <channel>"
+                        .to_owned();
+                };
+                self.press_channel(Some(channel));
+                "warmed".to_owned()
+            }
             // `go guild <guild> <channel>`: a server's channel by id, wherever the server sits in the rail.
             ["guild", guild, channel] => {
                 let (Ok(guild), Ok(channel)) = (

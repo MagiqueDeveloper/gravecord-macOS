@@ -83,7 +83,7 @@ impl Root {
             .current_user
             .as_ref()
             .is_some_and(|user| user.has_flag(dc_state::USER_FLAG_STAFF));
-        at_guild_cap(self.stores.guilds.len(), self.premium(), staff)
+        at_guild_cap(self.stores.guilds.len(), self.account_premium(), staff)
     }
 
     /// Module 772366: the upsell with the current server count.

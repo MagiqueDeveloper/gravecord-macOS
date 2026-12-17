@@ -535,10 +535,49 @@ pub(crate) fn video(
     )
 }
 
-/// Op 15 media sink wants: `{any: 100}` asks for every video source at full quality, `{any: 0}`
-/// for none (`e5` and `e7` in module 921747).
+/// A Go Live connection uses a single op 15 media default. In a voice
+/// call use camera_sink_wants to pause individual cameras (921747).
 pub(crate) fn media_sink_wants(any: u8) -> String {
     op(VoiceOp::MediaSinkWants, json!({"any": any}))
+}
+
+/// Call op 15 includes overrides for individual camera SSRCs (921747).
+pub(crate) fn camera_sink_wants(wants: &crate::video::camera_wants::Wants) -> String {
+    let mut body = json!({"any": wants.any});
+    for (ssrc, level) in &wants.overrides {
+        body[ssrc.to_string()] = json!(level);
+    }
+    op(VoiceOp::MediaSinkWants, body)
+}
+
+/// The desktop call's getLocalWant (904986) prefers a positive request
+/// for our SSRC, then "any". The camera defaults to full size.
+pub(crate) fn camera_level(data: &Value, ssrc: u32) -> u8 {
+    let positive = |v: &Value| v.as_u64().filter(|n| *n > 0).map(|n| n.min(100) as u8);
+    positive(&data[ssrc.to_string()])
+        .or_else(|| positive(&data["any"]))
+        .unwrap_or(100)
+}
+
+/// Whether a remote Op 15 `MediaSinkWants` payload expresses an active want for video
+/// (`hasActiveRemoteWants` of module 921747 and `RTC_CONNECTION_REMOTE_VIDEO_SINK_WANTS` of
+/// modules 495867 and 753181): `"any"` is ignored; returns `true` when any numeric SSRC key or
+/// any `"pixelCounts"` entry has a positive integer value.
+pub(crate) fn has_active_remote_wants(data: &Value) -> bool {
+    let Some(obj) = data.as_object() else {
+        return false;
+    };
+    obj.iter().any(|(key, value)| {
+        if key == "any" {
+            return false;
+        }
+        if key == "pixelCounts" {
+            return value
+                .as_object()
+                .is_some_and(|counts| counts.values().any(|v| v.as_u64().is_some_and(|n| n > 0)));
+        }
+        key.parse::<u32>().is_ok() && value.as_u64().is_some_and(|n| n > 0)
+    })
 }
 
 /// Op 5. Flag 1 is microphone speech.
@@ -827,7 +866,21 @@ pub(crate) struct RemoteVideo {
     /// `max_resolution` and `max_framerate` of the source's stream: the height (`None` for the `source` type) and
     /// the frames per second.
     pub quality: Option<(Option<u32>, u32)>,
+    /// Every stream the announcement listed, in order, for the receive log.
+    pub streams: Vec<AnnouncedStream>,
 }
+
+/// One entry of an op 12 `streams` list: its SSRC and RTX SSRC (0 when absent), quality and whether it is active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AnnouncedStream {
+    pub ssrc: u32,
+    pub rtx_ssrc: u32,
+    pub quality: u32,
+    pub active: bool,
+}
+
+/// Streams of an op 12 kept for the receive log; the official client sends one per simulcast layer.
+const MAX_ANNOUNCED_STREAMS: usize = 8;
 pub(crate) fn remote_video(data: &Value) -> Result<RemoteVideo, &'static str> {
     let user = id(data, "user_id")?;
     let ssrc = |value: &Value| {
@@ -868,11 +921,30 @@ pub(crate) fn remote_video(data: &Value) -> Result<RemoteVideo, &'static str> {
         };
         Some((height, fps))
     });
+    let streams = data["streams"]
+        .as_array()
+        .map(|streams| {
+            streams
+                .iter()
+                .take(MAX_ANNOUNCED_STREAMS)
+                .map(|stream| AnnouncedStream {
+                    ssrc: ssrc(&stream["ssrc"]).unwrap_or(0),
+                    rtx_ssrc: ssrc(&stream["rtx_ssrc"]).unwrap_or(0),
+                    quality: stream["quality"]
+                        .as_u64()
+                        .and_then(|q| u32::try_from(q).ok())
+                        .unwrap_or(100),
+                    active: stream["active"] != false,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     Ok(RemoteVideo {
         user,
         audio_ssrc,
         video,
         quality,
+        streams,
     })
 }
 
@@ -1331,6 +1403,36 @@ mod tests {
     }
 
     #[test]
+    fn camera_preferences_only_override_the_requested_video_sources() {
+        let prefs = crate::video::camera_wants::Preferences {
+            disabled: [2].into_iter().collect(),
+            focus: Some(3),
+        };
+        let wants = prefs.wants([(1, 10), (2, 20), (3, 30)].into_iter());
+        let body = parsed(&camera_sink_wants(&wants));
+        assert_eq!(body, json!({"op":15, "d":{"any":90,"20":0,"30":100}}));
+        assert_eq!(camera_level(&body["d"], 10), 90);
+        assert_eq!(camera_level(&body["d"], 30), 100);
+        assert_eq!(camera_level(&body["d"], 20), 90);
+        assert_eq!(camera_level(&json!({"any":0,"10":0}), 10), 100);
+        assert_eq!(camera_level(&json!({"any":-1,"10":"70"}), 10), 100);
+        assert_eq!(camera_level(&json!({"any":90,"10":60}), 10), 60);
+
+        // `has_active_remote_wants` (modules 921747, 495867, 753181): ignores "any".
+        assert!(!has_active_remote_wants(&json!({"any": 100})));
+        assert!(!has_active_remote_wants(&json!({"any": 0})));
+        assert!(!has_active_remote_wants(&json!({"any": 100, "10": 0})));
+        assert!(!has_active_remote_wants(
+            &json!({"10": 0, "pixelCounts": {"10": 0}})
+        ));
+        assert!(has_active_remote_wants(&json!({"10": 100})));
+        assert!(has_active_remote_wants(&json!({"any": 0, "10": 50})));
+        assert!(has_active_remote_wants(
+            &json!({"10": 0, "pixelCounts": {"10": 921600}})
+        ));
+    }
+
+    #[test]
     fn a_watched_stream_says_what_it_sends_at_most() {
         let fixed = json!({"user_id": "5", "audio_ssrc": 10, "streams": [{"type": "screen", "rid": "100",
             "ssrc": 50, "rtx_ssrc": 51, "quality": 100, "active": true, "max_framerate": 60,
@@ -1371,6 +1473,12 @@ mod tests {
                 audio_ssrc: 10,
                 video: Some((11, 12)),
                 quality: None,
+                streams: vec![AnnouncedStream {
+                    ssrc: 11,
+                    rtx_ssrc: 12,
+                    quality: 100,
+                    active: true,
+                }],
             }
         );
         let off = json!({"user_id": "5", "audio_ssrc": 10, "video_ssrc": 0, "streams": []});

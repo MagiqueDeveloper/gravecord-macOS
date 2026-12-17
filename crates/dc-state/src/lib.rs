@@ -20,6 +20,7 @@ pub mod emoji_packs;
 pub mod entitlements;
 pub mod experiments;
 pub mod folders;
+pub mod forum_counts;
 pub mod frecency;
 pub mod game_relationships;
 mod gateway_extra;
@@ -35,7 +36,9 @@ pub mod interactions;
 pub mod local_activity;
 pub mod location_metadata;
 pub mod member_list;
+pub mod member_list_sim;
 pub mod members;
+pub mod users;
 pub mod message_kinds;
 pub mod message_requests;
 pub mod message_window;
@@ -80,13 +83,6 @@ pub type Id = u64;
 pub(crate) fn shrink_map_if_sparse<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
     if map.capacity() > map.len().saturating_mul(4) && map.capacity() > 256 {
         map.shrink_to_fit();
-    }
-}
-
-/// Shrinks `set` only when its capacity is both > 4x its length and > 256 slots, avoiding resize thrash.
-pub(crate) fn shrink_set_if_sparse<T: Eq + std::hash::Hash>(set: &mut HashSet<T>) {
-    if set.capacity() > set.len().saturating_mul(4) && set.capacity() > 256 {
-        set.shrink_to_fit();
     }
 }
 
@@ -184,11 +180,13 @@ pub struct User {
     pub avatar: Option<String>,
     pub discriminator: String,
     /// `primary_guild`: the server tag shown after the name, when the user turned it on.
-    pub tag: Option<ServerTag>,
+    /// Keep optional cosmetics out of the inline record. Snapshots can
+    /// share them until a later profile update replaces the value.
+    pub tag: Option<std::sync::Arc<ServerTag>>,
     pub bot: bool,
     /// `system`: an official Discord account; a DM with one is a system DM (`isSystemDM`, module 95701).
     pub system: bool,
-    pub nameplate: Option<collectibles::Nameplate>,
+    pub nameplate: Option<std::sync::Arc<collectibles::Nameplate>>,
     pub avatar_decoration: Option<Box<collectibles::AvatarDecoration>>,
     /// `flags` and `public_flags` of the user object; 619019's `hasFlag` reads both.
     pub flags: u64,
@@ -250,10 +248,12 @@ impl User {
             avatar: text(&value["avatar"]),
             discriminator: text(&value["discriminator"]).unwrap_or_else(|| "0".to_owned()),
             tag: ServerTag::from_value(&value["primary_guild"])
-                .or_else(|| ServerTag::from_value(&value["clan"])),
+                .or_else(|| ServerTag::from_value(&value["clan"]))
+                .map(std::sync::Arc::new),
             bot: value["bot"].as_bool().unwrap_or(false),
             system: value["system"].as_bool().unwrap_or(false),
-            nameplate: collectibles::Nameplate::from_value(&value["collectibles"]["nameplate"]),
+            nameplate: collectibles::Nameplate::from_value(&value["collectibles"]["nameplate"])
+                .map(std::sync::Arc::new),
             avatar_decoration: collectibles::AvatarDecoration::from_value(
                 &value["avatar_decoration_data"],
             )
@@ -284,13 +284,15 @@ impl User {
         }
         if value.get("primary_guild").is_some() || value.get("clan").is_some() {
             self.tag = ServerTag::from_value(&value["primary_guild"])
-                .or_else(|| ServerTag::from_value(&value["clan"]));
+                .or_else(|| ServerTag::from_value(&value["clan"]))
+                .map(std::sync::Arc::new);
         }
         if let Some(bot) = value["bot"].as_bool() {
             self.bot = bot;
         }
         if let Some(collectibles) = value.get("collectibles") {
-            self.nameplate = collectibles::Nameplate::from_value(&collectibles["nameplate"]);
+            self.nameplate = collectibles::Nameplate::from_value(&collectibles["nameplate"])
+                .map(std::sync::Arc::new);
         }
         if let Some(decoration) = value.get("avatar_decoration_data") {
             self.avatar_decoration =
@@ -329,14 +331,16 @@ impl User {
         }
         if self.tag.is_none() {
             self.tag = ServerTag::from_value(&value["primary_guild"])
-                .or_else(|| ServerTag::from_value(&value["clan"]));
+                .or_else(|| ServerTag::from_value(&value["clan"]))
+                .map(std::sync::Arc::new);
         }
         if !self.bot && value["bot"].as_bool() == Some(true) {
             self.bot = true;
         }
         if self.nameplate.is_none() {
             self.nameplate =
-                collectibles::Nameplate::from_value(&value["collectibles"]["nameplate"]);
+                collectibles::Nameplate::from_value(&value["collectibles"]["nameplate"])
+                    .map(std::sync::Arc::new);
         }
         if self.avatar_decoration.is_none() {
             self.avatar_decoration =
@@ -761,6 +765,9 @@ pub struct Guild {
     pub alerts_channel: Option<Id>,
     pub premium_tier: u64,
     pub premium_subscription_count: u64,
+    /// `premium_features.additional_sound_slots` (`premiumFeatures.additionalSoundSlots`, module 537975): soundboard
+    /// slots on top of the base eight (`fA` of module 473145).
+    pub additional_sound_slots: u64,
     /// Stage video is available only when the guild's advertised capacity is positive (module 279250).
     pub max_stage_video_channel_users: u64,
     /// `max_video_channel_users`: the video seats of a voice channel (`maxVideoChannelUsers`, `Pd` of module 147036).
@@ -1200,6 +1207,9 @@ impl Guild {
             alerts_channel: id(&properties["safety_alerts_channel_id"])
                 .or_else(|| id(&properties["public_updates_channel_id"])),
             premium_tier: properties["premium_tier"].as_u64().unwrap_or(0),
+            additional_sound_slots: properties["premium_features"]["additional_sound_slots"]
+                .as_u64()
+                .unwrap_or(0),
             premium_subscription_count: value["premium_subscription_count"]
                 .as_u64()
                 .or(properties["premium_subscription_count"].as_u64())
@@ -1279,6 +1289,11 @@ impl Guild {
                 .or_else(|| id(&value["public_updates_channel_id"]));
         }
         self.premium_tier = value["premium_tier"].as_u64().unwrap_or(self.premium_tier);
+        if value.get("premium_features").is_some() {
+            self.additional_sound_slots = value["premium_features"]["additional_sound_slots"]
+                .as_u64()
+                .unwrap_or(0);
+        }
         self.premium_subscription_count = value["premium_subscription_count"]
             .as_u64()
             .unwrap_or(self.premium_subscription_count);
@@ -2266,9 +2281,16 @@ impl Message {
     pub fn forwarded_copy(&self) -> Option<Message> {
         let forwarded = self.forwarded.as_ref()?;
         let mut extra = self.extra.clone();
-        extra.has_components = !forwarded.components.is_empty();
-        extra.components = forwarded.components.clone();
-        extra.soundboard_sounds = forwarded.soundboard_sounds.clone();
+        if extra.has_components || !extra.components.is_empty() || !forwarded.components.is_empty()
+        {
+            extra.has_components = !forwarded.components.is_empty();
+            extra.components.clone_from(&forwarded.components);
+        }
+        if !extra.soundboard_sounds.is_empty() || !forwarded.soundboard_sounds.is_empty() {
+            extra
+                .soundboard_sounds
+                .clone_from(&forwarded.soundboard_sounds);
+        }
         Some(Message {
             content: forwarded.content.clone(),
             attachments: forwarded.attachments.clone(),
@@ -2775,7 +2797,9 @@ pub struct Stores {
     /// `appearance.theme` from the settings proto: 0 unset, 1 dark, 2 light, 3 darker, 4 midnight.
     pub theme: u64,
     pub account: Account,
-    pub users: HashMap<Id, User>,
+    pub users: users::Users,
+    /// Counts the users an event's own user objects changed, or added where something looked (`users_revision`).
+    users_revision: u64,
     /// Channel to who is typing and when that notice ends.
     pub typing: HashMap<Id, Vec<(Id, Instant)>>,
     /// Channels whose typing was ever asked for (`typing_users`); a notice anywhere else changes nothing on screen.
@@ -2879,6 +2903,8 @@ pub struct Stores {
     /// Bookmarks and reminders (`SavedMessagesStore`): (channel, message) to the reminder's `due_at`, `None` for a
     /// plain bookmark.
     pub saved: HashMap<(Id, Id), Option<String>>,
+    /// Bookmark IDs arrive without a channel in the saved message index.
+    pub bookmark_ids: HashSet<Id>,
     /// Interactions in flight, the modal asked for and what was chosen on components (`InteractionStore`).
     pub interactions: interactions::InteractionStore,
     pub guild_settings: guild_settings::GuildSettingsStore,
@@ -3027,9 +3053,10 @@ impl Stores {
             }
             "PRESENCE_UPDATE" => self.set_presence(data),
             "GUILD_MEMBERS_CHUNK" => {
+                let guild = id(&data["guild_id"]);
                 for member in data["members"].as_array().into_iter().flatten() {
                     if member["user"].is_object() {
-                        self.merge_user(&member["user"]);
+                        self.merge_member_user(guild, &member["user"]);
                     }
                 }
                 for presence in data["presences"].as_array().into_iter().flatten() {
@@ -3048,7 +3075,7 @@ impl Stores {
                             .chain(std::iter::once(&op["item"]))
                         {
                             if item["member"]["user"].is_object() {
-                                self.merge_user(&item["member"]["user"]);
+                                self.merge_member_user(Some(guild), &item["member"]["user"]);
                             }
                         }
                     }
@@ -3343,6 +3370,7 @@ impl Stores {
                 if let (Some(channel), Some(message)) =
                     (id(&data["channel_id"]), id(&data["message_id"]))
                 {
+                    self.bookmark_ids.remove(&message);
                     self.saved.remove(&(channel, message));
                 }
             }
@@ -3350,7 +3378,8 @@ impl Stores {
                 self.merge_message_users(data);
                 if let Some(message) = Message::from_value(data) {
                     let me = self.current_user.as_ref().map(|user| user.id);
-                    let mention = unread::message_mention(self, data, chrono::Utc::now());
+                    let now = chrono::Utc::now();
+                    let mention = unread::message_mention(self, data, now);
                     if let Some(me) = me
                         && message.mention_user_ids.contains(&me)
                     {
@@ -3368,7 +3397,7 @@ impl Stores {
                         list.retain(|(user, _)| *user != message.author.id);
                     }
                     self.bump_thread_message_count(&message);
-                    self.receive_message(message);
+                    self.receive_message_at(message, Some(now.timestamp_millis().max(0) as u64));
                 }
             }
             "THREAD_CREATE" | "THREAD_UPDATE" => {
@@ -3376,6 +3405,14 @@ impl Stores {
                     (id(&data["guild_id"]), Thread::from_value(data))
                 {
                     self.note_thread_latest(&thread);
+                    if name == "THREAD_CREATE" {
+                        let me = self.current_user.as_ref().map(|user| user.id);
+                        self.read_states.thread_created(
+                            thread.parent_id,
+                            thread.id,
+                            me.is_some() && thread.owner_id == me,
+                        );
+                    }
                     if let Some(guild) = self.guilds.iter_mut().find(|known| known.id == guild) {
                         if let Some(prev) =
                             guild.threads.iter().find(|known| known.id == thread.id)
@@ -3415,6 +3452,18 @@ impl Stores {
                         .collect();
                     for thread in &synced {
                         self.note_thread_latest(thread);
+                    }
+                    // A forum post is its forum's newest entry when nothing newer is known.
+                    if let Some(known) = self.guilds.iter().find(|known| known.id == guild) {
+                        for thread in &synced {
+                            if known.channels.iter().any(|channel| {
+                                channel.id == thread.parent_id && channel.kind.is_forum_like()
+                            }) {
+                                let latest =
+                                    self.read_states.latest.entry(thread.parent_id).or_insert(0);
+                                *latest = (*latest).max(thread.id);
+                            }
+                        }
                     }
                     if let Some(guild) = self.guilds.iter_mut().find(|known| known.id == guild) {
                         for thread in synced {
@@ -3968,6 +4017,33 @@ impl Stores {
         patch
     }
 
+    pub fn collapsed_sections(
+        &self,
+        picker: settings::PickerSections,
+    ) -> std::collections::HashSet<String> {
+        settings::collapsed_sections(&self.settings_raw, picker)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// A PATCH replaces the text and images settings together. Until READY
+    /// supplies them a header toggle only affects the open picker.
+    pub fn set_section_collapsed(
+        &mut self,
+        picker: settings::PickerSections,
+        section: &str,
+        collapsed: bool,
+    ) -> String {
+        if self.settings_loaded
+            && let Some((patch, updated)) =
+                settings::set_section_collapsed(&self.settings_raw, picker, section, collapsed)
+        {
+            self.settings_raw = updated;
+            return patch;
+        }
+        String::new()
+    }
+
     /// `voiceAndVideo.videoBackgroundFilterDesktop` as the account holds it, `None` when no member is set.
     pub fn video_background(&self) -> Option<settings::VideoBackgroundFilter> {
         settings::video_background_in(&self.settings_raw)
@@ -4240,6 +4316,31 @@ impl Stores {
         settings::notification_quiet_mode(&self.settings_raw)
     }
 
+    pub fn focus_mode_until(&self) -> Option<u64> {
+        settings::focus_mode_until(&self.settings_raw)
+    }
+
+    pub fn set_focus_mode(&mut self, until: Option<u64>) -> String {
+        if !self.settings_loaded {
+            return String::new();
+        }
+        let (patch, updated) = settings::set_focus_mode(&self.settings_raw, until);
+        self.settings_raw = updated;
+        patch
+    }
+
+    /// `getNewForumThreadsCreated(channel)` (module 543465), with the server's `default_message_notifications` as the
+    /// level when nothing is saved for the server.
+    pub fn new_forum_threads_created(&self, guild: Id, channel: Id, category: Option<Id>) -> bool {
+        let default = self
+            .guild(guild)
+            .map_or(guild_settings::ALL_MESSAGES, |known| {
+                known.default_message_notifications
+            });
+        self.guild_settings
+            .new_forum_threads_created_or(guild, channel, category, default)
+    }
+
     /// Takes the client preferences out of a settings payload. A full one without a preference clears it (the account
     /// reset it); a partial one carries only what changed.
     fn read_prefs(&mut self, proto: &str, partial: bool) {
@@ -4298,7 +4399,9 @@ impl Stores {
         self.set_consents(&data["consents"]);
         if let Some(proto) = data["user_settings_proto"].as_str() {
             self.settings_raw = settings::decode(proto);
-            self.settings_loaded = true;
+            // Empty is a valid default account. A failed base64 decode must
+            // not authorize a replacement of the original settings.
+            self.settings_loaded = proto.is_empty() || !self.settings_raw.is_empty();
             self.read_prefs(proto, false);
         }
         self.session_id = text(&data["session_id"]);
@@ -4530,15 +4633,30 @@ impl Stores {
         if let (Some(channel), Some(message)) =
             (id(&save_data["channel_id"]), id(&save_data["message_id"]))
         {
+            self.bookmark_ids.remove(&message);
             self.saved
                 .insert((channel, message), text(&save_data["due_at"]));
         }
     }
 
-    /// `GET /users/@me/saved-messages?bookmark_ids=true`: `{results: [{message, save_data}], bookmark_ids}`.
+    /// The saved index carries full reminders and only the IDs of bookmarks.
     pub fn load_saved(&mut self, body: &Value) {
+        if body["fetch_failed"] == true {
+            return;
+        }
         self.saved.clear();
-        for entry in body["results"].as_array().into_iter().flatten() {
+        self.bookmark_ids = body["bookmark_ids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(id)
+            .collect();
+        for entry in body["reminders"]
+            .as_array()
+            .or_else(|| body["results"].as_array())
+            .into_iter()
+            .flatten()
+        {
             self.save(&entry["save_data"]);
             if entry["message"].is_object() {
                 self.merge_message_users(&entry["message"]);
@@ -4915,7 +5033,11 @@ impl Stores {
         if let Some(flags) = data["flags"].as_u64() {
             known.flags = flags;
         }
-        if data["components"].is_array() {
+        if let Some(parts) = data["components"].as_array()
+            && (!parts.is_empty()
+                || known.extra.has_components
+                || !known.extra.components.is_empty())
+        {
             known.extra.components = components::parse(&data["components"]);
             known.extra.has_components = !known.extra.components.is_empty();
         }
@@ -4973,15 +5095,43 @@ impl Stores {
         self.typing.get(&channel).into_iter().flatten()
     }
 
+    /// Member dispatch has already parsed this event. Share identical
+    /// decorations without treating a partial update as a full profile
+    /// or counting the lookup as a request to redraw that member.
+    fn merge_member_user(&mut self, guild: Option<Id>, value: &Value) {
+        let Some(user) = self.merge_user(value) else {
+            return;
+        };
+        if user.tag.is_none() && user.nameplate.is_none() {
+            return;
+        }
+        let id = user.id;
+        if let Some(member) = guild.and_then(|guild| self.members.find(guild, id))
+            && let Some(user) = self.users.get_mut(&id)
+        {
+            if member.user.tag == user.tag {
+                user.tag.clone_from(&member.user.tag);
+            }
+            if member.user.nameplate == user.nameplate {
+                user.nameplate.clone_from(&member.user.nameplate);
+            }
+        }
+    }
+
     /// Merges a user object into `UserStore` (`287809` `mergeUser` / `USER_PROFILE_FETCH_SUCCESS`), updating present
     /// fields on an existing entry without clobbering omitted ones.
     pub fn merge_user(&mut self, value: &Value) -> Option<&User> {
         let user_id = id(&value["id"])?;
         if let Some(existing) = self.users.get_mut(&user_id) {
+            let before = existing.clone();
             existing.merge_value(value);
+            if *existing != before {
+                self.users_revision += 1;
+            }
             return self.users.get(&user_id);
         }
         let user = User::from_value(value)?;
+        self.users_revision += u64::from(self.users.arrival_shows(user_id));
         self.users.insert(user_id, user);
         self.users.get(&user_id)
     }
@@ -4991,10 +5141,22 @@ impl Stores {
             return;
         };
         if let Some(existing) = self.users.get_mut(&user_id) {
+            let before = existing.clone();
             existing.enrich_from_value(value);
+            if *existing != before {
+                self.users_revision += 1;
+            }
         } else if let Some(user) = User::from_value(value) {
+            self.users_revision += u64::from(self.users.arrival_shows(user_id));
             self.users.insert(user_id, user);
         }
+    }
+
+    /// Goes up each time the user object of an event (a message's author and mentions, a member list row, a
+    /// relationship) adds a user or changes one: the same number before and after an event means the event left
+    /// every user it carries as they were.
+    pub fn users_revision(&self) -> u64 {
+        self.users_revision
     }
 
     /// Caches users referenced by a message payload into `UserStore` (module `287809` `P`),
@@ -5098,8 +5260,11 @@ impl Stores {
                     .or_else(|| id(&data["user_id"]))
                     .is_some_and(|user| Some(user) != me && !self.presence.was_asked(user))
             }
+            // The notice brings its member's user along: one that something showed as unknown draws again.
             "TYPING_START" => {
                 id(&data["channel_id"]).is_some_and(|channel| !self.typing_was_asked(channel))
+                    && !id(&data["member"]["user"]["id"])
+                        .is_some_and(|user| self.users.awaits(user))
             }
             _ => false,
         }
@@ -5255,11 +5420,20 @@ impl Stores {
     /// `MESSAGE_CREATE` (module 596344): a message goes through `receiveMessage`, so a window that is detached from
     /// the newest message does not take it.
     pub fn receive_message(&mut self, message: Message) {
+        self.receive_message_at(message, None);
+    }
+
+    fn receive_message_at(&mut self, message: Message, received_ms: Option<u64>) {
         let channel = message.channel_id;
+        let id = message.id;
         self.touch_channel(channel);
         let list = self.messages.entry(channel).or_default();
         let window = self.windows.entry(channel).or_default();
-        window.receive_message(list, message);
+        if window.receive_message(list, message)
+            && let Some(at) = received_ms
+        {
+            window.note_arrival(id, at);
+        }
     }
 
     /// The window state of `channel` (`ChannelMessages`), as it is now.
@@ -5580,9 +5754,12 @@ impl Stores {
         if let Some(sync) = self.spotify.syncing_with() {
             user_pins.insert(sync.user_id);
         }
-        report.presences_evicted =
-            self.presence
-                .prune_to(budget.max_presences, &pins.active_guilds, &user_pins);
+        report.presences_evicted = self.presence.prune_with_rows(
+            budget.max_presences,
+            &pins.active_guilds,
+            &user_pins,
+            self.member_lists.populated_members(),
+        );
         if self.presences.len() > budget.max_presences {
             let excess = self.presences.len() - budget.max_presences;
             let mut candidates: Vec<(bool, bool, u64, Id)> = self
@@ -5633,7 +5810,7 @@ impl Stores {
         shrink_map_if_sparse(&mut self.windows);
         shrink_map_if_sparse(&mut self.channel_access);
         shrink_map_if_sparse(&mut self.presences);
-        shrink_map_if_sparse(&mut self.users);
+        self.users.shrink_if_sparse();
 
         report
     }
@@ -5734,7 +5911,7 @@ impl Stores {
     fn passive_update(&mut self, data: &Value) {
         let guild_id = id(&data["guild_id"]);
         for member in data["updated_members"].as_array().into_iter().flatten() {
-            self.merge_user(&member["user"]);
+            self.merge_member_user(guild_id, &member["user"]);
         }
         if let Some(guild) = guild_id {
             for value in data["updated_voice_states"]
@@ -6162,6 +6339,24 @@ mod tests {
     }
 
     #[test]
+    fn premium_features_carry_the_extra_sound_slots() {
+        let mut stores = super::Stores::default();
+        stores.dispatch(
+            "GUILD_CREATE",
+            &serde_json::json!({"id": "5", "name": "g", "channels": [],
+                "premium_features": {"features": [], "additional_sound_slots": 16}}),
+        );
+        assert_eq!(stores.guild(5).unwrap().additional_sound_slots, 16);
+        stores.dispatch("GUILD_UPDATE", &serde_json::json!({"id": "5", "name": "g"}));
+        assert_eq!(stores.guild(5).unwrap().additional_sound_slots, 16);
+        stores.dispatch(
+            "GUILD_UPDATE",
+            &serde_json::json!({"id": "5", "name": "g", "premium_features": null}),
+        );
+        assert_eq!(stores.guild(5).unwrap().additional_sound_slots, 0);
+    }
+
+    #[test]
     fn guild_update_sets_preserves_and_clears_banner() {
         let mut stores = super::Stores::default();
         stores.dispatch(
@@ -6516,6 +6711,7 @@ mod tests {
                 .collect(),
             premium_tier: 0,
             premium_subscription_count: 0,
+            additional_sound_slots: 0,
             max_stage_video_channel_users: 0,
             max_video_channel_users: 0,
             max_members: None,
@@ -6752,7 +6948,14 @@ mod tests {
 
     #[test]
     fn settings_are_not_written_before_they_have_arrived() {
+        use settings::PickerSections::{Emoji, Sticker};
         let mut stores = Stores::default();
+        assert!(
+            stores
+                .set_section_collapsed(Emoji, "RECENT", true)
+                .is_empty()
+        );
+        assert!(stores.collapsed_sections(Emoji).is_empty());
         // Nothing loaded: a patch would replace the whole message on the server.
         assert_eq!(stores.dismiss_content(133), "");
         assert_eq!(stores.set_pref(&settings::THEME, 2), "");
@@ -6762,10 +6965,37 @@ mod tests {
         // READY without the settings field leaves it so.
         stores.dispatch("READY", &json!({"users": []}));
         assert_eq!(stores.dismiss_content(133), "");
+        stores.dispatch(
+            "READY",
+            &json!({"users": [], "user_settings_proto": "invalid!"}),
+        );
+        assert!(
+            stores
+                .set_section_collapsed(Emoji, "RECENT", true)
+                .is_empty()
+        );
         // An account whose settings are empty has still sent them.
         stores.dispatch("READY", &json!({"users": [], "user_settings_proto": ""}));
         assert_ne!(stores.dismiss_content(133), "");
         assert!(stores.content_dismissed(133));
+        assert!(
+            !stores
+                .set_section_collapsed(Emoji, "RECENT", true)
+                .is_empty()
+        );
+        assert!(stores.collapsed_sections(Emoji).contains("RECENT"));
+        assert!(stores.collapsed_sections(Sticker).is_empty());
+        assert!(
+            stores
+                .set_section_collapsed(Emoji, "RECENT", true)
+                .is_empty()
+        );
+        assert!(
+            !stores
+                .set_section_collapsed(Emoji, "RECENT", false)
+                .is_empty()
+        );
+        assert!(stores.collapsed_sections(Emoji).is_empty());
     }
 
     #[test]
@@ -7401,6 +7631,11 @@ mod tests {
         // Typing: unseen until a view asks who types in that channel.
         let typing = json!({"channel_id": "23", "user_id": "11"});
         assert!(stores.unseen_by_views("TYPING_START", &typing));
+        // A notice that brings a user something showed as unknown is seen; any other new user is not.
+        let brings = |user: &str| json!({"channel_id": "24", "user_id": user, "member": {"user": {"id": user, "username": "new"}}});
+        assert!(stores.unseen_by_views("TYPING_START", &brings("31")));
+        assert!(stores.users.get(&32).is_none());
+        assert!(!stores.unseen_by_views("TYPING_START", &brings("32")));
         stores.dispatch("TYPING_START", &typing);
         assert!(!stores.typing_was_asked(23));
         assert_eq!(stores.typing_users(23, Instant::now()), [11]);
@@ -7421,6 +7656,25 @@ mod tests {
         );
         stores.dispatch("MESSAGE_CREATE", &message("5", "x"));
         assert!(stores.typing_users(23, Instant::now()).is_empty());
+    }
+
+    #[test]
+    fn component_edits_allocate_when_needed_and_detach_from_previews() {
+        let mut stores = Stores::default();
+        stores.dispatch("MESSAGE_CREATE", &message("5", "plain"));
+        let mut edit = json!({"id":"5", "channel_id":"23", "components":[]});
+        stores.dispatch("MESSAGE_UPDATE", &edit);
+        assert!(stores.messages[&23][0].extra.allocated_fields().is_none());
+        edit["components"] = json!([{"type": 10, "id": 1, "content": "notice"}]);
+        stores.dispatch("MESSAGE_UPDATE", &edit);
+        let preview = stores.messages[&23][0].clone();
+        assert!(preview.extra.has_components);
+        edit["components"] = json!([]);
+        stores.dispatch("MESSAGE_UPDATE", &edit);
+        let updated = &stores.messages[&23][0];
+        assert!(!updated.extra.has_components && updated.extra.components.is_empty());
+        assert_eq!(preview.extra.components.len(), 1);
+        assert!(preview.extra.has_components);
     }
 
     #[test]
@@ -7528,6 +7782,25 @@ mod tests {
             &json!({"settings": {"type": 1, "proto": ""}, "partial": false}),
         );
         assert!(!stores.ignore_speedbump_disabled);
+    }
+
+    #[test]
+    fn focus_mode_keeps_presence_and_waits_for_loaded_account_settings() {
+        let mut stores = Stores::default();
+        assert!(stores.set_focus_mode(Some(0)).is_empty());
+        assert_eq!(stores.focus_mode_until(), None);
+        let (status, _) = settings::set_status(&[], "invisible", 0, 10);
+        stores.dispatch("READY", &json!({"user_settings_proto": status}));
+        let patch = stores.set_focus_mode(Some(0));
+        assert!(settings::notification_quiet_mode(&settings::decode(&patch)));
+        assert_eq!(stores.focus_mode_until(), Some(0));
+        assert_eq!(stores.status_at(11), "invisible");
+        stores.set_focus_mode(Some(1000));
+        assert_eq!(stores.focus_mode_until(), Some(1000));
+        assert!(!stores.notification_quiet_mode());
+        stores.set_focus_mode(None);
+        assert_eq!(stores.focus_mode_until(), None);
+        assert_eq!(stores.status_at(15), "invisible");
     }
 
     #[test]
@@ -7744,6 +8017,69 @@ mod tests {
         }))
         .unwrap();
         assert!(!other.is_video());
+    }
+
+    #[test]
+    fn cloned_user_cosmetics_share_storage_until_an_update_replaces_them() {
+        use std::sync::Arc;
+        let mut user = User::from_value(&json!({
+            "id": "9", "username": "example",
+            "primary_guild": { "identity_enabled": true, "identity_guild_id": "44", "tag":"TEST", "badge":"abc" },
+            "collectibles": { "nameplate": { "sku_id":"98", "palette":"crimson", "label":"example" } }
+        })).unwrap();
+        let old = user.clone();
+        user.merge_value(&json!({"global_name":"Example"}));
+        assert!(Arc::ptr_eq(
+            user.tag.as_ref().unwrap(),
+            old.tag.as_ref().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            user.nameplate.as_ref().unwrap(),
+            old.nameplate.as_ref().unwrap()
+        ));
+        user.merge_value(&json!({"primary_guild":null, "collectibles":null}));
+        assert!(user.tag.is_none() && user.nameplate.is_none());
+        assert_eq!(old.tag.as_deref().unwrap().tag, "TEST");
+        assert_eq!(old.nameplate.as_deref().unwrap().sku_id, 98);
+        if cfg!(target_pointer_width = "64") {
+            assert!(std::mem::size_of::<User>() <= 168);
+        }
+    }
+
+    #[test]
+    fn member_chunks_share_cosmetics_without_losing_newer_user_data() {
+        use std::sync::Arc;
+        let mut stores = Stores::default();
+        let chunk = |user: Value| json!({"guild_id":"11","members":[{"user":user,"roles":[]}]});
+        stores.dispatch(
+            "GUILD_MEMBERS_CHUNK",
+            &chunk(json!({
+                "id":"9","username":"ada",
+                "primary_guild":{"identity_enabled":true,"identity_guild_id":"11","tag":"TAG"},
+                "collectibles":{"nameplate":{"sku_id":"12","label":"sample","palette":"sky"}}
+            })),
+        );
+        let member = &stores.members.find(11, 9).unwrap().user;
+        let global = &stores.users[&9];
+        assert!(Arc::ptr_eq(
+            member.tag.as_ref().unwrap(),
+            global.tag.as_ref().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            member.nameplate.as_ref().unwrap(),
+            global.nameplate.as_ref().unwrap()
+        ));
+        let revision = stores.members.revision();
+        stores.merge_user(
+            &json!({"id":"9", "primary_guild":null, "collectibles":{"nameplate":{"sku_id":"13","label":"sample","palette":"sky"}}}),
+        );
+        stores.dispatch(
+            "GUILD_MEMBERS_CHUNK",
+            &chunk(json!({"id":"9","username":"ada2"})),
+        );
+        assert!(stores.users[&9].tag.is_none());
+        assert_eq!(stores.users[&9].nameplate.as_ref().unwrap().sku_id, 13);
+        assert_eq!(stores.members.revision(), revision);
     }
 
     #[test]
@@ -8027,6 +8363,22 @@ mod tests {
     }
 
     #[test]
+    fn saved_index_accepts_plain_ids_and_reminders() {
+        let mut stores = Stores::default();
+        stores.load_saved(&json!({
+            "bookmark_ids": ["12", "13"],
+            "reminders": [{"save_data": {"channel_id": "9", "message_id": "13", "due_at": "due"}}]
+        }));
+        assert!(stores.bookmark_ids.contains(&12));
+        assert!(!stores.bookmark_ids.contains(&13));
+        assert_eq!(stores.saved[&(9, 13)].as_deref(), Some("due"));
+        stores.load_saved(&json!({"fetch_failed": true}));
+        assert!(stores.bookmark_ids.contains(&12));
+        stores.load_saved(&json!({"bookmark_ids": [], "reminders": []}));
+        assert!(stores.bookmark_ids.is_empty() && stores.saved.is_empty());
+    }
+
+    #[test]
     fn load_saved_merges_results_and_bookmark_ids() {
         let mut stores = Stores::default();
         stores.load_saved(&json!({
@@ -8077,6 +8429,44 @@ mod tests {
         stores.dispatch("MESSAGE_REACTION_REMOVE", &reaction_event("10"));
         let reaction = &stores.messages[&23][0].reactions[0];
         assert_eq!((reaction.count, reaction.me), (1, false));
+    }
+
+    #[test]
+    fn a_gateway_message_can_be_older_than_the_request_it_arrives_during() {
+        // Deliberately old snowflakes simulate a delayed packet or a fast client clock.
+        let row = |id: u64| {
+            json!({
+                "id":id.to_string(), "channel_id":"20", "timestamp":"2026-11-09T12:00:00Z",
+                "author":{"id":"2","username":"sender"}, "content":"still here"
+            })
+        };
+        let start = chrono::Utc::now().timestamp_millis() as u64;
+        for history in [json!([]), json!([row(100)])] {
+            let mut stores = Stores::default();
+            stores.dispatch("MESSAGE_CREATE", &row(201));
+            stores.dispatch("MESSAGE_CREATE", &row(202));
+            stores.dispatch("MESSAGE_DELETE", &json!({"id":"201", "channel_id":"20"}));
+            stores.load_messages_since(20, &history, start);
+            let messages = &stores.messages[&20];
+            assert_eq!(messages.len(), history.as_array().unwrap().len() + 1);
+            assert_eq!(messages.last().unwrap().id, 202);
+            // A later complete page supersedes these arrivals.
+            stores.load_messages_since(20, &json!([]), u64::MAX);
+            assert!(stores.messages[&20].is_empty());
+        }
+    }
+
+    #[test]
+    fn local_or_historical_rows_cannot_claim_a_gateway_arrival() {
+        let mut stores = Stores::default();
+        let row = json!({
+            "id":"101", "channel_id":"20", "timestamp":"2026-11-09T12:00:00Z",
+            "author":{"id":"2","username":"sender"}, "content":"old page"
+        });
+        stores.load_messages(20, &json!([row.clone()]));
+        stores.receive_message(Message::from_value(&row).unwrap());
+        stores.load_messages_since(20, &json!([]), chrono::Utc::now().timestamp_millis() as u64);
+        assert!(stores.messages[&20].is_empty());
     }
 
     #[test]

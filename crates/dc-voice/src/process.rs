@@ -83,9 +83,15 @@ pub struct ProcessingPrefs {
     voice: AtomicBool,
 }
 
+impl Default for ProcessingPrefs {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ProcessingPrefs {
     /// The official defaults: Krisp and echo cancellation on.
-    pub(crate) const fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             suppression: AtomicU8::new(0),
             echo: AtomicBool::new(true),

@@ -115,6 +115,7 @@ pub(super) fn guarded<T>(build: impl FnOnce() -> T) -> Option<T> {
 /// The window's root view: the overlay of the app's `Root`, at this window's size.
 pub(crate) struct OverlayView {
     root: WeakEntity<Root>,
+    focus: gpui::FocusHandle,
 }
 
 impl Render for OverlayView {
@@ -143,6 +144,11 @@ impl Render for OverlayView {
                 }
                 root.overlay_capture_apply();
                 let built = guarded(|| root.overlay_body(width, height, window, cx));
+                // Once an inline reply closes, a second Escape belongs to the
+                // overlay. Leave an active chat or search field in control.
+                if built.is_some() && !root.overlay.locked && window.focused(cx).is_none() {
+                    window.focus(&self.focus, cx);
+                }
                 // The pictures this frame drew without having them are asked for here: the main window may not be
                 // drawing while a game is in front, and its frames are where the misses are otherwise sent.
                 root.flush_image_demands(cx);
@@ -152,7 +158,9 @@ impl Render for OverlayView {
                         div()
                             .size_full()
                             .child(body)
-                            .children(root.tip_layer_in(Some(id)))
+                            .when(!root.overlay.locked, |this| {
+                                this.children(root.tip_layer_in(id, false))
+                            })
                             .into_any_element(),
                         root.overlay.animating,
                     )),
@@ -174,6 +182,7 @@ impl Render for OverlayView {
         }
         div()
             .id("overlay-root")
+            .track_focus(&self.focus)
             .size_full()
             .font_family(super::SANS)
             .font_features(kerning())
@@ -1250,6 +1259,9 @@ impl Root {
                 self.overlay.wheel = None;
                 self.overlay_close_context_menu();
                 if self.overlay.shown.take().is_some() {
+                    if let Some(handle) = self.overlay.window {
+                        self.drop_tips_of(handle.window_id());
+                    }
                     self.overlay.video_keys.borrow_mut().clear();
                     #[cfg(windows)]
                     if let Some(hwnd) = self.overlay.hwnd {
@@ -1359,7 +1371,10 @@ impl Root {
                             // Whatever changes the call or the settings redraws this window too.
                             cx.observe(&entity, |_, _, cx| cx.notify()).detach();
                         }
-                        OverlayView { root: view }
+                        OverlayView {
+                            root: view,
+                            focus: cx.focus_handle(),
+                        }
                     })
                 },
             );
@@ -1395,6 +1410,11 @@ impl Root {
             return;
         }
         self.overlay.locked = !self.overlay.locked;
+        if self.overlay.locked
+            && let Some(handle) = self.overlay.window
+        {
+            self.drop_tips_of(handle.window_id());
+        }
         self.overlay.drag = None;
         self.overlay.menu = None;
         self.overlay_close_context_menu();
@@ -1411,7 +1431,12 @@ impl Root {
         // `OVERLAY_SET_INPUT_LOCKED` in the notifications store.
         let now = self.overlay_now();
         let locked = self.overlay.locked;
-        self.overlay.notices.set_locked(locked, now);
+        self.overlay.toast_hovered = None;
+        self.overlay
+            .notices
+            .set_locked_with_reply(locked, now, |toast| {
+                matches!(toast.footer, Some(Footer::Reply { .. }))
+            });
         self.overlay_schedule_tick(cx);
         self.overlay_sync(cx);
         // Unlocked, the overlay takes the keyboard; locked, the game gets it back.
@@ -1701,6 +1726,13 @@ impl Root {
 // ----- notifications -----
 
 impl Root {
+    /// CHANNEL_SELECT discards the conversation's old cards, including any
+    /// that arrived while replying. MESSAGE_ACK alone must not dismiss them.
+    pub(super) fn overlay_channel_selected(&mut self, channel: Id) {
+        let now = self.overlay_now();
+        self.overlay.notices.channel_selected(channel, now);
+    }
+
     /// Adds a toast and arms the timers.
     fn overlay_push(&mut self, toast: Toast, options: Options, cx: &mut Context<Self>) -> u64 {
         let now = self.overlay_now();
@@ -1760,7 +1792,7 @@ impl Root {
             .current_user
             .as_ref()
             .and_then(|me| self.stores.presence.get(me.id, None))
-            .map(|presence| presence.activities.clone())
+            .map(|presence| presence.activities.to_vec())
             .unwrap_or_default()
     }
 
@@ -1877,7 +1909,7 @@ impl Root {
             .stores
             .presence
             .get(sender.id, None)
-            .map(|presence| presence.activities.clone())
+            .map(|presence| presence.activities.to_vec())
             .unwrap_or_default();
         let candidates = nudge::candidate_applications(&game_id, None, &[]);
         let found = candidates.iter().find_map(|application| {
@@ -2402,7 +2434,11 @@ impl Root {
                 .map(|(_, entry)| entry),
         );
         let Some((id, channel, message, status)) = wanted else {
-            self.overlay.reply = None;
+            if let Some((_, editor)) = self.overlay.reply.take()
+                && gpui::Focusable::focus_handle(editor.read(cx), cx).is_focused(window)
+            {
+                window.blur(cx);
+            }
             return;
         };
         if self.overlay.reply.as_ref().is_some_and(|(at, _)| *at == id) {
@@ -2440,9 +2476,11 @@ impl Root {
                     this.overlay.reply = None;
                 }
                 crate::editor::EditorEvent::Cancel => {
+                    this.overlay.toast_hovered = None;
                     this.overlay
                         .notices
                         .update_status(id, notify::Status::Active, now);
+                    this.overlay_schedule_tick(cx);
                 }
                 crate::editor::EditorEvent::Edited => {}
             }
@@ -3656,6 +3694,11 @@ impl Root {
         self.overlay.zone_bounds.borrow_mut().clear();
         self.overlay.video_keys.borrow_mut().clear();
         self.overlay_sync_reply(window, cx);
+        // Selecting a conversation can release held messages between frames,
+        // even when there was no running timer in the focused stack.
+        if self.overlay.tick_at.is_none() && !self.overlay.notices.is_empty() {
+            self.overlay_schedule_tick(cx);
+        }
         let locked = self.overlay.locked;
         let now = self.overlay_now();
         let since = ((now - self.overlay.lock_changed) / super::overlay_widgets::SCRIM.duration_ms)

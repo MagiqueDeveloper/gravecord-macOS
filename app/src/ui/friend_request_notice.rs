@@ -280,7 +280,7 @@ impl Root {
                 cx.listener(move |this, _, _, cx| match application.filter(|_| game) {
                     Some(app) => this.answer_game_request(user_id, app, true),
                     // `maybeConfirmFriendRequestAccept` (module 393426, the stranger confirmation of 691464).
-                    None => this.accept_friend_request(user_id, cx),
+                    None => this.accept_friend_request(user_id, super::relationship_write::location::USER_PROFILE_SIDEBAR, cx),
                 }),
             );
         let ignore = self
@@ -297,7 +297,7 @@ impl Root {
             .on_click(
                 cx.listener(move |this, _, _, cx| match application.filter(|_| game) {
                     Some(app) => this.answer_game_request(user_id, app, false),
-                    None => this.set_relationship(user_id, None, cx),
+                    None => this.set_relationship(user_id, false, cx),
                 }),
             );
         let light = palette.theme.as_ref().is_some_and(|theme| theme.light());

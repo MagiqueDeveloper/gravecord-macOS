@@ -1324,7 +1324,11 @@ impl Root {
             editor.set_placeholder(placeholder);
             editor.set_text(text);
             editor.set_reports_all_edits(true);
-            editor.set_enter_inserts_newline(multiline);
+            if multiline {
+                editor.set_enter_inserts_newline(true);
+            } else {
+                editor.set_scrolling_single_line();
+            }
             editor
         });
         let events = cx.subscribe(&editor, move |this, editor, event: &EditorEvent, cx| {
@@ -2696,7 +2700,7 @@ impl Root {
                                 let handle = focus.read(cx).focus_handle(cx);
                                 window.focus(&handle, cx);
                             }))
-                            .child(div().w_full().child(name)),
+                            .child(div().w_full().min_w(px(0.)).overflow_hidden().child(name)),
                     ),
             )
             .child(
@@ -2931,7 +2935,13 @@ impl Root {
                                         let handle = focus.read(cx).focus_handle(cx);
                                         window.focus(&handle, cx);
                                     }))
-                                    .child(div().w_full().child(editor.clone())),
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w(px(0.))
+                                            .overflow_hidden()
+                                            .child(editor.clone()),
+                                    ),
                             )
                             .child(plus),
                     ),
@@ -3507,7 +3517,7 @@ impl Root {
                 .min_w(px(100.))
                 .p(px(5.))
                 .when(fields.tag_edit.is_some(), |this| this.opacity(0.))
-                .child(div().w_full().child(main)),
+                .child(div().w_full().min_w(px(0.)).overflow_hidden().child(main)),
         );
         let focus = input.clone();
         let whole_error = fields
@@ -3625,7 +3635,12 @@ impl Root {
         let is_editing = editing.is_some();
         let has_error = error.is_some() && !is_editing;
         let value: AnyElement = match editing {
-            Some(editor) => div().w(px(500.)).child(editor).into_any_element(),
+            Some(editor) => div()
+                .w(px(500.))
+                .min_w(px(0.))
+                .overflow_hidden()
+                .child(editor)
+                .into_any_element(),
             None => {
                 let mut text = div()
                     .font_family(super::MONO)
@@ -3988,7 +4003,7 @@ impl Root {
                 .px(px(8.))
                 .flex()
                 .items_center()
-                .child(div().w_full().child(query)),
+                .child(div().w_full().min_w(px(0.)).overflow_hidden().child(query)),
         );
         field = field
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {

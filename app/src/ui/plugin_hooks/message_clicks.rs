@@ -240,6 +240,11 @@ pub(super) enum Plan {
 pub(super) struct Clicks {
     /// Backspace and Delete while held (the other keys come from the press itself, see [`Clicks::held`]).
     pressed: BTreeSet<Key>,
+    // The platform counts presses across the whole window. Remember only
+    // consecutive clicks delivered to the same message. A press in a gap,
+    // a popup, or a button consumes the prior target without supplying one.
+    completed: Option<(Id, usize)>,
+    preceding: Option<(Id, usize)>,
     mouse_downs: u32,
     last_down: u64,
     double_detected: bool,
@@ -296,10 +301,40 @@ impl Clicks {
     /// `focusChanged`: a window that lost focus forgets the keys.
     pub(super) fn blurred(&mut self) {
         self.pressed.clear();
+        self.completed = None;
+        self.preceding = None;
+        self.reset();
+    }
+
+    fn click_on(
+        &mut self,
+        id: Id,
+        settings: &Settings,
+        mut press: Press,
+        live: Modifiers,
+    ) -> Option<Plan> {
+        let previous = self.preceding.take();
+        if !press.left {
+            return None;
+        }
+        // Bound a row's streak by the OS double-click distance and time.
+        // A native count of two can be this message's very first click.
+        let count = match previous {
+            Some((target, count)) if target == id => press.count.min(count.saturating_add(1)),
+            _ => 1,
+        };
+        if count == 1 {
+            self.double_detected = false;
+            self.second_down = 0;
+        }
+        self.completed = Some((id, count));
+        press.count = count;
+        self.message_click(settings, press, live)
     }
 
     /// `onMouseDown`: a second press within `clickTimeout` is a double click and cancels a waiting single click.
     pub(super) fn mouse_down(&mut self, settings: &Settings, now: u64) {
+        self.preceding = self.completed.take();
         if self.mouse_downs >= 1 && now.saturating_sub(self.last_down) < settings.click_timeout {
             self.single_pending = None;
             self.double_detected = true;
@@ -542,7 +577,11 @@ impl Root {
         };
         let shift = click.up.modifiers.shift;
         let live = click.up.modifiers;
-        let plan = CLICKS.with(|clicks| clicks.borrow_mut().message_click(&settings, press, live));
+        let plan = CLICKS.with(|clicks| {
+            clicks
+                .borrow_mut()
+                .click_on(message, &settings, press, live)
+        });
         match plan {
             None => {}
             Some(Plan::Run {
@@ -956,6 +995,86 @@ mod tests {
         );
         // `pressedModifiers.clear()` after the action: the next click needs the key again (its autorepeat).
         assert_eq!(click(&mut clicks, &settings, 1, 9_000, none()), None);
+    }
+
+    #[test]
+    fn a_first_click_on_a_row_cannot_edit_even_when_windows_reports_two() {
+        let settings = settings_of(&on());
+        let mut clicks = Clicks::default();
+        clicks.mouse_down(&settings, 1_000); // gap above the row
+        clicks.mouse_down(&settings, 1_076);
+        assert_eq!(
+            clicks.click_on(50, &settings, press(2, 1_090), none()),
+            None
+        );
+        clicks.mouse_down(&settings, 1_150);
+        assert!(matches!(
+            clicks.click_on(50, &settings, press(3, 1_170), none()),
+            Some(Plan::Run {
+                action: ClickAction::Edit,
+                double: true,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_streak_cannot_cross_messages_a_control_or_a_focus_change() {
+        let settings = settings_of(&on());
+        for cut in ["other row", "button", "blur", "distance"] {
+            let mut clicks = Clicks::default();
+            clicks.mouse_down(&settings, 1_000);
+            assert!(
+                clicks
+                    .click_on(51, &settings, press(1, 1_010), none())
+                    .is_none()
+            );
+            if cut == "blur" {
+                clicks.blurred();
+            }
+            if cut == "button" {
+                clicks.mouse_down(&settings, 1_045);
+            }
+            clicks.mouse_down(&settings, 1_090);
+            let id = if cut == "other row" { 52 } else { 51 };
+            let n = if cut == "distance" { 1 } else { 2 };
+            assert_eq!(
+                clicks.click_on(id, &settings, press(n, 1_102), none()),
+                None,
+                "{cut}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_real_pair_still_replies_and_respects_the_configured_single_click() {
+        let mut settings = settings_of(&on());
+        let mut clicks = Clicks::default();
+        let other = |n, t| Press {
+            own: false,
+            ..press(n, t)
+        };
+        clicks.mouse_down(&settings, 1_000);
+        assert_eq!(
+            clicks.click_on(50, &settings, other(1, 1_010), none()),
+            None
+        );
+        clicks.mouse_down(&settings, 1_106);
+        assert!(matches!(
+            clicks.click_on(50, &settings, other(2, 1_123), none()),
+            Some(Plan::Run {
+                action: ClickAction::Reply,
+                double: true,
+                ..
+            })
+        ));
+        settings.single = ClickAction::Edit;
+        settings.single_key = Key::None;
+        clicks.mouse_down(&settings, 2_032);
+        assert!(matches!(
+            clicks.click_on(51, &settings, press(1, 2_048), none()),
+            Some(Plan::LaterSingle { .. })
+        ));
     }
 
     #[test]

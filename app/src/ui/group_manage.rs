@@ -20,7 +20,7 @@ use super::{Root, color, context_menu, editor_style, icon, modal};
 use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
 use crate::parity::Parity;
-use dc_state::{Id, PrivateChannel};
+use dc_state::{Id, PrivateChannel, User};
 use gpui::{
     AnyElement, Context, Entity, FocusHandle, Focusable, FontWeight, IntoElement, SharedString,
     Subscription, Window, div, img, prelude::*, px,
@@ -291,6 +291,7 @@ impl Root {
                 .channel_muted(0, id, chrono::Utc::now()),
         );
         let tint = look.row;
+        let row_height = self.dm_row_height();
         // Module 181254 `eX`: a group is typing when anyone but this account is, and online when any member is; the
         // typing pill is drawn in the online colour.
         let me = self.stores.current_user.as_ref().map(|user| user.id);
@@ -331,26 +332,36 @@ impl Root {
                 } else if this.hovered_dm == Some(id) {
                     this.hovered_dm = None;
                 }
+                this.hover_channel(Some(id), *inside, cx);
                 cx.notify();
             }))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, _, _, _| this.press_channel(Some(id))),
+            )
             .flex_none()
             .relative()
-            .h(px(44.))
+            .h(px(row_height))
             .pt(px(1.))
             .pl(px(9.))
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(Self::keep_input_for_background_tab))
+            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                let mods = event.modifiers();
+                if (mods.control || mods.platform) && this.background_tab(None, Some(id), cx) {
+                    return;
+                }
                 this.select_home(Some(id));
                 cx.notify();
             }))
-            .children(look.pill.then(|| super::home::unread_pill(look.dimmed)))
+            .children(look.pill.then(|| super::home::unread_pill(look.dimmed, row_height)))
             .child(
                 div()
                     .id(SharedString::from(format!("dm-inner-{id}")))
                     .relative()
                     .overflow_hidden()
                     .children(peek_time)
-                    .h(px(42.))
+                    .h(px(row_height - 2.))
                     .w(px(self.sidebar_row_width()))
                     .pl(px(8.))
                     .pr(px(8.))
@@ -819,34 +830,68 @@ impl Root {
         });
     }
 
+    /// The group's member list is drawn: open, or sliding shut.
+    pub(super) fn group_members_drawn(&self) -> bool {
+        self.group_members_shown()
+            || super::motion::side_panel::is_closing(super::motion::side_panel::Slot::GroupMembers)
+    }
+
+    /// Its own hover state, so a group row never plays the same person's nameplate elsewhere (the DM list).
+    fn group_member_hover(&mut self, user: Id, inside: bool, cx: &mut Context<Self>) {
+        let old = self.hovered_group_member;
+        if inside {
+            self.hovered_group_member = Some(user);
+        } else if old == Some(user) {
+            self.hovered_group_member = None;
+        }
+        if old != self.hovered_group_member {
+            cx.notify();
+        }
+    }
+
+    /// The open group's people as its member list shows them: the account, then the recipients.
+    pub(super) fn group_member_people(&self) -> Vec<&User> {
+        let Some(channel) = self.current_dm() else {
+            return Vec::new();
+        };
+        let me = self.stores.current_user.as_ref();
+        me.map(|me| me.id)
+            .into_iter()
+            .chain(channel.recipients.iter().copied())
+            .filter_map(|id| {
+                self.stores
+                    .users
+                    .get(&id)
+                    .or_else(|| me.filter(|me| me.id == id))
+            })
+            .collect()
+    }
+
     /// The member list beside a group (`membersWrap_86es0b`): "Members\u{2014}n", a row per person (the owner with a
     /// crown) and the "Invite to Group DM" button under them while there is room for more.
     pub(super) fn group_members_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let closing =
-            super::motion::side_panel::is_closing(super::motion::side_panel::Slot::GroupMembers);
-        if !self.group_members_shown() && !closing {
+        if !self.group_members_drawn() {
             return None;
         }
         let channel = self.current_dm()?;
-        let mut people: Vec<Id> = self.stores.current_user.iter().map(|me| me.id).collect();
-        people.extend(channel.recipients.iter().copied());
         let owner = channel.owner_id;
-        let count = people.len();
+        let count = self.stores.current_user.iter().count() + channel.recipients.len();
+        let people = self.group_member_people();
         let mut rows = Vec::with_capacity(people.len());
-        for user in people.iter().filter_map(|id| {
-            self.stores
-                .users
-                .get(id)
-                .or_else(|| self.stores.current_user.as_ref().filter(|me| me.id == *id))
-        }) {
+        for user in people {
             let status = self.stores.status(user.id).to_owned();
-            let (avatar_key, avatar_url) = super::avatar_source(user);
-            let picture = self.images.get(&avatar_key).cloned();
-            if picture.is_none() {
-                self.want_image(avatar_key, avatar_url, cx);
-            }
-            let loading_avatar = picture.is_none();
             let uid = user.id;
+            let selected = self
+                .profile
+                .as_ref()
+                .is_some_and(|profile| profile.user == uid);
+            let dimmed = super::member_avatars::member_row_dimmed(&status, selected);
+            let avatar_status = super::member_avatars::member_row_avatar_status(&status);
+            // Module 110574 hands the row's avatar `animateOnHover: !(selected || hovered)`, as in a server's list.
+            let decoration_hovered = super::member_avatars::member_row_decoration_hovered(
+                self.hovered_group_member == Some(uid),
+                selected,
+            );
             rows.push(
                 div()
                     .flex_none()
@@ -861,10 +906,16 @@ impl Root {
                             .pl(px(8.))
                             .rounded(px(8.))
                             .cursor_pointer()
-                            .hover(|style| style.bg(color("--background-mod-subtle")))
+                            .when(dimmed, |this| {
+                                this.opacity(super::member_avatars::OFFLINE_MEMBER_OPACITY)
+                            })
+                            .hover(|style| style.opacity(1.0).bg(color("--background-mod-subtle")))
                             .flex()
                             .items_center()
                             .gap(px(12.))
+                            .on_hover(cx.listener(move |this, inside: &bool, _, cx| {
+                                this.group_member_hover(uid, *inside, cx)
+                            }))
                             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                                 if event.modifiers().shift {
                                     this.composer.update(cx, |editor, cx| {
@@ -894,21 +945,14 @@ impl Root {
                                     cx.stop_propagation();
                                 }),
                             )
-                            .child(
-                                div()
-                                    .relative()
-                                    .flex_none()
-                                    .size(px(32.))
-                                    .when(loading_avatar, |this| {
-                                        this.rounded_full().bg(color("--background-mod-subtle"))
-                                    })
-                                    .children(
-                                        picture.map(|picture| {
-                                            img(picture).size(px(32.)).rounded_full()
-                                        }),
-                                    )
-                                    .child(super::status_dot(&status, "--background-base-lower")),
-                            )
+                            // The server list's 32px avatar: status, decoration and its hover animation.
+                            .child(self.member_avatar(
+                                user,
+                                avatar_status,
+                                false,
+                                decoration_hovered,
+                                cx,
+                            ))
                             .child(
                                 div()
                                     .text_size(px(16.))
@@ -938,6 +982,7 @@ impl Root {
         }
         let room = count < super::group_dm::GROUP_LIMIT;
         let coachmark = room.then(|| self.group_coachmark(cx)).flatten();
+        let layout = super::theme_layout();
         Some(
             div()
                 .relative()
@@ -949,13 +994,20 @@ impl Root {
                 .child(
                     div()
                         .flex_none()
-                        .w(px(1.))
+                        .w(px(Self::member_list_separation()))
                         .h_full()
-                        .bg(color("--background-mod-subtle")),
+                        .when(layout.is_none(), |border| border.bg(color("--background-mod-subtle"))),
                 )
                 .child(
                     div()
                         .parity("group-members")
+                        .when_some(layout, |members, layout| {
+                            members
+                                .rounded(px(layout.radius))
+                                .overflow_hidden()
+                                .border_color(layout.border_color.map(gpui::rgba).unwrap_or_else(|| color("--border-subtle")))
+                                .border(px(layout.border_width))
+                        })
                         .flex_none()
                         .w(px(self.member_list_width()))
                         .h_full()
@@ -1055,7 +1107,7 @@ impl Root {
             input.set_keeps_text(true);
             input.set_reports_all_edits(true);
             input.set_max_utf16(NAME_LIMIT);
-            input.set_single_line(true);
+            input.set_scrolling_single_line();
             input.set_placeholder(placeholder);
             input.set_text(&original);
             input
@@ -1297,7 +1349,13 @@ impl Root {
                 window.focus(&input.read(cx).focus_handle(cx), cx);
                 cx.notify();
             }))
-            .child(div().flex_1().min_w(px(0.)).child(open.input.clone()));
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .child(open.input.clone()),
+            );
         let body = div()
             .flex()
             .flex_col()

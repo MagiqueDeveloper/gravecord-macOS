@@ -291,6 +291,16 @@ impl Forward {
     }
 }
 
+/// The message box's padding above and under its text, which is 22px a line in a 38px box.
+const NOTE_PADDING: f32 = 8.;
+
+/// The optional message: `.messageInput_yLOKc6` grows with the text to 88px, then scrolls.
+fn note_editor(cx: &mut Context<Editor>) -> Editor {
+    let mut editor = Editor::new(editor_style(), cx);
+    editor.set_max_height(px(88. - 2. * NOTE_PADDING));
+    editor
+}
+
 impl Root {
     pub(super) fn open_forward(
         &mut self,
@@ -346,7 +356,7 @@ impl Root {
             editor
         });
         let note = cx.new(|cx| {
-            let mut editor = Editor::new(editor_style(), cx);
+            let mut editor = note_editor(cx);
             editor.set_placeholder("Add an optional message...".to_owned());
             editor
         });
@@ -409,12 +419,13 @@ impl Root {
             );
         }
         let search = cx.new(|cx| {
-            let mut editor = Editor::new(editor_style(), cx);
+            let mut editor = Editor::search(editor_style(), cx);
+            editor.set_keeps_text(true);
             editor.set_placeholder(dc_intl::t("5h0QOP").to_owned());
             editor
         });
         let note = cx.new(|cx| {
-            let mut editor = Editor::new(editor_style(), cx);
+            let mut editor = note_editor(cx);
             editor.set_placeholder(dc_intl::t("ZroO3G").to_owned());
             editor
         });
@@ -471,12 +482,13 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let search = cx.new(|cx| {
-            let mut editor = Editor::new(editor_style(), cx);
+            let mut editor = Editor::search(editor_style(), cx);
+            editor.set_keeps_text(true);
             editor.set_placeholder(dc_intl::t("5h0QOP").to_owned());
             editor
         });
         let note = cx.new(|cx| {
-            let mut editor = Editor::new(editor_style(), cx);
+            let mut editor = note_editor(cx);
             editor.set_placeholder(dc_intl::t("ZroO3G").to_owned());
             editor
         });
@@ -564,7 +576,7 @@ impl Root {
             editor
         });
         let note = cx.new(|cx| {
-            let mut editor = Editor::new(editor_style(), cx);
+            let mut editor = note_editor(cx);
             editor.set_placeholder("Add an optional message...".to_owned());
             editor
         });
@@ -2018,7 +2030,8 @@ impl Root {
                             div()
                                 .id("forward-note-box")
                                 .flex_1()
-                                .h(px(40.))
+                                .min_w(px(0.))
+                                .min_h(px(40.))
                                 .rounded(px(8.))
                                 .border_1()
                                 .border_color(if note_focused {
@@ -2031,7 +2044,7 @@ impl Root {
                                 .pl(px(16.))
                                 .pr(px(12.))
                                 .flex()
-                                .items_center()
+                                .items_start()
                                 .cursor_text()
                                 .on_mouse_down(
                                     gpui::MouseButton::Left,
@@ -2039,10 +2052,18 @@ impl Root {
                                         window.focus(&note_entity.read(cx).focus_handle(cx), cx);
                                     }),
                                 )
-                                .child(div().flex_1().min_w(px(0.)).child(forward.note.clone()))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .py(px(NOTE_PADDING))
+                                        .child(forward.note.clone()),
+                                )
                                 .child(
                                     div()
                                         .id("forward-emoji")
+                                        .mt(px(3.))
+                                        .flex_none()
                                         .size(px(32.))
                                         .flex()
                                         .items_center()

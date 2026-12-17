@@ -1700,8 +1700,7 @@ impl Root {
                 line_height: 28.,
                 ..editor_style()
             };
-            let mut editor = Editor::new(style, cx);
-            editor.set_single_line(true);
+            let mut editor = Editor::search(style, cx);
             editor.set_placeholder_message(dc_intl::t!("VtvewW"));
             editor
         });
@@ -1811,8 +1810,33 @@ impl Root {
         };
         switcher.selected = Some(next);
         switcher.scroll.scroll_to_item(next);
+        // A result the selection rests on is asked for as a row the pointer rests on (`open_intent`).
+        let target = rows
+            .get(next)
+            .and_then(SwitcherRow::destination)
+            .and_then(|destination| self.switcher_open_target(destination));
+        self.hover_channel(target, true, cx);
         cx.notify();
         true
+    }
+
+    /// The channel a result opens whose newest page its open loads: a text channel, a group, the existing DM of a
+    /// person, or the channel a server opens on.
+    fn switcher_open_target(&self, destination: Destination) -> Option<Id> {
+        match destination {
+            Destination::User(user) => self.dm_channel_of(user),
+            Destination::GroupDm(id) => Some(id),
+            Destination::TextChannel {
+                id,
+                is_thread: false,
+                ..
+            } => Some(id),
+            Destination::Guild(guild) => self.guild_open_target(guild),
+            Destination::TextChannel { .. }
+            | Destination::VoiceChannel { .. }
+            | Destination::GameProfile(_)
+            | Destination::InAppNavigation(_) => None,
+        }
     }
 
     fn choose_switcher_result(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
@@ -2084,6 +2108,7 @@ impl Root {
                                     .is_some_and(|rid| rid == ch.id);
                                 let facts = channel_icon::Facts {
                                     kind: ch.kind,
+                                    linked_lobby: ch.linked_lobby_application_id.is_some(),
                                     rules,
                                     nsfw: ch.nsfw,
                                     private: guild.is_some_and(|g| permissions::is_private(g, ch)),
@@ -2253,7 +2278,16 @@ impl Root {
                     switcher.selected = Some(index);
                     cx.notify();
                 }
+                let target = this.switcher_open_target(destination);
+                this.hover_channel(target, *inside, cx);
             }))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, _, _, _| {
+                    let target = this.switcher_open_target(destination);
+                    this.press_channel(target);
+                }),
+            )
             .on_click(
                 cx.listener(move |this, _, _, cx| this.choose_switcher_result(Some(index), cx)),
             )
@@ -2533,6 +2567,11 @@ impl Root {
                     .child(
                         div()
                             .parity_with_border("switcher-input", 1.)
+                            .cursor_text()
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                crate::editor::Editor::focus_on_padding(&switcher.search, cx),
+                            )
                             .h(px(70.))
                             .rounded(px(8.))
                             .border_1()

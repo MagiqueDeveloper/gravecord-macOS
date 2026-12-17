@@ -27,6 +27,18 @@ use std::time::{Duration, Instant};
 
 /// `w`/`x`: incoming video must have been on this long.
 const INCOMING_SETTLE: Duration = Duration::from_secs(10);
+/// `$`/`V` of module 822209: outbound low-FPS warnings stay quiet for 20 seconds after remote wants become non-zero.
+const REMOTE_WANTS_SETTLE: Duration = Duration::from_secs(20);
+/// Module 822209 (`CAMERA_SEND_LOW_FPS`): camera low-FPS ceiling below 10 frames a second.
+const CAMERA_LOW_FPS_FLOOR: f32 = 10.;
+/// Minimum share of source-delivered pictures that must be encoded before a slow/still source can count as behind.
+const DELIVERED_KEEP_RATIO: f32 = 0.75;
+/// For synchronous capture-encode pipelines (camera), an encoder using at least this share of wall time while under
+/// the floor is itself throttling capture rather than waiting on a dark sensor.
+const ENCODER_SATURATED_RATIO: f32 = 0.75;
+/// Minimum interval between producer snapshots before a new outbound FPS sample is appended (never sample the same
+/// second twice).
+const MIN_SAMPLE_STEP: Duration = Duration::from_millis(500);
 /// `F`'s default `n`.
 const MIN_POINTS: usize = 15;
 /// `AV_ERROR_CODES` ("30952914470807", module 652215) through `getArticleURL`.
@@ -100,6 +112,160 @@ pub(super) fn low_fps_floor(max: u32) -> f32 {
     }
 }
 
+/// One monotonic counter snapshot of an outbound video sender (stream or camera) at `at`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct OutboundCounter {
+    pub delivered: u64,
+    pub encoded: u64,
+    pub encode_busy_us: u64,
+    pub at: Instant,
+}
+
+/// One per-second rate sample computed from two consecutive [`OutboundCounter`] snapshots.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct OutboundFpsSample {
+    pub delivered_fps: f32,
+    pub encoded_fps: f32,
+    pub encode_busy_ratio: f32,
+}
+
+/// Accumulated outbound delivery and encode rates over a short (15) or long (30) window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct OutboundFpsWindow {
+    pub delivered_fps: f32,
+    pub encoded_fps: f32,
+    pub encode_busy_ratio: f32,
+    pub points: usize,
+}
+
+/// Tracks outbound delivery vs encode rate once remote viewers actively want the video.
+///
+/// The first snapshot sets the baseline so startup frames are never counted as 0; duplicate or
+/// sub-second polls of the same producer snapshot are ignored; counter resets (source reconfigure)
+/// restart the baseline cleanly.
+#[derive(Default)]
+pub(super) struct OutboundFpsHistory {
+    last: Option<OutboundCounter>,
+    samples: VecDeque<OutboundFpsSample>,
+}
+
+impl OutboundFpsHistory {
+    pub(super) fn reset(&mut self) {
+        self.last = None;
+        self.samples.clear();
+    }
+
+    pub(super) fn record(&mut self, current: OutboundCounter) -> bool {
+        let Some(prev) = self.last else {
+            self.last = Some(current);
+            return false;
+        };
+        let Some(elapsed) = current.at.checked_duration_since(prev.at) else {
+            self.reset();
+            self.last = Some(current);
+            return false;
+        };
+        if elapsed < MIN_SAMPLE_STEP {
+            return false;
+        }
+        if current.delivered < prev.delivered
+            || current.encoded < prev.encoded
+            || current.encode_busy_us < prev.encode_busy_us
+        {
+            self.reset();
+            self.last = Some(current);
+            return false;
+        }
+        let secs = elapsed.as_secs_f32();
+        let sample = OutboundFpsSample {
+            delivered_fps: (current.delivered - prev.delivered) as f32 / secs,
+            encoded_fps: (current.encoded - prev.encoded) as f32 / secs,
+            encode_busy_ratio: (current.encode_busy_us - prev.encode_busy_us) as f32
+                / (secs * 1_000_000.0),
+        };
+        self.last = Some(current);
+        self.samples.push_back(sample);
+        while self.samples.len() > 30 {
+            self.samples.pop_front();
+        }
+        true
+    }
+
+    pub(super) fn windows(&self) -> Option<(OutboundFpsWindow, OutboundFpsWindow)> {
+        if self.samples.len() < MIN_POINTS {
+            return None;
+        }
+        let avg = |n: usize| {
+            let take = self.samples.len().min(n);
+            let (mut del, mut enc, mut busy) = (0.0f32, 0.0f32, 0.0f32);
+            for s in self.samples.iter().skip(self.samples.len() - take) {
+                del += s.delivered_fps;
+                enc += s.encoded_fps;
+                busy += s.encode_busy_ratio;
+            }
+            let denom = take as f32;
+            OutboundFpsWindow {
+                delivered_fps: del / denom,
+                encoded_fps: enc / denom,
+                encode_busy_ratio: busy / denom,
+                points: take,
+            }
+        };
+        let short = avg(15);
+        let long = avg(30);
+        (short.points >= MIN_POINTS && long.points >= MIN_POINTS).then_some((short, long))
+    }
+}
+
+/// Official remote wants readiness (`822209` `STREAM_SEND_LOW_FPS` and `CAMERA_SEND_LOW_FPS`):
+/// remote viewers must actively want video (`hasActiveRemoteWants`) and at least 20 seconds must
+/// have passed since wants last changed to a non-zero state (`getLastNonZeroRemoteVideoSinkWantsTime`).
+pub(super) fn remote_wants_ready(
+    wants: dc_voice::rtc_stats::RemoteWantsState,
+    now: Instant,
+) -> bool {
+    wants.active
+        && wants
+            .last_non_zero_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= REMOTE_WANTS_SETTLE)
+}
+
+/// Whether an outbound window is genuinely behind on pictures the source delivered.
+///
+/// A slow or still source (24 FPS film in a 60 FPS share, still desktop, or dark 8 FPS camera)
+/// caps the floor at [`DELIVERED_KEEP_RATIO`] of what the source delivered, so encoding everything
+/// delivered never warns. When a synchronous capture-encode loop (camera) spends at least
+/// [`ENCODER_SATURATED_RATIO`] of wall time encoding while below `floor`, the encoder itself is
+/// throttling capture and `target_fps` applies.
+pub(super) fn outbound_window_low_fps(
+    window: OutboundFpsWindow,
+    floor: f32,
+    target_fps: f32,
+) -> bool {
+    let effective_delivered = if window.encode_busy_ratio >= ENCODER_SATURATED_RATIO {
+        window.delivered_fps.max(target_fps)
+    } else {
+        window.delivered_fps
+    };
+    let effective_floor = floor.min(effective_delivered * DELIVERED_KEEP_RATIO);
+    effective_floor > 0.0 && window.encoded_fps < effective_floor
+}
+
+/// The rule for our own camera (`822209` `CAMERA_SEND_LOW_FPS`).
+pub(super) fn camera_error(
+    fps_windows: Option<(OutboundFpsWindow, OutboundFpsWindow)>,
+    wants_ready: bool,
+) -> Option<AvError> {
+    if !wants_ready {
+        return None;
+    }
+    let (short, long) = fps_windows?;
+    let target = dc_media::camera::FPS as f32;
+    (outbound_window_low_fps(short, CAMERA_LOW_FPS_FLOOR, target)
+        || outbound_window_low_fps(long, CAMERA_LOW_FPS_FLOOR, target))
+    .then_some(AvError::CameraSendLowFps)
+}
+
 /// The warnings this client raises (`iy` of module 487329) with their codes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AvError {
@@ -163,31 +329,46 @@ impl AvError {
     }
 }
 
+/// Inputs to the outbound stream rules (`822209.q` + `921747` `get quality()`).
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct SendRuleInput {
+    pub windows: Option<(Accumulated, Accumulated)>,
+    pub fps_windows: Option<(OutboundFpsWindow, OutboundFpsWindow)>,
+    pub max_fps: Option<u32>,
+    pub viewers: bool,
+    pub wants_ready: bool,
+    pub paused: bool,
+    pub soundshare_failed: bool,
+    pub bad_network_quality: bool,
+}
+
 /// The rules for an outbound stream (`822209.q` + `921747` `get quality()`).
-pub(super) fn send_errors(
-    windows: Option<(Accumulated, Accumulated)>,
-    max_fps: Option<u32>,
-    viewers: bool,
-    paused: bool,
-    soundshare_failed: bool,
-    bad_network_quality: bool,
-) -> Vec<AvError> {
+pub(super) fn send_errors(input: SendRuleInput) -> Vec<AvError> {
     let mut out = Vec::new();
-    if soundshare_failed {
+    if input.soundshare_failed {
         out.push(AvError::StreamSoundshareFailed);
     }
-    if viewers && let Some((short, long)) = windows {
-        if short.loss_rate * 100. > 10. || long.loss_rate * 100. > 10. {
-            out.push(AvError::StreamSendHighPacketLoss);
-        }
-        if !paused && let Some(max) = max_fps {
-            let floor = low_fps_floor(max);
-            if short.frame_rate < floor || long.frame_rate < floor {
-                out.push(AvError::StreamSendLowFps);
-            }
+    if input.viewers
+        && let Some((short, long)) = input.windows
+        && (short.loss_rate * 100. > 10. || long.loss_rate * 100. > 10.)
+    {
+        out.push(AvError::StreamSendHighPacketLoss);
+    }
+    if input.viewers
+        && input.wants_ready
+        && !input.paused
+        && let Some(max) = input.max_fps
+        && let Some((short, long)) = input.fps_windows
+    {
+        let floor = low_fps_floor(max);
+        let target = max as f32;
+        if outbound_window_low_fps(short, floor, target)
+            || outbound_window_low_fps(long, floor, target)
+        {
+            out.push(AvError::StreamSendLowFps);
         }
     }
-    if bad_network_quality {
+    if input.bad_network_quality {
         out.push(AvError::StreamBadNetworkQuality);
     }
     out
@@ -230,11 +411,58 @@ pub(super) fn stream_warning(errors: &[AvError]) -> Option<AvError> {
     errors.iter().copied().min_by_key(|error| error.rank())
 }
 
+/// Our own stream can be connected with no picture from the selected
+/// window. Use the existing RTC sample. A quiet desktop with one picture
+/// already sent, a paused share and a disabled local preview are normal.
+#[derive(Default)]
+struct OpeningWindow {
+    pending: Option<(u64, u64, Instant)>,
+}
+
+impl OpeningWindow {
+    fn candidate(
+        stream: &dc_voice::rtc_stats::StreamStats,
+        source: Option<dc_media::screen::SourceId>,
+        viewers: bool,
+    ) -> Option<(u64, u64)> {
+        let dc_media::screen::SourceId::Window(handle) = source? else {
+            return None;
+        };
+        (stream.sending
+            && stream.connected
+            && viewers
+            && !stream.paused
+            && stream.screenshare.as_ref()?.screenshare_frames == 0)
+            .then_some((stream.owner_id, handle))
+    }
+
+    fn sample(&mut self, candidate: Option<(u64, u64)>, now: Instant) {
+        self.pending = candidate.map(|(owner, handle)| match self.pending {
+            Some(last) if (last.0, last.1) == (owner, handle) => last,
+            _ => (owner, handle, now),
+        });
+    }
+
+    fn waiting(&self, owner: u64, now: Instant) -> bool {
+        self.pending.is_some_and(|(user, _, start)| {
+            owner == user && now.saturating_duration_since(start) >= Duration::from_secs(6)
+        })
+    }
+}
+
+const WINDOW_WAIT_MESSAGE: &str =
+    "No picture from the shared window yet. Restore it or select another window to share.";
+
 /// The histories and the warnings they raise.
 #[derive(Default)]
 pub(super) struct AvErrors {
-    /// By owner of the watched or sent stream (0 is our camera).
+    opening: OpeningWindow,
+    #[cfg(feature = "capture")]
+    forced_wait: Option<u64>,
+    /// By owner of the watched or sent stream (packet loss and inbound frame rate).
     history: HashMap<(u64, bool), VecDeque<Sample>>,
+    /// Outbound delivery vs encode rate by owner (`0` is our camera).
+    outbound_fps: HashMap<u64, OutboundFpsHistory>,
     /// When each watched stream's video began.
     since: HashMap<u64, Instant>,
     /// The warning of each stream owner, and of our camera.
@@ -247,6 +475,13 @@ pub(super) struct AvErrors {
     hovered: Option<(String, Option<Instant>)>,
     /// Module 93067 (`isFocused`): icon toggled/focused via keyboard or click.
     focused: Option<String>,
+}
+
+impl AvErrors {
+    pub(super) fn dismiss(&mut self) {
+        self.hovered = None;
+        self.focused = None;
+    }
 }
 
 fn push(history: &mut VecDeque<Sample>, sample: Sample) {
@@ -293,6 +528,7 @@ impl Root {
         let me = self.stores.current_user.as_ref().map_or(0, |me| me.id);
         let now = Instant::now();
         let mut streams = HashMap::new();
+        let mut window = None;
         for stream in &snapshot.streams {
             let owner = stream.owner_id;
             let bad_net = stream_bad_network_quality(
@@ -304,7 +540,16 @@ impl Root {
                 let viewers = self
                     .video_stream_of(owner)
                     .is_some_and(|info| !info.viewer_ids.is_empty());
-                let max = self.own_started().map(|started| started.quality.1);
+                let started = self.own_started();
+                if owner == me {
+                    window = OpeningWindow::candidate(
+                        stream,
+                        started.as_ref().map(|s| s.info.id),
+                        viewers,
+                    );
+                }
+                let max = started.map(|started| started.quality.1);
+                let wants_ready = remote_wants_ready(stream.remote_video_wants, now);
                 let wins = if let Some(video) = stream.outbound.video.as_ref() {
                     let history = self.av_errors.history.entry((owner, true)).or_default();
                     push(
@@ -319,14 +564,34 @@ impl Root {
                 } else {
                     None
                 };
-                let errors = send_errors(
-                    wins,
-                    max,
+                let fps_history = self.av_errors.outbound_fps.entry(owner).or_default();
+                let actively_wanted =
+                    stream.connected && viewers && !stream.paused && stream.remote_video_wants.active;
+                let fps_windows = if actively_wanted
+                    && let Some(video) = stream.outbound.video.as_ref()
+                    && let Some(at) = video.sampled_at
+                {
+                    fps_history.record(OutboundCounter {
+                        delivered: video.frames_delivered,
+                        encoded: video.frames_encoded,
+                        encode_busy_us: video.encode_busy_us,
+                        at,
+                    });
+                    fps_history.windows()
+                } else {
+                    fps_history.reset();
+                    None
+                };
+                let errors = send_errors(SendRuleInput {
+                    windows: wins,
+                    fps_windows,
+                    max_fps: max,
                     viewers,
-                    stream.paused,
-                    stream.soundshare_failed,
-                    bad_net,
-                );
+                    wants_ready,
+                    paused: stream.paused,
+                    soundshare_failed: stream.soundshare_failed,
+                    bad_network_quality: bad_net,
+                });
                 if let Some(error) = stream_warning(&errors) {
                     streams.insert(owner, error);
                 }
@@ -363,37 +628,33 @@ impl Root {
                 }
             }
         }
-        // Our camera: under 10 frames a second in either window.
-        let camera = call
-            .camera
-            .then_some(())
-            .and(snapshot.outbound.video.as_ref());
+        // Our camera: under 10 frames a second when remote viewers want it and the encoder/pacer is behind.
+        let camera_wants_ready = remote_wants_ready(snapshot.remote_video_wants, now);
+        let camera_active =
+            call.camera && snapshot.connected && snapshot.remote_video_wants.active;
         self.av_errors.camera = None;
-        match camera {
-            Some(video) => {
-                let history = self.av_errors.history.entry((0, true)).or_default();
-                push(
-                    history,
-                    Sample {
-                        packets: video.packets_sent,
-                        lost: 0,
-                        fps: video.fps_encoded as f32,
-                    },
-                );
-                if let Some((short, long)) = windows(history)
-                    && (short.frame_rate < 10. || long.frame_rate < 10.)
-                {
-                    self.av_errors.camera = Some(AvError::CameraSendLowFps);
-                }
-            }
-            None => {
-                self.av_errors.history.remove(&(0, true));
-            }
+        if camera_active
+            && let Some(video) = snapshot.outbound.video.as_ref()
+            && let Some(at) = video.sampled_at
+        {
+            let fps_history = self.av_errors.outbound_fps.entry(0).or_default();
+            fps_history.record(OutboundCounter {
+                delivered: video.frames_delivered,
+                encoded: video.frames_encoded,
+                encode_busy_us: video.encode_busy_us,
+                at,
+            });
+            self.av_errors.camera = camera_error(fps_history.windows(), camera_wants_ready);
+        } else {
+            self.av_errors.outbound_fps.remove(&0);
         }
         let live: Vec<u64> = snapshot.streams.iter().map(|s| s.owner_id).collect();
         self.av_errors
             .history
-            .retain(|(owner, _), _| *owner == 0 || live.contains(owner));
+            .retain(|(owner, _), _| live.contains(owner));
+        self.av_errors
+            .outbound_fps
+            .retain(|owner, _| *owner == 0 || live.contains(owner));
         self.av_errors.since.retain(|owner, _| live.contains(owner));
         for (owner, error) in &self.av_errors.forced {
             if *owner == 0 {
@@ -402,6 +663,7 @@ impl Root {
                 streams.insert(*owner, *error);
             }
         }
+        self.av_errors.opening.sample(window, now);
         self.av_errors.streams = streams;
     }
 
@@ -427,7 +689,13 @@ impl Root {
             self.av_errors.camera
         } else {
             self.av_errors.streams.get(&owner).copied()
-        }?;
+        };
+        let waiting = self.av_errors.opening.waiting(owner, Instant::now());
+        #[cfg(feature = "capture")]
+        let waiting = waiting || self.av_errors.forced_wait == Some(owner);
+        if error.is_none() && !waiting {
+            return None;
+        }
         let key = format!("av-warning-{place}-{owner}");
         let hovered = self.av_errors.hovered.as_ref().is_some_and(|(open, left)| {
             *open == key && left.is_none_or(|left| left.elapsed() < Duration::from_millis(250))
@@ -437,36 +705,51 @@ impl Root {
         let hover_key = key.clone();
         let popout_hover_key = key.clone();
         let focus_key = key.clone();
-        let code = error.code();
-        let message = error.message();
-        let dev_suffix = self
-            .developer_mode()
-            .then(|| format!(" ({})", error.av_name()));
-        let line = dc_intl::format_runs(
-            "If5Q0h",
-            &[
-                ("errorCode", (code as f64).into()),
-                ("helpDeskURL", CODES_ARTICLE.into()),
-            ],
-        );
-        let mut line: String = line.into_iter().map(|(run, _)| run).collect();
-        if let Some(suffix) = &dev_suffix {
-            line.push_str(suffix);
-        }
-        let aria_code = dc_intl::format("ejOT95", &[("errorCode", (code as f64).into())]);
-        let mut aria_label = format!("{message} {aria_code}");
-        if let Some(suffix) = &dev_suffix {
-            aria_label.push_str(suffix);
+        // A missing opening picture is a local hint. There is no Discord
+        // error number or help article for it.
+        let (line, mut aria_label) = if let Some(error) = error {
+            let message = error.message();
+            let code = error.code();
+            let dev_suffix = self
+                .developer_mode()
+                .then(|| format!(" ({})", error.av_name()));
+            let line = dc_intl::format_runs(
+                "If5Q0h",
+                &[
+                    ("errorCode", (code as f64).into()),
+                    ("helpDeskURL", CODES_ARTICLE.into()),
+                ],
+            );
+            let mut line: String = line.into_iter().map(|(run, _)| run).collect();
+            if let Some(suffix) = &dev_suffix {
+                line.push_str(suffix);
+            }
+            let aria_code = dc_intl::format("ejOT95", &[("errorCode", (code as f64).into())]);
+            let mut aria_label = format!("{message} {aria_code}");
+            if let Some(suffix) = &dev_suffix {
+                aria_label.push_str(suffix);
+            }
+            (Some(line), aria_label)
+        } else {
+            (None, String::new())
+        };
+        if waiting {
+            if !aria_label.is_empty() {
+                aria_label.push(' ');
+            }
+            aria_label.push_str(WINDOW_WAIT_MESSAGE);
         }
         // Module 93067 (`popout_0_PsGx`): 200px popout 8px below icon with a transparent hover
         // bridge (`top: 20px, pt: 8px`) so pointer transit never flickers, plus `--shadow-high`.
         let popout = open.then(|| {
-            div()
+            // Video tiles clip their content. Put the warning on the
+            // call's popout layer, including its transparent hover bridge.
+            let body = div()
                 .id(SharedString::from(format!("{key}-popout-bridge")))
-                .absolute()
-                .top(px(20.))
-                .left(px(-90.))
+                .occlude()
+                .w(px(200.))
                 .pt(px(8.))
+                .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
                 .on_hover(cx.listener(move |this, inside: &bool, _, cx| {
                     if *inside {
                         this.av_errors.hovered = Some((popout_hover_key.clone(), None));
@@ -497,23 +780,42 @@ impl Root {
                         .text_size(px(14.))
                         .line_height(px(18.))
                         .text_color(color("--text-default"))
-                        .child(message)
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("{key}-code")))
-                                .mt(px(8.))
-                                .text_size(px(14.))
-                                .line_height(px(18.))
-                                .font_weight(FontWeight(600.))
-                                .text_color(color("--text-muted"))
-                                .cursor_pointer()
-                                .child(line)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.follow_link(CODES_ARTICLE, "", cx);
-                                })),
-                        ),
+                        .when(waiting, |this| this.child(div().child(WINDOW_WAIT_MESSAGE)))
+                        .when_some(error, |this, error| {
+                            this.child(
+                                div()
+                                    .when(waiting, |label| label.mt(px(8.)))
+                                    .child(error.message()),
+                            )
+                        })
+                        .when_some(line, |this, line| {
+                            this.child(
+                                div()
+                                    .id(SharedString::from(format!("{key}-code")))
+                                    .mt(px(8.))
+                                    .text_size(px(14.))
+                                    .line_height(px(18.))
+                                    .font_weight(FontWeight(600.))
+                                    .text_color(color("--text-muted"))
+                                    .cursor_pointer()
+                                    .child(line)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.follow_link(CODES_ARTICLE, "", cx);
+                                    })),
+                            )
+                        }),
+                );
+            div().absolute().top(px(20.)).left(px(10.)).size_0().child(
+                gpui::deferred(
+                    gpui::anchored()
+                        .position_mode(gpui::AnchoredPositionMode::Local)
+                        .anchor(gpui::Anchor::TopCenter)
+                        .snap_to_window_with_margin(px(8.))
+                        .child(body),
                 )
+                .with_priority(2),
+            )
         });
         Some(
             div()
@@ -570,6 +872,11 @@ impl Root {
                 self.av_errors.streams.values().collect::<Vec<_>>(),
                 self.av_errors.camera
             ),
+            ["window-wait", owner] => {
+                self.av_errors.forced_wait = owner.parse::<u64>().ok().filter(|id| *id != 0);
+                cx.notify();
+                format!("waiting {:?}", self.av_errors.forced_wait)
+            }
             ["force", who, code] => {
                 let error = match *code {
                     "1001" => AvError::StreamSoundshareFailed,
@@ -613,6 +920,45 @@ mod tests {
             .iter()
             .map(|&(packets, lost, fps)| Sample { packets, lost, fps })
             .collect()
+    }
+
+    #[test]
+    fn waiting_for_a_window_requires_the_same_live_empty_source_with_viewers() {
+        use dc_media::screen::SourceId;
+        use dc_voice::rtc_stats::StreamStats;
+        let window = Some(SourceId::Window(42));
+        let mut stream = StreamStats {
+            owner_id: 31,
+            connected: true,
+            sending: true,
+            screenshare: Some(Default::default()),
+            ..Default::default()
+        };
+        let mut watch = OpeningWindow::default();
+        let start = Instant::now();
+        let later = |s| start + Duration::from_secs(s);
+        let source = OpeningWindow::candidate(&stream, window, true);
+        assert_eq!(source, Some((31, 42)));
+        watch.sample(source, start);
+        watch.sample(source, later(4));
+        assert!(!watch.waiting(31, later(5)));
+        assert!(!watch.waiting(32, later(7)));
+        assert!(watch.waiting(31, later(6)));
+        watch.sample(Some((31, 43)), later(7));
+        assert!(!watch.waiting(31, later(9)));
+        assert_eq!(OpeningWindow::candidate(&stream, window, false), None);
+        assert_eq!(
+            OpeningWindow::candidate(&stream, Some(SourceId::Display(42)), true),
+            None
+        );
+        stream.paused = true;
+        assert_eq!(OpeningWindow::candidate(&stream, window, true), None);
+        stream.paused = false;
+        stream.screenshare.as_mut().unwrap().screenshare_frames = 1;
+        watch.sample(OpeningWindow::candidate(&stream, window, true), later(12));
+        assert!(!watch.waiting(31, later(20)));
+        stream.screenshare = None;
+        assert_eq!(OpeningWindow::candidate(&stream, window, true), None);
     }
 
     #[test]
@@ -668,35 +1014,84 @@ mod tests {
             loss_rate: 0.01,
             points: 15,
         };
-        let slow = Accumulated {
-            frame_rate: 12.,
-            ..ok
-        };
         let lossy = Accumulated {
             loss_rate: 0.15,
             ..ok
         };
+        let fps_ok = OutboundFpsWindow {
+            delivered_fps: 60.,
+            encoded_fps: 60.,
+            encode_busy_ratio: 0.,
+            points: 15,
+        };
+        let fps_slow = OutboundFpsWindow {
+            delivered_fps: 60.,
+            encoded_fps: 12.,
+            encode_busy_ratio: 0.,
+            points: 15,
+        };
         // Paused stream suppresses StreamSendLowFps (2005) while preserving loss/soundshare/network.
-        let paused_slow = send_errors(Some((slow, ok)), Some(60), true, true, false, false);
+        let paused_slow = send_errors(SendRuleInput {
+            windows: Some((ok, ok)),
+            fps_windows: Some((fps_slow, fps_ok)),
+            max_fps: Some(60),
+            viewers: true,
+            wants_ready: true,
+            paused: true,
+            ..Default::default()
+        });
         assert!(paused_slow.is_empty());
 
         // Priority order: 1001 (soundshare) -> 2004 (loss) -> 2005 (fps) -> 2006 (network).
-        let all = send_errors(Some((slow, lossy)), Some(60), true, false, true, true);
+        let all = send_errors(SendRuleInput {
+            windows: Some((ok, lossy)),
+            fps_windows: Some((fps_slow, fps_ok)),
+            max_fps: Some(60),
+            viewers: true,
+            wants_ready: true,
+            soundshare_failed: true,
+            bad_network_quality: true,
+            ..Default::default()
+        });
         assert_eq!(stream_warning(&all), Some(AvError::StreamSoundshareFailed));
 
-        let no_sound = send_errors(Some((slow, lossy)), Some(60), true, false, false, true);
+        let no_sound = send_errors(SendRuleInput {
+            windows: Some((ok, lossy)),
+            fps_windows: Some((fps_slow, fps_ok)),
+            max_fps: Some(60),
+            viewers: true,
+            wants_ready: true,
+            bad_network_quality: true,
+            ..Default::default()
+        });
         assert_eq!(
             stream_warning(&no_sound),
             Some(AvError::StreamSendHighPacketLoss)
         );
 
-        let fps_and_net = send_errors(Some((slow, ok)), Some(60), true, false, false, true);
+        let fps_and_net = send_errors(SendRuleInput {
+            windows: Some((ok, ok)),
+            fps_windows: Some((fps_slow, fps_ok)),
+            max_fps: Some(60),
+            viewers: true,
+            wants_ready: true,
+            bad_network_quality: true,
+            ..Default::default()
+        });
         assert_eq!(
             stream_warning(&fps_and_net),
             Some(AvError::StreamSendLowFps)
         );
 
-        let net_only = send_errors(Some((ok, ok)), Some(60), true, false, false, true);
+        let net_only = send_errors(SendRuleInput {
+            windows: Some((ok, ok)),
+            fps_windows: Some((fps_ok, fps_ok)),
+            max_fps: Some(60),
+            viewers: true,
+            wants_ready: true,
+            bad_network_quality: true,
+            ..Default::default()
+        });
         assert_eq!(
             stream_warning(&net_only),
             Some(AvError::StreamBadNetworkQuality)
@@ -719,5 +1114,202 @@ mod tests {
         assert!(dc_intl::has_key("ejOT95"));
         assert!(dc_intl::has_key("If5Q0h"));
         assert!(CODES_ARTICLE.ends_with("30952914470807"));
+    }
+
+    fn feed_outbound(
+        start: Instant,
+        seconds: u64,
+        delivered_per_sec: u64,
+        encoded_per_sec: u64,
+        encode_busy_us_per_sec: u64,
+    ) -> OutboundFpsHistory {
+        let mut hist = OutboundFpsHistory::default();
+        for s in 0..=seconds {
+            hist.record(OutboundCounter {
+                delivered: s * delivered_per_sec,
+                encoded: s * encoded_per_sec,
+                encode_busy_us: s * encode_busy_us_per_sec,
+                at: start + Duration::from_secs(s),
+            });
+        }
+        hist
+    }
+
+    #[test]
+    fn slow_or_still_sources_and_hidden_viewers_do_not_warn_while_slow_encoder_does() {
+        use dc_voice::rtc_stats::RemoteWantsState;
+
+        let t0 = Instant::now();
+        let settled_at = t0 + Duration::from_secs(20);
+        let settled_wants = RemoteWantsState {
+            active: true,
+            last_non_zero_at: Some(t0),
+        };
+        assert!(!remote_wants_ready(
+            settled_wants,
+            t0 + Duration::from_secs(19)
+        ));
+        assert!(remote_wants_ready(settled_wants, settled_at));
+
+        // 1. Film at 24 FPS in a 60 FPS share: 24 delivered, 24 encoded -> no warning.
+        let film = feed_outbound(t0, 20, 24, 24, 0);
+        assert!(
+            send_errors(SendRuleInput {
+                fps_windows: film.windows(),
+                max_fps: Some(60),
+                viewers: true,
+                wants_ready: remote_wants_ready(settled_wants, settled_at),
+                ..Default::default()
+            })
+            .is_empty(),
+            "24 FPS film in 60 FPS share must not warn"
+        );
+
+        // 2. Still desktop in a 60 FPS share: 0 delivered, 2 FPS idle repeats -> no warning.
+        let still = feed_outbound(t0, 20, 0, 2, 0);
+        assert!(
+            send_errors(SendRuleInput {
+                fps_windows: still.windows(),
+                max_fps: Some(60),
+                viewers: true,
+                wants_ready: remote_wants_ready(settled_wants, settled_at),
+                ..Default::default()
+            })
+            .is_empty(),
+            "still desktop must not warn"
+        );
+
+        // 3. Dark camera delivering 8 FPS (all 8 encoded, low encode busy time) -> no warning.
+        let dark_cam = feed_outbound(t0, 20, 8, 8, 24_000);
+        assert_eq!(
+            camera_error(
+                dark_cam.windows(),
+                remote_wants_ready(settled_wants, settled_at)
+            ),
+            None,
+            "dark camera at 8 FPS must not warn"
+        );
+
+        // 4. Viewer who hides the video (remote wants inactive) -> no warning for stream or camera.
+        let hidden_wants = RemoteWantsState {
+            active: false,
+            last_non_zero_at: Some(t0),
+        };
+        assert!(!remote_wants_ready(hidden_wants, settled_at));
+        let slow = feed_outbound(t0, 20, 60, 12, 0);
+        assert!(
+            send_errors(SendRuleInput {
+                fps_windows: slow.windows(),
+                max_fps: Some(60),
+                viewers: true,
+                wants_ready: remote_wants_ready(hidden_wants, settled_at),
+                ..Default::default()
+            })
+            .is_empty(),
+            "viewer hiding video must not warn"
+        );
+        assert_eq!(
+            camera_error(
+                slow.windows(),
+                remote_wants_ready(hidden_wants, settled_at)
+            ),
+            None
+        );
+
+        // 5. Real slow encoder on a 60 FPS share (60 delivered, 12 encoded) -> must warn (2005).
+        assert_eq!(
+            send_errors(SendRuleInput {
+                fps_windows: slow.windows(),
+                max_fps: Some(60),
+                viewers: true,
+                wants_ready: remote_wants_ready(settled_wants, settled_at),
+                ..Default::default()
+            }),
+            vec![AvError::StreamSendLowFps]
+        );
+
+        // 6. Camera held back by server limit / pacer (30 delivered, 8 encoded) -> must warn (2013).
+        let limited_cam = feed_outbound(t0, 20, 30, 8, 24_000);
+        assert_eq!(
+            camera_error(
+                limited_cam.windows(),
+                remote_wants_ready(settled_wants, settled_at)
+            ),
+            Some(AvError::CameraSendLowFps)
+        );
+
+        // 7. Camera throttled synchronously by a slow encoder (8 delivered, 8 encoded, 95% busy) -> must warn (2013).
+        let slow_cam_enc = feed_outbound(t0, 20, 8, 8, 950_000);
+        assert_eq!(
+            camera_error(
+                slow_cam_enc.windows(),
+                remote_wants_ready(settled_wants, settled_at)
+            ),
+            Some(AvError::CameraSendLowFps)
+        );
+
+        // 8. 20-second grace after remote wants become non-zero suppresses low-FPS warning.
+        assert!(
+            send_errors(SendRuleInput {
+                fps_windows: slow.windows(),
+                max_fps: Some(60),
+                viewers: true,
+                wants_ready: remote_wants_ready(settled_wants, t0 + Duration::from_secs(19)),
+                ..Default::default()
+            })
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn outbound_history_skips_startup_baseline_duplicate_polls_and_counter_resets() {
+        let t0 = Instant::now();
+        let mut hist = OutboundFpsHistory::default();
+
+        // Startup baseline carries pre-viewer delivered frames; first tick must not emit a sample.
+        assert!(!hist.record(OutboundCounter {
+            delivered: 300,
+            encoded: 0,
+            encode_busy_us: 0,
+            at: t0,
+        }));
+        assert_eq!(hist.windows(), None);
+
+        // Duplicate poll at the exact same producer timestamp and sub-second poll (< 500 ms) are ignored.
+        assert!(!hist.record(OutboundCounter {
+            delivered: 300,
+            encoded: 0,
+            encode_busy_us: 0,
+            at: t0,
+        }));
+        assert!(!hist.record(OutboundCounter {
+            delivered: 310,
+            encoded: 10,
+            encode_busy_us: 0,
+            at: t0 + Duration::from_millis(250),
+        }));
+
+        // 15 real 1-second intervals at 60/60 produce a valid window without counting the 300 startup frames.
+        for s in 1..=15u64 {
+            assert!(hist.record(OutboundCounter {
+                delivered: 300 + s * 60,
+                encoded: s * 60,
+                encode_busy_us: 0,
+                at: t0 + Duration::from_secs(s),
+            }));
+        }
+        let (short, long) = hist.windows().expect("15 samples form both windows");
+        assert!((short.delivered_fps - 60.).abs() < 1e-3);
+        assert!((short.encoded_fps - 60.).abs() < 1e-3);
+        assert_eq!((short.points, long.points), (15, 15));
+
+        // Counter decrease (e.g. source/encoder replaced) resets cleanly instead of underflowing.
+        assert!(!hist.record(OutboundCounter {
+            delivered: 10,
+            encoded: 10,
+            encode_busy_us: 0,
+            at: t0 + Duration::from_secs(16),
+        }));
+        assert_eq!(hist.windows(), None);
     }
 }

@@ -683,9 +683,10 @@ impl Root {
         })
     }
 
-    /// True while a message context menu or hover-bar reaction picker locks row hover switching.
+    /// Keep hover controls out of the way while dragging through the chat.
     pub(super) fn message_hover_locked(&self) -> bool {
-        self.menu.is_some()
+        self.selection.borrow().is_dragging()
+            || self.menu.is_some()
             || self
                 .picker
                 .as_ref()
@@ -737,7 +738,12 @@ impl Root {
         // Module 707985 `disableReactionCreates` with the "Show emoji reactions" setting.
         let can_react = self.pref_on("chat_emoji_render_reactions", true)
             && !system_dm
-            && (private || can(ADD_REACTIONS));
+            && (private || can(ADD_REACTIONS)
+                || (channel.is_none() && self.current_guild().is_some_and(|guild| {
+                    guild.threads.iter().find(|thread| thread.id == message.channel_id)
+                        .and_then(|thread| guild.channels.iter().find(|c| c.id == thread.parent_id))
+                        .is_some_and(|parent| self.can_in_channel(parent, ADD_REACTIONS))
+                })));
         let can_edit = own && user_message;
         Caps {
             developer: self.pref_on("developer_mode", false),

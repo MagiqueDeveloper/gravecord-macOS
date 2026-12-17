@@ -4,8 +4,10 @@
 //! 138399). The rules, the store and the draft are `dc_state::scheduled_message`. Measured in
 //! `design/dom/modals/schedule-message-*` and `design/dom/channel/schedule-set-darker-cozy.json`.
 //!
-//! Not built: the rows of the inbox's Scheduled list and their four buttons (module 713024 has no capture of a
-//! populated list), the upsell modal that a create over the limit opens (module 853861) and the first-use coachmark.
+//! The Scheduled list and its actions are rendered in inbox.rs (module 713024).
+
+#[cfg(all(test, feature = "capture"))]
+mod window_tests;
 
 use super::guild_events::{field_label, pickers, schedule as times};
 use super::modal::{self, Tone};
@@ -97,8 +99,18 @@ struct Pending {
     poll: bool,
 }
 
+pub(super) struct ScheduledEdit {
+    pub id: Id,
+    pub field: Entity<Editor>,
+    pub scroll: ScrollHandle,
+    pub caret_seen: std::rc::Rc<std::cell::Cell<Option<(usize, usize)>>>,
+    pub saving: bool,
+    _events: Subscription,
+}
+
 #[derive(Default)]
 pub(super) struct State {
+    pub edit: Option<ScheduledEdit>,
     pub modal: Option<Modal>,
     /// The "Schedule Message" row's submenu in the "+" menu is open.
     pub submenu: bool,
@@ -249,7 +261,7 @@ impl Root {
             style.line_height = 20.;
             style.placeholder = "--input-placeholder-text-default".into();
             let mut editor = Editor::new(style, cx);
-            editor.set_single_line(true);
+            editor.set_scrolling_single_line();
             // Enter applies the typed time and keeps the field's text.
             editor.set_keeps_text(true);
             editor.set_max_utf16(20);
@@ -314,7 +326,7 @@ impl Root {
             style.line_height = 20.;
             style.placeholder = "--input-placeholder-text-default".into();
             let mut editor = Editor::new(style, cx);
-            editor.set_single_line(true);
+            editor.set_scrolling_single_line();
             editor.set_keeps_text(true);
             editor.set_max_utf16(20);
             editor.set_reports_all_edits(true);
@@ -634,6 +646,7 @@ impl Root {
                         div()
                             .flex_1()
                             .min_w(px(0.))
+                            .overflow_hidden()
                             .pl(px(12.))
                             .text_size(px(16.))
                             .line_height(px(20.))
@@ -992,27 +1005,51 @@ impl Root {
                 }
             }
             key if key.starts_with(UPDATE_KEY) => {
-                if body["ok"].as_bool() == Some(true) {
+                let Some((operation, id)) = key[UPDATE_KEY.len()..].split_once(':') else {
+                    return false;
+                };
+                let Ok(id) = id.parse::<Id>() else {
+                    return false;
+                };
+                let text = match operation {
+                    "text" => true,
+                    "time" => false,
+                    _ => return false,
+                };
+                if text
+                    && let Some(edit) = self
+                        .schedule
+                        .edit
+                        .as_mut()
+                        .filter(|edit| edit.id == id && edit.saving)
+                {
+                    if body["ok"] == true {
+                        self.schedule.edit = None;
+                    } else {
+                        edit.saving = false;
+                        edit.field.update(cx, |field, _| field.set_disabled(false));
+                    }
+                }
+                if !text
+                    && let Some(modal) = self.schedule.modal.as_mut()
+                    && modal.editing_id == Some(id)
+                    && modal.submitting
+                {
+                    if body["ok"] == true {
+                        self.schedule.modal = None;
+                    } else {
+                        modal.submitting = false;
+                    }
+                }
+                if body["ok"] == true {
                     if let Some(updated) =
                         scheduled::ScheduledMessageSend::from_value(&body["body"])
                     {
                         self.stores.scheduled_messages.put(updated);
                     }
-                    if self
-                        .schedule
-                        .modal
-                        .as_ref()
-                        .and_then(|modal| modal.editing_id)
-                        .is_some()
-                    {
-                        self.schedule.modal = None;
-                    }
                     // `kb` of module 859403: `MXsMRk` "Scheduled message updated"
                     self.show_toast(dc_intl::t("MXsMRk").to_owned(), ToastIcon::Clock, cx);
                 } else {
-                    if let Some(modal) = self.schedule.modal.as_mut() {
-                        modal.submitting = false;
-                    }
                     let err = body["body"]["message"]
                         .as_str()
                         .unwrap_or("Something went wrong.");
@@ -1049,6 +1086,87 @@ impl Root {
         cx.notify();
     }
 
+    pub(super) fn edit_scheduled_text(
+        &mut self,
+        id: Id,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use gpui::Focusable;
+        if let Some(edit) = &self.schedule.edit {
+            if edit.saving {
+                return;
+            }
+            if edit.id == id {
+                window.focus(&edit.field.read(cx).focus_handle(cx), cx);
+                return;
+            }
+        }
+        let Some(item) = self
+            .stores
+            .scheduled_messages
+            .get_scheduled_messages_for_inbox()
+            .get(&id)
+        else {
+            return;
+        };
+        let original = scheduled_edit_content(item);
+        let has_files = !item.attachment_uploads.is_empty()
+            || item.record["attachments"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty());
+        let field = cx.new(|cx| {
+            let mut editor = Editor::new(editor_style(), cx);
+            editor.set_text(&original);
+            editor.set_keeps_text(true);
+            editor.set_reports_all_edits(true);
+            editor
+        });
+        let events = cx.subscribe(&field, move |this, editor, event: &EditorEvent, cx| {
+            let Some(edit) = this
+                .schedule
+                .edit
+                .as_mut()
+                .filter(|e| e.id == id && e.field == editor && !e.saving)
+            else {
+                return;
+            };
+            match event {
+                EditorEvent::Submit(_) => {
+                    // A keeps_text editor emits an empty Submit payload. Read the buffer,
+                    // which also lets a failed PATCH keep the draft intact for a retry.
+                    let text = editor.read(cx).text().trim().to_owned();
+                    if text == original.trim() {
+                        this.schedule.edit = None;
+                        cx.notify();
+                        return;
+                    }
+                    if !has_files && dc_state::split_silent_prefix(&text).1.trim().is_empty() {
+                        return;
+                    }
+                    edit.saving = true;
+                    edit.field.update(cx, |field, _| field.set_disabled(true));
+                    this.update_scheduled_message(id, None, Some(&text), cx);
+                }
+                EditorEvent::Cancel => {
+                    this.schedule.edit = None;
+                    cx.notify();
+                }
+                _ => {}
+            }
+        });
+        window.focus(&field.read(cx).focus_handle(cx), cx);
+        self.schedule.edit = Some(ScheduledEdit {
+            id,
+            field,
+            scroll: ScrollHandle::new(),
+            caret_seen: Default::default(),
+            saving: false,
+            _events: events,
+        });
+        cx.notify();
+    }
+
     /// Updates a scheduled message (`PATCH /users/@me/scheduled-messages/{id}`, module 151282 `Eg` + module 23395).
     /// Omits `content` when only updating `scheduled_timestamp` (module 23395) so message text is not clobbered.
     pub(super) fn update_scheduled_message(
@@ -1058,8 +1176,19 @@ impl Root {
         content: Option<&str>,
         cx: &mut Context<Self>,
     ) {
+        let operation = if content.is_some() { "text" } else { "time" };
+        let content = content.map(|text| {
+            let flags = self
+                .stores
+                .scheduled_messages
+                .get_scheduled_messages_for_inbox()
+                .get(&id)
+                .and_then(|item| item.create_args.flags)
+                .unwrap_or_default();
+            (text, flags)
+        });
         let _ = self.requests.send(Request::Rest {
-            key: Some(format!("{UPDATE_KEY}{id}")),
+            key: Some(format!("{UPDATE_KEY}{operation}:{id}")),
             method: reqwest::Method::PATCH,
             route: format!("/users/@me/scheduled-messages/{id}"),
             body: Some(update_scheduled_payload(scheduled_timestamp, content)),
@@ -1284,6 +1413,7 @@ impl Root {
             .filter(|modal| modal.open == Some(Field::Time))
             .map(|modal| modal.time.clone())
             .into_iter()
+            .chain(self.schedule.edit.as_ref().map(|edit| edit.field.clone()))
             .collect()
     }
 }
@@ -1302,18 +1432,36 @@ fn proof_log(line: &str) {
     }
 }
 
+/// A scheduled message stores the silent prefix as a flag (566908, zs).
+fn scheduled_edit_content(item: &scheduled::ScheduledMessageSend) -> String {
+    let args = &item.create_args;
+    if args.flags.unwrap_or_default() & dc_state::SUPPRESS_NOTIFICATIONS_FLAG != 0 {
+        format!("@silent {}", args.content)
+    } else {
+        args.content.clone()
+    }
+}
+
 /// Builds the `PATCH /users/@me/scheduled-messages/{id}` JSON body (module 151282 `Eg` / module 23395): omits
 /// absent fields so editing only the timestamp never clobbers `content`.
 pub(super) fn update_scheduled_payload(
     scheduled_timestamp: Option<&str>,
-    content: Option<&str>,
+    content: Option<(&str, u64)>,
 ) -> serde_json::Value {
     let mut map = serde_json::Map::new();
     if let Some(ts) = scheduled_timestamp {
         map.insert("scheduled_timestamp".to_owned(), serde_json::json!(ts));
     }
-    if let Some(body) = content {
+    if let Some((text, previous)) = content {
+        let (silent, body) = dc_state::split_silent_prefix(text);
+        let flag = dc_state::SUPPRESS_NOTIFICATIONS_FLAG;
+        let flags = if silent {
+            previous | flag
+        } else {
+            previous & !flag
+        };
         map.insert("content".to_owned(), serde_json::json!(body));
+        map.insert("flags".to_owned(), serde_json::json!(flags));
     }
     serde_json::Value::Object(map)
 }
@@ -1338,16 +1486,52 @@ mod limit_tests {
     }
 
     #[test]
+    fn scheduled_edits_round_trip_silent_without_changing_other_flags() {
+        use serde_json::json;
+        let mut item = super::scheduled::ScheduledMessageSend::from_value(&json!({
+            "scheduled_message_id":"9","send_at_timestamp":"2026-12-14T05:00:00Z",
+            "create_args":{"channel_id":"7","content":"plan","flags":4100}
+        }))
+        .unwrap();
+        let text = super::scheduled_edit_content(&item);
+        assert_eq!(text, "@silent plan");
+        assert_eq!(
+            super::update_scheduled_payload(None, Some((&text, 4100))),
+            json!({"content":"plan","flags":4100})
+        );
+        for (text, previous, body, flags) in [
+            ("@silent   changed", 4, "changed", 4100),
+            ("changed", 4100, "changed", 4),
+            ("@silent", 4, "", 4100),
+            ("@silently", 4100, "@silently", 4),
+            ("say @silent", 4, "say @silent", 4),
+        ] {
+            assert_eq!(
+                super::update_scheduled_payload(None, Some((text, previous))),
+                json!({"content":body,"flags":flags})
+            );
+        }
+        item.create_args.flags = None;
+        assert_eq!(super::scheduled_edit_content(&item), "plan");
+    }
+
+    #[test]
     fn update_scheduled_payload_omits_absent_fields_and_keys_match_23395() {
+        let content_only = super::update_scheduled_payload(None, Some(("updated", 0)));
+        assert_eq!(
+            content_only,
+            serde_json::json!({"content": "updated","flags":0})
+        );
         let ts_only = super::update_scheduled_payload(Some("2026-11-22T12:00:00Z"), None);
         assert_eq!(
             ts_only,
             serde_json::json!({"scheduled_timestamp": "2026-11-22T12:00:00Z"})
         );
-        let both = super::update_scheduled_payload(Some("2026-11-22T12:00:00Z"), Some("hello"));
+        let both =
+            super::update_scheduled_payload(Some("2026-11-22T12:00:00Z"), Some(("hello", 16)));
         assert_eq!(
             both,
-            serde_json::json!({"scheduled_timestamp": "2026-11-22T12:00:00Z", "content": "hello"})
+            serde_json::json!({"scheduled_timestamp": "2026-11-22T12:00:00Z", "content": "hello", "flags":16})
         );
         assert_eq!(dc_intl::t("jbdHj3"), "Update Scheduled Message");
         assert_eq!(dc_intl::t("VZANAD"), "Update");

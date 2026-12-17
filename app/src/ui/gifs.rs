@@ -470,6 +470,7 @@ impl Root {
     ) -> Gifs {
         let search = cx.new(|cx| {
             let mut editor = Editor::new(editor_style(), cx);
+            editor.set_scrolling_single_line();
             // `GIF_PICKER_QUERY` follows every change of the field, deleting included: a shortened query searches
             // again, and an emptied one returns to the front page.
             editor.set_reports_all_edits(true);
@@ -501,6 +502,7 @@ impl Root {
         });
         let favorites_search = cx.new(|cx| {
             let mut editor = Editor::new(editor_style(), cx);
+            editor.set_scrolling_single_line();
             editor.set_placeholder(dc_intl::t("+Kakw+").to_owned());
             editor
         });
@@ -675,8 +677,22 @@ impl Root {
         {
             self.show_gif_view_for(GifPickerTarget::SendToChat, GifView::Favorites, cx);
         }
-        if let Some(gifs) = self.gifs.as_ref() {
-            window.focus(&gpui::Focusable::focus_handle(gifs.search.read(cx), cx), cx);
+        if let Some(search) = self.gif_picker_input() {
+            window.focus(&gpui::Focusable::focus_handle(search.read(cx), cx), cx);
+        } else {
+            window.focus(&self.focus, cx);
+        }
+    }
+
+    /// The chat GIF tab draws a different editor in Favorites and
+    /// collections. Trending and an empty Favorites view have no field.
+    pub(super) fn gif_picker_input(&self) -> Option<Entity<Editor>> {
+        let gifs = self.gifs.as_ref()?;
+        match &gifs.view {
+            GifView::Trending => None,
+            GifView::Favorites if self.favorite_gif_list().is_empty() => None,
+            GifView::Favorites | GifView::Collection(_) => Some(gifs.favorites_search.clone()),
+            GifView::Categories | GifView::Search(_) => Some(gifs.search.clone()),
         }
     }
 
@@ -2233,6 +2249,7 @@ impl Root {
                     div()
                         .flex_1()
                         .min_w(px(0.))
+                        .overflow_hidden()
                         .when(!has_text, |this| this.pr(px(8.)))
                         .child(editor),
                 )

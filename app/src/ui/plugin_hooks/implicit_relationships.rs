@@ -43,7 +43,7 @@ impl Root {
         }
     }
 
-    pub(in crate::ui) fn implicit_relationships_rows(&self) -> Vec<(User, u64)> {
+    pub(in crate::ui) fn implicit_relationships_rows(&self) -> Vec<(&User, u64)> {
         let Some(sort_by_affinity) = (!plugins::bypassed())
             .then(|| plugins::with(read_in))
             .flatten()
@@ -52,7 +52,7 @@ impl Root {
         };
         let me = self.stores.current_user.as_ref().map(|u| u.id);
         let rows = self.active_now.affinity_rows().unwrap_or_default();
-        let mut list: Vec<(u32, f64, User)> = rows
+        let mut list: Vec<(u32, f64, &User)> = rows
             .iter()
             .filter_map(|row| {
                 let uid = row["other_user_id"]
@@ -62,7 +62,7 @@ impl Root {
                 if Some(uid) == me || self.stores.relationships.contains_key(&uid) {
                     return None;
                 }
-                let user = self.stores.users.get(&uid)?.clone();
+                let user = self.stores.users.get(&uid)?;
                 if user.bot {
                     return None;
                 }

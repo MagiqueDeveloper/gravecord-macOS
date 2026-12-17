@@ -394,10 +394,8 @@ impl Root {
         });
         // `DELETE_PENDING_REPLY`, its reference sent with the clip.
         let reply = self
-            .replying
-            .take()
-            .filter(|_| self.channel == Some(channel))
-            .map(|message| (self.guild, message.id));
+            .take_channel_reply(channel)
+            .map(|(guild, id, _)| (guild, id));
         self.put_app_toast("Checking clip file.".to_owned(), false, cx);
         let _ = self.requests.send(crate::net::Request::PluginClipUpload {
             key: format!("{KEY}{channel}"),

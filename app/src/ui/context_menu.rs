@@ -114,6 +114,7 @@ pub(super) enum Target {
     /// An emoji of the emoji picker (`expression-picker`, module 233503); the emoji is kept in
     /// `State::picker_emoji`.
     PickerEmoji,
+    PickerSort,
     /// A sticker of the sticker picker (the same `expression-picker` menu).
     PickerSticker(Id),
     /// A GIF of the GIF picker's results (`gif-picker`, module 400017); its link is kept in `State::gif_link`.
@@ -223,6 +224,8 @@ pub(super) enum Target {
     /// Overflow menu for docked Voice, Stage, and `GUILD_APP` side chat panels (`app-channel-chat-panel-overflow`,
     /// module 108926).
     ChannelChatPanelOverflow(Id),
+    /// More under the version line of the User Settings sidebar (`settings-footer-more-menu`, module 276530).
+    SettingsFooterMore,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -253,6 +256,8 @@ pub(super) enum Act {
     MoveTo,
     CopyLink,
     CopyId,
+    /// The activity popout's "..." menu: Copy Application ID (`FfCL+6`, module 315246).
+    CopyApplicationId,
     /// Module 165747 / 292024 (`arFPfJ` "View Server As Role"): impersonates a role from command permissions.
     ViewAsRole,
     EditChannel,
@@ -562,8 +567,10 @@ pub(super) enum Act {
     OpenModView,
     /// Module 774448 (`channel-tab-context`): "Pin Tab" (`Aiucjd`) / "Unpin Tab" (`LvKSA8`).
     PinChannelTab,
-    /// Module 774448 (`channel-tab-context`): "Close Tab" (`In6PEK`).
+    /// The individual and bulk close actions in the tab context menu.
     CloseChannelTab,
+    CloseOtherChannelTabs,
+    CloseChannelTabsRight,
     /// Module 769192 (`671483`): "Set Channel Status" (`RBd5PW`).
     SetVoiceStatus,
     /// Module 898811 / 826308 (`text-context`): "Search with Google" (`Rd/Mko`).
@@ -636,14 +643,20 @@ pub(super) enum Act {
     RemoveFromGroup,
     /// Group DM user menu (`GroupDMUserContextMenu`, module 183245 `make-dm-owner`): "Make Group Owner" (`6t3CyN`).
     MakeGroupOwner,
+    /// `settings-footer-more-menu` (module 276530): `changelog` "What's New", `acknowledgements`, `support`.
+    FooterChangelog,
+    FooterAcknowledgements,
+    FooterSupport,
+    SortEmoji(super::picker::PickerSort),
 }
 
 impl Act {
     /// Every row kind once (`Correction` with its first index). `ordinal` is an exhaustive match, so adding a variant
     /// without listing it here fails the build or the `act_list_is_complete` test.
     #[cfg(test)]
-    pub(super) const ALL: [Act; 262] = [
+    pub(super) const ALL: [Act; 269] = [
         Act::InventoryAbout,
+        Act::CopyApplicationId,
         Act::InventoryHide,
         Act::ReportApp,
         Act::MarkRead,
@@ -905,6 +918,12 @@ impl Act {
         Act::OpenChannelFullView,
         Act::RemoveFromGroup,
         Act::MakeGroupOwner,
+        Act::FooterChangelog,
+        Act::FooterAcknowledgements,
+        Act::FooterSupport,
+        Act::SortEmoji(super::picker::PickerSort::Default),
+        Act::CloseOtherChannelTabs,
+        Act::CloseChannelTabsRight,
     ];
 
     #[cfg(test)]
@@ -1172,6 +1191,13 @@ impl Act {
             Act::OpenChannelFullView => 259,
             Act::RemoveFromGroup => 260,
             Act::MakeGroupOwner => 261,
+            Act::CopyApplicationId => 262,
+            Act::FooterChangelog => 263,
+            Act::FooterAcknowledgements => 264,
+            Act::FooterSupport => 265,
+            Act::SortEmoji(_) => 266,
+            Act::CloseOtherChannelTabs => 267,
+            Act::CloseChannelTabsRight => 268,
         }
     }
 }
@@ -1205,6 +1231,8 @@ pub(super) fn status(act: Act) -> Status {
         | Act::ShowAllChannels => Wired,
         Act::EditMainProfile | Act::EditGuildProfile => Wired,
         Act::CleanUpGdms | Act::GdmSortNewest | Act::GdmSortOldest => Wired,
+        Act::SortEmoji(_) => Wired,
+        Act::FooterChangelog | Act::FooterAcknowledgements | Act::FooterSupport => Wired,
         Act::EditTags | Act::CopyGifLink => Wired,
         Act::MarkAlertCompleted
         | Act::TransferOwnership
@@ -1321,6 +1349,7 @@ pub(super) fn status(act: Act) -> Status {
         | Act::PluginFileUpload => Wired,
         Act::InventoryAbout
         | Act::InventoryHide
+        | Act::CopyApplicationId
         | Act::ViewAllActivity
         | Act::ManageSpotifyPrivacy
         | Act::ReportGameIssue
@@ -1436,6 +1465,8 @@ pub(super) fn status(act: Act) -> Status {
         | Act::OpenModView
         | Act::PinChannelTab
         | Act::CloseChannelTab
+        | Act::CloseOtherChannelTabs
+        | Act::CloseChannelTabsRight
         | Act::SetVoiceStatus
         | Act::ViewAsRole
         | Act::OpenThreadFullView
@@ -1915,6 +1946,30 @@ pub(super) fn profile_widget_items() -> Vec<Entry> {
     )]
 }
 
+/// The activity popout's "..." menu (`content-inventory-context`, module 315246): Profile and, for a game with a
+/// profile, Game Profile; then in developer mode Copy User ID and, for an entry of an application, Copy Application ID.
+pub(super) fn inventory_author_items(
+    developer: bool,
+    game_profile: bool,
+    application: bool,
+) -> Vec<Entry> {
+    let mut out = vec![Entry::Row(Row::new(Act::Profile, dc_intl::t("LYju5J")))];
+    if game_profile {
+        out.push(Entry::Row(Row::new(
+            Act::ViewGameProfile,
+            dc_intl::t("f7aVGn"),
+        )));
+    }
+    if developer {
+        let mut copies = vec![Row::new(Act::CopyId, dc_intl::t("/AXYnE")).icon("menu_id")];
+        if application {
+            copies.push(Row::new(Act::CopyApplicationId, dc_intl::t("FfCL+6")).icon("menu_id"));
+        }
+        group(&mut out, copies);
+    }
+    out
+}
+
 pub(super) fn app_directory_items(developer: bool) -> Vec<Entry> {
     let mut out = vec![Entry::Row(
         Row::new(Act::ReportApp, dc_intl::tr("Report App"))
@@ -2197,79 +2252,6 @@ pub(super) struct ChannelFacts {
     pub rehide_spoiler: bool,
     /// Module 687340 (`ChannelTabsStore`): shows "Open in New Tab" (`5Qo0S6`) between Invite and Pin.
     pub channel_tabs_enabled: bool,
-}
-
-/// Module 687340 (`ChannelTabsStore`): one open channel tab (max 25).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ChannelTab {
-    pub id: u64,
-    pub guild_id: Option<Id>,
-    pub channel_id: Id,
-    pub pinned: bool,
-}
-
-/// Module 687340 (`ChannelTabsStore`): manages open channel tabs (cap 25, pin/unpin, active focus).
-#[derive(Clone, Debug, Default)]
-pub(crate) struct ChannelTabsState {
-    pub enabled: bool,
-    pub tabs: Vec<ChannelTab>,
-    pub active_tab_id: Option<u64>,
-    next_id: u64,
-}
-
-impl ChannelTabsState {
-    pub const MAX_TABS: usize = 25;
-
-    pub fn open_channel(&mut self, guild_id: Option<Id>, channel_id: Id) -> u64 {
-        if let Some(existing) = self.tabs.iter().find(|t| t.channel_id == channel_id) {
-            self.active_tab_id = Some(existing.id);
-            return existing.id;
-        }
-        if self.tabs.len() >= Self::MAX_TABS {
-            if let Some(unpinned_idx) = self.tabs.iter().position(|t| !t.pinned) {
-                self.tabs.remove(unpinned_idx);
-            } else {
-                self.tabs.remove(0);
-            }
-        }
-        self.next_id += 1;
-        let id = self.next_id;
-        self.tabs.push(ChannelTab {
-            id,
-            guild_id,
-            channel_id,
-            pinned: false,
-        });
-        self.active_tab_id = Some(id);
-        id
-    }
-
-    pub fn close_tab(&mut self, tab_id: u64) -> Option<ChannelTab> {
-        let pos = self.tabs.iter().position(|t| t.id == tab_id)?;
-        let removed = self.tabs.remove(pos);
-        if self.active_tab_id == Some(tab_id) {
-            self.active_tab_id = self
-                .tabs
-                .get(pos.min(self.tabs.len().saturating_sub(1)))
-                .map(|t| t.id);
-        }
-        Some(removed)
-    }
-
-    pub fn toggle_pin(&mut self, tab_id: u64) -> Option<bool> {
-        let tab = self.tabs.iter_mut().find(|t| t.id == tab_id)?;
-        tab.pinned = !tab.pinned;
-        Some(tab.pinned)
-    }
-
-    pub fn set_active(&mut self, tab_id: u64) -> Option<&ChannelTab> {
-        if let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) {
-            self.active_tab_id = Some(tab.id);
-            Some(tab)
-        } else {
-            None
-        }
-    }
 }
 
 /// Module 969128's row: Add to / Remove from Channel List by the channel's own opt-in, or Unfollow Channel Category
@@ -2595,6 +2577,8 @@ pub(super) fn menu_aria_label(target: Target) -> Option<&'static str> {
         Target::EditProfileMenu(_) => Some(dc_intl::t("AXIHpV")),
         Target::DmListMore => Some(dc_intl::t("/QQnjy")),
         Target::GdmCleanupSort => Some(dc_intl::t("yySzqH")),
+        Target::PickerSort => Some(dc_intl::t("LxVjvJ")),
+        Target::SettingsFooterMore => Some(dc_intl::t("6Ic4Ev")),
         Target::OverlayModReportChannel(_) | Target::ModReportChannel(_) => {
             Some(dc_intl::t("zp+z/E"))
         }
@@ -3072,6 +3056,26 @@ pub(super) enum ThreadMenuSurface {
     Toolbar,
 }
 
+/// Module 307623 distinguishes a whole channel from the first
+/// message of a forum post that has replies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ThreadRemoval {
+    Thread,
+    Post,
+    OwnUnansweredPost,
+    OwnStarter,
+}
+
+impl ThreadRemoval {
+    pub(super) fn title(self) -> &'static str {
+        match self {
+            Self::Thread => dc_intl::t("H7vTe2"),
+            Self::Post | Self::OwnUnansweredPost => dc_intl::t("nEOg1N"),
+            Self::OwnStarter => dc_intl::t("xwMqD7"),
+        }
+    }
+}
+
 /// What the thread menu (`thread-context`, module 949488) depends on.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct ThreadFacts {
@@ -3085,6 +3089,10 @@ pub(super) struct ThreadFacts {
     pub locked: bool,
     /// The parent is a forum or media channel (`isForumPost`): the rows say "Post" instead of "Thread".
     pub forum_post: bool,
+    pub has_replies: bool,
+    pub has_starter: bool,
+    pub moderator_report: bool,
+    pub inaccessible: bool,
     /// The post carries the PINNED flag (`1 << 1`).
     pub pinned: bool,
     /// SEND_MESSAGES and SEND_MESSAGES_IN_THREADS in the thread and its parent (`L` of module 406704).
@@ -3104,6 +3112,31 @@ pub(super) struct ThreadFacts {
     pub in_full: bool,
     /// Whether opening in split view is supported right now.
     pub can_split: bool,
+}
+
+impl ThreadFacts {
+    fn removal(self) -> Option<ThreadRemoval> {
+        if self.inaccessible {
+            return None;
+        }
+        if !self.forum_post {
+            return self.manage.then_some(ThreadRemoval::Thread);
+        }
+        if self.moderator_report {
+            return (self.manage && !self.has_starter).then_some(ThreadRemoval::Post);
+        }
+        if self.manage {
+            return Some(ThreadRemoval::Post);
+        }
+        if !self.owner {
+            return None;
+        }
+        if self.has_replies {
+            self.has_starter.then_some(ThreadRemoval::OwnStarter)
+        } else {
+            Some(ThreadRemoval::OwnUnansweredPost)
+        }
+    }
 }
 
 /// Module 565846: a forum post whose forum offers tags the account may use (`OT` of module 691060: the moderated ones
@@ -3315,18 +3348,8 @@ pub(super) fn thread_items(facts: ThreadFacts, level: &str) -> Vec<Entry> {
             Row::new(Act::PinPost, dc_intl::tr("Pin Post"))
         });
     }
-    if manage || owner {
-        admin.push(
-            Row::new(
-                Act::DeleteChannel,
-                post_or(
-                    facts,
-                    dc_intl::tr("Delete Post"),
-                    dc_intl::tr("Delete Thread"),
-                ),
-            )
-            .danger(),
-        );
+    if let Some(removal) = facts.removal() {
+        admin.push(Row::new(Act::DeleteChannel, removal.title()).danger());
     }
     group(&mut out, admin);
     if joined {
@@ -3467,6 +3490,17 @@ pub(super) fn join_request_guild_items(
     tidy(out)
 }
 
+/// "Add Friend", or "Accept Friend Request" for someone who already asked (the label of module 327166, in the user context
+/// menu's Add Friend item of module 803664).
+fn add_friend_row(facts: &UserFacts) -> Row {
+    let label = if facts.incoming {
+        dc_intl::tr("Accept Friend Request")
+    } else {
+        dc_intl::tr("Add Friend")
+    };
+    Row::new(Act::AddFriend, label).disabled(facts.blocked)
+}
+
 /// What a person's menu depends on.
 #[derive(Clone, Debug, Default)]
 pub(super) struct UserFacts {
@@ -3475,6 +3509,8 @@ pub(super) struct UserFacts {
     pub bot: bool,
     pub in_guild: bool,
     pub friend: bool,
+    /// They sent this account a friend request: the row accepts it (module 803664).
+    pub incoming: bool,
     pub nickname: bool,
     pub blocked: bool,
     pub ignored: bool,
@@ -3707,7 +3743,7 @@ pub(super) fn member_application_items(can_mod_view: bool, can_ban: bool) -> Vec
 }
 
 /// Channel Tab context menu (`channel-tab-context`, module 774448, `aria-label` `dd5Eyn` "Tab actions"):
-/// Group 1 Pin Tab (`Aiucjd`) / Unpin Tab (`LvKSA8`), Group 2 Close Tab (`In6PEK`).
+/// The December desktop update also lets the user close other unpinned tabs.
 pub(super) fn channel_tab_items(pinned: bool) -> Vec<Entry> {
     let mut out = Vec::new();
     group(
@@ -3723,7 +3759,14 @@ pub(super) fn channel_tab_items(pinned: bool) -> Vec<Entry> {
     );
     group(
         &mut out,
-        vec![Row::new(Act::CloseChannelTab, dc_intl::t("In6PEK"))],
+        vec![
+            Row::new(Act::CloseChannelTab, dc_intl::t("In6PEK")),
+            Row::new(Act::CloseOtherChannelTabs, dc_intl::tr("Close Other Tabs")),
+            Row::new(
+                Act::CloseChannelTabsRight,
+                dc_intl::tr("Close Tabs to the Right"),
+            ),
+        ],
     );
     tidy(out)
 }
@@ -3942,7 +3985,7 @@ pub(super) fn overlay_dm_user_items(
         g6.push(if facts.friend {
             Row::new(Act::RemoveFriend, dc_intl::tr("Remove Friend"))
         } else {
-            Row::new(Act::AddFriend, dc_intl::tr("Add Friend")).disabled(facts.blocked)
+            add_friend_row(facts)
         });
     }
     group(&mut out, g6);
@@ -4018,7 +4061,7 @@ pub(super) fn overlay_user_items(facts: &UserFacts, has_guild_channel: bool) -> 
             social.push(if facts.friend {
                 Row::new(Act::RemoveFriend, dc_intl::tr("Remove Friend"))
             } else {
-                Row::new(Act::AddFriend, dc_intl::tr("Add Friend")).disabled(facts.blocked)
+                add_friend_row(facts)
             });
         }
         social.push(Row::new(
@@ -4224,7 +4267,7 @@ pub(super) fn user_items(facts: &UserFacts) -> Vec<Entry> {
             mid.push(if facts.friend {
                 Row::new(Act::RemoveFriend, dc_intl::tr("Remove Friend"))
             } else {
-                Row::new(Act::AddFriend, dc_intl::tr("Add Friend")).disabled(facts.blocked)
+                add_friend_row(facts)
             });
         }
         mid.push(Row::new(
@@ -4424,6 +4467,8 @@ pub(super) struct State {
     pub picker_sound: Option<(super::soundboard::Sound, Option<Id>)>,
     /// The open menu was opened in the overlay window (its Chat widget's rail): it is drawn there, not in the app.
     pub in_overlay: bool,
+    /// The open menu was opened in the popped-out call window (its chat): it is drawn there, not in the app.
+    pub in_popout: bool,
     /// The address and file name of the attachment chip whose menu is open.
     pub attachment_link: Option<(String, String)>,
     /// Standalone Image Actions target (`Target::Image`, module 177079): `(url, optional cache key)`.
@@ -4585,6 +4630,51 @@ fn level_label(level: u64) -> &'static str {
 }
 
 impl Root {
+    /// Derive the menu and both confirmation checks from the same live facts.
+    fn thread_admin_facts(
+        &self,
+        guild: Id,
+        thread: &dc_state::Thread,
+        parent: Option<&Channel>,
+    ) -> ThreadFacts {
+        let manage = parent.is_some_and(|p| self.my_permission(guild, Some(p), MANAGE_THREADS));
+        let me = self.stores.current_user.as_ref().map(|user| user.id);
+        let owner = me.is_some() && thread.owner_id == me;
+        let forum_post = parent.is_some_and(Channel::is_forum);
+        let moderator_report = thread.flags & dc_state::IS_MODERATOR_REPORT_CHANNEL != 0;
+        let starter = if forum_post && (owner || moderator_report) {
+            self.forum_starter_author(thread.parent_id, thread.id)
+        } else {
+            None
+        };
+        let inaccessible = parent
+            .is_none_or(|p| !self.my_permission(guild, Some(p), permissions::VIEW_CHANNEL))
+            || (thread.kind == 12 && !thread.joined && !manage);
+        ThreadFacts {
+            inaccessible,
+            manage,
+            owner,
+            forum_post,
+            moderator_report,
+            has_replies: thread.message_count > 0,
+            has_starter: starter.is_some() && (moderator_report || starter == me),
+            ..ThreadFacts::default()
+        }
+    }
+
+    pub(super) fn thread_removal(&self, id: Id) -> Option<(ThreadRemoval, &str)> {
+        let guild = self.stores.guild(self.guild_of_channel(id)?)?;
+        let thread = guild.threads.iter().find(|thread| thread.id == id)?;
+        let parent = guild
+            .channels
+            .iter()
+            .find(|channel| channel.id == thread.parent_id);
+        let action = self
+            .thread_admin_facts(guild.id, thread, parent)
+            .removal()?;
+        Some((action, &thread.name))
+    }
+
     /// Module 468389 (`useActivityMenuItems`) for `user`'s menu: Join / Ask to Join / Invite / Spotify rows, each
     /// action queued in `activity_actions` (the caller clears it).
     fn activity_menu_rows(
@@ -5414,6 +5504,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         self.context.in_overlay = false;
+        self.context.in_popout = self.input_in_popout(cx);
         let developer = self.developer_mode();
         let from_voice_row = std::mem::take(&mut self.context.voice_row);
         let stage_channel_items = std::mem::take(&mut self.context.stage_channel_items);
@@ -5456,16 +5547,11 @@ impl Root {
                     .is_some_and(|app| self.game_profile_available(app)),
             ),
             Target::RecentActivity { user } => self.recent_activity_menu_items(user),
-            Target::InventoryAuthor { .. } => {
-                let mut items = vec![Entry::Row(Row::new(Act::Profile, dc_intl::tr("Profile")))];
-                if developer {
-                    items.push(Entry::Separator);
-                    items.push(Entry::Row(
-                        Row::new(Act::CopyId, dc_intl::tr("Copy User ID")).icon("menu_id"),
-                    ));
-                }
-                items
-            }
+            Target::InventoryAuthor { .. } => inventory_author_items(
+                developer,
+                self.inventory_menu_game_profile().is_some(),
+                self.inventory_menu_application().is_some(),
+            ),
             Target::InventoryFeed | Target::InventoryFeedAtPointer => vec![
                 Entry::Row(
                     Row::new(Act::InventoryAbout, dc_intl::tr("About Recent Activity"))
@@ -5563,7 +5649,7 @@ impl Root {
                 )
             }
             Target::BadgeCustomization { badge_id } => {
-                let can_reorder = self.premium() != dc_state::premium::PremiumType::None
+                let can_reorder = self.account_premium() != dc_state::premium::PremiumType::None
                     || cfg!(feature = "capture");
                 let order: &[u64] = self
                     .profile_editor
@@ -5592,6 +5678,8 @@ impl Root {
             Target::DmListMore => {
                 vec![Entry::Row(Row::new(Act::CleanUpGdms, dc_intl::t("RQbtb8")))]
             }
+            Target::SettingsFooterMore => super::settings::footer::more_menu_items(),
+            Target::PickerSort => self.picker_sort_menu(),
             Target::GdmCleanupSort => {
                 let newest = self
                     .gdm_cleanup
@@ -5928,8 +6016,9 @@ impl Root {
                             && self.stores.stage_instances.get_by_channel(id).is_some(),
                         list_opt_in: self.list_opt_in_for(guild, &known),
                         rehide_spoiler: self.spoiler_rehide_shown(&known),
-                        channel_tabs_enabled: self.channel_tabs.enabled
-                            || super::plugin_hooks::channel_tabs::config().is_some(),
+                        channel_tabs_enabled: self.native_tabs_enabled()
+                            || (self.desktop_tabs_enabled
+                                && super::plugin_hooks::channel_tabs::config().is_some()),
                     };
                     channel_items(facts, level)
                 }
@@ -5956,20 +6045,14 @@ impl Root {
                             .find(|channel| channel.id == thread.parent_id)
                     })
                     .cloned();
-                let manage = parent
-                    .as_ref()
-                    .is_some_and(|parent| self.my_permission(guild, Some(parent), MANAGE_THREADS));
-                let owner = thread.owner_id.is_some()
-                    && thread.owner_id == self.stores.current_user.as_ref().map(|me| me.id);
+                let admin = self.thread_admin_facts(guild, &thread, parent.as_ref());
+                let manage = admin.manage;
                 let mut facts = ThreadFacts {
                     unread: self.has_unread_or_mentions(id),
-                    manage,
-                    owner,
                     joined: thread.joined,
                     developer,
                     archived: thread.archived,
                     locked: thread.locked,
-                    forum_post: parent.as_ref().is_some_and(Channel::is_forum),
                     pinned: thread.pinned(),
                     can_send: parent.as_ref().is_some_and(|parent| {
                         self.my_permission(guild, Some(parent), permissions::SEND_MESSAGES)
@@ -5987,7 +6070,7 @@ impl Root {
                     in_split: if parent.as_ref().is_some_and(Channel::is_forum) {
                         self.channel == Some(id) && self.forum_post_in_split_viewport()
                     } else {
-                        self.thread_side.as_ref().is_some_and(|s| s.thread == id)
+                        self.thread_side.as_ref().is_some_and(|s| s.channel == id)
                     },
                     in_full: self.channel == Some(id)
                         && (!parent.as_ref().is_some_and(Channel::is_forum)
@@ -5997,6 +6080,7 @@ impl Root {
                     } else {
                         true
                     },
+                    ..admin
                 };
                 let tags = parent.as_ref().map_or(0, |parent| {
                     usable_tags(&parent.available_tags, manage).len()
@@ -6268,6 +6352,8 @@ impl Root {
                         bot: user.bot,
                         in_guild: false,
                         friend: self.stores.relationships.get(&user.id) == Some(&1),
+                    incoming: self.stores.relationships.get(&user.id)
+                        == Some(&super::friends::RELATIONSHIP_INCOMING),
                         nickname: self.nickname_for(user.id).is_some(),
                         blocked: self.stores.relationships.get(&user.id) == Some(&2),
                         ignored: self.stores.is_ignored(user.id),
@@ -6318,6 +6404,8 @@ impl Root {
                         bot: user.bot,
                         in_guild: false,
                         friend: self.stores.relationships.get(&user.id) == Some(&1),
+                    incoming: self.stores.relationships.get(&user.id)
+                        == Some(&super::friends::RELATIONSHIP_INCOMING),
                         nickname: self.nickname_for(user.id).is_some(),
                         blocked: self.stores.relationships.get(&user.id) == Some(&2),
                         ignored: self.stores.is_ignored(user.id),
@@ -6432,6 +6520,8 @@ impl Root {
                     bot: known.bot,
                     in_guild: guild.is_some(),
                     friend: self.stores.relationships.get(&user) == Some(&1),
+                    incoming: self.stores.relationships.get(&user)
+                        == Some(&super::friends::RELATIONSHIP_INCOMING),
                     nickname: self.nickname_for(user).is_some(),
                     blocked: self.stores.relationships.get(&user) == Some(&2),
                     ignored: self.stores.is_ignored(user),
@@ -6511,6 +6601,8 @@ impl Root {
                     bot: known.bot,
                     in_guild: guild.is_some(),
                     friend: self.stores.relationships.get(&user) == Some(&1),
+                    incoming: self.stores.relationships.get(&user)
+                        == Some(&super::friends::RELATIONSHIP_INCOMING),
                     nickname: self.nickname_for(user).is_some(),
                     blocked: self.stores.relationships.get(&user) == Some(&2),
                     ignored: self.stores.is_ignored(user),
@@ -6623,7 +6715,39 @@ impl Root {
                 rows
             }
         };
-        let items = self.adjust_menu_rows(target, items);
+        let mut items = self.adjust_menu_rows(target, items);
+        if self.native_tabs_enabled() {
+            if matches!(target, Target::Guild(_) | Target::Dm(_) | Target::Thread(_)) {
+                items.insert(
+                    0,
+                    Entry::Row(Row::new(Act::OpenInNewTab, dc_intl::t("5Qo0S6"))),
+                );
+            }
+            for item in &mut items {
+                if let Entry::Row(row) = item {
+                    if let Target::ChannelTab(id) = target {
+                        row.disabled |= match row.act {
+                            Act::CloseChannelTab => self.channel_tabs.tabs.len() <= 1,
+                            Act::CloseOtherChannelTabs => !self
+                                .channel_tabs
+                                .tabs
+                                .iter()
+                                .any(|t| t.id != id && !t.pinned),
+                            Act::CloseChannelTabsRight => !self
+                                .channel_tabs
+                                .tabs
+                                .iter()
+                                .skip_while(|t| t.id != id)
+                                .skip(1)
+                                .any(|t| !t.pinned),
+                            _ => false,
+                        };
+                    } else if row.act == Act::OpenInNewTab && self.channel_tabs.full() {
+                        row.disabled = true;
+                    }
+                }
+            }
+        }
         // Not in the pinned client: CopyUserURLs' row (`plugin_hooks.rs`).
         let user_url = match target {
             Target::User { user, .. } | Target::OverlayUser { user, .. } => Some(user),
@@ -6695,7 +6819,12 @@ impl Root {
             let _ = self.hover_popout.set_pinned(owner, true);
         }
         self.menu_scroll.set_offset(gpui::point(px(0.), px(0.)));
-        let at = flip_above(at, menu_height(&items), self.viewport.1);
+        // The settings footer's More menu is anchored by its bottom already (`position: "top"`).
+        let at = if target == Target::SettingsFooterMore {
+            at
+        } else {
+            flip_above(at, menu_height(&items), self.viewport.1)
+        };
         self.context.open = Some(Open {
             target,
             at,
@@ -7187,7 +7316,9 @@ impl Root {
                 self.open_review_db_modal(guild, name, cx);
             }
             (Act::PluginBookmarkChannel, Target::Channel(channel)) => {
-                if let Some(acc) = self.stores.current_user.as_ref().map(|u| u.id) {
+                if self.desktop_tabs_enabled
+                    && let Some(acc) = self.stores.current_user.as_ref().map(|u| u.id)
+                {
                     let gid = self.guild_of_channel(channel);
                     super::plugin_hooks::channel_tabs::open_channel_in_new_tab(
                         acc, gid, channel, true,
@@ -7452,6 +7583,9 @@ impl Root {
                         cx,
                     );
                 }
+            }
+            (Act::SortEmoji(order), Target::PickerSort) => {
+                self.set_picker_sort(order, window, cx);
             }
             (Act::FavoriteExpression, Target::PickerEmoji) => {
                 if let Some(item) = self.context.picker_emoji.take() {
@@ -7909,17 +8043,15 @@ impl Root {
             (Act::Ban, Target::MemberApplication { guild, user }) => {
                 self.open_member_action(super::member_actions::Kind::Ban, guild, user, window, cx);
             }
-            (Act::PinChannelTab, Target::ChannelTab(tab_id)) => {
-                self.channel_tabs.toggle_pin(tab_id);
+            (Act::PinChannelTab, Target::ChannelTab(id)) => self.pin_desktop_tab(Some(id), cx),
+            (Act::CloseChannelTab, Target::ChannelTab(id)) => {
+                self.close_desktop_tab(Some(id), super::desktop_tabs::Close::One, cx)
             }
-            (Act::CloseChannelTab, Target::ChannelTab(tab_id)) => {
-                if let Some(next) = self.channel_tabs.close_tab(tab_id) {
-                    if let Some(guild) = next.guild_id {
-                        self.select(guild, Some(next.channel_id));
-                    } else {
-                        self.select_home(Some(next.channel_id));
-                    }
-                }
+            (Act::CloseOtherChannelTabs, Target::ChannelTab(id)) => {
+                self.close_desktop_tab(Some(id), super::desktop_tabs::Close::Others, cx)
+            }
+            (Act::CloseChannelTabsRight, Target::ChannelTab(id)) => {
+                self.close_desktop_tab(Some(id), super::desktop_tabs::Close::Right, cx)
             }
             (Act::ReportStage, Target::OverlayVoiceChannel(channel)) => {
                 self.open_report_stage(channel, cx);
@@ -8194,6 +8326,8 @@ impl Root {
                     | Target::PickerSound
                     | Target::DmListMore
                     | Target::GdmCleanupSort
+                    | Target::PickerSort
+                    | Target::SettingsFooterMore
                     | Target::BadgeCustomization { .. }
                     | Target::GameShopSku
                     | Target::Image
@@ -8235,19 +8369,11 @@ impl Root {
                     open.confirm_delete = true;
                 }
             }
-            // Module 307623 opens the "Delete Thread" confirmation (894533); the request goes only from its button.
             (Act::DeleteChannel, Target::Thread(thread)) => {
-                let name = self
-                    .stores
-                    .guilds
-                    .iter()
-                    .find_map(|guild| guild.threads.iter().find(|known| known.id == thread))
-                    .map(|known| known.name.clone())
-                    .unwrap_or_default();
-                self.ask_destructive(
-                    super::destructive::Pending::delete_thread(thread, &name),
-                    cx,
-                );
+                if let Some((action, name)) = self.thread_removal(thread) {
+                    let pending = super::destructive::Pending::delete_thread(thread, name, action);
+                    self.ask_destructive(pending, cx);
+                }
             }
             (Act::Duplicate, Target::Channel(channel)) => {
                 if let Some(guild) = self.guild_of_channel(channel)
@@ -8378,7 +8504,7 @@ impl Root {
                 self.open_channel_full_view(channel, cx);
             }
             (Act::ThreadJumpToTop, Target::Thread(thread)) => {
-                if let Some(side) = self.thread_side.as_ref().filter(|s| s.thread == thread)
+                if let Some(side) = self.thread_side.as_ref().filter(|s| s.channel == thread)
                     && !self.stores.window(thread).has_more_before
                 {
                     side.list.scroll_to(gpui::ListOffset {
@@ -8494,6 +8620,10 @@ impl Root {
                 }
             }
             (Act::CleanUpGdms, Target::DmListMore) => self.open_gdm_cleanup(cx),
+            (
+                Act::FooterChangelog | Act::FooterAcknowledgements | Act::FooterSupport,
+                Target::SettingsFooterMore,
+            ) => self.run_footer_more(act, cx),
             (Act::GdmSortNewest | Act::GdmSortOldest, Target::GdmCleanupSort) => {
                 if let Some(open) = self.gdm_cleanup.as_mut() {
                     open.newest_first = act == Act::GdmSortNewest;
@@ -8532,8 +8662,26 @@ impl Root {
                 | Target::OverlayUser { user, .. }
                 | Target::InventoryAuthor { user },
             ) => {
-                self.close_inventory_popout();
+                // 243949: the activity popout's Profile row lets the card go (`onAction`, 315246 `k = O`), then
+                // `POPOUT_CLOSE` reaches the popout as its close request.
+                if matches!(target, Target::InventoryAuthor { .. }) {
+                    self.release_inventory_popout(cx);
+                    self.request_close_inventory_popout(cx);
+                } else {
+                    self.close_inventory_popout();
+                }
                 self.open_full_profile(user, window, cx)
+            }
+            (Act::ViewGameProfile, Target::InventoryAuthor { .. }) => {
+                // `J(t), k?.()`: the game profile opens and the activity popout lets go.
+                if let Some(app) = self.inventory_menu_game_profile() {
+                    self.open_inventory_game_profile(app, cx);
+                }
+            }
+            (Act::CopyApplicationId, Target::InventoryAuthor { .. }) => {
+                if let Some(app) = self.inventory_menu_application() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(app));
+                }
             }
             (Act::Profile | Act::Message, Target::Dm(channel)) => {
                 let user = self
@@ -8745,9 +8893,10 @@ impl Root {
                         }
                         super::live_activity::ActivityMenuAction::InviteToListen {
                             target_user,
+                            session_id,
                             party_id,
                         } => {
-                            self.send_activity_invite(target_user, None, 3, None, party_id, cx);
+                            self.send_listen_invite(target_user, session_id, party_id, cx);
                         }
                         super::live_activity::ActivityMenuAction::Join {
                             user_id,
@@ -8806,12 +8955,15 @@ impl Root {
                 }
             }
             (Act::Message, Target::User { user, .. }) => self.open_dm_with(user, cx),
+            // Module 803664: `addRelationship` with the menu's location, an accept included (no stranger check).
             (Act::AddFriend, Target::User { user, .. } | Target::OverlayUser { user, .. }) => {
-                self.set_relationship(user, Some(4), cx)
+                self.put_relationship(user, super::relationship_write::location::CONTEXT_MENU);
+                cx.notify();
             }
             (Act::AddFriend, Target::Dm(channel) | Target::OverlayDm(channel)) => {
                 if let Some(user) = self.dm_user(channel) {
-                    self.set_relationship(user, Some(4), cx);
+                    self.put_relationship(user, super::relationship_write::location::CONTEXT_MENU);
+                    cx.notify();
                 }
             }
             (Act::RemoveFriend, Target::User { user, .. } | Target::OverlayUser { user, .. }) => {
@@ -8920,7 +9072,7 @@ impl Root {
             }
             (Act::DisableVideo, Target::User { user, .. } | Target::OverlayUser { user, .. }) => {
                 let disabled = !super::call_menus::video_disabled(user);
-                super::call_menus::set_video_disabled(user, disabled);
+                self.set_video_disabled(user, disabled);
             }
             (
                 Act::StageSpeak | Act::StageInvite | Act::StageLeave | Act::StageMoveToAudience,
@@ -9057,25 +9209,46 @@ impl Root {
                 }
                 _ => {}
             },
-            // Module 687340 (`5Qo0S6`): opens the channel in a new `ChannelTabsStore` tab and selects it.
-            (Act::OpenInNewTab, Target::Channel(id)) => {
+            (Act::OpenInNewTab, Target::Guild(guild)) => {
+                let channel = self.last_channel_of(guild);
+                self.new_desktop_tab(
+                    super::history::Route {
+                        guild: Some(guild),
+                        channel,
+                        ..Default::default()
+                    },
+                    false,
+                    cx,
+                );
+            }
+            (Act::OpenInNewTab, Target::Channel(id) | Target::Dm(id) | Target::Thread(id)) => {
                 let guild = self.guild_of_channel(id);
-                self.channel_tabs.open_channel(guild, id);
-                let mut auto_switch = true;
-                if let Some(acc) = self.stores.current_user.as_ref().map(|u| u.id)
+                if self.native_tabs_enabled() {
+                    self.new_desktop_tab(
+                        super::history::Route {
+                            guild,
+                            channel: Some(id),
+                            ..Default::default()
+                        },
+                        false,
+                        cx,
+                    );
+                } else if let Some(acc) = self.stores.current_user.as_ref().map(|u| u.id)
+                    && self.desktop_tabs_enabled
                     && super::plugin_hooks::channel_tabs::config().is_some()
                 {
-                    auto_switch = super::plugin_hooks::channel_tabs::open_channel_in_new_tab(
+                    if super::plugin_hooks::channel_tabs::open_channel_in_new_tab(
                         acc, guild, id, false,
-                    );
-                }
-                if auto_switch {
-                    if let Some(gid) = guild {
-                        self.guild = Some(gid);
+                    ) {
+                        if let Some(guild) = guild {
+                            self.select(guild, Some(id));
+                        } else {
+                            self.select_home(Some(id));
+                        }
+                        self.request_images();
                     }
-                    self.channel = Some(id);
+                    cx.notify();
                 }
-                cx.notify();
             }
             // Pinning also opts the channel in (`jA` of module 816662); unpinning only clears the pin.
             (Act::PinChannel, Target::Channel(id)) => {
@@ -9459,7 +9632,7 @@ impl Root {
                 Target::Guild(guild) => self
                     .server_settings_submenu_pages(guild)
                     .into_iter()
-                    .map(|(_, label)| plain(dc_intl::tr(label), false))
+                    .map(|(_, label)| plain(label, false))
                     .collect(),
                 _ => Vec::new(),
             },
@@ -9518,7 +9691,6 @@ impl Root {
                 {
                     let enabled = self
                         .stores
-                        .guild_settings
                         .new_forum_threads_created(guild, id, parent);
                     rows.push(SubRow {
                         label: dc_intl::t("Rkgjph").to_owned(),
@@ -9874,14 +10046,9 @@ impl Root {
                         .nth(index)
                 {
                     match page {
+                        // `transitionToGlobalDiscovery({tab: APPS})` (module 871638).
                         super::server_settings::Page::AppDirectory => {
-                            cx.open_url(&format!(
-                                "https://discord.com/application-directory?guild_id={guild}"
-                            ));
-                        }
-                        super::server_settings::Page::Members => {
-                            self.guild = Some(guild);
-                            self.open_member_view(guild, cx);
+                            self.open_discover(super::discover::Place::Apps, cx);
                         }
                         _ => self.open_server_settings_at(guild, page, cx),
                     }
@@ -10066,7 +10233,6 @@ impl Root {
                     {
                         let enabled = self
                             .stores
-                            .guild_settings
                             .new_forum_threads_created(guild, id, parent);
                         let flags = dc_state::guild_settings::GuildSettingsStore::set_new_forum_threads_flags(
                             self.stores.guild_settings.channel(guild, id).flags,
@@ -10148,6 +10314,10 @@ impl Root {
             .occlude()
             .rounded(px(8.))
             .bg(color("--background-surface-higher"))
+            .when_some(
+                super::theme_interactions::Popup::Menu.surface(),
+                |menu, surface| surface.paint(menu),
+            )
             .border_1()
             .border_color(color(super::settings::client_theme::menu_border()))
             .shadow(vec![super::shadow_high()])
@@ -10186,7 +10356,12 @@ impl Root {
                     .flex_col()
                     .children(rows.into_iter().map(|row| div().flex_none().child(row))),
             )
-            .child(super::menu::menu_scrollbar(self.menu_scroll.clone()));
+            .child(super::menu::menu_scrollbar(self.menu_scroll.clone()))
+            // The activity popout's "..." menu is a portal of the popout: the pointer over it stays on the card. Last,
+            // so no part of the menu hides it from the pointer.
+            .when(matches!(target, Target::InventoryAuthor { .. }), |d| {
+                d.child(self.inventory_child_probe(cx))
+            });
         let menu_body = if let Some(owner) = open.hover_owner.clone() {
             self.hover_popout_region(owner, super::hover_popout::Region::Submenu, menu_card, cx)
                 .into_any_element()
@@ -10195,13 +10370,12 @@ impl Root {
         };
         let menu = deferred(
             anchored()
-                .anchor(
-                    if matches!(target, Target::InventoryFeed | Target::AppDirectory(_)) {
-                        gpui::Anchor::TopRight
-                    } else {
-                        gpui::Anchor::TopLeft
-                    },
-                )
+                .anchor(match target {
+                    Target::InventoryFeed | Target::AppDirectory(_) => gpui::Anchor::TopRight,
+                    // `position: "top", align: "center"`: the menu's bottom centre sits on the point.
+                    Target::SettingsFooterMore => gpui::Anchor::BottomCenter,
+                    _ => gpui::Anchor::TopLeft,
+                })
                 .position(open.at)
                 // member-menu/user-guild, self-guild: a menu that would pass the right edge opens to the left of the
                 // pointer (right edge at the pointer); vertically it keeps 8px from the window.
@@ -10557,6 +10731,10 @@ impl Root {
                         .border_1()
                         .border_color(color(super::settings::client_theme::menu_border()))
                         .bg(color("--background-surface-higher"))
+                        .when_some(
+                            super::theme_interactions::Popup::Menu.surface(),
+                            |menu, surface| surface.paint(menu),
+                        )
                         .shadow(vec![super::shadow_high()])
                         .p(px(8.))
                         .flex()
@@ -10960,12 +11138,7 @@ impl super::Root {
                         Act::PluginSidebarChatOpen,
                         "Open Sidebar Chat",
                     )));
-                    let existing_dm = self
-                        .stores
-                        .private_channels
-                        .iter()
-                        .find(|dm| dm.recipients == [user])
-                        .map(|dm| dm.id);
+                    let existing_dm = self.dm_channel_for_user(user);
                     let open =
                         existing_dm.is_some_and(super::plugin_hooks::sidebar_chat::has_popout_open);
                     items.push(Entry::Row(Row::new(
@@ -11067,7 +11240,8 @@ impl super::Root {
                         )
                     });
                 let vcl = is_voice && super::plugin_hooks::voice_channel_log::on();
-                let ct = super::plugin_hooks::channel_tabs::config().is_some();
+                let ct = self.desktop_tabs_enabled
+                    && super::plugin_hooks::channel_tabs::config().is_some();
                 let sc = super::plugin_hooks::sidebar_chat::on();
                 if vcl || ct || sc {
                     items.push(Entry::Separator);
@@ -11198,6 +11372,19 @@ fn resolve_context_user(
 mod tests {
 
     use super::Act;
+
+    #[test]
+    fn a_pending_incoming_request_reads_accept_friend_request() {
+        let incoming = super::UserFacts { incoming: true, ..Default::default() };
+        let row = super::add_friend_row(&incoming);
+        assert_eq!(row.act, Act::AddFriend);
+        assert_eq!(row.label, dc_intl::tr("Accept Friend Request"));
+        assert!(!row.disabled);
+        let stranger = super::add_friend_row(&super::UserFacts::default());
+        assert_eq!(stranger.label, dc_intl::tr("Add Friend"));
+        let blocked = super::UserFacts { incoming: true, blocked: true, ..Default::default() };
+        assert!(super::add_friend_row(&blocked).disabled);
+    }
 
     #[test]
     fn act_list_is_complete() {
@@ -11796,6 +11983,90 @@ mod tests {
         assert!(!shown.contains(&"Lock Thread".to_owned()));
         assert!(shown.contains(&"Leave Thread".to_owned()));
         assert!(!shown.contains(&"Pin Post".to_owned()));
+        assert!(!shown.contains(&"Delete Thread".to_owned()));
+    }
+
+    #[test]
+    fn deletion_targets_respect_thread_permissions_and_forum_replies() {
+        use ThreadRemoval::*;
+        let owner = ThreadFacts {
+            owner: true,
+            ..ThreadFacts::default()
+        };
+        assert_eq!(owner.removal(), None);
+        assert_eq!(
+            ThreadFacts {
+                manage: true,
+                ..owner
+            }
+            .removal(),
+            Some(Thread)
+        );
+        let post = ThreadFacts {
+            forum_post: true,
+            has_starter: true,
+            ..owner
+        };
+        assert_eq!(post.removal(), Some(OwnUnansweredPost));
+        let replies = ThreadFacts {
+            has_replies: true,
+            ..post
+        };
+        assert_eq!(replies.removal(), Some(OwnStarter));
+        let visible = labels(&thread_items(replies, "x"));
+        assert!(visible.contains(&"Delete Message".to_owned()));
+        assert!(!visible.contains(&"Delete Post".to_owned()));
+        assert_eq!(
+            ThreadFacts {
+                has_starter: false,
+                ..replies
+            }
+            .removal(),
+            None
+        );
+        assert_eq!(
+            ThreadFacts {
+                owner: false,
+                ..replies
+            }
+            .removal(),
+            None
+        );
+        let moderator = ThreadFacts {
+            manage: true,
+            ..replies
+        };
+        assert_eq!(moderator.removal(), Some(Post));
+        assert_eq!(
+            ThreadFacts {
+                inaccessible: true,
+                ..moderator
+            }
+            .removal(),
+            None
+        );
+        let report = ThreadFacts {
+            moderator_report: true,
+            ..moderator
+        };
+        assert_eq!(report.removal(), None);
+        assert_eq!(
+            ThreadFacts {
+                has_starter: false,
+                ..report
+            }
+            .removal(),
+            Some(Post)
+        );
+        assert_eq!(
+            ThreadFacts {
+                has_starter: false,
+                manage: false,
+                ..report
+            }
+            .removal(),
+            None
+        );
     }
 
     #[test]
@@ -12777,22 +13048,6 @@ mod tests {
         ));
         assert!(!without_tabs.iter().any(|l| l == "Open in New Tab"));
 
-        let mut store = ChannelTabsState {
-            enabled: true,
-            ..Default::default()
-        };
-        let first = store.open_channel(Some(1), 100);
-        assert_eq!(store.active_tab_id, Some(first));
-        assert_eq!(store.open_channel(Some(1), 100), first);
-        assert_eq!(store.toggle_pin(first), Some(true));
-        for ch in 101..130 {
-            store.open_channel(Some(1), ch);
-        }
-        assert_eq!(store.tabs.len(), ChannelTabsState::MAX_TABS);
-        assert!(store.tabs.iter().any(|t| t.id == first && t.pinned));
-        let active = store.active_tab_id.unwrap();
-        assert!(store.close_tab(active).is_some());
-        assert_eq!(store.tabs.len(), ChannelTabsState::MAX_TABS - 1);
     }
 
     #[test]
@@ -12874,11 +13129,23 @@ mod tests {
         assert_eq!(menu_aria_label(Target::ChannelTab(1)), Some("Tab actions"));
         assert_eq!(
             labels(&channel_tab_items(false)),
-            vec!["Pin Tab", "-", "Close Tab"]
+            vec![
+                "Pin Tab",
+                "-",
+                "Close Tab",
+                "Close Other Tabs",
+                "Close Tabs to the Right"
+            ]
         );
         assert_eq!(
             labels(&channel_tab_items(true)),
-            vec!["Unpin Tab", "-", "Close Tab"]
+            vec![
+                "Unpin Tab",
+                "-",
+                "Close Tab",
+                "Close Other Tabs",
+                "Close Tabs to the Right"
+            ]
         );
 
         // Module 813407: overlay-channel-context (guild text channel).

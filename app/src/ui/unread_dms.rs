@@ -233,7 +233,11 @@ pub(super) fn render_rail_upper_badge(
 ) -> AnyElement {
     div()
         .absolute()
-        .right(px(right_px))
+        .right(px(if super::horizontal_rail().is_some() {
+            -2.
+        } else {
+            right_px
+        }))
         .top(px(-2.))
         .size(px(20.))
         .rounded_full()
@@ -1252,21 +1256,20 @@ impl Root {
                 div()
                     .relative()
                     .flex_none()
-                    .w(px(72.))
-                    .h(px(40. * pose.height))
+                    .map(|row| {
+                        if super::horizontal_rail().is_some() {
+                            row.w(px(40. * pose.height)).h(px(40.))
+                        } else {
+                            row.w(px(72.)).h(px(40. * pose.height))
+                        }
+                    })
                     .opacity(pose.opacity)
                     .paint_scale(pose.scale, gpui::point(0.5, 0.5))
                     .flex()
                     .justify_center()
                     .children(pill_visible.then(|| {
-                        div()
+                        super::rail_folders::marker(height)
                             .when(probe, |pill| pill.parity("dm-rail-pill"))
-                            .absolute()
-                            .left(px(-4.))
-                            .top(px((40. - height) / 2.))
-                            .w(px(8.))
-                            .h(px(height))
-                            .rounded_r(px(4.))
                             .bg(color("--text-strong"))
                     }))
                     .child(self.with_tip(format!("rail-dm-{id}"), Tip::rail(tip_body), tile, cx))
@@ -1281,7 +1284,11 @@ impl Root {
                     .children(upper_badge.map(|(glyph, bg)| {
                         div()
                             .absolute()
-                            .left(px(38.))
+                            .left(px(if super::horizontal_rail().is_some() {
+                                22.
+                            } else {
+                                38.
+                            }))
                             .top(px(-2.))
                             .size(px(20.))
                             .rounded_full()

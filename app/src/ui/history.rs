@@ -7,7 +7,8 @@ use super::{Root, color};
 use dc_state::Id;
 use gpui::{AnyElement, Context, IntoElement, SharedString, div, prelude::*, px};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub(crate) struct Route {
     pub guild: Option<Id>,
     pub channel: Option<Id>,
@@ -29,7 +30,7 @@ pub(crate) struct Route {
     pub library: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct History {
     back: Vec<Route>,
     forward: Vec<Route>,
@@ -127,7 +128,7 @@ impl Root {
         }
     }
 
-    fn apply_route(&mut self, route: Route, cx: &mut Context<Self>) {
+    pub(super) fn apply_route(&mut self, route: Route, cx: &mut Context<Self>) {
         self.history.replaying = true;
         match route.guild {
             Some(guild) if self.stores.guilds.iter().any(|known| known.id == guild) => {

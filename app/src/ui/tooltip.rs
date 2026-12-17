@@ -70,6 +70,9 @@ pub(super) enum Body {
     /// A quick reaction of the message hover bar (`np` in module 891522): `:name:` in `body-sm/medium` `text-strong`
     /// over the hint in `body-xs/normal` `text-default`, both centred (`emojiTooltipText_V_VY9Q`).
     Emoji(SharedString, SharedString),
+    /// An emoji in a message (module 930101): the rich tooltip of module 683063 with the emoji at 48px as its asset,
+    /// 8px before its name (one line) and `515vjG`.
+    MessageEmoji(super::emoji_popout::Kind),
     /// A profile badge (`ed.A` in module 328464): the art over the eyebrow, the title in the display face and a line
     /// of text, centred in a 200px card. `image` is the key of the art in `Root::images`.
     Badge {
@@ -103,6 +106,13 @@ pub(super) enum Body {
     },
     /// Green confirmation tooltip (`tooltipGreen_3_v8qp`, modules 664343 & 206845): `--green-360` background and white text.
     Green(SharedString),
+    /// The popout over a stream's viewer pile (`P` of module 525788, `stream_viewers.rs`): who watches, as users in
+    /// `channel`. It has no caret; `interactive` rows open the viewer's profile.
+    StreamViewers {
+        channel: Id,
+        viewers: Vec<Id>,
+        interactive: bool,
+    },
 }
 
 /// The line under a super reaction's popout (`burstReactionTooltipPrompt` and `burstReactionTooltipSpacer` of
@@ -222,7 +232,11 @@ impl Tip {
     pub fn rail(body: Body) -> Self {
         Self {
             body,
-            side: Side::Right,
+            side: match super::horizontal_rail() {
+                Some(list) if list.bottom => Side::Top,
+                Some(_) => Side::Bottom,
+                None => Side::Right,
+            },
             spacing: 12.,
             delay: 0,
             shake: (0., 0.),
@@ -235,9 +249,9 @@ impl Tip {
 pub(super) struct Active {
     key: SharedString,
     tip: Tip,
-    anchor: Bounds<Pixels>,
+    pub(super) anchor: Bounds<Pixels>,
     /// The window whose element it belongs to (`anchor` is in that window's coordinates); `None` is the main window.
-    window: Option<WindowId>,
+    pub(super) window: Option<WindowId>,
 }
 
 impl Active {
@@ -266,21 +280,18 @@ impl Active {
     }
 }
 
-/// Whether a window's tooltip layer draws a tooltip that belongs to the window `tip`. `layer` is the window drawing
-/// (`None` for the main window) and `popout` the popped-out call window, if open: that window draws only its own
-/// tooltips, and the main window every other one, so a tooltip shows in the window that was hovered and nowhere else.
-/// (A tooltip of the popped-out window is dropped when the window closes.)
-pub(super) fn drawn_in(
-    tip: Option<WindowId>,
-    layer: Option<WindowId>,
-    popout: Option<WindowId>,
-) -> bool {
-    let popped = popout.is_some() && tip == popout;
-    if layer.is_some() && layer == popout {
-        popped
-    } else {
-        !popped
-    }
+/// Anchors are window-local. Only owner-placed tooltips without an explicit
+/// window default to the main view. An overlay is a separate window too.
+fn drawn_in(tip: Option<WindowId>, layer: WindowId, main: bool) -> bool {
+    tip.map_or(main, |owner| owner == layer)
+}
+
+/// Timer identity is per hover, even when the same button is re-entered.
+pub(super) struct Pending {
+    pub(super) key: SharedString,
+    pub(super) window: WindowId,
+    /// Where the target is, when the caller knew it.
+    pub(super) anchor: Option<Bounds<Pixels>>,
 }
 
 /// Where the box goes around its target, pushed along the target's edge to stay in the viewport.
@@ -561,7 +572,16 @@ fn caret_colored(side: Side, fill: &'static str, stroke: Option<&'static str>) -
         // The fill matches the body's plain `background-color`, opaque under a colour theme.
         .child(layer(
             "icons/tooltip_caret_fill.svg",
-            super::settings::client_theme::solid(fill),
+            if fill == "--background-surface-high" {
+                super::theme_interactions::Popup::Tooltip
+                    .surface()
+                    .map_or_else(
+                        || super::settings::client_theme::solid(fill),
+                        |surface| surface.fill,
+                    )
+            } else {
+                super::settings::client_theme::solid(fill)
+            },
         ))
         .children(stroke.map(|s| layer("icons/tooltip_caret_stroke.svg", color(s))))
 }
@@ -580,6 +600,10 @@ fn frame_unbounded() -> gpui::Div {
         .bg(super::settings::client_theme::solid(
             "--background-surface-high",
         ))
+        .when_some(
+            super::theme_interactions::Popup::Tooltip.surface(),
+            |panel, surface| surface.paint(panel),
+        )
         .shadow(vec![super::shadow_high()])
         .font_family(SANS)
         .font_features(kerning())
@@ -724,6 +748,9 @@ impl Root {
                     return;
                 }
                 let window = window.window_handle().window_id();
+                if *inside && this.selection.borrow().is_dragging() {
+                    return;
+                }
                 if let Some(timing) = tip.hold {
                     this.hover_held_tip(hovered.clone(), &tip, timing, *inside, window, cx);
                     cx.notify();
@@ -732,40 +759,26 @@ impl Root {
                 let menu_open = this.menu_open_for_tips();
                 if *inside && !menu_open && tip.delay > 0 {
                     // The tooltip opens once the pointer has stayed; leaving or pressing first cancels it.
-                    this.tip_pending = Some(hovered.clone());
-                    let (key, tip, wait) = (hovered.clone(), tip.clone(), tip.delay);
-                    cx.spawn(async move |this, cx| {
-                        cx.background_executor()
-                            .timer(std::time::Duration::from_millis(wait))
-                            .await;
-                        let _ = this.update(cx, |this, cx| {
-                            if this.tip_pending.as_ref() != Some(&key)
-                                || this.menu.is_some()
-                                || this.context.open.is_some()
-                                || this.rail_folders.menu.is_some()
-                            {
-                                this.tip_pending = None;
-                                return;
-                            }
-                            this.tip_pending = None;
-                            let anchor = this.tip_anchors.borrow().get(&key).copied();
-                            this.tip = anchor.map(|anchor| {
-                                Active::new(key.clone(), tip.clone(), anchor).in_window(window)
-                            });
-                            cx.notify();
-                        });
-                    })
-                    .detach();
+                    this.delay_tip(hovered.clone(), tip.clone(), window, None, cx);
                 } else if *inside && !menu_open {
+                    this.tip_pending = None;
                     let anchor = this.tip_anchors.borrow().get(&hovered).copied();
                     this.tip = anchor.map(|anchor| {
                         Active::new(hovered.clone(), tip.clone(), anchor).in_window(window)
                     });
                 } else {
-                    if this.tip_pending.as_ref() == Some(&hovered) {
+                    if this
+                        .tip_pending
+                        .as_ref()
+                        .is_some_and(|tip| tip.key == hovered && tip.window == window)
+                    {
                         this.tip_pending = None;
                     }
-                    if this.tip.as_ref().is_some_and(|tip| tip.key == hovered) {
+                    if this
+                        .tip
+                        .as_ref()
+                        .is_some_and(|tip| tip.key == hovered && tip.window == Some(window))
+                    {
                         this.tip = None;
                     }
                 }
@@ -781,6 +794,76 @@ impl Root {
                 this.tip_inner_hover = false;
                 cx.notify();
             }))
+    }
+
+    /// A timer from a previous hover must neither open over another window
+    /// nor cancel the next hover's timer.
+    pub(super) fn delay_tip(
+        &mut self,
+        key: SharedString,
+        tip: Tip,
+        window: WindowId,
+        anchor: Option<Bounds<Pixels>>,
+        cx: &mut Context<Self>,
+    ) {
+        let request = std::rc::Rc::new(Pending {
+            key: key.clone(),
+            window,
+            anchor,
+        });
+        self.tip_pending = Some(request.clone());
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(tip.delay))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if !this
+                    .tip_pending
+                    .as_ref()
+                    .is_some_and(|current| std::rc::Rc::ptr_eq(current, &request))
+                {
+                    return;
+                }
+                this.tip_pending = None;
+                if this.menu_open_for_tips() || this.selection.borrow().is_dragging() {
+                    return;
+                }
+                let anchor = anchor.or_else(|| this.tip_anchors.borrow().get(&key).copied());
+                this.tip = anchor.map(|anchor| Active::new(key, tip, anchor).in_window(window));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The main window lost focus. Invalidate held and delayed triggers as
+    /// well as any fading frames that could outlive the window's last draw.
+    pub(super) fn dismiss_tips_on_blur(&mut self) {
+        self.tip = None;
+        self.tip_pending = None;
+        self.tip_hover.dismiss();
+        self.tip_inner_hover = false;
+        TIPS.with(|tips| tips.borrow_mut().clear());
+    }
+
+    /// An auxiliary window is closing or going back to the game.
+    pub(super) fn drop_tips_of(&mut self, window: WindowId) {
+        if self
+            .tip_pending
+            .as_ref()
+            .is_some_and(|tip| tip.window == window)
+        {
+            self.tip_pending = None;
+        }
+        if self
+            .tip
+            .as_ref()
+            .is_some_and(|tip| tip.window == Some(window))
+        {
+            self.tip = None;
+            self.tip_hover.dismiss();
+            self.tip_inner_hover = false;
+        }
     }
 
     /// Whether a menu is open, which keeps tooltips from opening.
@@ -1073,6 +1156,31 @@ impl Root {
                     )
                     .into_any_element()
             }
+            Body::MessageEmoji(kind) => frame()
+                .max_w(px(272.))
+                .gap(px(8.))
+                .items_center()
+                .text_size(px(14.))
+                .line_height(px(18.))
+                .child(self.emoji_picture(kind))
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .truncate()
+                                .font_weight(FontWeight(500.))
+                                .child(kind.label()),
+                        )
+                        .child(
+                            div()
+                                .text_color(color("--text-subtle"))
+                                .child(dc_intl::t("515vjG")),
+                        ),
+                )
+                .into_any_element(),
             Body::Emoji(name, hint) => frame()
                 .flex_col()
                 .text_center()
@@ -1118,6 +1226,10 @@ impl Root {
                     .bg(super::settings::client_theme::solid(
                         "--background-surface-high",
                     ))
+                    .when_some(
+                        super::theme_interactions::Popup::Tooltip.surface(),
+                        |panel, surface| surface.paint(panel),
+                    )
                     .shadow(vec![super::shadow_high()])
                     .font_family(SANS)
                     .font_features(kerning())
@@ -1207,6 +1319,11 @@ impl Root {
                         .child(name.clone()),
                 )
                 .into_any_element(),
+            Body::StreamViewers {
+                channel,
+                viewers,
+                interactive,
+            } => self.stream_viewers_popout(*channel, viewers, *interactive)?,
             Body::Reaction {
                 emoji,
                 fetch_key,
@@ -1377,6 +1494,10 @@ impl Root {
                     .bg(super::settings::client_theme::solid(
                         "--background-surface-high",
                     ))
+                    .when_some(
+                        super::theme_interactions::Popup::Tooltip.surface(),
+                        |panel, surface| surface.paint(panel),
+                    )
                     .shadow(vec![super::shadow_border(), super::shadow_high()])
                     .font_family(SANS)
                     .font_features(kerning())
@@ -1457,32 +1578,7 @@ impl Root {
     /// of that spring fades the body and caret, and its scale is painted about the body's centre (`Placed`). Under
     /// reduced motion the
     /// official `from` and `leave` keep scale 1 and still fade, which is what this does.
-    pub(super) fn tip_layer(&self) -> Vec<AnyElement> {
-        self.tip_layer_in(None)
-    }
-
-    /// The window the call is popped out to, if it is.
-    fn popout_window(&self) -> Option<WindowId> {
-        self.vv
-            .popout
-            .map(|handle| gpui::AnyWindowHandle::from(handle).window_id())
-    }
-
-    /// A window is closing: its tooltip goes with it.
-    pub(super) fn drop_tips_of(&mut self, window: WindowId) {
-        if self
-            .tip
-            .as_ref()
-            .is_some_and(|tip| tip.window == Some(window))
-        {
-            self.tip = None;
-            self.tip_pending = None;
-        }
-    }
-
-    /// The tooltips of the window `layer` (`None` for the main window): those whose element was hovered there.
-    pub(super) fn tip_layer_in(&self, layer: Option<WindowId>) -> Vec<AnyElement> {
-        let popout = self.popout_window();
+    pub(super) fn tip_layer_in(&self, layer: WindowId, main: bool) -> Vec<AnyElement> {
         let frames: Vec<(Active, f32)> = TIPS.with(|tips| {
             let mut tips = tips.borrow_mut();
             let wanted = self.tip.as_ref();
@@ -1516,7 +1612,7 @@ impl Root {
         });
         frames
             .into_iter()
-            .filter(|(active, _)| drawn_in(active.window, layer, popout))
+            .filter(|(active, _)| drawn_in(active.window, layer, main))
             .filter_map(|(active, progress)| {
                 let body = self.tip_body(&active.tip.body)?;
                 let opacity = progress.clamp(0., 1.);
@@ -1539,7 +1635,10 @@ impl Root {
                 } else {
                     body.into_any_element()
                 };
-                let has_caret = !matches!(active.tip.body, Body::Reaction { .. });
+                let has_caret = !matches!(
+                    active.tip.body,
+                    Body::Reaction { .. } | Body::StreamViewers { .. }
+                );
                 let is_green = matches!(active.tip.body, Body::Green(_));
                 let caret = div()
                     .when(has_caret, |this| {
@@ -1564,7 +1663,10 @@ impl Root {
                             0.95 + 0.05 * progress
                         },
                         shake: active.tip.shake,
-                        inverted: None,
+                        // The viewers popout turns to the other side where its own has no room (module 265872
+                        // `autoInvert`); it has no caret to turn with it.
+                        inverted: matches!(active.tip.body, Body::StreamViewers { .. })
+                            .then(|| div().into_any_element()),
                         flipped: false,
                     })
                     .with_priority(230)
@@ -1587,19 +1689,18 @@ mod tests {
 
     #[test]
     fn a_tooltip_shows_in_the_window_that_was_hovered_and_nowhere_else() {
-        let main = Some(WindowId::from(1));
-        let popout = Some(WindowId::from(2));
-        // Hovered in the popped-out call window: only that window's layer draws it.
-        assert!(drawn_in(popout, popout, popout));
-        assert!(!drawn_in(popout, None, popout));
-        // Hovered in the main window, or placed by its owner there: only the main layer.
-        for tip in [main, None] {
-            assert!(drawn_in(tip, None, popout));
-            assert!(!drawn_in(tip, popout, popout));
+        let main = WindowId::from(1);
+        let popout = WindowId::from(2);
+        let overlay = WindowId::from(3);
+        let debug = WindowId::from(4);
+        let windows = [main, popout, overlay, debug];
+        for layer in windows {
+            for owner in windows {
+                assert_eq!(drawn_in(Some(owner), layer, layer == main), owner == layer);
+            }
+            assert_eq!(drawn_in(None, layer, layer == main), layer == main);
+            assert!(!drawn_in(Some(WindowId::from(5)), layer, layer == main));
         }
-        // Without a popped-out window everything is the main window's.
-        assert!(drawn_in(main, None, None));
-        assert!(drawn_in(None, None, None));
     }
 
     fn anchor() -> Bounds<gpui::Pixels> {

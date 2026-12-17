@@ -31,6 +31,8 @@ pub(super) const GUILD_INSTALL: u64 = 0;
 /// The nonce of a grant the client asks for itself, with a redirect URI, whose answered location goes back to the one
 /// who asked (610056's `callback`) instead of an activity: `caller-<who>`.
 pub(super) const CALLER: &str = "caller-";
+/// The nonce prefix of a flow opened from a clicked link (`next_link_nonce`).
+const LINK: &str = "link-";
 pub(super) const USER_INSTALL: u64 = 1;
 /// `APPLICATIONS_COMMANDS` and `BOT`, the scopes that need a server chosen in a guild install.
 const COMMANDS: &str = "applications.commands";
@@ -38,6 +40,8 @@ const BOT: &str = "bot";
 const WEBHOOK: &str = "webhook.incoming";
 /// Application flag bit 33, `PARENT`: the application's terms apply to all its games (`G.t`).
 const PARENT_FLAG: u64 = 1 << 33;
+/// Application flag bit 30, `PARTNER`: the install type step labels the application Partner (`b7` of 735991).
+const PARTNER_FLAG: u64 = 1 << 30;
 /// The sentinel at the end of the content counts as seen this close to the end of the scroll (measured: the sentinel
 /// sits 701px into the content of the golden's 739px, whose viewport is 445px; 294 - 256 = 38, one pixel is the
 /// sentinel's own height).
@@ -60,6 +64,8 @@ pub(super) struct Args {
     pub channel_id: Option<String>,
     pub prompt: Option<String>,
     pub integration_type: Option<u64>,
+    /// `disable_guild_select`: a link that names its server can lock the server select on it.
+    pub disable_guild_select: bool,
 }
 
 fn text_of(value: &Value) -> Option<String> {
@@ -113,6 +119,7 @@ pub(super) fn parse_args(args: &Value) -> Result<Args, (u32, String)> {
         channel_id: text_of(&args["channel_id"]),
         prompt: text_of(&args["prompt"]),
         integration_type: text_of(&args["integration_type"]).and_then(|text| text.parse().ok()),
+        disable_guild_select: false,
     })
 }
 
@@ -173,13 +180,20 @@ fn query(pairs: &[(&str, Option<String>)]) -> String {
         .join("&")
 }
 
+/// The `response_type` of a request, left out when it has none: a link without one (a bot invite) sends none, as
+/// `qY` and `Gq` leave an undefined one out of the query. `code` without a `redirect_uri` is refused ("Missing
+/// \"redirect_uri\" in request.").
+fn response_type(args: &Args) -> Option<String> {
+    Some(args.response_type.clone()).filter(|kind| !kind.is_empty())
+}
+
 /// `qY` (716965): the GET the modal's data comes from. `scopes` are the request's, unfiltered.
 pub(super) fn authorize_get_route(args: &Args, integration: u64) -> String {
     format!(
         "/oauth2/authorize?{}",
         query(&[
             ("client_id", Some(args.client_id.clone())),
-            ("response_type", Some(args.response_type.clone())),
+            ("response_type", response_type(args)),
             ("redirect_uri", args.redirect_uri.clone()),
             ("code_challenge", args.code_challenge.clone()),
             ("code_challenge_method", args.code_challenge_method.clone()),
@@ -197,7 +211,7 @@ pub(super) fn authorize_post_route(args: &Args, requested: &[String]) -> String 
         "/oauth2/authorize?{}",
         query(&[
             ("client_id", Some(args.client_id.clone())),
-            ("response_type", Some(args.response_type.clone())),
+            ("response_type", response_type(args)),
             ("redirect_uri", args.redirect_uri.clone()),
             ("code_challenge", args.code_challenge.clone()),
             ("code_challenge_method", args.code_challenge_method.clone()),
@@ -266,12 +280,90 @@ pub(super) fn reply_from_location(location: &str) -> Result<Value, (u32, String)
     }
 }
 
+/// Where a POST's `location` takes a flow opened from a link (`tt` of 610056).
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum After {
+    /// A Discord `/oauth2/authorized` page: the success view.
+    Authorized,
+    /// A Discord `/oauth2/error` page: its `error_description`, else its `error`, else the generic message (`None`).
+    Error(Option<String>),
+    /// A Discord error page after Cancel: nothing to show.
+    Closed,
+    /// Any other `http`/`https` location: it opens in the browser.
+    Browser(String),
+    /// Anything else (another scheme): never opened, shown as an error in the modal. An application can register any
+    /// `redirect_uri`.
+    Refused,
+}
+
+/// The scheme, host and path of a URL; the host without its user info or port, lowercase.
+fn url_parts(url: &str) -> Option<(String, String, String)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    let host = host
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let path = tail.split(['?', '#']).next().unwrap_or_default();
+    let path = if path.is_empty() { "/" } else { path };
+    Some((scheme.to_ascii_lowercase(), host, path.to_owned()))
+}
+
+/// `isDiscordHostname`: discord.com, discordapp.com and any of their subdomains (not discordmerch.com).
+pub(super) fn is_discord_host(host: &str) -> bool {
+    ["discord.com", "discordapp.com"].iter().any(|root| {
+        host == *root
+            || host
+                .strip_suffix(root)
+                .is_some_and(|sub| sub.ends_with('.'))
+    })
+}
+
+/// `tt` of 610056: what a link's flow does with the `location` its POST answered, `canceled` after Cancel.
+pub(super) fn after_post(location: &str, canceled: bool) -> After {
+    let Some((scheme, host, path)) = url_parts(location) else {
+        return After::Refused;
+    };
+    if scheme != "http" && scheme != "https" {
+        return After::Refused;
+    }
+    if is_discord_host(&host) {
+        if path == "/oauth2/authorized" {
+            return After::Authorized;
+        }
+        if path.starts_with("/oauth2/error") {
+            if canceled {
+                return After::Closed;
+            }
+            let params = location_params(location);
+            let get = |name: &str| {
+                params
+                    .iter()
+                    .find(|(key, _)| key == name)
+                    .map(|(_, value)| value.clone())
+            };
+            return After::Error(get("error_description").or_else(|| get("error")));
+        }
+    }
+    After::Browser(location.to_owned())
+}
+
 /// What the close button, Escape and a dismissed error tell the SDK (`onCloseCallback` in `Dm`).
 pub(super) fn cancel_reply() -> Result<Value, (u32, String)> {
     Err((
         sdk::code::OAUTH2_ERROR,
         "User cancelled authorization".to_owned(),
     ))
+}
+
+/// Whether an activity's `AUTHORIZE` may use `nonce`: never the prefix of a flow the client opens itself (a link's
+/// `link-`, a caller's `caller-`), so a late POST answer of that flow can never be routed to the activity, nor the
+/// activity's answer to a caller.
+pub(super) fn activity_nonce_allowed(nonce: &str) -> bool {
+    !nonce.starts_with(LINK) && !nonce.starts_with(CALLER)
 }
 
 fn percent_decode(text: &str) -> String {
@@ -308,6 +400,257 @@ pub(super) fn location_params(location: &str) -> Vec<(String, String)> {
         .filter_map(|pair| pair.split_once('='))
         .map(|(name, value)| (percent_decode(name), percent_decode(value)))
         .collect()
+}
+
+/// A clicked `oauth2/authorize` link (`tr` of 610056: a path starting `/oauth2/authorize` or `/api/oauth2/authorize`
+/// on a Discord host), as the arguments of the consent flow; `None` for any other link. A link with a `redirect_uri`
+/// is one too: what its POST answers opens in the browser. A link with only its `client_id` is the default install
+/// link (`is_default_install`).
+pub(super) fn oauth_link_args(url: &str) -> Option<Args> {
+    let (scheme, host, path) = url_parts(url)?;
+    if scheme != "http" && scheme != "https" || !is_discord_host(&host) {
+        return None;
+    }
+    if !path.starts_with("/oauth2/authorize") && !path.starts_with("/api/oauth2/authorize") {
+        return None;
+    }
+    let params = location_params(url);
+    let get = |name: &str| {
+        params
+            .iter()
+            .find(|(key, value)| key == name && !value.is_empty())
+            .map(|(_, value)| value.clone())
+    };
+    let client_id = get("client_id").filter(|id| id.bytes().all(|byte| byte.is_ascii_digit()))?;
+    let scopes: Vec<String> = get("scope")
+        .unwrap_or_default()
+        .split(' ')
+        .filter(|scope| !scope.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let integration_type = get("integration_type").and_then(|text| text.parse().ok());
+    Some(Args {
+        client_id,
+        // Only the link's own: a bot invite has none.
+        response_type: get("response_type").unwrap_or_default(),
+        redirect_uri: get("redirect_uri"),
+        code_challenge: get("code_challenge"),
+        code_challenge_method: get("code_challenge_method"),
+        state: get("state"),
+        nonce: get("nonce"),
+        scopes,
+        permissions: get("permissions")
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(0),
+        guild_id: get("guild_id"),
+        channel_id: get("channel_id"),
+        prompt: get("prompt"),
+        integration_type,
+        disable_guild_select: get("disable_guild_select").as_deref() == Some("true"),
+    })
+}
+
+/// `e$` of 610056: a link with no scopes, no `integration_type` and no `redirect_uri` is the application's default
+/// install link, whose scopes and permissions come from its install params.
+pub(super) fn is_default_install(args: &Args) -> bool {
+    args.scopes.is_empty() && args.integration_type.is_none() && args.redirect_uri.is_none()
+}
+
+/// `tl` of 610056: the install types the application configures install params for, in the order module 991054
+/// lists them: the user install first, then the server install.
+pub(super) fn install_types(public: &Value) -> Vec<u64> {
+    [USER_INSTALL, GUILD_INSTALL]
+        .into_iter()
+        .filter(|kind| {
+            public["integration_types_config"][kind.to_string()]["oauth2_install_params"]
+                .is_object()
+        })
+        .collect()
+}
+
+/// The title and subtitle strings and the icon of an install type's row (`h` of module 991054).
+pub(super) fn install_type_row(integration: u64) -> (&'static str, &'static str, &'static str) {
+    if integration == USER_INSTALL {
+        ("aCg60P", "YeiIUZ", "user_plus")
+    } else {
+        ("E64YCz", "bbtoKm", "plugin_server")
+    }
+}
+
+/// The scopes and permissions the default install link asks for: only the application's
+/// `integration_types_config[integration].oauth2_install_params` (`eq` of 610056), never its `install_params`.
+pub(super) fn install_params(public: &Value, integration: u64) -> (Vec<String>, u64) {
+    let params =
+        &public["integration_types_config"][integration.to_string()]["oauth2_install_params"];
+    let scopes = params["scopes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|scope| scope.as_str().map(str::to_owned))
+        .collect();
+    let permissions = text_of(&params["permissions"])
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(0);
+    (scopes, permissions)
+}
+
+/// A server the account may add the application to (the authorize GET's `guilds`, those it can manage).
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct PickableGuild {
+    pub id: String,
+    pub name: String,
+    pub icon: Option<String>,
+    /// The account's own permissions there: it can only grant what it has.
+    pub permissions: u64,
+}
+
+/// The servers of the authorize GET the account can add to: those where it has Manage Server (`eV`).
+pub(super) fn pickable_guilds(get: &Value) -> Vec<PickableGuild> {
+    let mut guilds: Vec<PickableGuild> = get["guilds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|guild| {
+            Some(PickableGuild {
+                id: guild["id"].as_str()?.to_owned(),
+                name: guild["name"].as_str().unwrap_or_default().to_owned(),
+                icon: guild["icon"].as_str().map(str::to_owned),
+                permissions: text_of(&guild["permissions"])
+                    .and_then(|text| text.parse().ok())
+                    .unwrap_or(0),
+            })
+        })
+        .filter(|guild| guild.permissions & dc_state::permissions::MANAGE_GUILD != 0)
+        .collect();
+    // `tm`: by name, case left aside.
+    guilds.sort_by_key(|guild| guild.name.to_lowercase());
+    guilds
+}
+
+/// A guild install of `bot` asking for permissions has a second step that lists them (`Continue`, then `Authorize`).
+pub(super) fn has_permissions_step(
+    requested: &[String],
+    integration: u64,
+    permissions: u64,
+) -> bool {
+    integration == GUILD_INSTALL && permissions != 0 && requested.iter().any(|scope| scope == BOT)
+}
+
+/// `Q` and `hx` of module 376092: the permissions the consent modal lists, in its order, with the string of each
+/// (bit, message). Not the server's role page: its own labels ("Create Invite", "Video") and flags the page leaves out
+/// (Request to Speak, View Server Insights).
+const OAUTH_PERMISSIONS: &[(u32, &str)] = &[
+    (3, "PGvZqX"),  // ADMINISTRATOR
+    (5, "QZRcfO"),  // MANAGE_GUILD
+    (28, "C8d+oG"), // MANAGE_ROLES
+    (4, "9qLtWs"),  // MANAGE_CHANNELS
+    (1, "pBNv6i"),  // KICK_MEMBERS
+    (2, "oTBA7N"),  // BAN_MEMBERS
+    (0, "zJrgTG"),  // CREATE_INSTANT_INVITE
+    (27, "t+Ct5x"), // MANAGE_NICKNAMES
+    (26, "dilOF6"), // CHANGE_NICKNAME
+    (30, "bbuXIn"), // MANAGE_GUILD_EXPRESSIONS
+    (43, "HarVuP"), // CREATE_GUILD_EXPRESSIONS
+    (29, "/ADKmM"), // MANAGE_WEBHOOKS
+    (7, "fZgLpA"),  // VIEW_AUDIT_LOG
+    (10, "uV83yi"), // VIEW_CHANNEL
+    (33, "HIgA5a"), // MANAGE_EVENTS
+    (44, "qyjZua"), // CREATE_EVENTS
+    (40, "7DgVBr"), // MODERATE_MEMBERS
+    (19, "rQJBE/"), // VIEW_GUILD_ANALYTICS
+    (41, "0lTLTv"), // VIEW_CREATOR_MONETIZATION_ANALYTICS
+    (50, "TtA5rK"), // USE_EXTERNAL_APPS
+    (11, "T32rkC"), // SEND_MESSAGES
+    (38, "fTE74g"), // SEND_MESSAGES_IN_THREADS
+    (35, "25rKnX"), // CREATE_PUBLIC_THREADS
+    (36, "QwbTSa"), // CREATE_PRIVATE_THREADS
+    (12, "Mg7bku"), // SEND_TTS_MESSAGES
+    (13, "6lU9xM"), // MANAGE_MESSAGES
+    (34, "kEqgr7"), // MANAGE_THREADS
+    (14, "969dEL"), // EMBED_LINKS
+    (15, "3AS4UM"), // ATTACH_FILES
+    (16, "l9ufaR"), // READ_MESSAGE_HISTORY
+    (17, "Y78KGC"), // MENTION_EVERYONE
+    (6, "yEoJAr"),  // ADD_REACTIONS
+    (18, "BpBGZU"), // USE_EXTERNAL_EMOJIS
+    (37, "UeRs+b"), // USE_EXTERNAL_STICKERS
+    (31, "shbR1a"), // USE_APPLICATION_COMMANDS
+    (46, "+8GStU"), // SEND_VOICE_MESSAGES
+    (49, "UMQ7Ww"), // SEND_POLLS
+    (51, "Y5BI39"), // PIN_MESSAGES
+    (52, "kqcjeV"), // BYPASS_SLOWMODE
+    (53, "Aj9ruN"), // MANAGE_OFFICIAL_MESSAGES
+    (20, "S0W8Z5"), // CONNECT
+    (21, "8w1tIR"), // SPEAK
+    (22, "8EI30/"), // MUTE_MEMBERS
+    (23, "9L47Fr"), // DEAFEN_MEMBERS
+    (24, "YtjJPQ"), // MOVE_MEMBERS
+    (25, "08zAV7"), // USE_VAD
+    (8, "BVK71i"),  // PRIORITY_SPEAKER
+    (32, "5kicT2"), // REQUEST_TO_SPEAK
+    (9, "FlNoSV"),  // STREAM
+    (39, "rLSGeh"), // USE_EMBEDDED_ACTIVITIES
+    (42, "Bco7NG"), // USE_SOUNDBOARD
+    (45, "pwaVJ6"), // USE_EXTERNAL_SOUNDS
+    (48, "VBwkUf"), // SET_VOICE_CHANNEL_STATUS
+];
+
+/// `N !== NONE || !t.authorized || tt || tr(true)` of 610056: a page asking with `prompt=none` for a grant it already
+/// has, every disclosure acknowledged, is answered without the modal. A flow opened from a link never is: Authorize
+/// always takes a click there, whatever its `prompt`.
+pub(super) fn silent_renewal(
+    standalone: bool,
+    prompt: Option<&str>,
+    authorized: bool,
+    all_acked: bool,
+) -> bool {
+    !standalone && prompt == Some("none") && authorized && all_acked
+}
+
+/// What a bot install grants (`E.TF(e2, ew)` of 610056): the requested bits minus those unchecked on the permissions
+/// step, so a requested bit outside the listed flags still goes.
+pub(super) fn granted_permissions(requested: u64, denied: u64) -> u64 {
+    requested & !denied
+}
+
+/// `s(!1, E.pb(n, o))` with `o = E.B8(guild.permissions)` in `ek` of 610056: the requested bits the account does not
+/// hold on the server, which join the denied set as the permissions step mounts.
+pub(super) fn ungrantable(requested: u64, held: u64) -> u64 {
+    requested & !held
+}
+
+/// What the POST grants: the requested bits minus those unchecked, and never one the account lacks on the chosen
+/// server (`held`, `None` without one).
+pub(super) fn posted_permissions(requested: u64, denied: u64, held: Option<u64>) -> u64 {
+    let lacking = held.map_or(0, |held| ungrantable(requested, held));
+    granted_permissions(requested, denied | lacking)
+}
+
+/// The asked-for permissions in the consent modal's order (`ek` of module 610056): those the account can grant on
+/// the server, which it holds there itself, and those it cannot. There is no administrator shortcut: each is compared
+/// with its own permissions on that server.
+pub(super) fn permission_split(requested: u64, held: u64) -> (Vec<u64>, Vec<u64>) {
+    let (mut grantable, mut not) = (Vec::new(), Vec::new());
+    for (bit, _) in OAUTH_PERMISSIONS {
+        let flag = 1u64 << bit;
+        if requested & flag == 0 {
+            continue;
+        }
+        if held & flag == flag {
+            grantable.push(flag);
+        } else {
+            not.push(flag);
+        }
+    }
+    (grantable, not)
+}
+
+/// The label of a permission flag in the consent modal (`hx` of module 376092).
+pub(super) fn permission_title(flag: u64) -> &'static str {
+    OAUTH_PERMISSIONS
+        .iter()
+        .find(|(bit, _)| 1u64 << bit == flag)
+        .map_or("", |(_, message)| dc_intl::t(message))
 }
 
 /// The sentinel at the end of the content is in view (the `intObserver`): the list does not scroll, or the scroll is
@@ -686,6 +1029,8 @@ pub(super) fn authorized_guild_button_label(guild_name: &str) -> String {
 pub(super) enum View {
     /// Requests are out; the modal is not shown yet.
     Loading,
+    /// `SELECT_INSTALL_TYPE`: a default install link of an application with more than one install type asks which.
+    SelectInstall,
     Consent,
     /// An error the modal shows (`title: Error`, the message as the subtitle, a Close button).
     Failed(String),
@@ -712,7 +1057,16 @@ enum Posting {
 }
 
 pub(crate) struct Flow {
+    /// Tells this flow's answers from a closed one's: the SDK command's, the caller's, or a link's own.
     nonce: String,
+    /// Opened from a clicked link: no page waits for an answer, and Authorize always takes a click.
+    standalone: bool,
+    /// `e$`: the application's default install link.
+    default_install: bool,
+    /// The application's public record (`/applications/{id}/public`) of a default install link.
+    public: Option<Value>,
+    /// `tl`: the install types a default install link can pick from.
+    install_types: Vec<u64>,
     args: Args,
     requested: Vec<String>,
     integration: Option<u64>,
@@ -725,6 +1079,14 @@ pub(crate) struct Flow {
     pub(super) scroll: ScrollHandle,
     reached: Rc<Cell<bool>>,
     fake: usize,
+    /// The second step of a bot install: the permissions to grant.
+    on_permissions: bool,
+    /// `ew`: the asked-for permissions unchecked on that step.
+    denied: u64,
+    /// The install type step's description is expanded (Show More), and whether its collapsed text was cut at three
+    /// lines (module 991054's `lineCount > 3`).
+    description_expanded: bool,
+    description_cut: Rc<Cell<bool>>,
 }
 
 impl Flow {
@@ -733,6 +1095,10 @@ impl Flow {
         let fake = fake_index();
         Self {
             nonce,
+            standalone: false,
+            default_install: false,
+            public: None,
+            install_types: Vec::new(),
             args,
             requested,
             integration: None,
@@ -744,13 +1110,30 @@ impl Flow {
             scroll: ScrollHandle::new(),
             reached: Rc::new(Cell::new(false)),
             fake,
+            on_permissions: false,
+            denied: 0,
+            description_expanded: false,
+            description_cut: Rc::new(Cell::new(false)),
         }
+    }
+
+    /// The account's permissions on the server a guild install goes to, when one is chosen and listed.
+    fn chosen_guild_permissions(&self) -> Option<u64> {
+        if self.integration.unwrap_or(GUILD_INSTALL) != GUILD_INSTALL {
+            return None;
+        }
+        let id = self.args.guild_id.as_deref()?;
+        pickable_guilds(self.get.as_ref()?)
+            .into_iter()
+            .find(|guild| guild.id == id)
+            .map(|guild| guild.permissions)
     }
 
     pub(super) fn consent_open(&self) -> bool {
         matches!(
             self.view,
             View::Consent
+                | View::SelectInstall
                 | View::Failed(_)
                 | View::Authorized(_)
                 | View::ExternalConnect { .. }
@@ -767,6 +1150,15 @@ impl Flow {
             self.posting
         )
     }
+}
+
+/// A nonce of its own for each flow opened from a link, so an answer to a closed one never reaches the next.
+fn next_link_nonce() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    format!(
+        "{LINK}{}",
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
 }
 
 impl Root {
@@ -800,6 +1192,16 @@ impl Root {
 
     /// The SDK's `AUTHORIZE`: start the flow, or answer it at once when the request is unusable.
     pub(super) fn oauth_begin(&mut self, nonce: String, args: &Value, cx: &mut Context<Self>) {
+        if !activity_nonce_allowed(&nonce) {
+            tracing::info!("activity authorize refused: a nonce of the client's own flows");
+            self.activity_reply(
+                "AUTHORIZE",
+                &nonce,
+                Err((sdk::code::INVALID_PAYLOAD, "Invalid nonce".to_owned())),
+                cx,
+            );
+            return;
+        }
         let args = match parse_args(args) {
             Ok(args) => args,
             Err(error) => {
@@ -843,7 +1245,10 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let nonce = format!("{CALLER}{caller}");
-        tracing::info!(caller, "a grant asked for by the client: the application's install type first");
+        tracing::info!(
+            caller,
+            "a grant asked for by the client: the application's install type first"
+        );
         let args = Args {
             client_id: client_id.clone(),
             response_type: "code".to_owned(),
@@ -858,6 +1263,7 @@ impl Root {
             channel_id: None,
             prompt: None,
             integration_type: None,
+            disable_guild_select: false,
         };
         self.activities.oauth = Some(Flow::new(nonce.clone(), args));
         let _ = self.requests.send(Request::Rest {
@@ -921,6 +1327,40 @@ impl Root {
                     return;
                 }
                 let config = &body["body"]["integration_types_config"];
+                let default_install = self
+                    .activities
+                    .oauth
+                    .as_ref()
+                    .is_some_and(|flow| flow.default_install);
+                if default_install {
+                    // `tl`: more than one install type asks which first (`SELECT_INSTALL_TYPE`); one is taken as it
+                    // is; none is a server install.
+                    let types = install_types(&body["body"]);
+                    // The install type step shows the application's icon before any authorize GET.
+                    if let (Some(id), Some(hash)) =
+                        (body["body"]["id"].as_str(), body["body"]["icon"].as_str())
+                    {
+                        self.request_image(
+                            format!("shelf-icon:{id}"),
+                            format!(
+                                "https://cdn.discordapp.com/app-icons/{id}/{hash}.png?size=128"
+                            ),
+                        );
+                    }
+                    let Some(flow) = self.activities.oauth.as_mut() else {
+                        return;
+                    };
+                    flow.public = Some(body["body"].clone());
+                    flow.install_types = types.clone();
+                    if types.len() > 1 {
+                        flow.view = View::SelectInstall;
+                        cx.notify();
+                        return;
+                    }
+                    let integration = types.first().copied().unwrap_or(GUILD_INSTALL);
+                    self.oauth_choose_install(integration, cx);
+                    return;
+                }
                 let user = !config[USER_INSTALL.to_string()].is_null();
                 self.oauth_send_gets(if user { USER_INSTALL } else { GUILD_INSTALL });
             }
@@ -960,7 +1400,16 @@ impl Root {
                     .as_mut()
                     .and_then(|flow| flow.location.take());
                 if let Some(location) = location {
-                    self.oauth_finish(reply_from_location(&location), cx);
+                    let standalone = self
+                        .activities
+                        .oauth
+                        .as_ref()
+                        .is_some_and(|flow| flow.standalone);
+                    if standalone {
+                        self.oauth_after(&location, false, cx);
+                    } else {
+                        self.oauth_finish(reply_from_location(&location), cx);
+                    }
                 }
             }
             _ => {}
@@ -989,9 +1438,12 @@ impl Root {
         let Some(flow) = self.activities.oauth.as_mut() else {
             return;
         };
-        let renew = flow.args.prompt.as_deref() == Some("none")
-            && get["authorized"].as_bool() == Some(true)
-            && disclosures["all_acked"].as_bool() == Some(true);
+        let renew = silent_renewal(
+            flow.standalone,
+            flow.args.prompt.as_deref(),
+            get["authorized"].as_bool() == Some(true),
+            disclosures["all_acked"].as_bool() == Some(true),
+        );
         if renew && grants_allowed() {
             flow.posting = Some(Posting::Silent);
             self.oauth_post(true, cx);
@@ -1014,6 +1466,7 @@ impl Root {
         };
         let integration = flow.integration.unwrap_or(GUILD_INSTALL);
         let guild = flow.args.guild_id.clone();
+        let held = flow.chosen_guild_permissions();
         let _ = self.requests.send(Request::Rest {
             key: Some(format!("activity:oauth-post:{}", flow.nonce)),
             method: reqwest::Method::POST,
@@ -1021,7 +1474,9 @@ impl Root {
             body: Some(post_body(
                 authorize,
                 integration,
-                flow.args.permissions,
+                // The requested permissions minus those unchecked on a bot install's permissions step (`E.TF`) and
+                // those the account does not hold on the chosen server (`E.pb` of `ek`).
+                posted_permissions(flow.args.permissions, flow.denied, held),
                 guild.as_deref(),
                 &location,
             )),
@@ -1053,7 +1508,18 @@ impl Root {
                     body: Some(json!({ "disclosures": ids })),
                 });
             }
+            (true, Some(location), posting) if flow.standalone => {
+                // A link's Cancel: its location decides, as after Authorize (`tt`).
+                self.oauth_after(&location, posting == Some(Posting::Deny), cx);
+            }
             (true, Some(location), _) => self.oauth_finish(reply_from_location(&location), cx),
+            // A link's modal closes once its POST is answered (`eo` after the callback); with no location there is
+            // nothing more.
+            (true, None, _) if flow.standalone => {
+                self.activities.oauth = None;
+                self.drop_combobox();
+                cx.notify();
+            }
             (true, None, _) => self.oauth_finish(
                 Err((
                     sdk::code::OAUTH2_ERROR,
@@ -1083,10 +1549,89 @@ impl Root {
 
     /// Ends the flow with the SDK's answer, or transitions a standalone grant to the Authorized Success page (595244).
     fn oauth_finish(&mut self, result: Result<Value, (u32, String)>, cx: &mut Context<Self>) {
+        self.oauth_end(result, false, cx);
+    }
+
+    /// Ends the flow as the user cancelled it: the close button, Escape, a dismissed error, a capture build's Cancel.
+    fn oauth_cancelled(&mut self, cx: &mut Context<Self>) {
+        self.oauth_end(cancel_reply(), true, cx);
+    }
+
+    fn oauth_end(
+        &mut self,
+        result: Result<Value, (u32, String)>,
+        canceled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut flow) = self.activities.oauth.take() else {
+            return;
+        };
+        // The server select goes with the modal.
+        self.drop_combobox();
+        // A flow opened from a link has no page to answer: a cancel just closes, and an error stays on screen as the
+        // modal's own error.
+        if flow.standalone {
+            if let Err((_, message)) = &result
+                && !canceled
+            {
+                flow.view = View::Failed(message.clone());
+                self.activities.oauth = Some(flow);
+            }
+            cx.notify();
+            return;
+        }
+        if let Some(caller) = flow.nonce.strip_prefix(CALLER) {
+            // Not in the pinned client: a plugin's sign-in to its service (`plugin_hooks/service_auth.rs`).
+            self.service_auth_answered(caller, result, cx);
+            cx.notify();
+            return;
+        }
+        match &result {
+            Ok(_) => tracing::info!("authorization answered: code handed to the activity"),
+            Err((code, message)) => {
+                tracing::info!(code, message = %message, "authorization answered: error")
+            }
+        }
+        self.activity_reply("AUTHORIZE", &flow.nonce, result, cx);
+        cx.notify();
+    }
+
+    /// A link's POST answered with `location` (`tt` of 610056): the success view for Discord's authorized page, the
+    /// error of its error page (nothing after Cancel), and any other `http`/`https` location in the browser. Another
+    /// scheme is never opened: the modal shows an error.
+    fn oauth_after(&mut self, location: &str, canceled: bool, cx: &mut Context<Self>) {
+        self.drop_combobox();
+        match after_post(location, canceled) {
+            After::Authorized => self.oauth_authorized(cx),
+            After::Error(message) => {
+                if let Some(flow) = self.activities.oauth.as_mut() {
+                    flow.posting = None;
+                    flow.view =
+                        View::Failed(message.unwrap_or_else(|| dc_intl::t("mqn873").to_owned()));
+                }
+            }
+            After::Closed => self.activities.oauth = None,
+            After::Browser(url) => {
+                self.activities.oauth = None;
+                cx.open_url(&url);
+            }
+            After::Refused => {
+                tracing::info!("authorize: a location that is not http(s) is not opened");
+                if let Some(flow) = self.activities.oauth.as_mut() {
+                    flow.posting = None;
+                    flow.view = View::Failed(dc_intl::t("mqn873").to_owned());
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Discord's authorized page: the success view (`dR` of 595244), naming the server the install went to.
+    fn oauth_authorized(&mut self, cx: &mut Context<Self>) {
         let Some(flow) = self.activities.oauth.take() else {
             return;
         };
-        if flow.nonce.is_empty() && result.is_ok() {
+        {
             let app_id = flow
                 .get
                 .as_ref()
@@ -1115,28 +1660,13 @@ impl Root {
                 }),
                 cx,
             );
-            return;
         }
-        if let Some(caller) = flow.nonce.strip_prefix(CALLER) {
-            // Not in the pinned client: a plugin's sign-in to its service (`plugin_hooks/service_auth.rs`).
-            self.service_auth_answered(caller, result, cx);
-            cx.notify();
-            return;
-        }
-        match &result {
-            Ok(_) => tracing::info!("authorization answered: code handed to the activity"),
-            Err((code, message)) => {
-                tracing::info!(code, message = %message, "authorization answered: error")
-            }
-        }
-        self.activity_reply("AUTHORIZE", &flow.nonce, result, cx);
-        cx.notify();
     }
 
     /// The close button, the scrim and Escape.
     pub(super) fn oauth_close(&mut self, cx: &mut Context<Self>) {
         if self.activities.oauth.is_some() {
-            self.oauth_finish(cancel_reply(), cx);
+            self.oauth_cancelled(cx);
         }
     }
 
@@ -1159,7 +1689,7 @@ impl Root {
     pub(super) fn oauth_cancel(&mut self, cx: &mut Context<Self>) {
         if !grants_allowed() {
             tracing::info!("cancel: the deny is not posted from a capture build");
-            self.oauth_finish(cancel_reply(), cx);
+            self.oauth_cancelled(cx);
             return;
         }
         if let Some(flow) = self.activities.oauth.as_mut() {
@@ -1189,6 +1719,127 @@ impl Root {
             .oauth
             .as_ref()
             .is_some_and(Flow::consent_open)
+    }
+
+    /// A clicked `oauth2/authorize` link opens the consent modal in the app, as the official client does, instead of
+    /// a browser. True when the link was one.
+    pub(super) fn open_oauth_link(&mut self, url: &str, cx: &mut Context<Self>) -> bool {
+        let Some(args) = oauth_link_args(url) else {
+            return false;
+        };
+        if self.activities.oauth.is_some() {
+            // One consent at a time: the open one stays.
+            return true;
+        }
+        tracing::info!("authorize link opened in the app");
+        let client = args.client_id.clone();
+        let default_install = is_default_install(&args);
+        let mut flow = Flow::new(next_link_nonce(), args);
+        flow.standalone = true;
+        flow.default_install = default_install;
+        // Without a `guild_id`: the server of the link's `channel_id`, else the one open in the app, when the account
+        // may manage it.
+        if flow.args.guild_id.is_none() {
+            let of_channel = flow
+                .args
+                .channel_id
+                .as_deref()
+                .and_then(|id| id.parse().ok())
+                .and_then(|channel| self.guild_of_channel(channel));
+            flow.args.guild_id = of_channel.or(self.guild).map(|guild| guild.to_string());
+        }
+        let nonce = flow.nonce.clone();
+        let integration = flow.args.integration_type.unwrap_or(GUILD_INSTALL);
+        self.activities.oauth = Some(flow);
+        if default_install {
+            // The application's install params name the scopes, and maybe more than one install type.
+            let _ = self.requests.send(Request::Rest {
+                key: Some(format!("activity:oauth-public:{nonce}")),
+                method: reqwest::Method::GET,
+                route: format!("/applications/{client}/public"),
+                body: None,
+            });
+        } else {
+            self.oauth_send_gets(integration);
+        }
+        cx.notify();
+        true
+    }
+
+    /// The install type of a default install link, picked or the only one: its install params become the request
+    /// and the authorize GETs go out for it (`AUTHORIZE_SCOPES`).
+    fn oauth_choose_install(&mut self, integration: u64, cx: &mut Context<Self>) {
+        let Some(flow) = self.activities.oauth.as_mut() else {
+            return;
+        };
+        let (scopes, permissions) = flow
+            .public
+            .as_ref()
+            .map(|public| install_params(public, integration))
+            .unwrap_or_default();
+        flow.requested = requested_scopes(&scopes);
+        flow.args.scopes = scopes;
+        flow.args.permissions = permissions;
+        flow.denied = 0;
+        flow.on_permissions = false;
+        flow.get = None;
+        flow.disclosures = None;
+        flow.view = View::Loading;
+        flow.reached.set(false);
+        flow.scroll.set_offset(gpui::point(px(0.), px(0.)));
+        self.oauth_send_gets(integration);
+        cx.notify();
+    }
+
+    /// Back from the scopes of a default install link to its install types.
+    fn oauth_back_to_install(&mut self, cx: &mut Context<Self>) {
+        self.drop_combobox();
+        if let Some(flow) = self.activities.oauth.as_mut() {
+            flow.view = View::SelectInstall;
+            flow.get = None;
+            flow.disclosures = None;
+            flow.on_permissions = false;
+        }
+        cx.notify();
+    }
+
+    /// A server is picked from the list: the install goes there.
+    fn oauth_pick_guild(&mut self, id: String, cx: &mut Context<Self>) {
+        if let Some(flow) = self.activities.oauth.as_mut() {
+            flow.args.guild_id = Some(id);
+            flow.on_permissions = false;
+        }
+        cx.notify();
+    }
+
+    /// Continue: the permissions step, every asked-for permission the account holds checked until the person
+    /// unchecks it; those it lacks join the denied set as the step mounts (`ek`'s effect).
+    fn oauth_to_permissions(&mut self, cx: &mut Context<Self>) {
+        if let Some(flow) = self.activities.oauth.as_mut() {
+            if let Some(held) = flow.chosen_guild_permissions() {
+                flow.denied |= ungrantable(flow.args.permissions, held);
+            }
+            flow.on_permissions = true;
+            flow.scroll.set_offset(gpui::point(px(0.), px(0.)));
+        }
+        cx.notify();
+    }
+
+    /// Back: from the permissions to the server and the scopes.
+    fn oauth_back_to_scopes(&mut self, cx: &mut Context<Self>) {
+        if let Some(flow) = self.activities.oauth.as_mut() {
+            flow.on_permissions = false;
+            flow.scroll.set_offset(gpui::point(px(0.), px(0.)));
+        }
+        cx.notify();
+    }
+
+    /// A permission's box on the permissions step.
+    fn oauth_toggle_permission(&mut self, flag: u64, cx: &mut Context<Self>) {
+        if let Some(flow) = self.activities.oauth.as_mut() {
+            flow.denied ^= flag;
+        }
+        cx.notify();
     }
 }
 
@@ -1240,6 +1891,201 @@ fn rich(
             }
         })
         .into_any_element()
+}
+
+impl Root {
+    /// "Add to server:" over the server select and the Manage Server note (`eV` of 610056): the design system's
+    /// combobox (890497) in single selection, `maxOptionsVisible` 5, with the label, helper text and placeholder.
+    fn oauth_server_picker(
+        &self,
+        guilds: &[PickableGuild],
+        chosen: Option<&PickableGuild>,
+        locked: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let options = guilds
+            .iter()
+            .filter_map(|guild| {
+                Some(super::ds::combobox::ComboOption {
+                    id: guild.id.parse().ok()?,
+                    label: guild.name.clone(),
+                    leading: None,
+                    trailing: None,
+                })
+            })
+            .collect();
+        let selected = chosen
+            .and_then(|guild| guild.id.parse::<dc_state::Id>().ok())
+            .into_iter()
+            .collect();
+        let select = self.combobox(
+            super::ds::combobox::Spec {
+                key: "oauth-guild".into(),
+                options,
+                selected,
+                required: true,
+                single: true,
+                placeholder: Some(plain(spec::SELECT_SERVER, &[]).into()),
+                on_change: Rc::new(|this, next, cx| {
+                    if let Some(guild) = next.first() {
+                        this.oauth_pick_guild(guild.to_string(), cx);
+                    }
+                }),
+            },
+            cx,
+        );
+        // `disabled` of `eV`: a link's `disable_guild_select` with its server named keeps the select on it.
+        let select = if locked {
+            div()
+                .relative()
+                .opacity(0.5)
+                .child(select)
+                .child(
+                    div()
+                        .id("oauth-guild-locked")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .cursor(gpui::CursorStyle::OperationNotAllowed),
+                )
+                .into_any_element()
+        } else {
+            select
+        };
+        div()
+            .parity("oauth-server-picker")
+            .mt(px(16.))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .mb(px(8.))
+                    .text_size(px(14.))
+                    .line_height(px(18.))
+                    .font_weight(FontWeight(600.))
+                    .text_color(color("--text-strong"))
+                    .child(plain(spec::ADD_TO_SERVER, &[])),
+            )
+            .child(select)
+            .child(
+                div()
+                    .mt(px(8.))
+                    .text_size(px(12.))
+                    .line_height(px(16.))
+                    .text_color(color("--text-muted"))
+                    .child(rich(
+                        "oauth-manage-server",
+                        &segs(spec::NEEDS_MANAGE_SERVER, &[]),
+                        color("--text-link").into(),
+                        cx,
+                    )),
+            )
+            .into_any_element()
+    }
+
+    /// The permissions step of a bot install: what the bot is given on `guild`, each with its box, then what was asked
+    /// for that the account cannot grant there.
+    fn oauth_permissions(
+        &self,
+        application: &str,
+        guild: &PickableGuild,
+        asked: u64,
+        denied: u64,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        // `ek` of module 610056 with the stylesheet of 526342: `botPermissions` (a column, 24 between its groups), each
+        // group a `body-sm/medium` heading over `permissionsList` (12 apart), each `permission` 16 down, medium.
+        let (grantable, not) = permission_split(asked, guild.permissions);
+        let vars = [
+            ("applicationName", application.to_owned()),
+            ("guildName", guild.name.clone()),
+        ];
+        let heading = |id: &'static str, parts: &[P], cx: &mut Context<Self>| {
+            div()
+                .text_size(px(14.))
+                .line_height(px(18.))
+                .font_weight(FontWeight(500.))
+                .text_color(color("--text-default"))
+                .child(rich(
+                    id,
+                    &segs(parts, &vars),
+                    color("--text-link").into(),
+                    cx,
+                ))
+        };
+        let row = || {
+            div()
+                .mt(px(16.))
+                .flex()
+                .items_center()
+                .text_size(px(16.))
+                .line_height(px(20.))
+                .font_weight(FontWeight(500.))
+                .text_color(color("--text-default"))
+        };
+        let mut groups = div()
+            .parity("oauth-permissions")
+            .flex()
+            .flex_col()
+            .gap(px(24.));
+        if !grantable.is_empty() {
+            // Each with the design system's checkbox: checked unless the person takes it out.
+            let rows = grantable.into_iter().map(|flag| {
+                let checked = denied & flag == 0;
+                row()
+                    .id(("oauth-permission", flag.trailing_zeros() as usize))
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.oauth_toggle_permission(flag, cx);
+                    }))
+                    .child(super::server_onboarding::checkbox(checked, false))
+                    .child(permission_title(flag))
+                    .into_any_element()
+            });
+            let rows: Vec<AnyElement> = rows.collect();
+            groups = groups.child(
+                div()
+                    .child(heading(
+                        "oauth-grant-permissions",
+                        spec::GRANT_PERMISSIONS,
+                        cx,
+                    ))
+                    .child(div().flex().flex_col().gap(px(12.)).children(rows)),
+            );
+        }
+        if !not.is_empty() {
+            // `disabledPermissionIcon`: an 18px box in `--background-feedback-mod-critical`, 10% round, 8 before the
+            // label, holding the white XSmall icon; the label in `body-md/normal`.
+            let rows: Vec<AnyElement> = not
+                .into_iter()
+                .map(|flag| {
+                    row()
+                        .font_weight(FontWeight(400.))
+                        .child(
+                            div()
+                                .size(px(18.))
+                                .flex_none()
+                                .mr(px(8.))
+                                .rounded(px(1.8))
+                                .bg(color("--background-feedback-mod-critical"))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon("x_small", 18., "--white")),
+                        )
+                        .child(permission_title(flag))
+                        .into_any_element()
+                })
+                .collect();
+            groups = groups.child(
+                div()
+                    .child(heading("oauth-cannot-grant", spec::CANNOT_GRANT, cx))
+                    .child(div().flex().flex_col().gap(px(12.)).children(rows)),
+            );
+        }
+        groups.into_any_element()
+    }
 }
 
 fn footer_button(
@@ -1393,7 +2239,10 @@ impl Root {
             .w_full()
             .flex()
             .flex_col()
-            .pb(px(25.))
+            // `border-bottom: 1px var(--border-subtle)` under 24px of padding: the line above the server select.
+            .pb(px(24.))
+            .border_b_1()
+            .border_color(color("--border-subtle"))
             .children(has_scopes.then(|| {
                 div()
                     .text_size(px(14.))
@@ -1473,6 +2322,313 @@ impl Root {
 }
 
 impl Root {
+    /// `SELECT_INSTALL_TYPE` of 610056 for a default install link: module 991054 (`container_PVs2Ok`) in the consent
+    /// modal with no header, no application details and no actions, its content box without padding or background.
+    /// The header has the application's 80px icon, its name (with the Partner label) and its description; under it
+    /// one row per install type, the user install first, each picked into its scopes step.
+    fn oauth_install_types(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(flow) = self.activities.oauth.as_ref() else {
+            return div().into_any_element();
+        };
+        let public = flow.public.clone().unwrap_or(Value::Null);
+        let types = flow.install_types.clone();
+        let (expanded, cut) = (flow.description_expanded, flow.description_cut.clone());
+        let name = public["name"].as_str().unwrap_or_default().to_owned();
+        let description = public["description"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let partner = flags_of(&public) & PARTNER_FLAG != 0;
+        let app_icon = public["id"]
+            .as_str()
+            .and_then(|id| self.images.get(&format!("shelf-icon:{id}")).cloned());
+
+        // `appIcon_PVs2Ok`: 80px, `--radius-xl` (24px).
+        let app_icon = div()
+            .size(px(80.))
+            .flex_none()
+            .rounded(px(24.))
+            .overflow_hidden()
+            .bg(color("--background-mod-subtle"))
+            .children(app_icon.map(|picture| img(picture).size(px(80.)).rounded(px(24.))));
+        // `titleContainer_PVs2Ok`: the name in `heading-xl/semibold` on one line, then the Partner label
+        // (`partnerLabelContainer_PVs2Ok`, `body-xs/medium` `text-default`).
+        let title = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .text_size(px(24.))
+                    .line_height(px(32.))
+                    .font_weight(FontWeight(600.))
+                    .text_color(color("--text-strong"))
+                    .line_clamp(1)
+                    .child(name),
+            )
+            .when(partner, |title| {
+                title.child(
+                    div()
+                        .px(px(8.))
+                        .py(px(2.))
+                        .rounded(px(16.))
+                        .bg(color("--interactive-background-active"))
+                        .flex()
+                        .justify_center()
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .font_weight(FontWeight(500.))
+                        .text_color(color("--text-default"))
+                        .child(dc_intl::t("LO4f0P")),
+                )
+            });
+        // `E`: `detailsContainer_PVs2Ok` > `overviewContainerNoVideo_PVs2Ok` > `descriptionContainer_PVs2Ok`, the
+        // description's markup in `body-sm/medium` clamped to three lines, Show More / Show Less once it is longer.
+        let details = (!description.is_empty()).then(|| {
+            let was_cut = cut.get();
+            let shows_toggle = expanded || was_cut;
+            // The cut is known only once the text is laid out: draw again when it changes, so Show More appears.
+            let watched = cut.clone();
+            let sensor = canvas(
+                |_, _, _| {},
+                move |_, _, window, _| {
+                    if watched.get() != was_cut {
+                        window.refresh();
+                    }
+                },
+            )
+            .absolute()
+            .size_0();
+            div()
+                .relative()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(sensor)
+                .child(
+                    div()
+                        .p(px(12.))
+                        .rounded(px(8.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .child(div().overflow_hidden().child(self.oauth_description(
+                                    &description,
+                                    (!expanded).then_some(3),
+                                    cut.clone(),
+                                    cx,
+                                )))
+                                .when(shows_toggle, |container| {
+                                    container.child(
+                                        div()
+                                            .id("oauth-install-description-toggle")
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .cursor_pointer()
+                                            .text_size(px(14.))
+                                            .line_height(px(18.))
+                                            .font_weight(FontWeight(600.))
+                                            .text_color(color("--text-brand"))
+                                            .child(if expanded {
+                                                dc_intl::t("u4YJ8g")
+                                            } else {
+                                                dc_intl::t("N/tajD")
+                                            })
+                                            .child(icon("chevron_down", 18., "--text-brand").when(
+                                                expanded,
+                                                |chevron| {
+                                                    chevron.with_transformation(
+                                                        gpui::Transformation::rotate(
+                                                            gpui::percentage(0.5),
+                                                        ),
+                                                    )
+                                                },
+                                            ))
+                                            .on_click(cx.listener(
+                                                |this, _: &ClickEvent, _, cx| {
+                                                    if let Some(flow) =
+                                                        this.activities.oauth.as_mut()
+                                                    {
+                                                        flow.description_expanded =
+                                                            !flow.description_expanded;
+                                                    }
+                                                    cx.notify();
+                                                },
+                                            )),
+                                    )
+                                }),
+                        ),
+                )
+        });
+        // `header_PVs2Ok`: a centred column, 16 apart.
+        let header = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(16.))
+            .child(app_icon)
+            .child(title)
+            .children(details);
+        let last = types.len().saturating_sub(1);
+        let rows: Vec<AnyElement> = types
+            .into_iter()
+            .enumerate()
+            .map(|(at, integration)| {
+                let (title, subtitle, glyph) = install_type_row(integration);
+                // `row_PVs2Ok`: 16 before the icon, 12 between it and `rowInner_PVs2Ok`, the outer corners rounded.
+                div()
+                    .id(("oauth-install-type", integration as usize))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .pl(px(16.))
+                    .bg(color("--background-surface-higher"))
+                    .hover(|style| style.bg(color("--background-surface-high")))
+                    .cursor_pointer()
+                    .when(at == 0, |row| row.rounded_t(px(8.)))
+                    .when(at == last, |row| row.rounded_b(px(8.)))
+                    .child(
+                        div()
+                            .p(px(4.))
+                            .child(icon(glyph, 24., "--interactive-text-default")),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .py(px(8.))
+                            .pr(px(16.))
+                            .when(at != last, |inner| {
+                                inner.border_b_1().border_color(color("--border-subtle"))
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(px(16.))
+                                            .line_height(px(20.))
+                                            .font_weight(FontWeight(500.))
+                                            .text_color(color("--interactive-text-active"))
+                                            .child(dc_intl::t(title)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .line_height(px(16.))
+                                            .font_weight(FontWeight(500.))
+                                            .text_color(color("--text-muted"))
+                                            .child(dc_intl::t(subtitle)),
+                                    ),
+                            )
+                            .child(icon(
+                                "bot_chevron_small_right",
+                                24.,
+                                "--interactive-text-default",
+                            )),
+                    )
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.oauth_choose_install(integration, cx);
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+        // `rows_PVs2Ok`: one bordered list, `--radius-sm`.
+        let rows = div()
+            .flex()
+            .flex_col()
+            .border_1()
+            .border_color(color("--border-subtle"))
+            .rounded(px(8.))
+            .children(rows);
+        // `authorize_2Zx6d1` centres `container_PVs2Ok` (a column, `--space-24` apart, at most 400 wide).
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(
+                div()
+                    .parity("oauth-install-types")
+                    .w_full()
+                    .max_w(px(400.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(24.))
+                    .child(header)
+                    .child(rows),
+            )
+            .into_any_element()
+    }
+
+    /// The application's description as `parseBioReact` draws it, in `body-sm/medium` (`markup_ku1OHH`), at most
+    /// `lines` lines when clamped; `cut` is set when lines were left out.
+    fn oauth_description(
+        &self,
+        description: &str,
+        lines: Option<usize>,
+        cut: Rc<Cell<bool>>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let text: gpui::Hsla = color("--text-default").into();
+        let blocks = dc_markdown::parse(description);
+        let mut pieces: Vec<crate::inline::Piece> = Vec::new();
+        let mut links = Vec::new();
+        for (at, block) in blocks.iter().enumerate() {
+            let spans = super::block_spans(block).to_vec();
+            let block_pieces: Vec<crate::inline::Piece> = spans
+                .iter()
+                .map(|span| self.piece(span, text, 14., 500., 18.))
+                .collect();
+            // Each paragraph after the first starts on its own line.
+            if at > 0
+                && let Some(first) = block_pieces
+                    .iter()
+                    .chain(pieces.iter())
+                    .find(|piece| piece.image.is_none())
+            {
+                let mut gap = first.clone();
+                gap.text = "\n".to_owned();
+                gap.boxed = None;
+                gap.hover = None;
+                gap.hover_underline = false;
+                gap.underline = false;
+                gap.strike = false;
+                gap.gradient = None;
+                pieces.push(gap);
+                links.push(None);
+            }
+            links.extend(super::link_runs(&spans));
+            pieces.extend(block_pieces);
+        }
+        let root = cx.weak_entity();
+        let text = crate::inline::inline(pieces, px(18.));
+        let text = match lines {
+            Some(lines) => text.line_clamp(lines, cut),
+            None => text,
+        };
+        text.on_piece_click(move |piece, _, cx| {
+            if let Some(Some((url, _))) = links.get(piece).cloned() {
+                let _ = root.update(cx, |this, cx| this.follow_untrusted_link(&url, cx));
+            }
+        })
+        .into_any_element()
+    }
+
     /// Opens the OAuth2 Authorized Success page (module 595244 `dR` / `Sm` / `xb`).
     pub(super) fn open_oauth_authorized_view(&mut self, view: View, cx: &mut Context<Self>) {
         let mut flow = Flow::new(
@@ -1491,8 +2647,10 @@ impl Root {
                 channel_id: None,
                 prompt: None,
                 integration_type: None,
+                disable_guild_select: false,
             },
         );
+        flow.standalone = true;
         flow.view = view;
         self.activities.oauth = Some(flow);
         cx.notify();
@@ -1812,6 +2970,35 @@ impl Root {
                 cx,
             ));
         }
+        if flow.view == View::SelectInstall {
+            // No actions on this step: the modal has no footer (`H` of 696208 draws nothing without actions).
+            let content = self.oauth_install_types(cx);
+            // The frame takes the content's height (`max-height: 100%` of `container_dvN-MP`), scrolling past it.
+            let scroll = flow_scroll(self);
+            let body = div()
+                .relative()
+                .min_h(px(0.))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id("oauth-scroll")
+                        .min_h(px(0.))
+                        .overflow_y_scroll()
+                        .track_scroll(&scroll)
+                        .child(
+                            div()
+                                .w(px(462.))
+                                .pl(px(24.))
+                                .pt(px(12.))
+                                .pb(px(12.))
+                                .child(div().w(px(430.)).child(content)),
+                        ),
+                )
+                .child(super::settings::auto_scrollbar(scroll))
+                .into_any_element();
+            return Some(self.oauth_modal(body, None, false, window, cx));
+        }
         if flow.view != View::Consent {
             return None;
         }
@@ -1819,15 +3006,26 @@ impl Root {
         let integration = flow.integration.unwrap_or(GUILD_INSTALL);
         let requested = flow.requested.clone();
         let disclosures = disclosure_ids(flow.disclosures.as_ref());
-        let needs_guild = needs_guild(&requested, integration) && {
-            // The server the request names, when the account may manage it.
-            let named = flow.args.guild_id.as_deref();
-            !named.is_some_and(|id| {
-                get["guilds"].as_array().is_some_and(|guilds| {
-                    guilds.iter().any(|guild| guild["id"].as_str() == Some(id))
-                })
-            })
-        };
+        let guild_install = needs_guild(&requested, integration);
+        let guilds = pickable_guilds(&get);
+        // The server the request names, or the one picked, when the account may manage it.
+        let chosen = flow
+            .args
+            .guild_id
+            .as_deref()
+            .and_then(|id| guilds.iter().find(|guild| guild.id == id))
+            .cloned();
+        let needs_guild = guild_install && chosen.is_none();
+        let permissions_step = has_permissions_step(&requested, integration, flow.args.permissions);
+        let on_permissions = permissions_step && flow.on_permissions && chosen.is_some();
+        let (denied, asked) = (flow.denied, flow.args.permissions);
+        let locked = flow.args.disable_guild_select && chosen.is_some();
+        // `n = "SELECT_INSTALL_TYPE"`: with more than one install type, the scopes step goes Back to them.
+        let back_to_install = flow.install_types.len() > 1;
+        let app_name = get["application"]["name"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
         let busy = flow.posting.is_some();
         let (scroll, reached) = (flow.scroll.clone(), flow.reached.clone());
         let data = ConsentData {
@@ -1847,9 +3045,21 @@ impl Root {
             .border_color(color("--border-muted"))
             .bg(color("--background-mod-subtle"))
             .flex()
-            .flex_col()
-            .child(scope_list)
-            .child(detail_list);
+            .flex_col();
+        // The server picker sits in the box under the scope list, past a divider, as the official modal has it.
+        let picker = (guild_install && !on_permissions)
+            .then(|| self.oauth_server_picker(&guilds, chosen.as_ref(), locked, cx));
+        // The application's details show only on the last step (`appDetails` when there is no `nextStep`): under the
+        // permissions of a bot install, not on the step that continues to them.
+        let content = match (&chosen, on_permissions) {
+            (Some(guild), true) => content
+                .child(self.oauth_permissions(&app_name, guild, asked, denied, cx))
+                .child(detail_list),
+            _ => content
+                .child(scope_list)
+                .children(picker)
+                .when(!permissions_step, |content| content.child(detail_list)),
+        };
         let authorize = div()
             .w(px(430.))
             .flex()
@@ -1919,6 +3129,17 @@ impl Root {
                 cx,
                 |_, _| {},
             )
+        } else if permissions_step && !on_permissions {
+            // A bot install: the server chosen, Continue goes on to the permissions it is given.
+            footer_button(
+                "oauth-continue",
+                plain(spec::CONTINUE, &[]).into(),
+                true,
+                busy,
+                None,
+                cx,
+                |this, cx| this.oauth_to_permissions(cx),
+            )
         } else {
             footer_button(
                 "oauth-authorize",
@@ -1930,15 +3151,62 @@ impl Root {
                 |this, cx| this.oauth_authorize(cx),
             )
         };
-        let cancel = footer_button(
-            "oauth-cancel",
-            plain(spec::CANCEL, &[]).into(),
-            false,
-            busy,
-            None,
-            cx,
-            |this, cx| this.oauth_cancel(cx),
-        );
+        let cancel = if on_permissions {
+            footer_button(
+                "oauth-back",
+                plain(spec::BACK, &[]).into(),
+                false,
+                busy,
+                None,
+                cx,
+                |this, cx| this.oauth_back_to_scopes(cx),
+            )
+        } else if back_to_install {
+            footer_button(
+                "oauth-back",
+                plain(spec::BACK, &[]).into(),
+                false,
+                busy,
+                None,
+                cx,
+                |this, cx| this.oauth_back_to_install(cx),
+            )
+        } else {
+            footer_button(
+                "oauth-cancel",
+                plain(spec::CANCEL, &[]).into(),
+                false,
+                busy,
+                None,
+                cx,
+                |this, cx| this.oauth_cancel(cx),
+            )
+        };
+        let footer = div()
+            .h(px(64.))
+            .flex_none()
+            .pt(px(16.))
+            .px(px(24.))
+            .pb(px(8.))
+            .flex()
+            .gap(px(8.))
+            .child(cancel)
+            .child(primary)
+            .into_any_element();
+        Some(self.oauth_modal(body.into_any_element(), Some(footer), true, window, cx))
+    }
+
+    /// The consent modal's frame (321987 `f`): the close button over `body`, then the action bar when there are
+    /// actions, on the dimmed layer. `full` keeps the consent steps' full height; otherwise the frame fits its
+    /// content up to that height.
+    fn oauth_modal(
+        &mut self,
+        body: AnyElement,
+        footer: Option<AnyElement>,
+        full: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let height = (f32::from(window.viewport_size().height) - 112.).max(300.);
         let modal = div()
             .parity_with_border("oauth-modal", 1.)
@@ -1946,7 +3214,13 @@ impl Root {
             .aria_label(dc_intl::t("3S2494"))
             .occlude()
             .w(px(480.))
-            .h(px(height))
+            .map(|modal| {
+                if full {
+                    modal.h(px(height))
+                } else {
+                    modal.max_h(px(height))
+                }
+            })
             .pt(px(8.))
             .pb(px(16.))
             .rounded(px(12.))
@@ -1984,46 +3258,318 @@ impl Root {
             )
             .child(div().h(px(16.)).flex_none())
             .child(body)
-            .child(div().h(px(9.)).flex_none())
-            .child(
-                div()
-                    .h(px(64.))
-                    .flex_none()
-                    .pt(px(16.))
-                    .px(px(24.))
-                    .pb(px(8.))
-                    .flex()
-                    .gap(px(8.))
-                    .child(cancel)
-                    .child(primary),
-            );
+            .when_some(footer, |modal, footer| {
+                modal.child(div().h(px(9.)).flex_none()).child(footer)
+            });
         let pose = crate::ui::motion::modal_pose("oauth");
-        Some(
-            deferred(
-                div()
-                    .id("oauth-layer")
-                    .occlude()
-                    .absolute()
-                    .inset_0()
-                    .bg(pose.dim(rgba(0x000000b8)))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.oauth_close(cx);
-                        cx.notify();
-                    }))
-                    .child(modal.posed(pose)),
-            )
-            .with_priority(1)
-            .into_any_element(),
+        deferred(
+            div()
+                .id("oauth-layer")
+                .occlude()
+                .absolute()
+                .inset_0()
+                .bg(pose.dim(rgba(0x000000b8)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.oauth_close(cx);
+                    cx.notify();
+                }))
+                .child(modal.posed(pose)),
         )
+        .with_priority(1)
+        .into_any_element()
     }
+}
+
+/// The scroll handle of the open flow.
+fn flow_scroll(root: &Root) -> ScrollHandle {
+    root.activities
+        .oauth
+        .as_ref()
+        .map_or_else(ScrollHandle::new, |flow| flow.scroll.clone())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dc_state::permissions::{
+        ADMINISTRATOR, EMBED_LINKS, MANAGE_ROLES, SEND_MESSAGES, VIEW_CHANNEL,
+    };
+
+    #[test]
+    fn an_authorize_link_opens_the_consent_flow_as_the_official_client_matches_it() {
+        let args = oauth_link_args(
+            "https://discord.com/oauth2/authorize?client_id=123&scope=bot+applications.commands&permissions=268454912",
+        )
+        .unwrap();
+        assert_eq!(args.client_id, "123");
+        assert_eq!(args.scopes, strings(&["bot", "applications.commands"]));
+        assert_eq!(
+            args.permissions,
+            VIEW_CHANNEL | SEND_MESSAGES | EMBED_LINKS | MANAGE_ROLES
+        );
+        // No `integration_type`: a server install is decided where the flow starts, not read into the link.
+        assert_eq!(args.integration_type, None);
+        assert!(!is_default_install(&args));
+        // No `response_type` in the link: none in the requests either (`code` would need a `redirect_uri`).
+        assert_eq!(args.response_type, "");
+        let get = authorize_get_route(&args, GUILD_INSTALL);
+        assert!(!get.contains("response_type"), "{get}");
+        assert!(!authorize_post_route(&args, &args.scopes).contains("response_type"));
+        let coded = oauth_link_args(
+            "https://discord.com/oauth2/authorize?client_id=1&scope=identify&response_type=code&redirect_uri=https%3A%2F%2Fexample.com",
+        )
+        .unwrap();
+        assert!(authorize_get_route(&coded, GUILD_INSTALL).contains("response_type=code"));
+        // A website's grant opens in the modal too, its redirect kept for after Authorize.
+        let website = oauth_link_args(
+            "https://discord.com/oauth2/authorize?client_id=1&scope=identify&redirect_uri=https%3A%2F%2Fexample.com%2Fcb",
+        )
+        .unwrap();
+        assert_eq!(
+            website.redirect_uri.as_deref(),
+            Some("https://example.com/cb")
+        );
+        assert!(!is_default_install(&website));
+        // The default install link: only a `client_id`, the application's install params decide.
+        let default = oauth_link_args("https://discord.com/oauth2/authorize?client_id=1").unwrap();
+        assert!(default.scopes.is_empty());
+        assert_eq!(default.integration_type, None);
+        assert!(is_default_install(&default));
+        // Naming an install type makes it another link.
+        let typed =
+            oauth_link_args("https://discord.com/oauth2/authorize?client_id=1&integration_type=1")
+                .unwrap();
+        assert!(!is_default_install(&typed));
+        // `disable_guild_select` is read.
+        let locked = oauth_link_args(
+            "https://discord.com/oauth2/authorize?client_id=1&scope=bot&guild_id=5&disable_guild_select=true",
+        )
+        .unwrap();
+        assert!(locked.disable_guild_select);
+        // Any subdomain of discord.com and discordapp.com (`isDiscordHostname`), and the API path.
+        for url in [
+            "https://canary.discord.com/oauth2/authorize?client_id=1&scope=bot",
+            "https://ptb.discord.com/oauth2/authorize?client_id=1&scope=bot",
+            "https://www.discordapp.com/api/oauth2/authorize?client_id=1&scope=bot",
+            "https://any.thing.discord.com/oauth2/authorize?client_id=1&scope=bot",
+            "https://DISCORD.com:443/oauth2/authorize?client_id=1&scope=bot",
+        ] {
+            assert!(oauth_link_args(url).is_some(), "{url}");
+        }
+        // A versioned API path, other pages and other hosts stay links.
+        for url in [
+            "https://discord.com/api/v10/oauth2/authorize?client_id=1&scope=bot",
+            "https://discord.com/oauth2/authorized",
+            "https://example.com/oauth2/authorize?client_id=1&scope=bot",
+            "https://discordmerch.com/oauth2/authorize?client_id=1&scope=bot",
+            "https://notdiscord.com/oauth2/authorize?client_id=1&scope=bot",
+            "https://discord.com.evil.example/oauth2/authorize?client_id=1&scope=bot",
+            "https://discord.com@evil.example/oauth2/authorize?client_id=1&scope=bot",
+            "https://discord.com/oauth2/authorize?client_id=abc&scope=bot",
+            "https://discord.com/oauth2/authorize?scope=bot",
+        ] {
+            assert!(oauth_link_args(url).is_none(), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_default_install_link_takes_the_application_install_params() {
+        let public = json!({
+            "install_params": {"scopes": ["identify"], "permissions": "0"},
+            "integration_types_config": {
+                "0": {"oauth2_install_params": {"scopes": ["bot", "applications.commands"], "permissions": "2048"}},
+                "1": {}
+            }
+        });
+        assert_eq!(
+            install_params(&public, GUILD_INSTALL),
+            (strings(&["bot", "applications.commands"]), SEND_MESSAGES)
+        );
+        // No install params for the install type: nothing, never the application's `install_params`.
+        assert_eq!(install_params(&public, USER_INSTALL), (Vec::new(), 0));
+        // `tl`: only the types with install params.
+        assert_eq!(install_types(&public), vec![GUILD_INSTALL]);
+        let both = json!({"integration_types_config": {
+            "1": {"oauth2_install_params": {"scopes": ["applications.commands"], "permissions": "0"}},
+            "0": {"oauth2_install_params": {"scopes": ["bot"], "permissions": "0"}}
+        }});
+        // Module 991054's order: the user install first, whatever the key order.
+        assert_eq!(install_types(&both), vec![USER_INSTALL, GUILD_INSTALL]);
+        assert!(install_types(&json!({})).is_empty());
+        assert_eq!(
+            install_type_row(USER_INSTALL),
+            ("aCg60P", "YeiIUZ", "user_plus")
+        );
+        assert_eq!(
+            install_type_row(GUILD_INSTALL),
+            ("E64YCz", "bbtoKm", "plugin_server")
+        );
+        assert_eq!(dc_intl::t("YeiIUZ"), "Use this app everywhere!");
+    }
+
+    #[test]
+    fn a_bot_install_lists_the_official_permissions_against_the_account_own() {
+        let asked = VIEW_CHANNEL | SEND_MESSAGES | EMBED_LINKS | MANAGE_ROLES;
+        assert!(has_permissions_step(
+            &strings(&["bot"]),
+            GUILD_INSTALL,
+            asked
+        ));
+        assert!(!has_permissions_step(&strings(&["bot"]), GUILD_INSTALL, 0));
+        assert!(!has_permissions_step(
+            &strings(&["applications.commands"]),
+            GUILD_INSTALL,
+            asked
+        ));
+        // The modal's order (module 376092 `Q`): Manage Roles comes first, then View Channels, Send Messages, Embed Links.
+        let (grantable, not) = permission_split(asked, VIEW_CHANNEL | SEND_MESSAGES | EMBED_LINKS);
+        assert_eq!(grantable, vec![VIEW_CHANNEL, SEND_MESSAGES, EMBED_LINKS]);
+        assert_eq!(not, vec![MANAGE_ROLES]);
+        // No administrator shortcut: what the account does not hold itself it cannot grant.
+        let (grantable, not) = permission_split(asked, ADMINISTRATOR);
+        assert!(grantable.is_empty());
+        assert_eq!(not.len(), 4);
+        // Flags the role page leaves out are listed, with the modal's own labels.
+        let request_to_speak = 1 << 32;
+        let insights = 1 << 19;
+        let (grantable, _) =
+            permission_split(request_to_speak | insights, request_to_speak | insights);
+        assert_eq!(grantable, vec![insights, request_to_speak]);
+        assert_eq!(OAUTH_PERMISSIONS.len(), 53);
+        assert_eq!(permission_title(MANAGE_ROLES), "Manage Roles");
+        assert_eq!(permission_title(1 << 9), "Video");
+        assert_eq!(permission_title(1), "Create Invite");
+        // The POST sends what was asked minus what was unchecked, so a bit outside the 53 listed flags still goes.
+        let unlisted = 1 << 60;
+        assert_eq!(
+            granted_permissions(asked | unlisted, EMBED_LINKS),
+            VIEW_CHANNEL | SEND_MESSAGES | MANAGE_ROLES | unlisted
+        );
+        assert_eq!(granted_permissions(asked, 0), asked);
+    }
+
+    #[test]
+    fn an_activity_cannot_take_the_nonce_of_a_link_or_caller_flow() {
+        assert!(activity_nonce_allowed("1234"));
+        assert!(activity_nonce_allowed("discover-add-1"));
+        assert!(!activity_nonce_allowed(&next_link_nonce()));
+        assert!(!activity_nonce_allowed("link-7"));
+        assert!(!activity_nonce_allowed("caller-plugin"));
+        // Only the prefix counts.
+        assert!(activity_nonce_allowed("my-link-7"));
+    }
+
+    #[test]
+    fn permissions_the_account_lacks_on_the_server_are_never_posted() {
+        let asked = VIEW_CHANNEL | SEND_MESSAGES | EMBED_LINKS | MANAGE_ROLES;
+        let held = VIEW_CHANNEL | SEND_MESSAGES | EMBED_LINKS;
+        // `E.pb(n, E.B8(guild.permissions))`: what was asked and is not held.
+        assert_eq!(ungrantable(asked, held), MANAGE_ROLES);
+        assert_eq!(ungrantable(asked, asked), 0);
+        // Administrator is compared bit by bit, as the step lists it.
+        assert_eq!(ungrantable(asked, ADMINISTRATOR), asked);
+        // The POST drops them even when the step was never opened.
+        assert_eq!(posted_permissions(asked, 0, Some(held)), held);
+        assert_eq!(
+            posted_permissions(asked, EMBED_LINKS, Some(held)),
+            VIEW_CHANNEL | SEND_MESSAGES
+        );
+        // A held bit outside the listed flags still goes; an unheld one does not.
+        let unlisted = 1 << 60;
+        assert_eq!(
+            posted_permissions(asked | unlisted, 0, Some(held | unlisted)),
+            held | unlisted
+        );
+        assert_eq!(posted_permissions(unlisted, 0, Some(held)), 0);
+        // No server chosen (a user install): only the unchecked ones are taken out.
+        assert_eq!(
+            posted_permissions(asked, EMBED_LINKS, None),
+            asked & !EMBED_LINKS
+        );
+    }
+
+    #[test]
+    fn a_link_flow_follows_the_location_its_post_answers() {
+        // Discord's authorized page: the success view.
+        assert_eq!(
+            after_post("https://discord.com/oauth2/authorized", false),
+            After::Authorized
+        );
+        // Discord's error page: its description, else its error, else the generic message; nothing after Cancel.
+        assert_eq!(
+            after_post(
+                "https://discord.com/oauth2/error?error=invalid_scope&error_description=Bad%20scope",
+                false
+            ),
+            After::Error(Some("Bad scope".to_owned()))
+        );
+        assert_eq!(
+            after_post(
+                "https://discord.com/oauth2/error?error=access_denied",
+                false
+            ),
+            After::Error(Some("access_denied".to_owned()))
+        );
+        assert_eq!(
+            after_post("https://discord.com/oauth2/error", false),
+            After::Error(None)
+        );
+        assert_eq!(
+            after_post("https://discord.com/oauth2/error?error=access_denied", true),
+            After::Closed
+        );
+        // Any other http(s) location opens in the browser, after Cancel too.
+        let site = "https://example.com/cb?code=abc&state=s";
+        assert_eq!(after_post(site, false), After::Browser(site.to_owned()));
+        let denied = "https://example.com/cb?error=access_denied";
+        assert_eq!(after_post(denied, true), After::Browser(denied.to_owned()));
+        // Another scheme is never opened.
+        for location in [
+            "javascript:alert(1)",
+            "file:///C:/Windows/System32/calc.exe",
+            "ms-settings://privacy",
+            "steam://run/1",
+            "not a url",
+        ] {
+            assert_eq!(after_post(location, false), After::Refused, "{location}");
+        }
+        // A page (the SDK) still needs the code.
+        assert!(reply_from_location("https://discord.com/oauth2/authorized").is_err());
+    }
+
+    #[test]
+    fn the_server_select_lists_managed_servers_by_name() {
+        let guilds = pickable_guilds(&json!({"guilds": [
+            {"id": "9", "name": "zeta", "icon": null, "permissions": "32"},
+            {"id": "8", "name": "Member only", "icon": null, "permissions": "1024"},
+            {"id": "7", "name": "Alpha", "icon": null, "permissions": "32"},
+            {"id": "6", "name": "beta", "icon": null, "permissions": "40"},
+            {"name": "no id", "permissions": "32"}
+        ]}));
+        let names: Vec<&str> = guilds.iter().map(|guild| guild.name.as_str()).collect();
+        assert_eq!(names, vec!["Alpha", "beta", "zeta"]);
+    }
+
+    #[test]
+    fn a_link_never_authorizes_without_a_click() {
+        // A page (the SDK) renews a grant it already has without the modal.
+        assert!(silent_renewal(false, Some("none"), true, true));
+        assert!(!silent_renewal(false, Some("consent"), true, true));
+        assert!(!silent_renewal(false, Some("none"), false, true));
+        assert!(!silent_renewal(false, Some("none"), true, false));
+        // A clicked link with `prompt=none` still shows the modal.
+        assert!(!silent_renewal(true, Some("none"), true, true));
+    }
+
+    #[test]
+    fn each_link_flow_has_its_own_nonce() {
+        let (first, second) = (next_link_nonce(), next_link_nonce());
+        assert_ne!(first, second);
+        assert!(first.starts_with("link-") && !first.contains(':'));
+    }
 
     fn strings(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| (*item).to_owned()).collect()
@@ -2336,5 +3882,97 @@ mod tests {
             authorized_guild_button_label("A Very Long Server Name Exceeding Thirty Chars"),
             "Go to Server"
         );
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod root_tests {
+    use super::{Root, View};
+    use crate::net::{RequestQueue, request_channel};
+    use gpui::{AppContext, Entity, VisualTestContext};
+    use serde_json::json;
+
+    fn root(cx: &mut gpui::TestAppContext) -> (Entity<Root>, RequestQueue, &mut VisualTestContext) {
+        let (requests, queue) = request_channel();
+        let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+        let cx = cx.add_empty_window();
+        let root = cx.update(|_, cx| cx.new(|cx| Root::new(requests, updates, cx)));
+        (root, queue, cx)
+    }
+
+    fn nonce(root: &Entity<Root>, cx: &mut VisualTestContext) -> String {
+        root.read_with(cx, |root, _| {
+            root.activities.oauth.as_ref().unwrap().nonce.clone()
+        })
+    }
+
+    /// Close one application's modal and click another's link at once: the first one's late answers must not reach
+    /// the second.
+    #[gpui::test]
+    fn a_late_answer_of_a_closed_link_flow_is_dropped(cx: &mut gpui::TestAppContext) {
+        let (root, _queue, cx) = root(cx);
+        root.update(cx, |root, cx| {
+            assert!(root.open_oauth_link(
+                "https://discord.com/oauth2/authorize?client_id=1&scope=identify",
+                cx
+            ));
+        });
+        let first = nonce(&root, cx);
+        root.update(cx, |root, cx| {
+            root.oauth_close(cx);
+            assert!(root.activities.oauth.is_none());
+            assert!(root.open_oauth_link(
+                "https://discord.com/oauth2/authorize?client_id=2&scope=identify",
+                cx
+            ));
+        });
+        let second = nonce(&root, cx);
+        assert_ne!(first, second);
+        let answer = json!({"ok": true, "body": {
+            "authorized": false,
+            "application": {"id": "1", "name": "First"},
+            "user": {"id": "7", "username": "me"}
+        }});
+        root.update(cx, |root, cx| {
+            root.oauth_fetched("oauth-get", &first, &answer, cx);
+            root.oauth_fetched(
+                "oauth-disc",
+                &first,
+                &json!({"ok": true, "body": {"all_acked": true}}),
+                cx,
+            );
+            let flow = root.activities.oauth.as_ref().unwrap();
+            assert_eq!(flow.args.client_id, "2");
+            assert!(
+                flow.get.is_none(),
+                "the first application's answer stays out"
+            );
+            assert_eq!(flow.view, View::Loading);
+        });
+    }
+
+    /// An activity asking to authorize with a link flow's nonce is refused: the open link flow stays, and the
+    /// activity never takes its answers.
+    #[gpui::test]
+    fn an_activity_cannot_take_over_a_link_flow_nonce(cx: &mut gpui::TestAppContext) {
+        let (root, _queue, cx) = root(cx);
+        root.update(cx, |root, cx| {
+            assert!(root.open_oauth_link(
+                "https://discord.com/oauth2/authorize?client_id=1&scope=identify",
+                cx
+            ));
+        });
+        let link = nonce(&root, cx);
+        root.update(cx, |root, cx| {
+            root.oauth_begin(
+                link.clone(),
+                &json!({"client_id": "2", "scopes": ["identify"]}),
+                cx,
+            );
+            let flow = root.activities.oauth.as_ref().unwrap();
+            assert_eq!(flow.args.client_id, "1");
+            assert!(flow.standalone);
+        });
+        assert_eq!(nonce(&root, cx), link);
     }
 }

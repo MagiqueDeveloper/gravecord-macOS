@@ -5,8 +5,8 @@
 //! on a single relaxed `AtomicBool` load (zero per-frame overhead, zero extra RAM).
 
 use dc_themes::{
-    FontFaceSpec, GradientSpec, ResolvedTheme, ThemeBackground, ThemeDiagnostics, ThemeMeta,
-    compile_stylesheets, extract_imports, parse_meta,
+    FontFaceSpec, GradientSpec, ResolvedTheme, ThemeBackground, ThemeDiagnostics, ThemeLayout,
+    ThemeMeta, compile_stylesheets, extract_imports, parse_meta,
 };
 use dc_tokens::Theme;
 use gpui::{RenderImage, Rgba, rgba};
@@ -25,14 +25,26 @@ const MAX_CSS_BYTES: usize = 2 * 1024 * 1024;
 const MAX_FONT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_BG_BYTES: usize = 12 * 1024 * 1024;
 
-pub const BETTERDISCORD_STORE_URL: &str = "https://api.betterdiscord.app/v2/store/themes";
+pub const BETTERDISCORD_STORE_URL: &str = "https://api.betterdiscord.app/v3/store/themes";
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static HAS_BACKDROP: AtomicBool = AtomicBool::new(false);
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundMaterial {
+    Acrylic,
+    Mica,
+    #[default]
+    #[serde(other)]
+    Opaque,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThemesConfig {
+    #[serde(default)]
+    pub background_material: BackgroundMaterial,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
@@ -65,7 +77,8 @@ pub struct LocalTheme {
     pub path: PathBuf,
     pub meta: ThemeMeta,
     pub enabled: bool,
-    pub mtime_secs: u64,
+    modified_ns: u128,
+    file_size: u64,
 }
 
 /// Kind of external resource the UI should fetch asynchronously via `Request::PluginFetchBytes`.
@@ -102,15 +115,111 @@ pub struct StoreEntry {
     pub version: String,
     pub description: String,
     pub download_url: String,
+    pub thumbnail: Option<String>,
     pub tags: Vec<String>,
     pub curated: bool,
     pub downloads: u64,
+}
+
+/// Reuse the square until the stylesheet, base theme or image cache changes.
+#[derive(Clone)]
+pub(crate) enum HomeBackground {
+    Solid(u32),
+    Image(Arc<RenderImage>),
+}
+
+#[derive(Default)]
+struct PanelFills {
+    home: Option<HomeBackground>,
+    messages: HashMap<&'static str, MessageGradient>,
+}
+
+impl PanelFills {
+    fn compile(resolved: &ResolvedTheme) -> Self {
+        if resolved.layout.is_none() {
+            return Self::default();
+        }
+        let var = |name: &str| resolved.vars.get(name).map_or("", |v| v.trim());
+        let gradient = |name: &str| {
+            let value = var(name);
+            dc_themes::color::strip_func(value, "linear-gradient")?;
+            dc_themes::parse_linear_gradient(value)
+        };
+        let home = match resolved.home_fill.as_ref() {
+            Some(dc_themes::parser::HomeFill::Solid(color)) => Some(HomeBackground::Solid(*color)),
+            Some(dc_themes::parser::HomeFill::Gradient(spec)) => {
+                build_gradient_render_image::<80>(spec).map(HomeBackground::Image)
+            }
+            Some(dc_themes::parser::HomeFill::Image { url, contain }) if home_image_url(url) => {
+                cached_bg_path(url)
+                    .filter(|path| {
+                        path.metadata()
+                            .is_ok_and(|m| m.len() <= MAX_BG_BYTES as u64)
+                    })
+                    .and_then(|path| std::fs::read(path).ok())
+                    .and_then(|bytes| home_image(&bytes, *contain))
+                    .map(HomeBackground::Image)
+            }
+            _ => None,
+        };
+        let messages = [
+            "--message-highlight-background-default",
+            "--message-highlight-background-hover",
+            "--message-mentioned-background-default",
+            "--message-mentioned-background-hover",
+        ]
+        .into_iter()
+        .filter_map(|name| {
+            // The native background shader takes two stops and divides by their distance.
+            let spec = gradient(name)?;
+            let stops: [(u32, f32); 2] = spec.stops.try_into().ok()?;
+            (stops[1].1 > stops[0].1).then_some((
+                name,
+                MessageGradient {
+                    angle_deg: spec.angle_deg,
+                    stops,
+                },
+            ))
+        })
+        .collect();
+        Self { home, messages }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct MessageGradient {
+    angle_deg: f32,
+    stops: [(u32, f32); 2],
+}
+
+impl MessageGradient {
+    pub(crate) fn background(self, tint: fn(Rgba) -> Rgba) -> gpui::Background {
+        let (a, from) = self.stops[0];
+        let (b, to) = self.stops[1];
+        // The shader interpolates straight RGB. A fade to CSS transparent
+        // should retain the opaque stop's hue all the way to zero alpha.
+        let stop = |color: u32, other: u32, pos| {
+            let packed = if color & 0xff == 0 {
+                other & !0xff
+            } else {
+                color
+            };
+            gpui::linear_color_stop(tint(rgba(packed)), pos)
+        };
+        gpui::linear_gradient(
+            self.angle_deg.rem_euclid(360.),
+            stop(a, b, from),
+            stop(b, a, to),
+        )
+    }
 }
 
 struct CompiledCache {
     generation: u64,
     base_theme: Theme,
     resolved: Arc<ResolvedTheme>,
+    fills: PanelFills,
+    server_list: Option<dc_themes::layout::HorizontalServerList>,
     pending_fetches: Vec<PendingFetch>,
 }
 
@@ -129,7 +238,7 @@ struct ThemeRuntime {
     failed_urls: HashMap<String, String>,
     registered_font_paths: HashSet<PathBuf>,
     backdrop_cache: Option<BackdropCache>,
-    store_remote: Vec<StoreEntry>,
+    store_catalog: Option<Arc<[StoreEntry]>>,
     store_loading: bool,
     store_error: Option<String>,
 }
@@ -149,7 +258,7 @@ impl Default for ThemeRuntime {
             failed_urls: HashMap::new(),
             registered_font_paths: HashSet::new(),
             backdrop_cache: None,
-            store_remote: Vec::new(),
+            store_catalog: None,
             store_loading: false,
             store_error: None,
         }
@@ -279,6 +388,24 @@ pub fn local_themes_snapshot() -> Vec<LocalTheme> {
     rt.local_themes.clone()
 }
 
+#[cfg(target_os = "windows")]
+pub(crate) fn background_material() -> BackgroundMaterial {
+    if !is_active() {
+        return BackgroundMaterial::Opaque;
+    }
+    lock_rt().config.background_material
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn set_background_material(material: BackgroundMaterial) {
+    let mut rt = lock_rt();
+    ensure_loaded_locked(&mut rt);
+    if rt.config.background_material != material {
+        rt.config.background_material = material;
+        persist_locked(&rt);
+    }
+}
+
 pub fn set_master_enabled(enabled: bool) {
     let mut rt = lock_rt();
     ensure_loaded_locked(&mut rt);
@@ -296,7 +423,6 @@ pub fn toggle_local_theme(filename: &str, enable: bool) {
         if !rt.config.enabled_files.iter().any(|f| f == filename) {
             rt.config.enabled_files.push(filename.to_owned());
         }
-        rt.config.enabled = true;
     } else {
         rt.config.enabled_files.retain(|f| f != filename);
     }
@@ -314,20 +440,37 @@ pub fn toggle_local_theme(filename: &str, enable: bool) {
     bump_generation_locked(&mut rt);
 }
 
-pub fn set_online_urls_text(raw: &str) {
-    let urls: Vec<String> = raw
-        .lines()
-        .map(str::trim)
-        .filter(|line| is_safe_https_url(line))
-        .map(str::to_owned)
-        .collect();
+/// Reject a bad line before replacing any of the user's working links.
+pub fn parse_online_links(raw: &str) -> Result<Vec<String>, usize> {
+    let mut urls = Vec::new();
+    let mut seen = HashSet::new();
+    for (index, line) in raw.lines().enumerate() {
+        let link = line.trim();
+        if link.is_empty() {
+            continue;
+        }
+        if !is_safe_https_url(link)
+            || !url::Url::parse(link).is_ok_and(|url| {
+                url.scheme() == "https"
+                    && url.has_host()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+            })
+        {
+            return Err(index + 1);
+        }
+        if seen.insert(link) {
+            urls.push(link.to_owned());
+        }
+    }
+    Ok(urls)
+}
+
+pub fn set_online_urls(urls: Vec<String>) {
     let mut rt = lock_rt();
     ensure_loaded_locked(&mut rt);
     if rt.config.online_urls != urls {
         rt.config.online_urls = urls;
-        if !rt.config.online_urls.is_empty() {
-            rt.config.enabled = true;
-        }
         rt.failed_urls.clear();
         persist_locked(&rt);
         bump_generation_locked(&mut rt);
@@ -339,9 +482,6 @@ pub fn set_quick_css_enabled(enabled: bool) {
     ensure_loaded_locked(&mut rt);
     if rt.config.quick_css_enabled != enabled {
         rt.config.quick_css_enabled = enabled;
-        if enabled {
-            rt.config.enabled = true;
-        }
         persist_locked(&rt);
         bump_generation_locked(&mut rt);
     }
@@ -373,9 +513,7 @@ pub fn refresh_remote_cache() {
     bump_generation_locked(&mut rt);
 }
 
-/// Installs CSS text as `<slug>.theme.css` into the local themes folder and enables it.
-pub fn install_local_theme(slug: &str, css: &str) -> anyhow::Result<String> {
-    let dir = themes_dir().ok_or_else(|| anyhow::anyhow!("LOCALAPPDATA is not set"))?;
+pub fn theme_filename(slug: &str) -> String {
     let clean: String = slug
         .chars()
         .map(|c| {
@@ -388,16 +526,69 @@ pub fn install_local_theme(slug: &str, css: &str) -> anyhow::Result<String> {
         .collect();
     let stem = clean.trim_matches('-');
     let stem = if stem.is_empty() { "theme" } else { stem };
-    let filename = format!("{stem}.theme.css");
+    format!("{stem}.theme.css")
+}
+
+/// File pickers can return any file. Leave the original in its folder
+/// and copy only a UTF-8 stylesheet that can be loaded by the engine.
+pub fn read_import(path: &Path) -> anyhow::Result<(String, String)> {
+    let filename = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let name = filename.to_ascii_lowercase();
+    let Some(slug) = name
+        .strip_suffix(".theme.css")
+        .or_else(|| name.strip_suffix(".css"))
+    else {
+        anyhow::bail!("Choose a .theme.css or .css file.");
+    };
+    let meta = std::fs::metadata(path)?;
+    anyhow::ensure!(
+        meta.is_file() && meta.len() <= 8 * 1024 * 1024,
+        "Choose a CSS file up to 8 MB."
+    );
+    let css = std::fs::read_to_string(path)?;
+    Ok((slug.to_owned(), css))
+}
+
+fn validate_css(css: &str) -> anyhow::Result<()> {
+    let source = css.trim_start_matches('\u{feff}').trim();
+    anyhow::ensure!(
+        !source.starts_with('<')
+            && !source.contains('\0')
+            && (source.contains("@import") || (source.contains('{') && source.contains('}'))),
+        "No CSS rules or imports found."
+    );
+    Ok(())
+}
+
+pub fn install_local_theme(slug: &str, css: &str, replace: bool) -> anyhow::Result<String> {
+    validate_css(css)?;
+    let dir = themes_dir().ok_or_else(|| anyhow::anyhow!("Themes folder unavailable."))?;
+    let filename = theme_filename(slug);
     let path = dir.join(&filename);
-    write_atomic(&path, css.as_bytes())?;
+    anyhow::ensure!(
+        replace || !path.try_exists()?,
+        "This file already exists. Manage it in Installed."
+    );
+    if replace {
+        write_atomic(&path, css.as_bytes())?;
+    } else {
+        use std::io::Write;
+        let mut file = std::fs::File::create_new(&path)?;
+        if let Err(err) = file.write_all(css.as_bytes()) {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(err.into());
+        }
+    }
 
     let mut rt = lock_rt();
     ensure_loaded_locked(&mut rt);
     if !rt.config.enabled_files.iter().any(|f| f == &filename) {
         rt.config.enabled_files.push(filename.clone());
     }
-    rt.config.enabled = true;
     rescan_local_locked(&mut rt);
     persist_locked(&rt);
     bump_generation_locked(&mut rt);
@@ -437,6 +628,15 @@ pub fn check_hot_reload() -> bool {
     }
 }
 
+/// A manual reload also picks up a file with preserved size and timestamp.
+pub fn reload_all_local() {
+    let mut rt = lock_rt();
+    ensure_loaded_locked(&mut rt);
+    rt.local_themes.clear();
+    rescan_local_locked(&mut rt);
+    bump_generation_locked(&mut rt);
+}
+
 fn rescan_local_locked(rt: &mut ThemeRuntime) {
     let Some(dir) = themes_dir() else {
         return;
@@ -456,12 +656,29 @@ fn rescan_local_locked(rt: &mut ThemeRuntime) {
             if !lower.ends_with(".css") || lower.ends_with(".part") {
                 continue;
             }
-            let mtime_secs = entry
-                .metadata()
-                .ok()
+            let metadata = entry.metadata().ok();
+            let modified_ns = metadata
+                .as_ref()
                 .and_then(|m| m.modified().ok())
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_secs());
+                .map_or(0, |d| d.as_nanos());
+            let file_size = metadata.map_or(0, |m| m.len());
+            // Polling the open settings page should not reread every
+            // stylesheet on every pass. Subsecond edits still count.
+            let enabled = rt.config.enabled_files.iter().any(|f| f == name);
+            if modified_ns != 0
+                && let Some(item) = rt.local_themes.iter().find(|item| {
+                    item.filename == name
+                        && item.modified_ns == modified_ns
+                        && item.file_size == file_size
+                })
+            {
+                list.push(LocalTheme {
+                    enabled,
+                    ..item.clone()
+                });
+                continue;
+            }
             let fallback = name
                 .strip_suffix(".theme.css")
                 .or_else(|| name.strip_suffix(".css"))
@@ -472,13 +689,13 @@ fn rescan_local_locked(rt: &mut ThemeRuntime) {
                     name: fallback.to_owned(),
                     ..Default::default()
                 });
-            let enabled = rt.config.enabled_files.iter().any(|f| f == name);
             list.push(LocalTheme {
                 filename: name.to_owned(),
                 path,
                 meta,
                 enabled,
-                mtime_secs,
+                modified_ns,
+                file_size,
             });
         }
     }
@@ -488,7 +705,7 @@ fn rescan_local_locked(rt: &mut ThemeRuntime) {
             fp ^= u64::from(*b);
             fp = fp.wrapping_mul(0x0100_0000_01b3);
         }
-        fp ^= item.mtime_secs;
+        fp ^= item.modified_ns as u64 ^ item.file_size.rotate_left(17);
         fp = fp.wrapping_mul(0x0100_0000_01b3);
     }
     rt.local_themes = list;
@@ -645,15 +862,20 @@ fn ensure_compiled_locked(rt: &mut ThemeRuntime, base_theme: Theme) -> Arc<Resol
             });
         }
     }
-    if let Some(img_url) = &resolved.background.image_url
-        && is_safe_https_url(img_url)
-        && !rt.failed_urls.contains_key(img_url)
-        && cached_bg_path(img_url).is_some_and(|p| !p.is_file())
-    {
-        pending.push(PendingFetch {
-            kind: FetchKind::Background,
-            url: img_url.clone(),
-        });
+    let tile_url = match &resolved.home_fill {
+        Some(dc_themes::parser::HomeFill::Image { url, .. }) if home_image_url(url) => Some(url),
+        _ => None,
+    };
+    for img_url in resolved.background.image_url.iter().chain(tile_url) {
+        if is_safe_https_url(img_url)
+            && !rt.failed_urls.contains_key(img_url)
+            && cached_bg_path(img_url).is_some_and(|p| !p.is_file())
+        {
+            pending.push(PendingFetch {
+                kind: FetchKind::Background,
+                url: img_url.clone(),
+            });
+        }
     }
 
     HAS_BACKDROP.store(resolved.background.is_active(), Ordering::Relaxed);
@@ -662,6 +884,16 @@ fn ensure_compiled_locked(rt: &mut ThemeRuntime, base_theme: Theme) -> Arc<Resol
         generation: current_gen,
         base_theme,
         resolved: resolved.clone(),
+        fills: PanelFills::compile(&resolved),
+        server_list: dc_themes::layout::HorizontalServerList::resolve(
+            &resolved.vars,
+            resolved
+                .diagnostics
+                .import_urls
+                .iter()
+                .chain(rt.config.online_urls.iter().filter(|_| rt.config.enabled))
+                .map(String::as_str),
+        ),
         pending_fetches: pending,
     });
     resolved
@@ -727,6 +959,43 @@ pub fn active_background(base_theme: Theme) -> Option<ThemeBackground> {
         .background
         .is_active()
         .then(|| resolved.background.clone())
+}
+
+/// Floating-panel geometry of the active CSS themes (`dc_themes::layout`), when they space the panels apart.
+pub fn active_layout(base_theme: Theme) -> Option<ThemeLayout> {
+    if !ACTIVE.load(Ordering::Relaxed) {
+        return None;
+    }
+    let mut rt = lock_rt();
+    ensure_compiled_locked(&mut rt, base_theme).layout
+}
+
+pub(crate) fn horizontal_server_list(
+    base_theme: Theme,
+) -> Option<dc_themes::layout::HorizontalServerList> {
+    if !ACTIVE.load(Ordering::Relaxed) {
+        return None;
+    }
+    let mut rt = lock_rt();
+    ensure_compiled_locked(&mut rt, base_theme);
+    rt.compiled.as_ref()?.server_list
+}
+
+fn panel_fill<T>(base_theme: Theme, get: impl FnOnce(&PanelFills) -> Option<T>) -> Option<T> {
+    if !ACTIVE.load(Ordering::Relaxed) {
+        return None;
+    }
+    let mut rt = lock_rt();
+    ensure_compiled_locked(&mut rt, base_theme);
+    get(&rt.compiled.as_ref()?.fills)
+}
+
+pub(crate) fn home_background(base_theme: Theme) -> Option<HomeBackground> {
+    panel_fill(base_theme, |fills| fills.home.clone())
+}
+
+pub(crate) fn message_gradient(base_theme: Theme, token: &str) -> Option<MessageGradient> {
+    panel_fill(base_theme, |fills| fills.messages.get(token).copied())
 }
 
 /// Diagnostics for Settings -> Themes.
@@ -898,7 +1167,7 @@ pub fn backdrop_image(base_theme: Theme) -> Option<(Arc<RenderImage>, ThemeBackg
         build_wallpaper_render_image(&bytes, bg.blur_px)?
     } else {
         let grad = bg.gradient.as_ref()?;
-        build_gradient_render_image(grad)?
+        build_gradient_render_image::<256>(grad)?
     };
 
     rt.backdrop_cache = Some(BackdropCache {
@@ -906,6 +1175,73 @@ pub fn backdrop_image(base_theme: Theme) -> Option<(Arc<RenderImage>, ThemeBackg
         image: rendered.clone(),
     });
     Some((rendered, bg))
+}
+
+/// Only explicit HTTPS raster backgrounds enter the existing public
+/// theme image cache. A CSS mask or a local file is never a tile request.
+fn home_image_url(raw: &str) -> bool {
+    is_safe_https_url(raw)
+        && url::Url::parse(raw).is_ok_and(|url| {
+            url.username().is_empty()
+                && url.password().is_none()
+                && url.port().is_none()
+                && url.domain().is_some_and(|name| {
+                    let name = name.trim_end_matches('.');
+                    name.contains('.')
+                        && ![".localhost", ".local", ".internal", ".lan"]
+                            .iter()
+                            .any(|suffix| name.ends_with(suffix))
+                })
+        })
+}
+
+fn home_image(bytes: &[u8], contain: bool) -> Option<Arc<RenderImage>> {
+    if bytes.len() > MAX_BG_BYTES {
+        return None;
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    if !matches!(
+        reader.format(),
+        Some(
+            image::ImageFormat::Png
+                | image::ImageFormat::Jpeg
+                | image::ImageFormat::WebP
+                | image::ImageFormat::Gif
+        )
+    ) {
+        return None;
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(2048);
+    limits.max_image_height = Some(2048);
+    limits.max_alloc = Some(32 * 1024 * 1024);
+    reader.limits(limits);
+    let source = reader.decode().ok()?;
+    let (w, h) = (source.width(), source.height());
+    let side = w.min(h);
+    if side == 0 {
+        return None;
+    }
+    // Crop before resizing for cover so even an extremely thin source
+    // cannot expand to a wide intermediate image.
+    let mut tile = image::RgbaImage::new(80, 80);
+    let fit = if contain || w == h {
+        source
+    } else {
+        source.crop_imm((w - side) / 2, (h - side) / 2, side, side)
+    };
+    let scaled = fit
+        .resize(80, 80, image::imageops::FilterType::Triangle)
+        .to_rgba8();
+    let left = i64::from((80 - scaled.width()) / 2);
+    let top = i64::from((80 - scaled.height()) / 2);
+    image::imageops::replace(&mut tile, &scaled, left, top);
+    for pixel in tile.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(tile)])))
 }
 
 fn build_wallpaper_render_image(bytes: &[u8], blur_px: f32) -> Option<Arc<RenderImage>> {
@@ -936,55 +1272,46 @@ fn build_wallpaper_render_image(bytes: &[u8], blur_px: f32) -> Option<Arc<Render
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])))
 }
 
-fn build_gradient_render_image(grad: &GradientSpec) -> Option<Arc<RenderImage>> {
-    if grad.stops.len() < 2 {
+fn build_gradient_render_image<const SIDE: u32>(grad: &GradientSpec) -> Option<Arc<RenderImage>> {
+    if grad.stops.len() < 2 || SIDE < 2 {
         return None;
     }
-    const W: u32 = 256;
-    const H: u32 = 256;
-    let rad = (grad.angle_deg - 90.0).to_radians();
-    let dx = rad.cos();
-    let dy = rad.sin();
-    let mut raw = vec![0u8; (W * H * 4) as usize];
-    for y in 0..H {
-        let ny = y as f32 / (H - 1) as f32 - 0.5;
-        for x in 0..W {
-            let nx = x as f32 / (W - 1) as f32 - 0.5;
-            let t = (nx * dx + ny * dy + 0.5).clamp(0.0, 1.0);
-            let [r, g, b, a] = sample_gradient(&grad.stops, t);
-            let idx = ((y * W + x) * 4) as usize;
-            // BGRA
-            raw[idx] = b;
-            raw[idx + 1] = g;
-            raw[idx + 2] = r;
-            raw[idx + 3] = a;
-        }
-    }
-    let buf = image::RgbaImage::from_raw(W, H, raw)?;
+    let rad = (grad.angle_deg.rem_euclid(360.) - 90.).to_radians();
+    let (dy, dx) = rad.sin_cos();
+    // The projection of a square on the gradient axis spans this length.
+    let span = dx.abs() + dy.abs();
+    let buf = image::RgbaImage::from_fn(SIDE, SIDE, |x, y| {
+        let nx = x as f32 / (SIDE - 1) as f32 - 0.5;
+        let ny = y as f32 / (SIDE - 1) as f32 - 0.5;
+        let t = ((nx * dx + ny * dy) / span + 0.5).clamp(0., 1.);
+        let [r, g, b, a] = sample_gradient(&grad.stops, t);
+        image::Rgba([b, g, r, a])
+    });
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
 }
 
 fn sample_gradient(stops: &[(u32, f32)], t: f32) -> [u8; 4] {
-    if t <= stops[0].1 {
-        return unpack_bytes(stops[0].0);
+    let next = stops.partition_point(|&(_, pos)| pos <= t);
+    if next == 0 || next == stops.len() {
+        return unpack_bytes(stops[next.saturating_sub(1)].0);
     }
-    for win in stops.windows(2) {
-        let (c0, p0) = win[0];
-        let (c1, p1) = win[1];
-        if t <= p1 {
-            let span = (p1 - p0).max(1e-5);
-            let f = ((t - p0) / span).clamp(0.0, 1.0);
-            let a = unpack_bytes(c0);
-            let b = unpack_bytes(c1);
-            return [
-                lerp_u8(a[0], b[0], f),
-                lerp_u8(a[1], b[1], f),
-                lerp_u8(a[2], b[2], f),
-                lerp_u8(a[3], b[3], f),
-            ];
-        }
+    let (c0, p0) = stops[next - 1];
+    let (c1, p1) = stops[next];
+    let f = (t - p0) / (p1 - p0);
+    let a = unpack_bytes(c0);
+    let b = unpack_bytes(c1);
+    // Interpolate premultiplied channels, then return straight RGBA for packing.
+    let alpha = a[3] as f32 * (1. - f) + b[3] as f32 * f;
+    if alpha == 0. {
+        return [0; 4];
     }
-    unpack_bytes(stops[stops.len() - 1].0)
+    let weight = b[3] as f32 * f / alpha;
+    [
+        lerp_u8(a[0], b[0], weight),
+        lerp_u8(a[1], b[1], weight),
+        lerp_u8(a[2], b[2], weight),
+        alpha.round() as u8,
+    ]
 }
 
 fn unpack_bytes(packed: u32) -> [u8; 4] {
@@ -1111,6 +1438,7 @@ pub fn curated_store_entries() -> Vec<StoreEntry> {
             version: String::new(),
             description: desc.to_owned(),
             download_url: url.to_owned(),
+            thumbnail: None,
             tags: tags.iter().map(|t| (*t).to_owned()).collect(),
             curated: true,
             downloads: 0,
@@ -1118,24 +1446,74 @@ pub fn curated_store_entries() -> Vec<StoreEntry> {
         .collect()
 }
 
-pub fn store_snapshot() -> (Vec<StoreEntry>, bool, Option<String>) {
-    let rt = lock_rt();
-    let mut combined = curated_store_entries();
-    let seen: HashSet<String> = combined
-        .iter()
-        .map(|e| e.name.to_ascii_lowercase())
-        .collect();
-    for remote in &rt.store_remote {
-        if !seen.contains(&remote.name.to_ascii_lowercase()) {
-            combined.push(remote.clone());
-        }
-    }
-    (combined, rt.store_loading, rt.store_error.clone())
+fn store_thumbnail(path: Option<&str>) -> Option<String> {
+    let number = path?.strip_prefix("/image/")?;
+    (!number.is_empty() && number.len() <= 20 && number.bytes().all(|c| c.is_ascii_digit()))
+        .then(|| format!("https://betterdiscord.app/image/{number}"))
 }
 
-pub fn mark_store_loading() -> bool {
+fn catalog(remote: Vec<StoreEntry>) -> Arc<[StoreEntry]> {
+    let mut entries = curated_store_entries();
+    // Give the different collections a spot before showing their variants.
+    entries.sort_by_key(|entry| match entry.id.as_str() {
+        "catppuccin-mocha" => 0,
+        "midnight" => 1,
+        "catppuccin-latte" => 2,
+        "midnight-rose-pine" => 3,
+        "system24" => 4,
+        "clearvision-v7" => 5,
+        _ => 6,
+    });
+    // The store can list the same file at a pinned revision while the
+    // built-in link follows its branch. Preserve the installed filename.
+    fn github_file(url: &str) -> Option<(&str, &str, &str)> {
+        let mut parts = url
+            .strip_prefix("https://raw.githubusercontent.com/")?
+            .splitn(4, '/');
+        let owner = parts.next()?;
+        let repo = parts.next()?;
+        parts.next()?;
+        Some((owner, repo, parts.next()?))
+    }
+    let mut ids = HashSet::new();
+    for item in remote {
+        if !ids.insert(item.id.clone()) {
+            continue;
+        }
+        let path = github_file(&item.download_url);
+        if let Some(local) = entries.iter_mut().take_while(|e| e.curated).find(|e| {
+            path.is_some_and(|p| Some(p) == github_file(&e.download_url))
+                || (e.name.eq_ignore_ascii_case(&item.name)
+                    && e.author.eq_ignore_ascii_case(&item.author))
+        }) {
+            local.thumbnail = item.thumbnail;
+            local.downloads = item.downloads;
+            for tag in item.tags {
+                if !local.tags.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
+                    local.tags.push(tag);
+                }
+            }
+        } else {
+            entries.push(item);
+        }
+    }
+    entries.into()
+}
+
+pub fn store_snapshot() -> (Arc<[StoreEntry]>, bool, Option<String>) {
+    static BUILT_IN: std::sync::LazyLock<Arc<[StoreEntry]>> =
+        std::sync::LazyLock::new(|| catalog(Vec::new()));
+    let rt = lock_rt();
+    (
+        rt.store_catalog.as_ref().unwrap_or(&BUILT_IN).clone(),
+        rt.store_loading,
+        rt.store_error.clone(),
+    )
+}
+
+pub fn mark_store_loading(refresh: bool) -> bool {
     let mut rt = lock_rt();
-    if rt.store_loading || !rt.store_remote.is_empty() {
+    if rt.store_loading || (!refresh && rt.store_catalog.is_some()) {
         return false;
     }
     rt.store_loading = true;
@@ -1147,6 +1525,9 @@ pub fn parse_betterdiscord_store_json(bytes: &[u8]) -> anyhow::Result<Vec<StoreE
     let list: Vec<serde_json::Value> = serde_json::from_slice(bytes)?;
     let mut out = Vec::new();
     for item in list {
+        if item["type"].as_str().is_some_and(|kind| kind != "theme") {
+            continue;
+        }
         let Some(name) = item["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
             continue;
         };
@@ -1174,12 +1555,13 @@ pub fn parse_betterdiscord_store_json(bytes: &[u8]) -> anyhow::Result<Vec<StoreE
             .map(|arr| {
                 arr.iter()
                     .filter_map(|v| v.as_str().map(str::to_owned))
-                    .take(4)
+                    .take(16)
                     .collect()
             })
             .unwrap_or_else(|| vec!["BetterDiscord".to_owned()]);
         out.push(StoreEntry {
             id: format!("bd-{id}"),
+            thumbnail: store_thumbnail(item["thumbnail_url"].as_str()),
             name: name.to_owned(),
             author,
             version,
@@ -1206,7 +1588,11 @@ pub fn apply_store_catalog_response(bytes: Option<&[u8]>, err: Option<&str>) {
     };
     match parse_betterdiscord_store_json(data) {
         Ok(entries) => {
-            rt.store_remote = entries;
+            if entries.is_empty() {
+                rt.store_error = Some("BetterDiscord returned an empty catalog.".to_owned());
+                return;
+            }
+            rt.store_catalog = Some(catalog(entries));
             rt.store_error = None;
         }
         Err(e) => {
@@ -1218,6 +1604,90 @@ pub fn apply_store_catalog_response(bytes: Option<&[u8]>, err: Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn theme_catalog_accepts_v3_metadata_and_excludes_plugins() {
+        let items = parse_betterdiscord_store_json(br#"[
+            {"type":"plugin","id":12,"name":"Other","file_name":"Other.plugin.js"},
+            {"type":"theme","id":15,"name":"River","file_name":"River.theme.css","author":{"display_name":"Amy"},"latest_source_url":"https://raw.githubusercontent.com/demo/river/v1/River.theme.css","downloads":4000}
+        ]"#).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "River");
+        assert_eq!(items[0].id, "bd-15");
+        assert_eq!(items[0].author, "Amy");
+        assert!(items[0].download_url.ends_with("/River.theme.css"));
+    }
+
+    #[test]
+    fn the_catalog_is_complete_and_thumbnails_stay_on_the_store_host() {
+        let mut entries = Vec::new();
+        for n in 0..118 {
+            entries.push(
+                serde_json::json!({"type":"theme","id":n,"name":format!("Preview {n}"),
+            "thumbnail_url":format!("/image/{n}"),"downloads":n}),
+            );
+        }
+        entries.push(serde_json::json!({"type":"theme","id":129,"name":"midnight","author":"refact0r","tags":["customizable"],"thumbnail_url":"/image/129"}));
+        entries.push(entries[2].clone());
+        let remote =
+            parse_betterdiscord_store_json(&serde_json::to_vec(&entries).unwrap()).unwrap();
+        let all = catalog(remote);
+        assert_eq!(all.len(), curated_store_entries().len() + 118);
+        let midnight = all.iter().find(|entry| entry.id == "midnight").unwrap();
+        assert!(midnight.tags.iter().any(|t| t == "customizable"));
+        assert_eq!(
+            midnight.thumbnail.as_deref(),
+            Some("https://betterdiscord.app/image/129")
+        );
+        assert_eq!(
+            all.last().unwrap().thumbnail.as_deref(),
+            Some("https://betterdiscord.app/image/0")
+        );
+        for path in [
+            "/image/",
+            "/image/abc",
+            "https://example.org/image/5",
+            "/image/3?val",
+            "/image/12/../3",
+        ] {
+            assert_eq!(store_thumbnail(Some(path)), None);
+        }
+    }
+
+    #[test]
+    fn links_validate_every_row_before_saving_and_keep_cascade_order() {
+        let a = "https://example.org/first.css";
+        let b = "https://example.org/second.css?v=8";
+        assert_eq!(
+            parse_online_links(&format!(" {a}\n\n{b}\r\n{a} ")).unwrap(),
+            [a, b]
+        );
+        for link in [
+            "http://example.org",
+            "https://",
+            "https://x y",
+            "https://foo@bar/x",
+        ] {
+            assert_eq!(parse_online_links(&format!("{a}\n\n{link}\n{b}")), Err(3));
+        }
+        assert!(parse_online_links("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn downloads_and_local_imports_use_the_same_filename_and_css_guard() {
+        assert_eq!(theme_filename("Moon / Sun"), "moon---sun.theme.css");
+        assert_eq!(theme_filename("bd-56"), "bd-56.theme.css");
+        for css in [
+            "",
+            "NOT_FOUND",
+            "<html><style>body{}</style></html>",
+            "{}\0",
+        ] {
+            assert!(validate_css(css).is_err());
+        }
+        assert!(validate_css("body { --test: 1; }").is_ok());
+        assert!(validate_css("@import url('https://example.org/index.css');").is_ok());
+    }
 
     #[test]
     fn parses_betterdiscord_store_payload_sorted_by_downloads() {
@@ -1246,13 +1716,146 @@ mod tests {
         }
     }
 
+    const PANELS: &str = ".guilds_pog62O { margin-right: 10px; }";
+
+    #[test]
+    fn tile_images_are_public_https_only_and_reject_invalid_data() {
+        assert!(home_image_url("https://example.org/icon.png"));
+        for invalid in [
+            "http://example.org/a.png",
+            "https://user:pass@example.org/a.png",
+            "https://127.0.0.1/a.png",
+            "https://[::1]/a.png",
+            "https://test.local./a.png",
+            "https://localhost/a.png",
+            "file:///a.png",
+            "data:image/png;base64,",
+        ] {
+            assert!(!home_image_url(invalid), "{invalid}");
+        }
+        assert!(home_image(b"<svg/>", true).is_none());
+        assert!(home_image(b"bad png", false).is_none());
+    }
+
+    #[test]
+    fn tile_images_center_cover_or_contain_and_use_bgra() {
+        let encoded = |w, h| {
+            let img = image::RgbaImage::from_pixel(w, h, image::Rgba([223, 89, 20, 255]));
+            let mut out = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+            out.into_inner()
+        };
+        let input = encoded(48, 24);
+        let cover = home_image(&input, false).unwrap();
+        let contain = home_image(&input, true).unwrap();
+        assert_eq!(&cover.as_bytes(0).unwrap()[..4], &[20, 89, 223, 255]);
+        let pixels = contain.as_bytes(0).unwrap();
+        assert_eq!(pixels.len(), 80 * 80 * 4);
+        assert_eq!(pixels[19 * 80 * 4 + 3], 0);
+        assert_eq!(pixels[20 * 80 * 4 + 3], 255);
+        assert_eq!(pixels[59 * 80 * 4 + 3], 255);
+        assert_eq!(pixels[60 * 80 * 4 + 3], 0);
+        assert!(home_image(&encoded(2049, 1), false).is_none());
+    }
+
+    #[test]
+    fn a_window_effect_is_local_and_opt_in_and_cannot_activate_css() {
+        let old: ThemesConfig = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
+        assert_eq!(old.background_material, BackgroundMaterial::Opaque);
+        for (name, want) in [
+            ("mica", BackgroundMaterial::Mica),
+            ("acrylic", BackgroundMaterial::Acrylic),
+            ("unknown", BackgroundMaterial::Opaque),
+        ] {
+            let cfg: ThemesConfig = serde_json::from_value(
+                serde_json::json!({"enabled":true, "background_material":name}),
+            )
+            .unwrap();
+            assert_eq!(cfg.background_material, want);
+            assert!(!cfg.has_any_active());
+            let roundtrip: ThemesConfig =
+                serde_json::from_value(serde_json::to_value(&cfg).unwrap()).unwrap();
+            assert_eq!(roundtrip, cfg);
+        }
+    }
+
+    #[test]
+    fn only_active_color_tiles_use_the_resolved_background() {
+        let source = "body { --custom-dms-background: color; --fill: #641893; --dms-background-color: var(--fill); }";
+        let fills = |css: &[&str]| PanelFills::compile(&compile_stylesheets(css, Theme::Darker));
+        assert!(fills(&[source]).home.is_none());
+        assert!(matches!(
+            fills(&[PANELS, source]).home,
+            Some(HomeBackground::Solid(0x641893ff))
+        ));
+        for extra in [
+            "body { --custom-dms-background: off; }",
+            "body { --custom-dms-background: image; }",
+            "body { --fill: url(not-an-image); }",
+            "body { --fill: linear-gradient(NaNdeg, red, blue); }",
+            "body { --fill: linear-gradient(red, blue), url(other); }",
+        ] {
+            assert!(fills(&[PANELS, source, extra]).home.is_none(), "{extra}");
+        }
+        let stripe = "body { --fill: linear-gradient(90deg, red, #00ff00, blue); }";
+        let Some(HomeBackground::Image(image)) = fills(&[PANELS, source, stripe]).home else {
+            panic!("missing multicolor tile");
+        };
+        let bytes = image.as_bytes(0).unwrap();
+        assert_eq!(bytes.len(), 80 * 80 * 4);
+        assert_eq!(&bytes[0..4], &[0, 0, 255, 255]);
+        assert!(bytes[40 * 4 + 1] > 250);
+        assert_eq!(&bytes[79 * 4..80 * 4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn reply_and_mention_fades_use_their_own_stops_and_preserve_hue() {
+        let source = r#"body {
+            --mention: linear-gradient(to right, color-mix(in hsl, #00ff00, transparent 90%) 40%, transparent);
+            --message-mentioned-background-default: var(--mention);
+            --message-mentioned-background-hover: linear-gradient(to right, red 80%, blue 80%);
+            --message-highlight-background-default: linear-gradient(-90deg, transparent, #abc);
+            --message-highlight-background-hover: linear-gradient(red, blue, white);
+        }"#;
+        let fills = PanelFills::compile(&compile_stylesheets(&[PANELS, source], Theme::Darker));
+        assert_eq!(fills.messages.len(), 2);
+        let mention = fills.messages["--message-mentioned-background-default"];
+        assert_eq!(
+            mention.background(std::convert::identity),
+            gpui::linear_gradient(
+                90.,
+                gpui::linear_color_stop(rgba(0x00ff001a), 0.4),
+                gpui::linear_color_stop(rgba(0x00ff0000), 1.),
+            )
+        );
+        let reply = fills.messages["--message-highlight-background-default"];
+        assert_eq!(
+            reply.background(std::convert::identity),
+            gpui::linear_gradient(
+                270.,
+                gpui::linear_color_stop(rgba(0xaabbcc00), 0.),
+                gpui::linear_color_stop(rgba(0xaabbccff), 1.),
+            )
+        );
+    }
+
+    #[test]
+    fn diagonal_projection_and_transparent_stops_use_the_entire_tile() {
+        let grad =
+            dc_themes::parse_linear_gradient("linear-gradient(135deg, red, transparent)").unwrap();
+        let image = build_gradient_render_image::<5>(&grad).unwrap();
+        let pixels = image.as_bytes(0).unwrap();
+        assert_eq!(&pixels[6 * 4..7 * 4], &[0, 0, 255, 191]);
+        assert_eq!(&pixels[12 * 4..13 * 4], &[0, 0, 255, 128]);
+    }
+
     #[test]
     fn gradient_render_image_builds_clean_bgra_frame() {
         let grad = GradientSpec {
             angle_deg: 135.0,
             stops: vec![(0x1e1e_2eff, 0.0), (0xcba6_f7ff, 1.0)],
         };
-        let img = build_gradient_render_image(&grad);
+        let img = build_gradient_render_image::<256>(&grad);
         assert!(img.is_some());
     }
 }

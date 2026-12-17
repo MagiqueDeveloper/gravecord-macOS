@@ -166,7 +166,7 @@ pub(super) fn notches(length: f64) -> Notches {
 }
 
 /// Extracts the user ID from a per-user voice track name (`"{userId}:voice"`).
-pub(super) fn voice_track_user_id(name: &str) -> Option<&str> {
+pub(in crate::ui) fn voice_track_user_id(name: &str) -> Option<&str> {
     let uid = name.strip_suffix(":voice")?;
     (!uid.is_empty() && uid != "0" && uid.bytes().all(|b| b.is_ascii_digit())).then_some(uid)
 }
@@ -185,7 +185,7 @@ pub(in crate::ui) struct Edit {
 
 impl Edit {
     /// The initial edit of a clip: its stored title, range and switches (all on when there is no `editMetadata`).
-    pub(super) fn of(meta: &ClipMetadata, duration: f64) -> (Self, f64) {
+    pub(in crate::ui) fn of(meta: &ClipMetadata, duration: f64) -> (Self, f64) {
         let (crop, playhead) = Crop::initial(meta, duration);
         let flag = |name: &str| {
             meta.edit_metadata
@@ -257,7 +257,7 @@ impl Edit {
 
     /// Whether an audio track with `name` (`"application"`, `"voice"`, `"{userId}:voice"`, `"soundboard"`)
     /// is kept for playback and export under the current switches.
-    pub(super) fn keeps_track(&self, name: &str) -> bool {
+    pub(in crate::ui) fn keeps_track(&self, name: &str) -> bool {
         if let Some(uid) = voice_track_user_id(name) {
             return self.voice_audio && !self.muted_users.contains(uid);
         }

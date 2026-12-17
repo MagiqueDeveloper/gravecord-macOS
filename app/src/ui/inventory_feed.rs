@@ -786,6 +786,13 @@ impl Root {
             self.images.want(avatar_key, avatar_url);
         }
         let name = self.guild_display_name(user);
+        // 322789: a game card's title and cover open the game's profile when its record allows it (`h.A`).
+        let profile = (entry.kind == 1)
+            .then(|| entry.extra["application_id"].as_str())
+            .flatten()
+            .filter(|app| self.game_profile_available(app))
+            .map(str::to_owned);
+        let card_group = SharedString::from(format!("inventory-card-{id}"));
         let info = div()
             .flex_1()
             .min_w(px(0.))
@@ -822,30 +829,35 @@ impl Root {
                     ),
             )
             .child({
-                // 322789: the title opens the game's profile when its record allows it (`h.A`), else it is text.
-                let profile = (entry.kind == 1)
-                    .then(|| entry.extra["application_id"].as_str())
-                    .flatten()
-                    .filter(|app| self.game_profile_available(app))
-                    .map(str::to_owned);
-                div()
+                // 322789: the title is a `titleButton_NJVMoP` (`width: fit-content`, `clickable_7CAmDU`: pointer and
+                // underline on hover) that opens the game's profile when its record allows it (`h.A`), else text.
+                // `.container_g7esM5:hover .contentTitle_g7esM5` turns it `--interactive-text-hover`.
+                let title = div()
                     .id(SharedString::from(format!("inventory-title-{}", entry.id)))
                     .when(first, |d| d.parity("inventory-title"))
                     .h(px(18.))
+                    .min_w(px(0.))
                     .truncate()
                     .text_size(px(14.))
                     .line_height(px(18.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--text-default"))
-                    .child(title.to_owned())
-                    .when_some(profile, |this, app| {
-                        this.cursor_pointer()
+                    .group_hover(card_group.clone(), |style| {
+                        style.text_color(color("--interactive-text-hover"))
+                    })
+                    .child(title.to_owned());
+                match profile.clone() {
+                    Some(app) => div().flex().child(
+                        title
+                            .cursor_pointer()
                             .hover(|style| style.underline())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.open_game_profile(app.clone(), cx);
-                            }))
-                    })
+                                this.open_inventory_game_profile(app.clone(), cx);
+                            })),
+                    ),
+                    None => div().child(title),
+                }
             })
             .child(
                 div()
@@ -874,57 +886,101 @@ impl Root {
                         },
                     ),
             );
-        let cover = super::settings::client_theme::surface_cover(12.);
+        let selected = self.inventory_popout_open(id);
+        let hover_key = super::motion::key(&("inventory-card", id));
+        let hovered = super::motion::hovered(hover_key);
+        // `.container_g7esM5:hover`: `var(--background-gradient-higher, var(--interactive-background-hover))`; a colour
+        // theme's gradient covers `.selected_g7esM5`'s colour, which shows without one, hovered or not.
+        let cover = if hovered {
+            super::settings::client_theme::surface_higher_cover(12.)
+        } else {
+            super::settings::client_theme::surface_cover(12.)
+        };
+        let themed = cover.is_some();
+        let thumbnail = div()
+            .when(first, |d| d.parity("inventory-thumbnail"))
+            .size(px(48.))
+            .flex_none()
+            .rounded(px(4.))
+            .overflow_hidden()
+            .child(match art {
+                Some(image) => img(image).size(px(48.)).rounded(px(4.)).into_any_element(),
+                None => icon("inventory_unknown_game", 48., "--white").into_any_element(),
+            });
+        // `.thumbnailButton_NJVMoP`: on a game with a profile the cover is a button (pointer, the picture at 0.85 on
+        // hover) that opens it; otherwise a picture.
+        let thumbnail = match profile {
+            Some(app) => {
+                let group = SharedString::from(format!("inventory-thumbnail-{id}"));
+                div()
+                    .id(SharedString::from(format!("inventory-thumbnail-{id}")))
+                    .flex_none()
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .group(group.clone())
+                    .child(thumbnail.group_hover(group, |style| style.opacity(0.85)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.open_inventory_game_profile(app.clone(), cx);
+                    }))
+                    .into_any_element()
+            }
+            None => thumbnail.into_any_element(),
+        };
+        // 289287 `uy`: the card sits in a `Clickable` (the 8px gutter on its left included) inside the hovered
+        // wrapper; the card itself is `openOnHover_g7esM5`, `cursor: auto`.
+        // The cards are rows of the member list's navigator (`j.rm(index)`): above the members, its first row takes
+        // the list's tab stop.
+        let handle = self.stop(&format!("inventory-card-{id}"), cx);
+        let first_stop = self.join("members", super::keyboard::Nav::List, &handle);
+        let ringed = self.keyboard_mode() && self.keys.stops.has_focus(&handle);
+        let card = div()
+            .when(first, |d| d.parity_with_border("inventory-card", 1.))
+            .relative()
+            .group(card_group)
+            .w(px(248.))
+            .h(px(70.))
+            .flex_none()
+            .p(px(8.))
+            .rounded(px(12.))
+            .bg(if selected {
+                color("--interactive-background-selected")
+            } else if themed {
+                gpui::rgba(0)
+            } else {
+                color("--background-surface-high")
+            })
+            .when(!selected && !themed, |d| {
+                d.hover(|style| style.bg(color("--interactive-background-hover")))
+            })
+            .border_1()
+            .border_color(color("--border-muted"))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .children(cover)
+            .child(self.anchor_probe(format!("inventory-card-{id}")))
+            .child(super::motion::hover_probe(hover_key))
+            .child(info)
+            .child(thumbnail)
+            .when(ringed, |d| d.child(super::keyboard::hollow_ring(12.)));
+        let wrapper = div()
+            .id(SharedString::from(format!("inventory-entry-{}", entry.id)))
+            .relative()
+            .w_full()
+            .mt(px(8.))
+            .pl(px(8.))
+            .flex_none()
+            .on_hover(cx.listener(move |this, inside: &bool, _, cx| {
+                this.inventory_card_hover(id, *inside, cx)
+            }))
+            // The wrapper's `onMouseEnter`/`onMouseLeave`: a key press leaves the pointer on the card.
+            .hover_listener_mode(gpui::HoverListenerMode::InputModalityIndependent)
+            .on_click(cx.listener(move |this, _, _, cx| this.click_inventory_card(id, cx)))
+            .child(self.anchor_probe(format!("inventory-entry-{id}")))
+            .child(card);
         Some(
-            div()
-                .when(first, |d| d.parity_with_border("inventory-card", 1.))
-                .id(SharedString::from(format!("inventory-entry-{}", entry.id)))
-                .relative()
-                .cursor_pointer()
-                .on_hover(cx.listener(move |this, inside: &bool, _, cx| {
-                    this.inventory_card_hover(id, *inside, cx)
-                }))
-                .on_click(cx.listener(move |this, _, _, cx| this.open_inventory_popout(id, cx)))
-                .ml(px(8.))
-                .mt(px(8.))
-                .w(px(248.))
-                .h(px(70.))
-                .flex_none()
-                .p(px(8.))
-                .rounded(px(12.))
-                .bg(if cover.is_some() && !self.inventory_popout_open(id) {
-                    gpui::rgba(0)
-                } else {
-                    color(if self.inventory_popout_open(id) {
-                        "--interactive-background-selected"
-                    } else {
-                        "--background-surface-high"
-                    })
-                })
-                .border_1()
-                .border_color(color("--border-muted"))
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .children(cover)
-                .child(self.anchor_probe(format!("inventory-card-{id}")))
-                .child(info)
-                .child(
-                    div()
-                        .when(first, |d| d.parity("inventory-thumbnail"))
-                        .size(px(48.))
-                        .flex_none()
-                        .rounded(px(4.))
-                        .overflow_hidden()
-                        .child(match art {
-                            Some(image) => {
-                                img(image).size(px(48.)).rounded(px(4.)).into_any_element()
-                            }
-                            None => {
-                                icon("inventory_unknown_game", 48., "--white").into_any_element()
-                            }
-                        }),
-                )
+            super::keyboard::tab_stop(wrapper, &handle, first_stop && self.modal_open() == 0)
                 .into_any_element(),
         )
     }
@@ -941,14 +997,15 @@ impl Root {
         }
         let expanded = self.inventory.expanded;
         let hidden = self.inventory.hidden;
-        let menu_open = self.context.open.as_ref().is_some_and(|open| {
-            matches!(
-                open.target,
-                super::context_menu::Target::InventoryFeed
-                    | super::context_menu::Target::InventoryFeedAtPointer
-            )
-        });
         let count = entries.len();
+        // `dl` of 289287: the header is a `Clickable` (a tab stop; Enter and Space click it) only while it can show or
+        // hide cards.
+        let toggles = hidden || count > 3;
+        let gear_focused = self.keyboard_mode()
+            && self
+                .keys
+                .stops
+                .has_focus(&self.stop("tool-inventory-settings", cx));
         let cards = entries
             .into_iter()
             .take(if hidden {
@@ -992,7 +1049,7 @@ impl Root {
                             cx.stop_propagation();
                         }),
                     )
-                    .when(hidden || count > 3, |d| {
+                    .when(toggles, |d| {
                         d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
                             if this.inventory.hidden {
                                 this.toggle_inventory_hidden();
@@ -1004,45 +1061,54 @@ impl Root {
                     })
                     .child(format!("{} — {count}", dc_intl::t("IC5Ann")))
                     .child(
-                        div()
-                            .id("inventory-settings")
-                            .relative()
-                            .size(px(24.))
-                            .flex_none()
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .group("inventory-settings")
-                            .child(
-                                svg()
-                                    .path("icons/settings_small.svg")
-                                    .size(px(12.))
-                                    .text_color(color(if menu_open {
-                                        "--interactive-icon-active"
-                                    } else {
-                                        "--channels-default"
-                                    }))
-                                    .group_hover("inventory-settings", |s| {
-                                        s.text_color(color("--interactive-icon-hover"))
-                                    }),
-                            )
-                            .child(self.anchor_probe("inventory-settings"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                let bounds =
-                                    this.tip_anchors.borrow().get("inventory-settings").copied();
-                                if let Some(bounds) = bounds {
-                                    this.open_context_menu(
-                                        super::context_menu::Target::InventoryFeed,
-                                        gpui::point(bounds.right(), bounds.bottom() + px(8.)),
-                                        cx,
-                                    );
-                                }
-                            })),
+                        self.header_stop(
+                            div()
+                                .id("inventory-settings")
+                                .relative()
+                                .size(px(24.))
+                                .flex_none()
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .group("inventory-settings")
+                                .child(
+                                    // `.settingsButton_HxSvbL`: `--channels-default`, `--icon-strong` on hover and focus;
+                                    // an open menu leaves it as it is.
+                                    svg()
+                                        .path("icons/settings_small.svg")
+                                        .size(px(12.))
+                                        .text_color(color(if gear_focused {
+                                            "--icon-strong"
+                                        } else {
+                                            "--channels-default"
+                                        }))
+                                        .group_hover("inventory-settings", |s| {
+                                            s.text_color(color("--icon-strong"))
+                                        }),
+                                )
+                                .child(self.anchor_probe("inventory-settings"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let bounds = this
+                                        .tip_anchors
+                                        .borrow()
+                                        .get("inventory-settings")
+                                        .copied();
+                                    if let Some(bounds) = bounds {
+                                        this.open_context_menu(
+                                            super::context_menu::Target::InventoryFeed,
+                                            gpui::point(bounds.right(), bounds.bottom() + px(8.)),
+                                            cx,
+                                        );
+                                    }
+                                })),
+                            "inventory-settings",
+                            cx,
+                        ),
                     )
                     .child(div().flex_1())
-                    .when(hidden || count > 3, |d| {
+                    .when(toggles, |d| {
                         d.child(
                             div()
                                 .w(px(24.))
@@ -1062,7 +1128,8 @@ impl Root {
                                     "--interactive-icon-default",
                                 )),
                         )
-                    }),
+                    })
+                    .when(toggles, |d| self.header_stop(d, "inventory-expand", cx)),
             );
         Some(
             div()

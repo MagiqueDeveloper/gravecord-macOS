@@ -23,15 +23,15 @@ fn parse_single_number(s: &str) -> Option<(f32, bool)> {
     if let Some(num) = s.strip_suffix("turn") {
         return num.trim().parse::<f32>().ok().map(|v| (v * 360.0, false));
     }
+    if let Some(num) = s.strip_suffix("grad") {
+        return num.trim().parse::<f32>().ok().map(|v| (v * 0.9, false));
+    }
     if let Some(num) = s.strip_suffix("rad") {
         return num
             .trim()
             .parse::<f32>()
             .ok()
             .map(|v| (v.to_degrees(), false));
-    }
-    if let Some(num) = s.strip_suffix("grad") {
-        return num.trim().parse::<f32>().ok().map(|v| (v * 0.9, false));
     }
     if let Some(num) = s.strip_suffix("px") {
         return num.trim().parse::<f32>().ok().map(|v| (v, false));
@@ -260,7 +260,7 @@ pub fn split_top_level(s: &str, sep: char) -> Vec<&str> {
 }
 
 /// Splits top-level whitespace-delimited tokens (keeping `calc(...)` and nested functions intact).
-fn split_ws_top_level(s: &str) -> Vec<&str> {
+pub(crate) fn split_ws_top_level(s: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut depth = 0i32;
     let mut start: Option<usize> = None;

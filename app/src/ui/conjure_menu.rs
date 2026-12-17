@@ -1120,6 +1120,7 @@ impl Root {
         for spec in fields {
             let ed = cx.new(|cx| {
                 let mut e = crate::editor::Editor::new(super::editor_style(), cx);
+                e.set_scrolling_single_line();
                 e.set_masked(true);
                 e.set_placeholder(spec.hint.clone().unwrap_or_else(|| spec.label.clone()));
                 e
@@ -1367,7 +1368,13 @@ impl Root {
                                             .bg(color("--input-background-default"))
                                             .flex()
                                             .items_center()
-                                            .child(f.editor.clone()),
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.))
+                                                    .overflow_hidden()
+                                                    .child(f.editor.clone()),
+                                            ),
                                     )
                                     .when_some(hosts_line, |col, h| {
                                         col.child(

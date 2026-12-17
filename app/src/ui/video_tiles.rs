@@ -121,6 +121,13 @@ impl<T> Slots<T> {
         self.slots.get(key).is_none_or(|slot| slot.shown < latest)
     }
 
+    /// The sequence number of the picture `key`'s image shows.
+    #[cfg(feature = "capture")]
+    pub fn shown_seq(&self, key: &Key) -> Option<u64> {
+        let slot = self.slots.get(key)?;
+        slot.image.as_ref().map(|_| slot.shown)
+    }
+
     pub fn image(&self, key: &Key) -> Option<&T> {
         self.slots.get(key)?.image.as_ref()
     }
@@ -154,11 +161,45 @@ impl<T> Slots<T> {
 /// banded integer pass (6 ms for a 2560x1440 picture against 92 ms for `to_rgba` plus a byte swap, so a 60 fps stream
 /// is no longer cut to about 11 pictures a second here).
 pub(super) fn render_image(picture: &dc_media::Picture) -> Option<Arc<RenderImage>> {
-    let bgra = picture.to_bgra()?;
+    render_image_mirrored(picture, false)
+}
+
+/// [`render_image`], flipped left to right when `mirror` is set (our own camera's preview, see [`mirrored`]).
+pub(super) fn render_image_mirrored(
+    picture: &dc_media::Picture,
+    mirror: bool,
+) -> Option<Arc<RenderImage>> {
+    let mut bgra = picture.to_bgra()?;
+    if mirror {
+        mirror_rows(&mut bgra, picture.width as usize);
+    }
     let buffer = image::RgbaImage::from_raw(picture.width, picture.height, bgra)?;
     Some(Arc::new(
         RenderImage::new(vec![image::Frame::new(buffer)]).transient(),
     ))
+}
+
+// ---- mirroring ----
+
+/// Whether the pictures of `key` are drawn mirrored. The official client mirrors our own camera wherever it shows it
+/// to us: the call tile (`mirror: user.id === currentUserId`, module 83982), the focused participant (`mirror` when it
+/// is us with video on, module 806911), the Voice & Video preview (`.camera_3LYQ5J { transform: scaleX(-1) }`) and the
+/// camera preview modal (`.camera_xC6zgi`, the same transform). It has no setting for it; EquiTweaks' "No Mirrored
+/// Camera" (`unmirrored`) turns it off. Nobody else's camera and no stream is mirrored, and the pictures sent to the
+/// call never are: this is applied to what is drawn only.
+pub(super) fn mirrored(key: Key, me: Option<u64>, unmirrored: bool) -> bool {
+    !unmirrored && me == Some(key.0) && key.1 == VideoSource::Camera
+}
+
+/// Flips 4-byte pixels left to right, row by row, in place. `width` is pixels per row.
+pub(super) fn mirror_rows(pixels: &mut [u8], width: usize) {
+    if width < 2 {
+        return;
+    }
+    for row in pixels.chunks_exact_mut(width * 4) {
+        let (row, _) = row.as_chunks_mut::<4>();
+        row.reverse();
+    }
 }
 
 /// [`render_image`] for samples in `colour` (what the stream's SPS declares), at most `fit` (width, height) in pixels:
@@ -273,6 +314,8 @@ pub(super) fn bgra_fitted(
 pub(super) enum Shown {
     /// Fitted inside a box (`ObjectFit::Contain`).
     Contain(f32, f32),
+    /// Fill a preview without losing resolution on the cropped axis.
+    Cover(f32, f32),
     /// At a size this bookkeeping does not know: the picture is kept whole.
     Whole,
 }
@@ -304,6 +347,11 @@ impl ShownSizes {
         }
     }
 
+    /// Whether a view drew any source within the last [`SHOWN_FRESH`].
+    pub fn any_fresh(&self, now: std::time::Instant) -> bool {
+        self.notes.keys().any(|key| self.fresh(key, now))
+    }
+
     /// Whether a view drew `key` within the last [`SHOWN_FRESH`].
     pub fn fresh(&self, key: &Key, now: std::time::Instant) -> bool {
         self.notes.get(key).is_some_and(|notes| {
@@ -329,6 +377,7 @@ impl ShownSizes {
             }
             let needed = match *shown {
                 Shown::Contain(w, h) => (w / pw).min(h / ph),
+                Shown::Cover(w, h) => (w / pw).max(h / ph),
                 Shown::Whole => return None,
             };
             scale = Some(scale.map_or(needed, |scale| scale.max(needed)));
@@ -505,6 +554,117 @@ pub(super) fn shows_video(candidate: &Candidate) -> bool {
     candidate.kind == TileKind::User && candidate.video && !candidate.local_video_disabled
 }
 
+/// Module 163432 picks a bounded set for the focus strip. A stream and the
+/// camera of its owner are two different tiles. Returning users keep their
+/// old position, so a new speaker doesn't move everyone under the pointer.
+#[derive(Default)]
+pub(super) struct FocusStrip {
+    channel: u64,
+    positions: Vec<u64>,
+    spoke: HashMap<u64, std::time::Instant>,
+}
+
+impl FocusStrip {
+    /// The input is already in grid order. Return its indices and the
+    /// *painted* widths after the 195px CSS boxes have shrunk to fit.
+    pub fn layout<'a>(
+        &mut self,
+        channel: u64,
+        width: f32,
+        me: Option<u64>,
+        people: impl Iterator<Item = (&'a Candidate, bool)>,
+        now: std::time::Instant,
+    ) -> Vec<(usize, f32)> {
+        use std::cmp::Reverse;
+        const LIMIT: usize = 12;
+        const GAP: f32 = 8.;
+        const MIN: f32 = 124.;
+        const IDEAL: f32 = 195.;
+        const RESERVE: f32 = 112. * 16. / 9. + GAP;
+
+        if self.channel != channel {
+            self.positions.clear();
+            self.spoke.clear();
+            self.channel = channel;
+        }
+        self.spoke
+            .retain(|_, at| now.saturating_duration_since(*at).as_secs() < 10);
+
+        let mut streams = Vec::new();
+        let mut users = Vec::new();
+        let mut camera = None;
+        for (index, (tile, speaking)) in people.enumerate() {
+            if tile.kind == TileKind::Stream {
+                if streams.len() < LIMIT {
+                    streams.push(index);
+                }
+            } else if Some(tile.user) == me && shows_video(tile) {
+                camera = Some(index);
+            } else {
+                if speaking {
+                    self.spoke.insert(tile.user, now);
+                }
+                let last = self.spoke.get(&tile.user).copied();
+                let priority = (speaking, last, shows_video(tile));
+                users.push((Reverse(priority), index, tile.user));
+            }
+        }
+
+        // Two outer gutters and one gap between neighbours. Self-video
+        // doesn't shrink. Reserve its nominal width for capacity, its CSS
+        // width for the remaining flex items. Snap down to prevent clipping.
+        let inner = (width - 2. * GAP).floor().max(0.);
+        let row = if camera.is_some() {
+            width - RESERVE - GAP
+        } else {
+            width
+        };
+        let capacity = (((row - GAP) / (MIN + GAP)).floor() as usize).min(LIMIT);
+        streams.truncate(capacity);
+        let slots = users.len().min(capacity - streams.len());
+        let count = streams.len() + slots;
+        let available = if camera.is_some() {
+            inner - IDEAL - GAP
+        } else {
+            inner
+        };
+        let tile_width = ((available + GAP) / count.max(1) as f32 - GAP)
+            .floor()
+            .clamp(0., IDEAL);
+        let mut strip = Vec::with_capacity(count + usize::from(camera.is_some()));
+        strip.extend(streams.into_iter().map(|index| (index, tile_width)));
+
+        // Choose by recency, then keep returning users in their existing
+        // seats and fill vacant seats in priority order.
+        if users.len() > slots {
+            users.select_nth_unstable(slots);
+            users.truncate(slots);
+        }
+        users.sort_unstable();
+        let mut seats = [None; LIMIT];
+        users.retain(|&(_, index, user)| {
+            if let Some(slot) = self.positions.iter().take(slots).position(|id| *id == user) {
+                seats[slot] = Some((index, user));
+                false
+            } else {
+                true
+            }
+        });
+        self.positions.clear();
+        let mut entering = users.into_iter().map(|(_, index, user)| (index, user));
+        for seat in seats.into_iter().take(slots) {
+            if let Some((index, user)) = seat.or_else(|| entering.next()) {
+                self.positions.push(user);
+                strip.push((index, tile_width));
+            }
+        }
+        if let Some(index) = camera.filter(|_| inner > 0.) {
+            strip.push((index, IDEAL.min(inner)));
+        }
+        strip
+    }
+}
+
 // ---- focus ----
 
 /// The tile the grid is zoomed on (`selectedParticipant`), or none for the grid.
@@ -562,6 +722,75 @@ mod tests {
             // The owner has a camera on: the stream sorts first (``).
             ..user(id, name, true)
         }
+    }
+
+    #[test]
+    fn focus_strip_resizes_from_both_sides_without_cutting_off_a_share() {
+        let mut strip = FocusStrip::default();
+        let mut people = (1..=14)
+            .map(|id| user(id, "User", false))
+            .collect::<Vec<_>>();
+        people.extend((1..=3).map(|id| stream(id, "Share", false)));
+        let t = now();
+        let mut at = |width| strip.layout(42, width, Some(1), people.iter().map(|p| (p, false)), t);
+        for (width, count) in [(571., 4), (985., 7), (1367., 10), (3840., 12), (571., 4)] {
+            let tiles = at(width);
+            assert_eq!(tiles.len(), count);
+            assert_eq!(
+                tiles[..3].iter().map(|t| t.0).collect::<Vec<_>>(),
+                [14, 15, 16]
+            );
+            assert!(tiles.iter().all(|&(_, w)| (124.0..=195.0).contains(&w)));
+            assert!(tiles.iter().map(|t| t.1 + 8.).sum::<f32>() + 8. <= width);
+        }
+        assert_eq!(at(140.), [(14, 124.)]);
+        assert!(at(139.).is_empty());
+    }
+
+    #[test]
+    fn local_camera_stays_last_and_its_stream_is_still_first() {
+        let mut strip = FocusStrip::default();
+        let people = [
+            user(1, "Me", true),
+            user(2, "Friend", false),
+            stream(1, "Me", true),
+        ];
+        let mut at =
+            |width| strip.layout(42, width, Some(1), people.iter().map(|p| (p, false)), now());
+        assert_eq!(at(900.), [(2, 195.), (1, 195.), (0, 195.)]);
+        assert_eq!(at(400.), [(2, 181.), (0, 195.)]);
+        assert_eq!(at(150.), [(0, 134.)]);
+        assert!(at(1.).is_empty());
+    }
+
+    #[test]
+    fn a_speaker_replaces_one_person_and_keeps_their_place_for_ten_seconds() {
+        let mut strip = FocusStrip::default();
+        let t = now();
+        let people = [
+            user(1, "Cam", true),
+            user(2, "B", false),
+            user(3, "C", false),
+        ];
+        let mut at = |ch, secs, speaker| {
+            strip
+                .layout(
+                    ch,
+                    300.,
+                    None,
+                    people.iter().map(|p| (p, p.user == speaker)),
+                    t + std::time::Duration::from_secs(secs),
+                )
+                .into_iter()
+                .map(|t| t.0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(at(1, 0, 0), [0, 1]);
+        assert_eq!(at(1, 1, 3), [0, 2]);
+        assert_eq!(at(1, 10, 0), [0, 2]);
+        assert_eq!(at(1, 11, 0), [0, 1]);
+        assert_eq!(at(1, 12, 3), [0, 2]);
+        assert_eq!(at(2, 13, 0), [0, 1]);
     }
 
     #[test]
@@ -780,6 +1009,17 @@ mod tests {
     }
 
     #[test]
+    fn a_tall_picture_fills_the_entire_camera_preview() {
+        let now = std::time::Instant::now();
+        let key = (1, VideoSource::Camera);
+        let mut sizes = ShownSizes::default();
+        sizes.note(key, Shown::Cover(160., 90.), now);
+        assert_eq!(sizes.fit(&key, 720, 960, now), Some((160, 214)));
+        sizes.note(key, Shown::Contain(720., 960.), now);
+        assert_eq!(sizes.fit(&key, 720, 960, now), None);
+    }
+
+    #[test]
     fn a_picture_is_uploaded_no_larger_than_its_largest_view() {
         let now = std::time::Instant::now();
         let key = (1, VideoSource::Stream(1));
@@ -853,6 +1093,48 @@ mod tests {
         };
         assert!(window.hides((0., 0., 1000., 700.)));
         assert!(!window.hides((0., 0., 1001., 700.)));
+    }
+
+    #[test]
+    fn only_our_own_camera_is_mirrored_and_the_switch_turns_it_off() {
+        let me = Some(7);
+        assert!(mirrored((7, VideoSource::Camera), me, false));
+        assert!(!mirrored((7, VideoSource::Camera), me, true));
+        // Someone else's camera, our own stream, a stream of someone else, and before we know who we are.
+        assert!(!mirrored((8, VideoSource::Camera), me, false));
+        assert!(!mirrored((7, VideoSource::Stream(7)), me, false));
+        assert!(!mirrored((8, VideoSource::Stream(8)), me, false));
+        assert!(!mirrored((7, VideoSource::Camera), None, false));
+    }
+
+    #[test]
+    fn mirroring_flips_each_row_and_twice_is_the_original() {
+        // 3x2 pixels, each pixel's bytes tagged with its (column, row).
+        let original: Vec<u8> = (0..2u8)
+            .flat_map(|row| (0..3u8).flat_map(move |col| [col, row, 100 + col, 255]))
+            .collect();
+        let mut pixels = original.clone();
+        mirror_rows(&mut pixels, 3);
+        let first_row: Vec<u8> = pixels[..12].to_vec();
+        assert_eq!(first_row, [2, 0, 102, 255, 1, 0, 101, 255, 0, 0, 100, 255]);
+        assert_eq!(&pixels[12..16], &[2, 1, 102, 255]);
+        mirror_rows(&mut pixels, 3);
+        assert_eq!(pixels, original);
+        // One pixel wide is its own mirror.
+        let mut narrow = vec![1, 2, 3, 4, 5, 6, 7, 8];
+        mirror_rows(&mut narrow, 1);
+        assert_eq!(narrow, [1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn a_mirrored_preview_image_is_the_picture_flipped() {
+        let picture =
+            dc_media::Picture::rgba(2, 1, vec![10, 20, 30, 255, 40, 50, 60, 255]).unwrap();
+        let plain = render_image(&picture).unwrap();
+        let flipped = render_image_mirrored(&picture, true).unwrap();
+        let (plain, flipped) = (plain.as_bytes(0).unwrap(), flipped.as_bytes(0).unwrap());
+        assert_eq!(&plain[..4], &flipped[4..8]);
+        assert_eq!(&plain[4..8], &flipped[..4]);
     }
 
     #[test]

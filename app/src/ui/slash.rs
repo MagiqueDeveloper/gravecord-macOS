@@ -658,6 +658,8 @@ pub(super) struct Pending {
     /// The option currently focused in the composer editor (`None` when choosing a subcommand or cursor is outside pills).
     pub focused: Option<String>,
     pub selected: usize,
+    /// The arrows moved the highlight in the current option's list: Enter picks it rather than skipping the option.
+    pub navigated: bool,
 }
 
 impl Pending {
@@ -1144,6 +1146,19 @@ pub(super) fn should_skip_optional(opt: &Opt, text: &str) -> bool {
     text.trim().is_empty() && !opt.required
 }
 
+/// Whether Tab or Enter leaves an optional option empty (skips it) instead of taking the highlighted choice of its
+/// list. With a list on screen, Tab takes the highlighted choice, as the official autocomplete does, and so does Enter
+/// once the arrows moved the highlight; Enter alone still skips the empty option so the command can be sent.
+pub(super) fn skips_option(
+    opt: &Opt,
+    text: &str,
+    has_choices: bool,
+    tab: bool,
+    navigated: bool,
+) -> bool {
+    should_skip_optional(opt, text) && !(has_choices && (tab || navigated))
+}
+
 impl Root {
     fn slash_context(&self) -> CommandScope {
         let guild = self.current_guild();
@@ -1264,6 +1279,7 @@ impl Root {
             trailing_text: String::new(),
             focused,
             selected: 0,
+            navigated: false,
         });
         self.autocomplete.open = None;
         let text = text.to_owned();
@@ -1391,6 +1407,7 @@ impl Root {
         self.slash.autocomplete_choices = choices;
         if let Some(pending) = self.slash.pending.as_mut() {
             pending.selected = 0;
+            pending.navigated = false;
         }
         cx.notify();
     }
@@ -1794,6 +1811,7 @@ impl Root {
             });
         }
         pending.selected = 0;
+        pending.navigated = false;
         let next_text = match pending.focused.as_deref() {
             Some(name) => pending
                 .filled_for(name)
@@ -1858,11 +1876,19 @@ impl Root {
             }
             return;
         };
-        if should_skip_optional(&opt, &text) {
+        let needs_pick = matches!(
+            opt.kind,
+            SUB_COMMAND | USER | CHANNEL | ROLE | MENTIONABLE | BOOLEAN
+        ) || !opt.choices.is_empty();
+        let has_choices =
+            (needs_pick || opt.autocomplete) && !self.option_choices(&opt, &text).is_empty();
+        if skips_option(&opt, &text, has_choices, !run, pending.navigated) {
+            // An optional option left empty is skipped before auto-selecting fixed/entity choices.
             if let Some(pending) = self.slash.pending.as_mut() {
                 pending.clear_filled(&opt.name);
                 pending.focused = None;
                 pending.selected = 0;
+                pending.navigated = false;
             }
             if run {
                 self.finish_if_ready(cx);
@@ -1888,10 +1914,6 @@ impl Root {
             }
             return;
         }
-        let needs_pick = matches!(
-            opt.kind,
-            SUB_COMMAND | USER | CHANNEL | ROLE | MENTIONABLE | BOOLEAN
-        ) || !opt.choices.is_empty();
         if needs_pick {
             let choices = self.option_choices(&opt, &text);
             let at = pending.selected.min(choices.len().saturating_sub(1));
@@ -2308,6 +2330,7 @@ impl Root {
                     } else {
                         (pending.selected + 1) % count
                     };
+                    pending.navigated = true;
                 }
             }
             "left" if !keys.modifiers.shift => {
@@ -2378,6 +2401,7 @@ impl Root {
             _ => {
                 if let Some(pending) = self.slash.pending.as_mut() {
                     pending.selected = 0;
+                    pending.navigated = false;
                 }
                 return false;
             }
@@ -2520,9 +2544,11 @@ impl Root {
         }
         self.request_command_index();
         self.request_launcher_home();
-        let search = cx.new(|cx| Editor::new(editor_style(), cx));
-        search.update(cx, |editor, _| {
-            editor.set_placeholder("Search Apps & Commands".to_owned())
+        let search = cx.new(|cx| {
+            let mut editor = Editor::new(editor_style(), cx);
+            editor.set_scrolling_single_line();
+            editor.set_placeholder("Search Apps & Commands".to_owned());
+            editor
         });
         cx.observe(&search, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&search, |this, _, event, cx| match event {
@@ -3694,7 +3720,13 @@ impl Root {
                         .items_center()
                         .gap(px(8.))
                         .child(icon("search", 16., "--interactive-text-default"))
-                        .child(div().flex_1().child(launcher.search.clone())),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .child(launcher.search.clone()),
+                        ),
                 ),
             )
             .child(
@@ -3934,6 +3966,29 @@ mod tests {
     }
 
     #[test]
+    fn tab_or_arrows_take_the_highlighted_choice_of_an_empty_optional_option() {
+        let cleanup = Opt::from_value(&json!({
+            "name": "cleanup",
+            "description": "Also delete roles",
+            "type": BOOLEAN,
+            "required": false
+        }));
+        // Its true / false list is on screen: Tab takes the highlighted choice.
+        assert!(!skips_option(&cleanup, "", true, true, false));
+        // Enter alone leaves the empty option out, so the command can be sent; after the arrows it takes the choice.
+        assert!(skips_option(&cleanup, "", true, false, false));
+        assert!(!skips_option(&cleanup, "", true, false, true));
+        // No list: an empty optional option is skipped by either key.
+        assert!(skips_option(&cleanup, "", false, true, true));
+        // A required option is never skipped; typed text is taken as before.
+        let required = Opt::from_value(&json!({
+            "name": "name", "description": "d", "type": BOOLEAN, "required": true
+        }));
+        assert!(!skips_option(&required, "", true, false, false));
+        assert!(!skips_option(&cleanup, "tr", true, false, false));
+    }
+
+    #[test]
     fn optional_choice_or_entity_option_skips_when_empty_and_from_value_reads_extras() {
         let opt = Opt::from_value(&json!({
             "name": "target",
@@ -4054,6 +4109,7 @@ mod tests {
             trailing_text: String::new(),
             focused: Some("user".to_owned()),
             selected: 0,
+            navigated: false,
         };
         assert_eq!(pending.all_available_required().len(), 0);
         assert_eq!(
@@ -4098,6 +4154,7 @@ mod tests {
             trailing_text: String::new(),
             focused: Some("count".to_owned()),
             selected: 0,
+            navigated: false,
         };
         pending.upsert_filled(count_opt.clone(), json!(5), "5".to_owned());
         assert_eq!(pending.filled_for("count").unwrap().value, json!(5));
@@ -4138,6 +4195,7 @@ mod tests {
             trailing_text: "sil".to_owned(),
             focused: None,
             selected: 0,
+            navigated: false,
         };
         assert_eq!(pending.all_available_required().len(), 1);
         assert_eq!(pending.all_available_optionals().len(), 2);

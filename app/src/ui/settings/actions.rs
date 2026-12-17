@@ -558,7 +558,8 @@ impl Root {
 
     /// A switch that cannot be pressed in the state the account is in.
     pub(super) fn action_switch_disabled(&self, key: &str) -> bool {
-        self.messaging_view(key).is_some_and(|view| view.disabled)
+        (key == "focus_mode" && !self.can_change_focus_mode())
+            || self.messaging_view(key).is_some_and(|view| view.disabled)
     }
 
     /// A switch of this module was clicked. True when the key was one of its own.

@@ -70,10 +70,35 @@ pub(crate) struct Window {
     pub repaired: u64,
     pub expired_packets: u64,
     pub late_packets: u64,
+    /// Packets refused because the window no longer waits for them: already there, given up on, or older than it.
+    pub stale_packets: u64,
     pub response_ms: u64,
 }
 
 impl Window {
+    /// Starts the ordering over at the next packet as a new window does, with every learned wait back at its start,
+    /// but the running counts go on, so the receive logs read across a resync. A learned wait outliving the resync
+    /// kept retries too far apart on a drained congested link (the `lossy` congested-link runs).
+    pub fn restart(&mut self) {
+        *self = Self {
+            repaired: self.repaired,
+            expired_packets: self.expired_packets,
+            late_packets: self.late_packets,
+            stale_packets: self.stale_packets,
+            response_ms: self.response_ms,
+            ..Self::default()
+        };
+    }
+
+    /// Whether `sequence` is older than every packet the window still waits for, yet close enough not to be a
+    /// sequence restart: a straggler.
+    pub fn is_behind(&self, sequence: u16) -> bool {
+        self.next.is_some_and(|next| {
+            let behind = (next as u16).wrapping_sub(sequence);
+            sequence.wrapping_sub(next as u16) >= 32768 && behind <= BACKWARD_RESTART_THRESHOLD
+        })
+    }
+
     #[cfg(test)]
     pub fn budget_ms(&self) -> u64 {
         self.budget().as_millis() as u64
@@ -177,10 +202,12 @@ impl Window {
                 self.late_packets += 1;
                 self.observe_repair(&missing, now);
             }
+            self.stale_packets += 1;
             return false;
         } // Old or duplicate, including expired RTX.
         let extended = next + u64::from(distance);
         if self.packets.contains_key(&extended) {
+            self.stale_packets += 1;
             return false;
         }
         let budget = self.budget();
@@ -189,6 +216,7 @@ impl Window {
             .get(&extended)
             .is_some_and(|missing| now.saturating_duration_since(missing.since) >= budget)
         {
+            self.stale_packets += 1;
             return false;
         }
         let reset = u64::from(distance) >= MAX_PACKETS
@@ -331,6 +359,26 @@ impl Window {
 mod tests {
     use super::*;
     const RETRY: Duration = Duration::from_millis(40);
+    #[test]
+    fn a_restart_starts_over_like_a_new_window_but_keeps_the_counts() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut window = Window::default();
+        window.push(1, 1, true, &[1], at(0));
+        window.push(3, 3, true, &[3], at(0));
+        assert!(window.nack(7, 9, at(20)).is_some());
+        window.push(2, 2, true, &[2], at(100));
+        assert!(window.budget_ms() > REPAIR_AGE.as_millis() as u64);
+        assert_eq!(window.repaired, 1);
+        window.restart();
+        assert_eq!(window.budget_ms(), REPAIR_AGE.as_millis() as u64);
+        assert_eq!(window.rtt, None);
+        assert_eq!(window.repaired, 1, "the counts go on");
+        assert!(window.pop(at(400)).0.is_none(), "the old packets are gone");
+        window.push(900, 9, true, &[9], at(400));
+        assert_eq!(window.pop(at(400)).0.map(|p| p.sequence), Some(900));
+    }
+
     #[test]
     fn late_requested_repair_teaches_subsequent_holes_without_replaying_old_pictures() {
         let start = Instant::now();

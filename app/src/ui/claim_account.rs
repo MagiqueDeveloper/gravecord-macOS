@@ -146,11 +146,13 @@ impl Root {
     ) {
         let email = cx.new(|cx| {
             let mut ed = Editor::new(editor_style(), cx);
+            ed.set_scrolling_single_line();
             ed.set_placeholder("you@example.com".to_owned());
             ed
         });
         let password = cx.new(|cx| {
             let mut ed = Editor::new(editor_style(), cx);
+            ed.set_scrolling_single_line();
             ed.set_placeholder("••••••••".to_owned());
             ed
         });
@@ -364,7 +366,13 @@ impl Root {
                                     })
                                     .flex()
                                     .items_center()
-                                    .child(div().flex_1().min_w_0().child(modal.email.clone())),
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .child(modal.email.clone()),
+                                    ),
                             )
                             .children(modal.email_error.as_ref().map(|err| {
                                 div()
@@ -419,6 +427,7 @@ impl Root {
                                         div()
                                             .flex_1()
                                             .min_w_0()
+                                            .overflow_hidden()
                                             .child(modal.password.clone())
                                             .into_any_element()
                                     })

@@ -389,8 +389,8 @@ impl Root {
     pub(super) fn plugin_search_ready(&mut self, cx: &mut Context<Self>) {
         if self.settings_extra.mods.search.is_none() {
             let editor = cx.new(|cx| {
-                let mut editor = crate::editor::Editor::new(super::search::field_style(), cx);
-                editor.set_single_line(true);
+                let mut editor = crate::editor::Editor::search(super::search::field_style(), cx);
+                editor.set_keeps_text(true);
                 editor.set_placeholder_message("Search plugins");
                 editor
             });
@@ -403,8 +403,8 @@ impl Root {
         }
         if self.settings_extra.mods.tag_search.is_none() {
             let tag_editor = cx.new(|cx| {
-                let mut editor = crate::editor::Editor::new(super::search::field_style(), cx);
-                editor.set_single_line(true);
+                let mut editor = crate::editor::Editor::search(super::search::field_style(), cx);
+                editor.set_keeps_text(true);
                 editor.set_placeholder_message("Filter by Tags");
                 editor
             });
@@ -467,7 +467,7 @@ impl Root {
             .iter()
             .filter(|(id, entry)| plugins::def(id).is_none() && entry.enabled == Some(true))
             .count();
-        let master = render::plain_switch(
+        let master = render::plugin_switch(
             "mods-master".into(),
             state.master,
             |this, on| {
@@ -509,7 +509,7 @@ impl Root {
                 div(),
             ));
         }
-        vec![
+        let mut sections = vec![
             heading("Plugins"),
             div()
                 .flex()
@@ -517,14 +517,17 @@ impl Root {
                 .gap(px(24.))
                 .children(overview)
                 .into_any_element(),
-            divider(),
-            heading("Updates"),
+        ];
+        sections.push(divider());
+        sections.push(heading("Updates"));
+        sections.push(
             subtle(
                 "Plugins are part of the app: they are rewritten natively, not patched in, so a Discord update does not break \
                  them, and they update with the app itself. There is no separate plugin updater.",
             )
             .into_any_element(),
-        ]
+        );
+        sections
     }
 
     /// Resets the Plugins list back to the top when opening or re-clicking the Plugins page.
@@ -560,7 +563,13 @@ impl Root {
         let query = self.plugin_query(cx);
         let tag_query = self.plugin_tag_query(cx);
         let mods = &mut self.settings_extra.mods;
-        let next_shown = filter_plugins(&state, &query, mods.status, &mods.selected_tags, is_plugin_new);
+        let next_shown = filter_plugins(
+            &state,
+            &query,
+            mods.status,
+            &mods.selected_tags,
+            is_plugin_new,
+        );
         let tags_had_chips = !mods.cached_tags.is_empty();
         let tags_have_chips = !mods.selected_tags.is_empty();
         let filter_changed = mods.list.is_none()
@@ -575,7 +584,10 @@ impl Root {
                 .zip(&next_shown)
                 .any(|(a, b)| a.id != b.id);
         if list_changed {
-            let prev_top = mods.list.as_ref().map(|existing| existing.logical_scroll_top());
+            let prev_top = mods
+                .list
+                .as_ref()
+                .map(|existing| existing.logical_scroll_top());
             mods.cached_shown = next_shown;
             mods.cached_query = query;
             mods.cached_status = mods.status;
@@ -589,9 +601,7 @@ impl Root {
             } else {
                 list = list.with_uniform_item_height(px(CARD_HEIGHT_HINT));
             }
-            if !filter_changed
-                && let Some(prev) = prev_top
-            {
+            if !filter_changed && let Some(prev) = prev_top {
                 list.scroll_to(ListOffset {
                     item_ix: prev.item_ix.min(count.saturating_sub(1)),
                     offset_in_item: prev.offset_in_item,
@@ -703,7 +713,7 @@ impl Root {
                             div()
                                 .mb(px(8.))
                                 .h(px(40.))
-                                .px(px(8.))
+                                .px(px(8.)).cursor_text().on_mouse_down(gpui::MouseButton::Left,crate::editor::Editor::focus_on_padding(&editor,cx))
                                 .flex()
                                 .items_center()
                                 .gap(px(8.))
@@ -1189,20 +1199,22 @@ impl Root {
                 inset: false,
             }])
             .child(body)
-            .on_mouse_down_out(cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
-                if this.settings_extra.mods.open_filter != Some(kind) {
-                    return;
-                }
-                let in_trigger = this
-                    .tip_anchors
-                    .borrow()
-                    .get(anchor_key)
-                    .is_some_and(|bounds| bounds.contains(&event.position));
-                if !in_trigger {
-                    this.settings_extra.mods.open_filter = None;
-                    cx.notify();
-                }
-            }));
+            .on_mouse_down_out(
+                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                    if this.settings_extra.mods.open_filter != Some(kind) {
+                        return;
+                    }
+                    let in_trigger = this
+                        .tip_anchors
+                        .borrow()
+                        .get(anchor_key)
+                        .is_some_and(|bounds| bounds.contains(&event.position));
+                    if !in_trigger {
+                        this.settings_extra.mods.open_filter = None;
+                        cx.notify();
+                    }
+                }),
+            );
         Some(
             gpui::deferred(
                 gpui::anchored()
@@ -1268,7 +1280,7 @@ impl Root {
                 )),
             cx,
         );
-        let toggle = render::plain_switch(
+        let toggle = render::plugin_switch(
             SharedString::from(format!("plugin-switch-{id}")),
             enabled,
             move |this, on| {
@@ -1420,7 +1432,7 @@ impl Root {
             Kind::Switch { .. } => row(
                 setting.label,
                 setting.description,
-                render::plain_switch(
+                render::plugin_switch(
                     SharedString::from(format!("plugin-setting-{id}-{key}")),
                     value.as_bool().unwrap_or(false),
                     move |this, on| {
@@ -1856,7 +1868,7 @@ impl Root {
                         card = card.child(row(
                             field.label,
                             field.description,
-                            render::plain_switch(
+                            render::plugin_switch(
                                 SharedString::from(format!(
                                     "plugin-list-switch-{id}-{key}-{row_index}-{field_key}"
                                 )),
@@ -2422,7 +2434,10 @@ mod tests {
         state.set_enabled("MessageClickActions", false);
 
         let favs = filter_plugins(&state, "", StatusFilter::Favorites, &[], |_| false);
-        assert_eq!(favs.iter().map(|d| d.id).collect::<Vec<_>>(), vec!["ClearURLs"]);
+        assert_eq!(
+            favs.iter().map(|d| d.id).collect::<Vec<_>>(),
+            vec!["ClearURLs"]
+        );
 
         let enabled = filter_plugins(&state, "", StatusFilter::Enabled, &[], |_| false);
         assert_eq!(enabled[0].id, "ClearURLs");
@@ -2486,8 +2501,11 @@ mod tests {
         assert_eq!(seeded["Alpha"], 1_000_000);
 
         let ids_with_delta = ["Alpha", "Beta", "Gamma", "Delta"];
-        let (updated, second_new) =
-            compute_new_plugins(&ids_with_delta, Some(&seeded), 1_000_000 + NEW_PLUGIN_WINDOW_SECS + 1);
+        let (updated, second_new) = compute_new_plugins(
+            &ids_with_delta,
+            Some(&seeded),
+            1_000_000 + NEW_PLUGIN_WINDOW_SECS + 1,
+        );
         assert_eq!(second_new, HashSet::from(["Delta".to_owned()]));
 
         let (_, expired_new) = compute_new_plugins(

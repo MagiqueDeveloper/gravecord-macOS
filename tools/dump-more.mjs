@@ -24,7 +24,7 @@ const FIELD = /no:(\d+),name:"(\w+)",kind:"(\w+)"(?:,(?:T:(\d+)|repeat:\d+|opt:!
 const NAV = /navId:"([\w-]+)"/g;
 const ITEM_ID = /[,{]id:"([a-z][a-z0-9-]{2,})"/g;
 const SETTING = /\.X\.([A-Z][A-Z_0-9]{3,})/g;
-const ASSET = /^(\d+)\(e(?:,t,n)?\)\{(?:"use strict";)?e\.exports=(?:n\.p\+)?"(?:\/assets\/)?([0-9a-f]+\.(mp3|ogg|png|svg|webp|gif|mp4|webm|lottie|json))"\}/;
+const ASSET = /^(\d+(?:e\d+)?)\(e(?:,t,n)?\)\{(?:"use strict";)?e\.exports=(?:n\.p\+)?"(?:\/assets\/)?([0-9a-f]+\.(mp3|ogg|png|svg|webp|gif|mp4|webm|lottie|json))"\}/;
 const EMBED = /\.(GIFV|ARTICLE|LINK|RICH|VIDEO|IMAGE|TWEET|AUTO_MODERATION_MESSAGE|AUTO_MODERATION_NOTIFICATION|POLL_RESULT|APPLICATION_NEWS|POST_PREVIEW|SAFETY_POLICY_NOTICE|SAFETY_SYSTEM_NOTIFICATION|VOICE_CHANNEL|GAMING_PROFILE)="([a-z_]+)"/g;
 const ENUM_MEMBER = /\[(?:[a-z]\.)([A-Z][A-Z_0-9]+)=(\d+)\]="\1"/g;
 

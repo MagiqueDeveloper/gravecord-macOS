@@ -25,6 +25,8 @@ use std::time::{Duration, Instant};
 /// `MediaEngineStore`'s storage key, and the context the people's voices are in.
 pub(super) const STORE: &str = "MediaEngineStore";
 const DEFAULT_CONTEXT: &str = "default";
+/// The loudest volume the account takes for a person, in percent. VolumeBooster goes past it on this machine only.
+const ACCOUNT_TOP: f32 = 200.;
 /// How long a volume waits for the slider to stop before it is sent (`r().debounce(() => C(), 2e3)`).
 const VOLUME_DEBOUNCE: Duration = Duration::from_secs(2);
 
@@ -139,7 +141,7 @@ impl Change {
 
     fn apply(&self, entry: &mut Entry) {
         if let Some(volume) = self.volume {
-            entry.volume = volume;
+            entry.volume = volume.min(ACCOUNT_TOP);
         }
         if let Some(muted) = self.muted {
             entry.muted = muted;
@@ -179,7 +181,10 @@ pub(super) fn mix_with_account(
         if pending.contains(user) {
             continue;
         }
-        let volume = if entry.volume != AudioContext::User.default_volume() {
+        let here = local.get(user).map_or(1., |(volume, _)| *volume);
+        let volume = if entry.volume >= ACCOUNT_TOP && here > ACCOUNT_TOP / 100. {
+            here
+        } else if entry.volume != AudioContext::User.default_volume() {
             entry.volume / 100.
         } else {
             1.
@@ -741,6 +746,30 @@ mod tests {
             soundboard_muted_in(&account(&[(7, 100., false, true), (8, 50., false, false)])),
             [7].into_iter().collect()
         );
+    }
+
+    #[test]
+    fn a_boosted_volume_is_sent_at_the_account_top_and_kept_here() {
+        let pending: HashMap<Id, Change> = [(
+            7,
+            Change {
+                volume: Some(1258.9),
+                ..Change::default()
+            },
+        )]
+        .into_iter()
+        .collect();
+        let sent = with_pending(account(&[(7, 0.005, false, false)]), &pending, 1);
+        assert_eq!(sent.get(AudioContext::User, 7).unwrap().volume, 200.);
+
+        let stored = with_person(Value::Null, 7, 12.589, false);
+        let local = mix_from(&stored);
+        let after_start = mix_with_account(&local, &sent, &HashSet::new(), false);
+        assert_eq!(after_start.get(&7), local.get(&7));
+        // A lower level chosen on another client still wins.
+        let lowered = account(&[(7, 50., false, false)]);
+        let mix = mix_with_account(&local, &lowered, &HashSet::new(), true);
+        assert_eq!(mix.get(&7), Some(&(0.5, false)));
     }
 
     #[test]

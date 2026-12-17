@@ -2069,7 +2069,7 @@ impl Render for RtcDebugWindow {
                 &video_streams,
             )
         });
-        let tips = root_entity.read(cx).tip_layer_in(Some(id));
+        let tips = root_entity.read(cx).tip_layer_in(id, false);
 
         div()
             .id("rtc-debug-window")
@@ -3317,6 +3317,7 @@ mod tests {
         );
         let snap = dc_voice::RtcStatsSnapshot {
             connected: true,
+            remote_video_wants: Default::default(),
             transport: dc_voice::rtc_stats::TransportStats {
                 hostname: Some("fra02.discord.media".into()),
                 local_address: Some("192.168.1.44:50000".into()),

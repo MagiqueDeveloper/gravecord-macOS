@@ -1,9 +1,15 @@
 //! The expression picker's emoji tab (`emoji-picker-tab-panel`), measured in
-//! `design/dom/pickers/emoji-composer-darker-cozy.json`: tabs, the search field, the skin tone button and Add Emoji
+//! `design/dom/pickers/emoji-composer-darker-cozy.json`: tabs, the search field, the skin tone button and a Unicode shortcut
 //! over a 48px category rail and a 448px list of 32px section headings and rows of nine 48px cells, with the hovered
 //! emoji named in a 48px inspector. Unicode emoji are cells of the sprite sheet (module 617057, `spriteIndex`).
 
+mod availability;
 mod nitro_packs;
+use availability::Availability;
+mod sort;
+pub(super) use sort::PickerSort;
+#[cfg(all(test, feature = "capture"))]
+mod window_tests;
 
 use super::actions::FRECENCY_KEY;
 use super::motion::{PopKind, PopSide, Popout as _};
@@ -102,7 +108,7 @@ impl Item {
             }
         }
     }
-    fn name(&self) -> &str {
+    pub(super) fn name(&self) -> &str {
         match self {
             Item::Unicode(index) => EMOJIS[usize::from(*index)].names[0],
             Item::Custom { name, .. } => name,
@@ -151,6 +157,17 @@ impl Item {
                     format!("{}/assets/{file}", dc_proto::pin::WEBAPP_ORIGIN),
                 ))
             }
+        }
+    }
+
+    /// Grid cells follow animateEmoji (920134). Autocomplete requests
+    /// motion on selection. Neither can use a still image cached by chat.
+    fn preview_motion(&self, play: bool, focused: bool, reduced: bool) -> Option<(Id, String)> {
+        match self {
+            Self::Custom {
+                id, animated: true, ..
+            } if play && focused && !reduced => Some((*id, format!("custom-animated:{id}"))),
+            _ => None,
         }
     }
 }
@@ -302,9 +319,6 @@ impl Root {
 
     /// Requests missing cells for rows in `range` plus the hovered item and skin-tone button.
     pub(super) fn request_picker_cells_in_range(&mut self, range: std::ops::Range<usize>) {
-        if !self.emoji_cells.ready {
-            return;
-        }
         let packs_active = self.nitro_packs_active();
         let tone = self.skin_tone();
         let Some(picker) = self.picker.as_ref() else {
@@ -315,7 +329,34 @@ impl Root {
         }
         let start = range.start.min(picker.rows.len());
         let end = range.end.min(picker.rows.len());
+        // A large account can have tens of thousands of server emojis. Only request artwork
+        // in the virtual list's visible range, even while the Unicode sheets are loading.
         let mut candidates = Vec::new();
+        let mut images = Vec::new();
+        let mut collect = |item: &Item| {
+            let key = item.image_key(tone);
+            if is_emoji_cell_key(&key) {
+                candidates.push(key);
+            } else if !self.images.contains_key(&key) {
+                match item {
+                    Item::Custom { id, .. } => {
+                        images.push((
+                            key,
+                            super::media_image::custom_reaction_emoji_url(*id, false, false),
+                        ));
+                    }
+                    Item::Unicode(index) => {
+                        let emoji = toned(&EMOJIS[usize::from(*index)], tone);
+                        if let Some(file) = dc_tokens::emoji_file(emoji.surrogates) {
+                            images.push((
+                                key,
+                                format!("{}/assets/{file}", dc_proto::pin::WEBAPP_ORIGIN),
+                            ));
+                        }
+                    }
+                }
+            }
+        };
         for row in &picker.rows[start..end] {
             if let Row::Cells {
                 section,
@@ -323,50 +364,38 @@ impl Root {
                 ..
             } = *row
             {
-                let items = &picker.sections[section].items;
+                let items = picker.sections[section].visible_items(picker.columns);
                 let item_end = (item_start + picker.columns).min(items.len());
                 for item in &items[item_start..item_end] {
-                    let key = item.image_key(tone);
-                    if is_emoji_cell_key(&key) {
-                        candidates.push(key);
-                    }
+                    collect(item);
                 }
             }
         }
-        if let Some(hovered) = picker.hovered.as_ref() {
-            let key = hovered.image_key(tone);
-            if is_emoji_cell_key(&key) {
-                candidates.push(key);
+        if let Some(hovered) = picker.highlighted() {
+            collect(hovered);
+        }
+        if let Some(clap) = dc_tokens::emoji_by_name("clap") {
+            let clap = toned(clap, tone);
+            if let Some(sprite) = clap.sprite {
+                candidates.push(format!("dsprite:{sprite}"));
+            } else if !self
+                .images
+                .contains_key(&format!("emoji:{}", clap.surrogates))
+            {
+                self.request_emoji_image(clap.surrogates);
             }
         }
-        if let Some(clap) = dc_tokens::emoji_by_name("clap")
-            && let Some(sprite) = clap.sprite
-        {
-            candidates.push(format!("dsprite:{sprite}"));
+        for (key, url) in images {
+            self.request_image(key, url);
         }
-        self.request_emoji_cells(candidates);
+        if self.emoji_cells.ready {
+            self.request_emoji_cells(candidates);
+        }
     }
 
     /// Requests missing cells for the emoji picker's currently visible rows plus lookahead.
     pub(super) fn request_visible_picker_cells(&mut self) {
-        if !self.emoji_cells.ready {
-            return;
-        }
-        let Some(range) = self.picker.as_ref().map(|picker| {
-            let top = picker.list.logical_scroll_top();
-            let measured_h = f32::from(picker.list.viewport_bounds().size.height);
-            let viewport_h = if measured_h > 0. {
-                measured_h
-            } else {
-                DEFAULT_LIST_VIEWPORT_HEIGHT
-            };
-            visible_row_range(
-                &picker.rows,
-                top.item_ix,
-                f32::from(top.offset_in_item),
-                viewport_h,
-            )
-        }) else {
+        let Some(range) = self.picker.as_ref().map(Picker::cell_range) else {
             return;
         };
         self.request_picker_cells_in_range(range);
@@ -399,10 +428,17 @@ enum SectionIcon {
 
 #[derive(Clone, Debug)]
 struct Section {
+    availability: Availability,
     key: String,
     label: String,
     icon: SectionIcon,
     items: Vec<Item>,
+}
+
+impl Section {
+    fn is_unicode(&self) -> bool {
+        matches!(self.icon, SectionIcon::Category(key) if CATEGORIES.iter().any(|(category, _, _)| key == *category))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -433,6 +469,7 @@ pub(crate) struct Picker {
     columns: usize,
     pub target: Target,
     pub tab: Tab,
+    sort: PickerSort,
     /// The window position the picker opens from: the composer's emoji button, or the hover bar's react button.
     pub anchor: Point<Pixels>,
     search: Entity<Editor>,
@@ -443,7 +480,11 @@ pub(crate) struct Picker {
     rows: Vec<Row>,
     list: ListState,
     collapsed: HashSet<String>,
-    hovered: Option<Item>,
+    /// A position, not an emoji id. The same emoji may also be in Favorites and Frequently Used.
+    hovered: Option<(usize, usize)>,
+    mouse_cell: Option<(usize, usize)>,
+    rail: gpui::ScrollHandle,
+    last_rail_section: std::cell::Cell<Option<usize>>,
     /// Super Reactions on: reactions go out as bursts (`type=1`).
     burst: bool,
     /// `2026-09-default-emojis`: showing the `"Nitro Emoji Packs"` catalog inside the picker (`eo`).
@@ -485,7 +526,96 @@ pub(crate) fn classify_emoji_picker_upsell(
     }
 }
 
+fn search_placeholder(target: Target) -> String {
+    match target {
+        Target::Reaction { .. } | Target::InventoryReply(_) => dc_intl::t("6any2A"),
+        _ => dc_intl::t("KgK5qg"),
+    }
+    .to_owned()
+}
+
 impl Picker {
+    fn cell_range(&self) -> std::ops::Range<usize> {
+        let top = self.list.logical_scroll_top();
+        let measured_h = f32::from(self.list.viewport_bounds().size.height);
+        let viewport_h = if measured_h > 0. {
+            measured_h
+        } else {
+            DEFAULT_LIST_VIEWPORT_HEIGHT
+        };
+        visible_row_range(
+            &self.rows,
+            top.item_ix,
+            f32::from(top.offset_in_item),
+            viewport_h,
+        )
+    }
+
+    /// Inspecting a cell changes the hint, never the search text or the
+    /// selection. Ignore a late leave when a new cell is already active.
+    fn inspect_cell(&mut self, position: (usize, usize), inside: bool, cx: &mut Context<Root>) {
+        if !inside {
+            if self.mouse_cell == Some(position) {
+                self.clear_hint(cx);
+            }
+            return;
+        }
+        self.hovered = Some(position);
+        if self.search.read(cx).text().is_empty()
+            && let Some(item) = self.highlighted()
+        {
+            let name = item.all_names();
+            self.mouse_cell = Some(position);
+            self.search.update(cx, |editor, cx| {
+                editor.set_placeholder(name);
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
+    fn clear_hint(&mut self, cx: &mut Context<Root>) {
+        if self.mouse_cell.take().is_some() {
+            self.search.update(cx, |editor, cx| {
+                editor.set_placeholder(search_placeholder(self.target));
+                cx.notify();
+            });
+        }
+    }
+
+    fn show_section(&mut self, section: usize) {
+        let Some(row) = self
+            .rows
+            .iter()
+            .position(|row| matches!(row, Row::Heading(index) if *index == section))
+        else {
+            return;
+        };
+        self.hovered = first_cell(&self.rows[row..]);
+        self.list.scroll_to(ListOffset {
+            item_ix: row,
+            offset_in_item: px(0.),
+        });
+    }
+
+    fn searching(&self) -> bool {
+        self.sections
+            .first()
+            .is_some_and(|section| section.key == "search")
+    }
+
+    fn highlighted(&self) -> Option<&Item> {
+        let (section, item) = self.hovered?;
+        self.sections
+            .get(section)?
+            .visible_items(self.columns)
+            .get(item)
+    }
+
+    fn reset_highlight(&mut self) {
+        self.hovered = first_cell(&self.rows);
+    }
+
     /// The search field's focus handle.
     pub(super) fn search_handle(&self, cx: &gpui::App) -> gpui::FocusHandle {
         self.search.read(cx).focus_handle(cx)
@@ -494,6 +624,32 @@ impl Picker {
     #[cfg(feature = "capture")]
     pub fn search(&self) -> Entity<Editor> {
         self.search.clone()
+    }
+}
+
+fn first_cell(rows: &[Row]) -> Option<(usize, usize)> {
+    rows.iter().find_map(|row| match *row {
+        Row::Cells { section, start, .. } => Some((section, start)),
+        Row::Heading(_) => None,
+    })
+}
+
+/// Module 822123 accepts a bare name, a leading colon and a complete shortcode.
+fn picker_query(text: &str) -> &str {
+    let text = text.trim();
+    let text = text.strip_prefix(':').unwrap_or(text);
+    text.strip_suffix(':').unwrap_or(text).trim()
+}
+
+fn match_rank(name: &str, query: &str) -> Option<u8> {
+    if name == query {
+        Some(0)
+    } else if name.starts_with(query) {
+        Some(1)
+    } else if name.contains(query) {
+        Some(2)
+    } else {
+        None
     }
 }
 
@@ -537,39 +693,36 @@ pub(super) fn now_ms() -> u64 {
         .unwrap_or_default()
 }
 
-/// Unicode emoji whose names contain `query`: an exact name first, then names starting with it, then the rest, each
-/// group in dataset order.
-pub(crate) fn search_unicode(query: &str) -> Vec<u16> {
-    let query = query.to_lowercase().replace(' ', "_");
-    let mut ranked: Vec<(u8, u16)> = EMOJIS
+fn unicode_matches(query: &str) -> impl Iterator<Item = (u8, u16)> + '_ {
+    let end = CATEGORIES
+        .last()
+        .map_or(EMOJIS.len(), |(_, _, end)| usize::from(*end));
+    EMOJIS[..end]
         .iter()
         .enumerate()
-        .take_while(|(index, _)| {
-            CATEGORIES
-                .last()
-                .is_none_or(|(_, _, end)| *index < usize::from(*end))
-        })
-        .filter_map(|(index, emoji)| {
-            let rank = emoji
-                .names
-                .iter()
-                .filter_map(|name| {
-                    if *name == query {
-                        Some(0)
-                    } else if name.starts_with(&query) {
-                        Some(1)
-                    } else if name.contains(&query) {
-                        Some(2)
-                    } else {
-                        None
-                    }
-                })
-                .min()?;
+        .filter_map(move |(index, emoji)| {
+            let rank = if emoji.surrogates == query {
+                0
+            } else {
+                emoji
+                    .names
+                    .iter()
+                    .filter_map(|name| match_rank(name, query))
+                    .min()?
+            };
             Some((rank, index as u16))
         })
-        .collect();
-    ranked.sort_by_key(|(rank, _)| *rank);
-    ranked.into_iter().map(|(_, index)| index).collect()
+}
+
+/// Section keys in textAndImages.emojiPickerCollapsedSections (modules
+/// 484333, 732139). The rail distinguishes guilds with a local prefix.
+fn emoji_section_id(key: &str) -> &str {
+    match key {
+        "favorites" => "FAVORITES",
+        "recent" => "RECENT",
+        "top_guild_emoji" => "TOP_GUILD_EMOJI",
+        _ => key.strip_prefix("guild:").unwrap_or(key),
+    }
 }
 
 fn rows_of(
@@ -586,10 +739,10 @@ fn rows_of(
         if headings {
             rows.push(Row::Heading(section));
         }
-        if collapsed.contains(&entry.key) {
+        if headings && collapsed.contains(emoji_section_id(&entry.key)) {
             continue;
         }
-        let count = entry.items.len().div_ceil(columns);
+        let count = entry.grid_len(columns).div_ceil(columns);
         for chunk in 0..count {
             rows.push(Row::Cells {
                 section,
@@ -822,73 +975,135 @@ impl Root {
             .picker
             .as_ref()
             .map_or(Target::Composer, |picker| picker.target);
-        self.picker_sections_for(target, query)
+        let sort = self
+            .picker
+            .as_ref()
+            .map_or(PickerSort::Default, |picker| picker.sort);
+        let mut sections = self.picker_sections_for(target, query, sort);
+        if let Some(picker) = &self.picker
+            && picker_query(query).is_empty()
+        {
+            let expanded: HashSet<_> = picker
+                .all
+                .iter()
+                .filter(|s| s.availability == Availability::Preview { expanded: true })
+                .map(|s| &s.key)
+                .collect();
+            for section in &mut sections {
+                if let Availability::Preview { expanded: open } = &mut section.availability {
+                    *open = expanded.contains(&section.key);
+                }
+            }
+        }
+        sections
     }
 
-    fn picker_sections_for(&self, target: Target, query: &str) -> Vec<Section> {
+    fn picker_guild(&self, target: Target) -> Option<Id> {
+        match target {
+            Target::Reaction { channel, .. } => self.guild_of_channel(channel),
+            Target::InventoryReply(_) | Target::StatusEmoji | Target::GiftConfetti => None,
+            Target::SoundEmoji
+            | Target::StickerEmoji
+            | Target::OnboardingEmoji
+            | Target::ReasonEmoji(_)
+            | Target::Trait(_) => self
+                .server_settings
+                .as_ref()
+                .map(|open| open.guild)
+                .or(self.guild),
+            _ => self.guild,
+        }
+    }
+
+    fn picker_sections_for(&self, target: Target, query: &str, sort: PickerSort) -> Vec<Section> {
+        let query = picker_query(query);
+        let active = self.picker_guild(target);
+        // Module 822123 walks flattened server folders, moving the current server to the front.
+        let mut ids = self.guild_ids();
+        if let Some(index) = ids.iter().position(|id| Some(*id) == active) {
+            ids[..=index].rotate_right(1);
+        }
+        let external = nitro_packs::intention_allows_packs(target);
+        let guilds = ids
+            .iter()
+            .copied()
+            .filter(|id| external || Some(*id) == active)
+            .filter_map(|id| self.stores.guild(id));
         let declutter_emoji = super::plugin_hooks::declutter::hides_unavailable_emoji_picker();
         let packs_enabled = nitro_packs::experiment_enabled(self)
             && nitro_packs::intention_allows_packs(target)
             && (!declutter_emoji || self.stores.account.premium_type.is_some_and(|p| p > 0));
         let pack_store = packs_enabled.then(|| self.resolved_emoji_packs());
-        if !query.trim().is_empty() {
-            let lowered = query.trim().to_lowercase();
-            let mut seen_custom = HashSet::new();
-            let mut items: Vec<Item> = self
-                .stores
-                .guilds
-                .iter()
-                .flat_map(|guild| &guild.emojis)
-                .filter(|emoji| {
-                    emoji.available
-                        && emoji.name.to_lowercase().contains(&lowered)
-                        && super::plugin_hooks::whitelisted_emojis::allows_custom_emoji(emoji.id)
-                })
-                .filter(|emoji| {
-                    !declutter_emoji || !self.picker_item_locked(emoji.id, emoji.animated)
-                })
-                .filter(|emoji| seen_custom.insert(emoji.id))
-                .map(|emoji| Item::Custom {
-                    id: emoji.id,
-                    name: emoji.name.clone(),
-                    animated: emoji.animated,
-                })
-                .collect();
+        let locked = self.picker_locks(target, pack_store.as_ref());
+        let is_locked = |item: &Item| {
+            matches!(item,
+            Item::Custom { id, animated, .. } if locked(*id, *animated))
+        };
+        let custom_allowed = |emoji: &dc_state::GuildEmoji| {
+            emoji.available
+                && super::plugin_hooks::whitelisted_emojis::allows_custom_emoji(emoji.id)
+                && (!declutter_emoji || !locked(emoji.id, emoji.animated))
+        };
+        let custom = |emoji: &dc_state::GuildEmoji| Item::Custom {
+            id: emoji.id,
+            name: emoji.name.clone(),
+            animated: emoji.animated,
+        };
+        if !query.is_empty() {
+            let lowered = query.to_lowercase().replace(' ', "_");
+            let mut seen = HashSet::new();
+            let mut ranked = Vec::new();
+            for emoji in guilds.flat_map(|guild| &guild.emojis) {
+                if let Some(rank) = match_rank(&emoji.name.to_lowercase(), &lowered)
+                    && custom_allowed(emoji)
+                    && seen.insert(emoji.id)
+                {
+                    ranked.push((rank, custom(emoji)));
+                }
+            }
             if let Some(store) = pack_store.as_ref() {
                 for emoji in store.indexable_pack_emojis(true) {
-                    if emoji.name.to_lowercase().contains(&lowered)
-                        && let Some(Item::Custom { id, name, animated }) =
-                            nitro_packs::pack_item(emoji)
+                    if let Some(rank) = match_rank(&emoji.name.to_lowercase(), &lowered)
+                        && let Some(item @ Item::Custom { id, .. }) = nitro_packs::pack_item(emoji)
                         && super::plugin_hooks::whitelisted_emojis::allows_custom_emoji(id)
-                        && seen_custom.insert(id)
+                        && seen.insert(id)
                     {
-                        items.push(Item::Custom { id, name, animated });
+                        ranked.push((rank, item));
                     }
                 }
             }
-            items.extend(
-                search_unicode(query.trim())
-                    .into_iter()
-                    .filter(|index| {
-                        let e = &EMOJIS[usize::from(*index)];
-                        super::plugin_hooks::whitelisted_emojis::allows_unicode_emoji(
-                            e.surrogates,
-                            e.names[0],
-                        )
-                    })
-                    .map(Item::Unicode),
-            );
-            return vec![Section {
+            for (rank, index) in unicode_matches(&lowered) {
+                let e = &EMOJIS[usize::from(index)];
+                if super::plugin_hooks::whitelisted_emojis::allows_unicode_emoji(
+                    e.surrogates,
+                    e.names[0],
+                ) {
+                    ranked.push((rank, Item::Unicode(index)));
+                }
+            }
+            // A substring from another server must not steal Enter from an exact name.
+            ranked.sort_by_key(|(rank, _)| *rank);
+            let mut results = Section {
+                availability: Default::default(),
                 key: "search".to_owned(),
                 label: String::new(),
                 icon: SectionIcon::Category("recent"),
-                items,
-            }];
+                items: ranked.into_iter().map(|(_, item)| item).collect(),
+            };
+            if target.checks_locks() {
+                results.partition(is_locked, false);
+            }
+            return vec![results];
         }
         let item_allowed = |item: &Item| -> bool {
             match item {
-                Item::Custom { id, .. } => {
-                    super::plugin_hooks::whitelisted_emojis::allows_custom_emoji(*id)
+                Item::Custom { id, animated, .. } => {
+                    (external
+                        || active
+                            .and_then(|id| self.stores.guild(id))
+                            .is_some_and(|g| g.has_emoji(*id)))
+                        && super::plugin_hooks::whitelisted_emojis::allows_custom_emoji(*id)
+                        && (!declutter_emoji || !locked(*id, *animated))
                 }
                 Item::Unicode(index) => {
                     let e = &EMOJIS[usize::from(*index)];
@@ -905,7 +1120,7 @@ impl Root {
         // `TOP_GUILD_EMOJI` comes first (module 121681's category order), for a picker that belongs to a server and
         // not for reactions (module 316884).
         if !matches!(target, Target::Reaction { .. })
-            && let Some(guild) = self.guild
+            && let Some(guild) = self.picker_guild(target)
         {
             let items: Vec<Item> = self
                 .top_guild_emoji(guild)
@@ -921,6 +1136,7 @@ impl Root {
                     .map(|g| g.name.clone())
                     .unwrap_or_default();
                 sections.push(Section {
+                    availability: Default::default(),
                     key: "top_guild_emoji".to_owned(),
                     label: format!("Top Emoji in {name}"),
                     icon: SectionIcon::Category("top_guild_emoji"),
@@ -935,21 +1151,30 @@ impl Root {
             .collect();
         if !favorites.is_empty() {
             sections.push(Section {
+                availability: Default::default(),
                 key: "favorites".to_owned(),
-                label: "Favorites".to_owned(),
+                label: dc_intl::t("y3LQCG").to_owned(),
                 icon: SectionIcon::Category("favorites"),
                 items: favorites,
             });
         }
-        let frequent: Vec<Item> = self
-            .frequent_emoji()
+        let recent = if matches!(target, Target::Reaction { .. }) {
+            self.frequent_reactions()
+                .iter()
+                .filter_map(|key| self.emoji_lookup(key))
+                .collect()
+        } else {
+            self.frequent_emoji()
+        };
+        let frequent: Vec<Item> = recent
             .into_iter()
             .filter(|item| item_allowed(item))
             .collect();
         if !frequent.is_empty() {
             sections.push(Section {
+                availability: Default::default(),
                 key: "recent".to_owned(),
-                label: "Frequently Used".to_owned(),
+                label: dc_intl::t("5TvaSm").to_owned(),
                 icon: SectionIcon::Category("recent"),
                 items: frequent,
             });
@@ -957,25 +1182,17 @@ impl Root {
         if let Some(store) = pack_store.as_ref() {
             sections.extend(nitro_packs::pinned_pack_sections(store));
         }
-        for guild in &self.stores.guilds {
-            let items: Vec<Item> = guild
+        for guild in guilds {
+            let mut items: Vec<_> = guild
                 .emojis
                 .iter()
-                .filter(|emoji| {
-                    emoji.available
-                        && super::plugin_hooks::whitelisted_emojis::allows_custom_emoji(emoji.id)
-                })
-                .filter(|emoji| {
-                    !declutter_emoji || !self.picker_item_locked(emoji.id, emoji.animated)
-                })
-                .map(|emoji| Item::Custom {
-                    id: emoji.id,
-                    name: emoji.name.clone(),
-                    animated: emoji.animated,
-                })
+                .filter(|emoji| custom_allowed(emoji))
+                .map(custom)
                 .collect();
+            items.sort_by(|left, right| left.name().cmp(right.name()));
             if !items.is_empty() {
                 sections.push(Section {
+                    availability: Default::default(),
                     key: format!("guild:{}", guild.id),
                     label: guild.name.clone(),
                     icon: SectionIcon::Guild(guild.id),
@@ -990,11 +1207,23 @@ impl Root {
                 .collect();
             if !items.is_empty() {
                 sections.push(Section {
+                    availability: Default::default(),
                     key: (*category).to_owned(),
-                    label: category_label(category).to_owned(),
+                    label: dc_intl::tr(category_label(category)).to_owned(),
                     icon: SectionIcon::Category(category),
                     items,
                 });
+            }
+        }
+        self.sort_picker_sections(&mut sections, target, sort);
+        if target.checks_locks() {
+            let preview = !self
+                .account_premium()
+                .has(dc_state::premium::Feature::EmojisEverywhere);
+            for section in &mut sections {
+                if !section.is_unicode() {
+                    section.partition(is_locked, preview);
+                }
             }
         }
         sections
@@ -1007,6 +1236,9 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Flush the old channel's popouts before opening a picker on the new one. If the
+        // change and the click shared a frame, the next render used to dismiss both.
+        self.dismiss_layers_on_navigation(cx);
         if self
             .picker
             .as_ref()
@@ -1020,58 +1252,28 @@ impl Root {
         // Module 347209 asks when the pointer enters the emoji button; the picker opening is the moment this client
         // knows of for every target.
         if !matches!(target, Target::Reaction { .. })
-            && let Some(guild) = self.guild
+            && let Some(guild) = self.picker_guild(target)
         {
             self.top_emoji_fetch(guild);
         }
         let search = cx.new(|cx| {
             let mut editor = Editor::new(editor_style(), cx);
+            editor.set_scrolling_single_line();
+            editor.set_keeps_text(true);
             editor.set_reports_all_edits(true);
-            editor.set_placeholder(
-                match target {
-                    Target::Composer
-                    | Target::ForwardNote
-                    | Target::Field
-                    | Target::Trait(_)
-                    | Target::StatusEmoji
-                    | Target::SoundEmoji
-                    | Target::StickerEmoji
-                    | Target::OnboardingEmoji
-                    | Target::GiftConfetti
-                    | Target::ForumTagEmoji
-                    | Target::ReasonEmoji(_)
-                    | Target::PollAnswer(_) => "Find the perfect emoji",
-                    Target::Reaction { .. } | Target::InventoryReply(_) => {
-                        "Find the perfect reaction"
-                    }
-                }
-                .to_owned(),
-            );
+            editor.set_placeholder(search_placeholder(target));
             editor
         });
         let events = cx.subscribe(&search, |this, editor, event: &EditorEvent, cx| {
             match event {
                 EditorEvent::Edited => {
                     let query = editor.read(cx).text().to_owned();
+                    if let Some(picker) = this.picker.as_mut() {
+                        picker.clear_hint(cx);
+                    }
                     this.refresh_picker(&query);
                 }
-                // Enter picks the first result.
-                EditorEvent::Submit(_) => {
-                    // The highlighted cell, which the arrows and the pointer move (118057); the first result
-                    // until one is.
-                    let first = this.picker.as_ref().and_then(|picker| {
-                        picker.hovered.clone().or_else(|| {
-                            picker
-                                .sections
-                                .first()
-                                .and_then(|section| section.items.first())
-                                .cloned()
-                        })
-                    });
-                    if let Some(item) = first {
-                        this.choose_emoji(item, false, cx);
-                    }
-                }
+                EditorEvent::Submit(_) => this.pick_highlighted_emoji(Default::default(), cx),
                 EditorEvent::Cancel => this.picker = None,
             }
             cx.notify();
@@ -1081,29 +1283,30 @@ impl Root {
         } else {
             self.sync_emoji_packs();
         }
-        let sections = self.picker_sections_for(target, "");
-        let collapsed = HashSet::new();
+        let sort = if matches!(target, Target::Composer | Target::Reaction { .. }) {
+            PickerSort::stored()
+        } else {
+            PickerSort::Default
+        };
+        let sections = self.picker_sections_for(target, "", sort);
+        let collapsed = self
+            .stores
+            .collapsed_sections(dc_proto::settings::PickerSections::Emoji);
         let rows = rows_of(&sections, &collapsed, true, COLUMNS);
         let list = ListState::new(rows.len(), ListAlignment::Top, px(400.));
         {
             let weak = cx.weak_entity();
-            list.set_scroll_handler(move |event, _, cx| {
-                let range = event
-                    .visible_range
-                    .start
-                    .saturating_sub(CELL_LOOKAHEAD_BEFORE)
-                    ..event.visible_range.end.saturating_add(CELL_LOOKAHEAD_AFTER);
-                weak.update(cx, |this, _| {
-                    this.request_picker_cells_in_range(range);
-                })
-                .ok();
+            list.set_scroll_handler(move |_, _, cx| {
+                // Read the destination once the list releases its mutable borrow.
+                // The event's range describes the rows before this wheel tick.
+                let weak = weak.clone();
+                cx.defer(move |cx| {
+                    weak.update(cx, |this, _| this.request_visible_picker_cells())
+                        .ok();
+                });
             });
         }
-        let hovered = sections
-            .first()
-            .and_then(|section| section.items.first())
-            .cloned();
-        self.request_picker_images(&sections);
+        let hovered = first_cell(&rows);
         // Not in the pinned client: SuperReactionTweaks' `superReactByDefault` (`plugin_hooks/super_reaction_tweaks.rs`).
         let burst = matches!(target, Target::Reaction { .. }) && self.super_react_by_default();
         self.picker = Some(Picker {
@@ -1112,6 +1315,7 @@ impl Root {
             columns: COLUMNS,
             target,
             tab: Tab::Emoji,
+            sort,
             anchor,
             search: search.clone(),
             _search_events: events,
@@ -1121,6 +1325,9 @@ impl Root {
             list,
             collapsed,
             hovered,
+            mouse_cell: None,
+            rail: gpui::ScrollHandle::new(),
+            last_rail_section: std::cell::Cell::new(None),
             burst,
             show_emoji_packs: false,
             expanded_pack_ids: HashSet::new(),
@@ -1154,6 +1361,16 @@ impl Root {
         self.set_picker_tab(tab, window, cx);
     }
 
+    pub(super) fn picker_input(&self) -> Option<Entity<Editor>> {
+        let picker = self.picker.as_ref()?;
+        match picker.tab {
+            Tab::Emoji if !picker.show_emoji_packs => Some(picker.search.clone()),
+            Tab::Stickers => self.sticker_ui.search(),
+            Tab::Gifs => self.gif_picker_input(),
+            _ => None,
+        }
+    }
+
     pub(super) fn set_picker_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(picker) = self.picker.as_mut() {
             picker.tab = tab;
@@ -1174,116 +1391,92 @@ impl Root {
         cx.notify();
     }
 
-    fn request_picker_images(&mut self, sections: &[Section]) {
-        if cfg!(target_os = "macos") {
-            // GPUI builds the visible and nearby rows. Fetch their art as they are built.
-            return;
-        }
-        let mut wanted = Vec::new();
-        for item in sections.iter().flat_map(|section| &section.items) {
-            match item {
-                Item::Custom { id, animated, .. } => {
-                    let extension = if *animated { "gif" } else { "webp" };
-                    wanted.push((
-                        format!("custom:{id}"),
-                        format!("https://cdn.discordapp.com/emojis/{id}.{extension}?size=48"),
-                    ));
-                }
-                // Unsheeted emoji, and tone variants (which have no sheet cell), load as files.
-                Item::Unicode(index)
-                    if toned(&EMOJIS[usize::from(*index)], self.skin_tone())
-                        .sprite
-                        .is_none() =>
-                {
-                    let surrogates =
-                        toned(&EMOJIS[usize::from(*index)], self.skin_tone()).surrogates;
-                    if let Some(file) = dc_tokens::emoji_file(surrogates) {
-                        wanted.push((
-                            format!("emoji:{surrogates}"),
-                            format!("{}/assets/{file}", dc_proto::pin::WEBAPP_ORIGIN),
-                        ));
-                    }
-                }
-                Item::Unicode(_) => {}
-            }
-        }
-        for (key, url) in wanted {
-            self.request_image(key, url);
-        }
-    }
-
-    fn picker_picture(&self, item: &Item, play: bool) -> Option<std::sync::Arc<gpui::Image>> {
-        let still = self.images.get(&item.image_key(self.skin_tone())).cloned();
-        if cfg!(target_os = "macos")
-            && still.is_none()
-            && let Some((key, url)) = item.still_asset(self.skin_tone())
-        {
-            self.images.want(key, url);
-        }
-        if play
-            && let Item::Custom {
-                id, animated: true, ..
-            } = item
-            && !super::motion::reduced()
-        {
-            let key = cdn::custom_emoji_key(*id, true);
-            if let Some(image) = self.images.get(&key) {
-                return Some(image.clone());
-            }
-            if !self.requested.contains(&key) {
-                self.images.want(key, cdn::custom_emoji_url(*id, true));
-            }
-        }
-        still
-    }
-
     /// The open picker's sections again, for its current search (after a favourite changed).
     pub(super) fn refresh_open_picker(&mut self, cx: &gpui::App) {
-        let query = self
-            .picker
-            .as_ref()
-            .map(|picker| picker.search.read(cx).text().to_owned())
-            .unwrap_or_default();
+        let Some(picker) = self.picker.as_ref() else {
+            return;
+        };
+        let anchor = picker.anchor_in_grid();
+        let query = picker.search.read(cx).text().to_owned();
         self.refresh_picker(&query);
-        // The rail lists the unfiltered sections, which gained or lost Favorites.
-        let all = self.picker_sections("");
         if let Some(picker) = self.picker.as_mut() {
-            picker.all = all;
+            picker.restore_grid(anchor);
+        }
+        if !picker_query(&query).is_empty() {
+            // The rail lists the unfiltered sections, which gained or lost Favorites.
+            let all = self.picker_sections("");
+            if let Some(picker) = self.picker.as_mut() {
+                picker.all = all;
+            }
         }
     }
 
     fn refresh_picker(&mut self, query: &str) {
         let sections = self.picker_sections(query);
-        self.request_picker_images(&sections);
         let Some(picker) = self.picker.as_mut() else {
             return;
         };
-        let headings = query.trim().is_empty();
+        let headings = picker_query(query).is_empty();
         picker.rows = rows_of(&sections, &picker.collapsed, headings, picker.columns);
-        picker.hovered = sections
-            .first()
-            .and_then(|section| section.items.first())
-            .cloned();
+        picker.reset_highlight();
+        if headings {
+            picker.all.clone_from(&sections);
+        }
         picker.sections = sections;
         picker.list.reset(picker.rows.len());
+    }
+
+    pub(super) fn save_picker_section(
+        &mut self,
+        picker: dc_proto::settings::PickerSections,
+        section: &str,
+        collapsed: bool,
+    ) {
+        let patch = self
+            .stores
+            .set_section_collapsed(picker, section, collapsed);
+        if !crate::storage::settings_writes_blocked() {
+            self.send_proto_patch(patch);
+        }
     }
 
     fn toggle_section(&mut self, key: &str) {
         let Some(picker) = self.picker.as_mut() else {
             return;
         };
-        if !picker.collapsed.remove(key) {
-            picker.collapsed.insert(key.to_owned());
+        let id = emoji_section_id(key);
+        let collapsed = !picker.collapsed.remove(id);
+        if collapsed {
+            picker.collapsed.insert(id.to_owned());
         }
+        let top = picker.list.logical_scroll_top();
         picker.rows = rows_of(&picker.sections, &picker.collapsed, true, picker.columns);
         picker.list.reset(picker.rows.len());
+        // Collapsing a heading must not jump back to the beginning of a long server list.
+        if let Some(section) = picker.sections.iter().position(|entry| entry.key == key)
+            && let Some(row) = picker
+                .rows
+                .iter()
+                .position(|row| matches!(row, Row::Heading(ix) if *ix == section))
+        {
+            picker.hovered = first_cell(&picker.rows[row..]);
+            picker.list.scroll_to(if top.item_ix < row {
+                top
+            } else {
+                ListOffset {
+                    item_ix: row,
+                    offset_in_item: px(0.),
+                }
+            });
+        }
+        self.save_picker_section(dc_proto::settings::PickerSections::Emoji, id, collapsed);
     }
 
     fn jump_to_section(&mut self, section: usize, cx: &mut Context<Self>) {
         let searching = self
             .picker
             .as_ref()
-            .is_some_and(|picker| picker.sections.len() != picker.all.len());
+            .is_some_and(|picker| !picker.search.read(cx).text().is_empty());
         if searching {
             // A category clears the search, as the rail lists the full picker.
             if let Some(search) = self.picker.as_ref().map(|picker| picker.search.clone()) {
@@ -1294,15 +1487,69 @@ impl Root {
         let Some(picker) = self.picker.as_mut() else {
             return;
         };
-        let row = picker
-            .rows
-            .iter()
-            .position(|row| matches!(row, Row::Heading(index) if *index == section));
-        if let Some(row) = row {
-            picker.list.scroll_to(ListOffset {
-                item_ix: row,
-                offset_in_item: px(0.),
-            });
+        let expanded = picker.sections.get(section).and_then(|entry| {
+            let id = emoji_section_id(&entry.key);
+            picker.collapsed.remove(id).then(|| id.to_owned())
+        });
+        if expanded.is_some() {
+            picker.rows = rows_of(&picker.sections, &picker.collapsed, true, picker.columns);
+            picker.list.reset(picker.rows.len());
+        }
+        picker.clear_hint(cx);
+        picker.show_section(section);
+        if let Some(id) = expanded {
+            self.save_picker_section(dc_proto::settings::PickerSections::Emoji, &id, false);
+        }
+    }
+
+    /// The grid passes the original Enter event through to its selection
+    /// handler (118057, 887695, 279548 and 262177). Keep modifiers here,
+    /// before the search editor turns Enter into a plain Submit.
+    fn picker_search_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = &event.keystroke;
+        if key.key != "enter" || !(event.is_held || key.modifiers.shift || key.modifiers.alt) {
+            return;
+        }
+        let Some(picker) = self.picker.as_ref() else {
+            return;
+        };
+        let search = picker.search.read(cx);
+        if picker.tab != Tab::Emoji
+            || !search.focus_handle(cx).is_focused(window)
+            || search.is_composing()
+            || search.is_disabled()
+        {
+            return;
+        }
+        cx.stop_propagation();
+        if !event.is_held {
+            self.pick_highlighted_emoji(key.modifiers, cx);
+        }
+    }
+
+    fn pick_highlighted_emoji(&mut self, modifiers: gpui::Modifiers, cx: &mut Context<Self>) {
+        if let Some(picker) = self.picker.as_mut() {
+            if let Some((section, _)) = picker.highlighted_preview() {
+                picker.toggle_preview(section);
+                cx.notify();
+            } else if let Some(item) = picker.highlighted().cloned() {
+                self.pick_emoji(item, modifiers, cx);
+            }
+        }
+    }
+
+    fn pick_emoji(&mut self, item: Item, modifiers: gpui::Modifiers, cx: &mut Context<Self>) {
+        if modifiers.alt {
+            self.toggle_favorite_emoji(&item_favorite_key(&item));
+            self.refresh_open_picker(cx);
+            cx.notify();
+        } else {
+            self.choose_emoji(item, modifiers.shift, cx);
         }
     }
 
@@ -1327,15 +1574,8 @@ impl Root {
         };
         // Module 148361 (`EmojiPickerNitroUpsellOverlay`): locked custom/animated emojis show the
         // inline bottom-anchored Nitro pink-gradient overlay inside the picker instead of closing it.
-        if matches!(
-            target,
-            Target::Composer
-                | Target::ForwardNote
-                | Target::Field
-                | Target::InventoryReply(_)
-                | Target::Reaction { .. }
-                | Target::StatusEmoji
-        ) && let Item::Custom { id, animated, .. } = &item
+        if target.checks_locks()
+            && let Item::Custom { id, animated, .. } = &item
             && self.picker_item_locked(*id, *animated)
         {
             let is_reaction = matches!(target, Target::Reaction { .. });
@@ -1511,12 +1751,36 @@ impl Root {
         cx.notify();
     }
 
+    pub(super) fn picker_guild_icon(&self, id: Id, name: &str, size: f32) -> AnyElement {
+        let picture = self.images.get(&format!("guild:{id}")).cloned();
+        let base = div()
+            .size(px(size))
+            .flex_none()
+            .rounded(px(4.))
+            .overflow_hidden();
+        if let Some(picture) = picture {
+            return base.child(img(picture).size(px(size))).into_any_element();
+        }
+        let acronym: String = dc_state::Guild::acronym_of(name).chars().take(3).collect();
+        let font = super::channel_guild_icon::acronym_size(acronym.chars().count()) * size / 24.;
+        base.bg(color("--background-base-low"))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(font))
+            .line_height(px(size))
+            .font_weight(FontWeight(600.))
+            .text_color(color("--text-default"))
+            .child(acronym)
+            .into_any_element()
+    }
+
     fn picker_heading(&self, section: usize, sticky: bool, cx: &mut Context<Self>) -> AnyElement {
         let Some(picker) = self.picker.as_ref() else {
             return div().into_any_element();
         };
         let entry = &picker.sections[section];
-        let collapsed = picker.collapsed.contains(&entry.key);
+        let collapsed = picker.collapsed.contains(emoji_section_id(&entry.key));
         let key = entry.key.clone();
         let sticky_tag = if sticky { "sticky" } else { "row" };
         let pack_remove = match &entry.icon {
@@ -1560,17 +1824,7 @@ impl Root {
                 .flex_none()
                 .text_color(color("--text-default"))
                 .into_any_element(),
-            SectionIcon::Guild(guild) => div()
-                .size(px(16.))
-                .rounded(px(4.))
-                .overflow_hidden()
-                .children(
-                    self.images
-                        .get(&format!("guild:{guild}"))
-                        .cloned()
-                        .map(|picture| img(picture).size(px(16.))),
-                )
-                .into_any_element(),
+            SectionIcon::Guild(guild) => self.picker_guild_icon(*guild, &entry.label, 16.),
             SectionIcon::Pack { .. } => svg()
                 .path("icons/nitro_wheel.svg")
                 .size(px(16.))
@@ -1610,6 +1864,8 @@ impl Root {
                             .text_size(px(14.))
                             .line_height(px(18.))
                             .font_weight(FontWeight(600.))
+                            .min_w(px(0.))
+                            .truncate()
                             .child(entry.label.clone()),
                     )
                     .child(
@@ -1630,7 +1886,7 @@ impl Root {
             .into_any_element()
     }
 
-    fn picker_row(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn picker_row(&self, index: usize, animate: bool, cx: &mut Context<Self>) -> AnyElement {
         let Some(picker) = self.picker.as_ref() else {
             return div().into_any_element();
         };
@@ -1647,7 +1903,7 @@ impl Root {
                     .is_some_and(|s| s.key == "favorites");
                 let drag_favorites =
                     is_favorites && super::plugin_hooks::drag_favorite_emotes::on();
-                let items = &picker.sections[section].items;
+                let items = picker.sections[section].visible_items(picker.columns);
                 let end = (start + picker.columns).min(items.len());
                 div()
                     .h(px(CELL + if last { SECTION_GAP } else { 0. }))
@@ -1655,27 +1911,12 @@ impl Root {
                     .flex()
                     .items_start()
                     .children(items[start..end].iter().enumerate().map(|(offset, item)| {
-                        let selected = picker.hovered.as_ref() == Some(item);
-                        let picture = self.picker_picture(item, selected);
-                        let hovered_item = item.clone();
+                        let position = (section, start + offset);
+                        let selected = picker.hovered == Some(position);
                         let chosen = item.clone();
                         let menu_item = item.clone();
                         let fav_key = drag_favorites.then(|| item_favorite_key(item));
-                        let lock_target = matches!(
-                            picker.target,
-                            Target::Composer
-                                | Target::ForwardNote
-                                | Target::Field
-                                | Target::InventoryReply(_)
-                                | Target::Reaction { .. }
-                                | Target::StatusEmoji
-                        );
-                        let locked = lock_target
-                            && matches!(
-                                item,
-                                Item::Custom { id, animated, .. }
-                                    if self.picker_item_locked(*id, *animated)
-                            );
+                        let locked = picker.sections[section].locked(start + offset);
                         div()
                             .id(SharedString::from(format!("picker-cell-{index}-{offset}")))
                             .relative()
@@ -1684,7 +1925,8 @@ impl Root {
                             .rounded(px(4.))
                             .cursor_pointer()
                             .when(selected, |this| {
-                                this.bg(color("--interactive-background-selected"))
+                                this.debug_selector(|| "picker-highlighted-cell".into())
+                                    .bg(color("--interactive-background-selected"))
                             })
                             .when_some(fav_key, |this, key| {
                                 use super::plugin_hooks::drag_favorite_emotes::{
@@ -1710,13 +1952,12 @@ impl Root {
                                 ))
                             })
                             .on_hover(cx.listener(move |this, inside: &bool, _, cx| {
-                                if *inside && let Some(picker) = this.picker.as_mut() {
-                                    picker.hovered = Some(hovered_item.clone());
-                                    cx.notify();
+                                if let Some(picker) = this.picker.as_mut() {
+                                    picker.inspect_cell(position, *inside, cx);
                                 }
                             }))
                             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-                                this.choose_emoji(chosen.clone(), event.modifiers().shift, cx);
+                                this.pick_emoji(chosen.clone(), event.modifiers(), cx);
                             }))
                             // `expression-picker` (module 233503) under a right press.
                             .on_mouse_up(
@@ -1731,21 +1972,7 @@ impl Root {
                                     cx.stop_propagation();
                                 }),
                             )
-                            .children(picture.map(|picture| {
-                                let art = img(picture)
-                                    .size(px(40.))
-                                    .when(locked, |img| img.opacity(0.45));
-                                // An animated emoji plays under the pointer only (module 565645: hover or
-                                // interaction); the renderer advances the frames of an identified image.
-                                if selected {
-                                    art.id(SharedString::from(format!(
-                                        "picker-art-{index}-{offset}"
-                                    )))
-                                    .into_any_element()
-                                } else {
-                                    art.into_any_element()
-                                }
-                            }))
+                            .child(self.emoji_preview(item, self.skin_tone(), 40., animate, locked))
                             .when(locked, |this| {
                                 this.child(
                                     div()
@@ -1767,6 +1994,19 @@ impl Root {
                                 )
                             })
                     }))
+                    .when(last, |row| {
+                        row.when_some(
+                            picker.sections[section].preview_expanded(picker.columns),
+                            |row, expanded| {
+                                row.child(self.picker_preview_button(
+                                    section,
+                                    items.len(),
+                                    expanded,
+                                    cx,
+                                ))
+                            },
+                        )
+                    })
                     .into_any_element()
             }
             None => div().into_any_element(),
@@ -1788,21 +2028,20 @@ impl Root {
                     index,
                     *section,
                     *start,
-                    (picker.sections[*section].items.len() - start).min(picker.columns),
+                    (picker.sections[*section].grid_len(picker.columns) - start)
+                        .min(picker.columns),
                 )),
                 Row::Heading(_) => None,
             })
             .collect();
         let lengths: Vec<usize> = cells.iter().map(|cell| cell.3).collect();
-        let at = picker.hovered.as_ref().and_then(|hovered| {
+        let at = picker.hovered.and_then(|(selected, item)| {
             cells
                 .iter()
                 .enumerate()
-                .find_map(|(row, (_, section, start, len))| {
-                    picker.sections[*section].items[*start..start + len]
-                        .iter()
-                        .position(|item| item == hovered)
-                        .map(|col| (row, col))
+                .find_map(|(row, &(_, section, start, len))| {
+                    (section == selected && (start..start + len).contains(&item))
+                        .then(|| (row, item - start))
                 })
         });
         let Some(to) = (match at {
@@ -1813,7 +2052,7 @@ impl Root {
             return !(at == Some((0, 0)) && key == "left") && at.is_some();
         };
         let (row, section, start, _) = cells[to.0];
-        picker.hovered = Some(picker.sections[section].items[start + to.1].clone());
+        picker.hovered = Some((section, start + to.1));
         super::keyboard::reveal_row(&picker.list, row);
         cx.notify();
         true
@@ -1826,21 +2065,22 @@ impl Root {
         let packs_active = self.nitro_packs_active();
         let light = super::theme() == dc_tokens::Theme::Light;
         let top_row = picker.list.logical_scroll_top().item_ix;
-        let searching = picker.sections.len() != picker.all.len();
+        let searching = picker.searching();
         let current = picker
             .rows
             .get(top_row)
             .filter(|_| !searching)
             .map(|row| match row {
                 Row::Heading(section) | Row::Cells { section, .. } => *section,
-            })
-            .unwrap_or(0);
+            });
+        let changed = picker.last_rail_section.replace(current) != current;
+        let mut shortcut = None;
         let mut children: Vec<AnyElement> = Vec::new();
         if packs_active {
             children.push(self.nitro_packs_rail_button(cx));
         }
         for (index, section) in picker.all.iter().enumerate() {
-            let selected = index == current;
+            let selected = current == Some(index);
             let is_pack = matches!(section.icon, SectionIcon::Pack { .. });
             let prev_is_pack =
                 index > 0 && matches!(picker.all[index - 1].icon, SectionIcon::Pack { .. });
@@ -1859,6 +2099,14 @@ impl Root {
                         .into_any_element(),
                 );
             }
+            // Separators and the pack browser are extra children, not categories.
+            let rail_item = children.len();
+            if selected && changed {
+                picker.rail.scroll_to_item(rail_item);
+            }
+            if shortcut.is_none() && section.is_unicode() {
+                shortcut = Some((index, rail_item));
+            }
             let group = SharedString::from(format!("picker-rail-{index}"));
             let inner = match &section.icon {
                 SectionIcon::Category(category) => svg()
@@ -1874,17 +2122,7 @@ impl Root {
                         style.text_color(color("--interactive-text-hover"))
                     })
                     .into_any_element(),
-                SectionIcon::Guild(guild) => div()
-                    .size(px(24.))
-                    .rounded_full()
-                    .overflow_hidden()
-                    .children(
-                        self.images
-                            .get(&format!("guild:{guild}"))
-                            .cloned()
-                            .map(|picture| img(picture).size(px(24.))),
-                    )
-                    .into_any_element(),
+                SectionIcon::Guild(guild) => self.picker_guild_icon(*guild, &section.label, 24.),
                 SectionIcon::Pack {
                     representative_emoji_id,
                     ..
@@ -1910,7 +2148,11 @@ impl Root {
                         .into_any_element()
                 }
             };
-            let mb = if index == 0 && !next_is_pack { 8. } else { 2. };
+            let mb = if section.key == "recent" && !next_is_pack {
+                8.
+            } else {
+                2.
+            };
             let item = div()
                 .id(SharedString::from(format!("picker-rail-item-{index}")))
                 .group(group)
@@ -1958,23 +2200,21 @@ impl Root {
                     )
                 })
                 .child(inner);
-            if is_pack {
-                children.push(
-                    self.with_tip(
-                        SharedString::from(format!("picker-rail-pack-{index}")),
-                        super::tooltip::Tip::body(
-                            super::tooltip::Body::Text(section.label.clone().into()),
-                            super::tooltip::Side::Right,
-                        ),
-                        item,
-                        cx,
-                    )
-                    .into_any_element(),
-                );
-            } else {
-                children.push(item.into_any_element());
-            }
-            if is_pack && !next_is_pack && index + 1 < picker.all.len() {
+            children.push(
+                self.with_tip(
+                    SharedString::from(format!("picker-rail-tip-{index}")),
+                    super::tooltip::Tip::body(
+                        super::tooltip::Body::Text(section.label.clone().into()),
+                        super::tooltip::Side::Right,
+                    ),
+                    item,
+                    cx,
+                )
+                .into_any_element(),
+            );
+            let last_guild = matches!(section.icon, SectionIcon::Guild(_))
+                && picker.all.get(index + 1).is_some_and(Section::is_unicode);
+            if last_guild || (is_pack && !next_is_pack && index + 1 < picker.all.len()) {
                 children.push(
                     div()
                         .w_full()
@@ -1986,31 +2226,164 @@ impl Root {
                 );
             }
         }
+        // Both Phoenix rails and modules 279548 / 262177 expose a pinned Unicode shortcut.
+        // Measure the real first Unicode child so extra pack separators and resizes are accounted for.
+        let shortcut = shortcut.filter(|&(index, child)| {
+            index >= 7
+                && picker.rail.bounds_for_item(child).is_none_or(|bounds| {
+                    bounds.bottom() + picker.rail.offset().y > picker.rail.bounds().bottom()
+                })
+        });
+        let bg = super::settings::client_theme::solid("--background-base-lower");
         div()
-            .id("picker-rail")
+            .relative()
             .w(px(48.))
+            .flex_none()
             .h_full()
             .rounded_bl(px(7.))
-            .bg(super::settings::client_theme::solid(
-                "--background-base-lower",
+            .bg(bg)
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("picker-rail")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&picker.rail)
+                    .pt(px(8.))
+                    .px(px(8.))
+                    .flex()
+                    .flex_col()
+                    .children(children),
+            )
+            .when_some(shortcut, |rail, (section, child)| {
+                let button = div()
+                    .id("emoji-rail-jump-to-unicode")
+                    .debug_selector(|| "picker-unicode-shortcut".into())
+                    .size(px(32.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(color("--interactive-background-hover")))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(super::icon("reaction", 24., "--interactive-text-default"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.jump_to_section(section, cx);
+                        if let Some(picker) = &this.picker {
+                            picker.rail.scroll_to_top_of_item(child);
+                            picker.last_rail_section.set(Some(section));
+                        }
+                        cx.notify();
+                    }));
+                rail.child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .occlude()
+                        .bg(bg)
+                        .border_t_1()
+                        .border_color(color("--border-subtle"))
+                        .p(px(8.))
+                        .child(self.with_tip(
+                            "picker-unicode-shortcut",
+                            super::tooltip::Tip::body(
+                                super::tooltip::Body::Text(dc_intl::t("dT0ctw").into()),
+                                super::tooltip::Side::Right,
+                            ),
+                            button,
+                            cx,
+                        )),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// The list, inspector and autocomplete share the same poster and one clock per emoji.
+    /// Keep the poster until a frame is available.
+    pub(super) fn emoji_preview(
+        &self,
+        item: &Item,
+        tone: u8,
+        size: f32,
+        play: bool,
+        locked: bool,
+    ) -> AnyElement {
+        let poster = self
+            .images
+            .get(&item.image_key(tone))
+            .or_else(|| match item {
+                Item::Unicode(index) => self
+                    .images
+                    .get(&format!("emoji:{}", EMOJIS[usize::from(*index)].surrogates)),
+                Item::Custom { .. } => None,
+            });
+        let motion = item
+            .preview_motion(
+                play,
+                super::motion::window_active(),
+                super::motion::reduced(),
+            )
+            .and_then(|(id, key)| {
+                let Some(image) = self.images.get(&key) else {
+                    self.images.want(
+                        key,
+                        super::media_image::custom_reaction_emoji_url(id, true, true),
+                    );
+                    return None;
+                };
+                super::gif_tiles::animated(image.bytes()).then(|| (id, image.clone()))
+            });
+        let Some((id, image)) = motion else {
+            return match poster {
+                Some(image) => img(image.clone())
+                    .size(px(size))
+                    .flex_none()
+                    .when(locked, |art| art.opacity(0.45))
+                    .into_any_element(),
+                None => div().size(px(size)).flex_none().into_any_element(),
+            };
+        };
+        // Both paints use the larger cell's decode size. Alternating 28/40 on a shared
+        // tile would invalidate the decoder twice on every frame.
+        let pixels = (40. * self.ui_scale.get().max(1.)).ceil() as u32;
+        let key = format!("emoji-preview:{id}");
+        let ready = self
+            .gif_tiles
+            .borrow()
+            .has_frame_for(&key, &image, (pixels, pixels), false);
+        div()
+            .relative()
+            .size(px(size))
+            .flex_none()
+            .when(locked, |art| art.opacity(0.45))
+            .when_some(poster.filter(|_| !ready), |this, image| {
+                this.child(img(image.clone()).absolute().inset_0().size_full())
+            })
+            .child(self.media_tile_weak(
+                &key,
+                image,
+                super::gif_tiles::TileLook {
+                    pixels: (pixels, pixels),
+                    radius: 0.,
+                    cover: false,
+                    post: None,
+                    wanted: true,
+                },
             ))
-            .overflow_y_scroll()
-            .pt(px(8.))
-            .px(px(8.))
-            .flex()
-            .flex_col()
-            .children(children)
             .into_any_element()
     }
 
     fn picker_inspector(&self) -> AnyElement {
-        let hovered = self
-            .picker
-            .as_ref()
-            .and_then(|picker| picker.hovered.clone());
-        let pack_store = self
-            .nitro_packs_active()
-            .then(|| self.resolved_emoji_packs());
+        let Some(picker) = self.picker.as_ref() else {
+            return div().into_any_element();
+        };
+        let hovered = picker.highlighted();
+        let play = self.pref_on("animate_emojis", true);
+        let preview = picker
+            .highlighted_preview()
+            .map(|(_, expanded)| availability::preview_label(expanded));
         div()
             .h(px(48.))
             .flex_none()
@@ -2023,73 +2396,130 @@ impl Root {
             .border_color(color("--border-normal"))
             .flex()
             .items_center()
+            .when_some(preview, |this, text| this.child(text))
             .when_some(hovered, |this, item| {
-                let picture = match &item {
-                    Item::Unicode(index) => {
-                        let surrogates = EMOJIS[usize::from(*index)].surrogates;
-                        self.images
-                            .get(&format!("emoji:{surrogates}"))
-                            .or_else(|| self.images.get(&item.image_key(self.skin_tone())))
-                            .cloned()
-                    }
-                    Item::Custom { .. } => self.picker_picture(&item, true),
-                };
-                let pack = match (&item, pack_store.as_ref()) {
-                    (Item::Custom { id, .. }, Some(store)) => {
-                        store.pack_for_emoji(&id.to_string()).cloned()
-                    }
+                let favorite = picker
+                    .all
+                    .iter()
+                    .find(|s| s.key == "favorites")
+                    .is_some_and(|s| s.items.contains(item));
+                let position = picker
+                    .hovered
+                    .and_then(|(index, offset)| Some((picker.sections.get(index)?, offset)));
+                let locked = position.is_some_and(|(section, index)| section.locked(index));
+                let pack = match item {
+                    Item::Custom { id, .. } if self.nitro_packs_active() => self
+                        .resolved_emoji_packs()
+                        .pack_for_emoji(&id.to_string())
+                        .map(|pack| pack.name.clone()),
                     _ => None,
                 };
-                this.child(div().size(px(28.)).children(
-                    picture.map(|picture| img(picture).id("picker-inspector-art").size(px(28.))),
-                ))
-                .child(if let Some(pack) = pack {
-                    let (prefix, suffix) = nitro_packs::inspector_pack_parts(&pack.name);
-                    div()
-                        .ml(px(8.))
-                        .min_w(px(0.))
-                        .flex()
-                        .flex_col()
-                        .child(
+                let guild = match item {
+                    Item::Custom { id, .. } if pack.is_none() => match position {
+                        Some((
+                            Section {
+                                icon: SectionIcon::Guild(guild),
+                                ..
+                            },
+                            _,
+                        )) => self.stores.guild(*guild),
+                        _ => self.stores.guilds.iter().find(|guild| guild.has_emoji(*id)),
+                    },
+                    _ => None,
+                };
+                this.child(self.emoji_preview(item, self.skin_tone(), 28., play, false))
+                    .child(if let Some(pack) = pack {
+                        let (prefix, suffix) = nitro_packs::inspector_pack_parts(&pack);
+                        div()
+                            .ml(px(8.))
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .line_height(px(18.))
+                                    .font_weight(FontWeight(600.))
+                                    .text_color(color("--text-default"))
+                                    .truncate()
+                                    .child(format!(":{}:", item.name())),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(12.))
+                                    .line_height(px(16.))
+                                    .font_weight(FontWeight(400.))
+                                    .text_color(color("--text-subtle"))
+                                    .when(!prefix.is_empty(), |this| this.child(prefix))
+                                    .child(
+                                        svg()
+                                            .path("icons/nitro_wheel.svg")
+                                            .size(px(10.))
+                                            .flex_none()
+                                            .text_color(color("--text-subtle")),
+                                    )
+                                    .child(suffix),
+                            )
+                            .into_any_element()
+                    } else if let Some(guild) = guild {
+                        div()
+                            .ml(px(8.))
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .line_height(px(18.))
+                                    .font_weight(FontWeight(600.))
+                                    .text_color(color("--text-default"))
+                                    .truncate()
+                                    .child(item.all_names()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .text_size(px(12.))
+                                    .line_height(px(16.))
+                                    .text_color(color("--text-subtle"))
+                                    .child(self.picker_guild_icon(guild.id, &guild.name, 14.))
+                                    .child(
+                                        div().min_w(px(0.)).truncate().child(guild.name.clone()),
+                                    ),
+                            )
+                            .into_any_element()
+                    } else {
+                        div()
+                            .ml(px(8.))
+                            .text_size(px(16.))
+                            .line_height(px(20.))
+                            .font_weight(FontWeight(600.))
+                            .text_color(color("--text-default"))
+                            .min_w(px(0.))
+                            .truncate()
+                            .child(item.all_names())
+                            .into_any_element()
+                    })
+                    .when(favorite, |row| {
+                        row.child(
                             div()
-                                .text_size(px(15.))
-                                .line_height(px(18.))
-                                .font_weight(FontWeight(600.))
-                                .text_color(color("--text-default"))
-                                .truncate()
-                                .child(format!(":{}:", item.name())),
+                                .flex_none()
+                                .ml(px(6.))
+                                .debug_selector(|| "picker-favorite-star".into())
+                                .child(super::icon("clips_star", 16., "--yellow-300")),
                         )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .text_size(px(12.))
-                                .line_height(px(16.))
-                                .font_weight(FontWeight(400.))
-                                .text_color(color("--text-subtle"))
-                                .when(!prefix.is_empty(), |this| this.child(prefix))
-                                .child(
-                                    svg()
-                                        .path("icons/nitro_wheel.svg")
-                                        .size(px(10.))
-                                        .flex_none()
-                                        .text_color(color("--text-subtle")),
-                                )
-                                .child(suffix),
-                        )
-                        .into_any_element()
-                } else {
-                    div()
-                        .ml(px(8.))
-                        .text_size(px(16.))
-                        .line_height(px(20.))
-                        .font_weight(FontWeight(600.))
-                        .text_color(color("--text-default"))
-                        .min_w(px(0.))
-                        .truncate()
-                        .child(item.all_names())
-                        .into_any_element()
-                })
+                    })
+                    .when(locked, |row| {
+                        row.child(div().flex_none().ml(px(6.)).child(super::icon(
+                            "sticker_tier_lock",
+                            14.,
+                            "--text-muted",
+                        )))
+                    })
             })
             .into_any_element()
     }
@@ -2129,6 +2559,66 @@ impl Root {
         true
     }
 
+    fn picker_upload_guild(&self, target: Target) -> Option<Id> {
+        if !matches!(target, Target::Composer | Target::Reaction { .. }) {
+            return None;
+        }
+        let guild = self.stores.guild(self.picker_guild(target)?)?;
+        dc_state::permissions::can_in_guild(
+            guild,
+            self.stores.me()?,
+            dc_state::permissions::CREATE_GUILD_EXPRESSIONS,
+        )
+        .then_some(guild.id)
+    }
+
+    /// The picker hands one file to Emoji Studio. Unlike bulk upload in settings this
+    /// always goes through the preview and waits for an explicit submission.
+    fn picker_upload_button(&self, guild: Id, cx: &mut Context<Self>) -> AnyElement {
+        let button = div()
+            .id("picker-upload")
+            .debug_selector(|| "picker-upload".into())
+            .size(px(30.))
+            .rounded(px(8.))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_center()
+            .hover(|style| style.bg(color("--background-mod-subtle")))
+            .child(super::icon("plus_large", 20., "--interactive-text-default"))
+            .on_click(cx.listener(move |_, _, _, cx| {
+                let picked = cx.prompt_for_paths(gpui::PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: None,
+                });
+                cx.spawn(async move |this, cx| {
+                    if let Ok(Ok(Some(paths))) = picked.await
+                        && let Some(path) = paths.first()
+                    {
+                        let _ = this.update(cx, |this, cx| {
+                            this.picker = None;
+                            this.skin_menu = false;
+                            this.open_emoji_studio_path(Some(guild), path, cx);
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+            }));
+        self.with_tip(
+            "picker-upload-tip",
+            super::tooltip::Tip::body(
+                super::tooltip::Body::Text(dc_intl::t("iMJO37").into()),
+                super::tooltip::Side::Top,
+            ),
+            button,
+            cx,
+        )
+        .into_any_element()
+    }
+
     pub(super) fn picker_layer(
         &mut self,
         window: &Window,
@@ -2155,14 +2645,17 @@ impl Root {
         picker.width = width;
         let columns = (((width - 66.) / CELL).floor() as usize).max(1);
         if picker.columns != columns {
+            let anchor = picker.anchor_in_grid();
             picker.columns = columns;
             picker.rows = rows_of(
                 &picker.sections,
                 &picker.collapsed,
-                picker.search.read(cx).text().trim().is_empty(),
+                !picker.searching(),
                 columns,
             );
             picker.list.reset(picker.rows.len());
+            picker.reset_highlight();
+            picker.restore_grid(anchor);
         }
         self.resize_sticker_columns(width);
         self.request_visible_picker_cells();
@@ -2304,6 +2797,12 @@ impl Root {
         if super::plugin_hooks::favorite_anything::on() {
             tabs.push(tab("picker-tab-files", "Files", Tab::Files));
         }
+        let show_sort = matches!(picker.target, Target::Composer | Target::Reaction { .. })
+            && current == Tab::Emoji
+            && !viewing_packs;
+        let upload = self
+            .picker_upload_guild(picker.target)
+            .filter(|_| current == Tab::Emoji && !viewing_packs);
         let search = picker.search.clone();
         let focused = search.read(cx).focus_handle(cx).is_focused(window);
         let header = div()
@@ -2320,13 +2819,10 @@ impl Root {
             .gap(px(12.))
             .child(
                 div()
-                    .w(px(if inventory_reply {
-                        374.
-                    } else if reaction {
-                        260.
-                    } else {
-                        (width - 198.).max(60.)
-                    }))
+                    .debug_selector(|| "picker-search".into())
+                    .capture_key_down(cx.listener(Self::picker_search_key))
+                    .flex_1()
+                    .min_w(px(0.))
                     .h(px(40.))
                     .rounded(px(8.))
                     .border_1()
@@ -2359,8 +2855,35 @@ impl Root {
                             .flex_1()
                             .min_w(px(0.))
                             .pr(px(12.))
+                            .overflow_hidden()
                             .child(search.clone()),
-                    ),
+                    )
+                    .when(!search.read(cx).text().is_empty(), |field| {
+                        field.child(
+                            div()
+                                .id("picker-clear-search")
+                                .debug_selector(|| "picker-clear-search".into())
+                                .size(px(28.))
+                                .mr(px(4.))
+                                .flex_none()
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(6.))
+                                .hover(|style| style.bg(color("--interactive-background-hover")))
+                                .child(super::icon("close", 16., "--interactive-text-default"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if let Some(picker) = this.picker.as_mut() {
+                                        picker.clear_hint(cx);
+                                        picker.search.update(cx, |editor, _| editor.set_text(""));
+                                        window.focus(&picker.search.read(cx).focus_handle(cx), cx);
+                                    }
+                                    this.refresh_picker("");
+                                    cx.notify();
+                                })),
+                        )
+                    }),
             )
             .when(reaction, |this| {
                 // `label_pfW0SY`: the Super Reactions toggle, a 32px circle.
@@ -2479,13 +3002,7 @@ impl Root {
                                                 this.skin_menu = false;
                                                 this.set_skin_tone(tone);
                                                 // The visible emoji switch to their tone variants.
-                                                if let Some(sections) = this
-                                                    .picker
-                                                    .as_ref()
-                                                    .map(|picker| picker.all.clone())
-                                                {
-                                                    this.request_picker_images(&sections);
-                                                }
+                                                this.request_visible_picker_cells();
                                                 cx.notify();
                                             }))
                                             .children(
@@ -2498,38 +3015,11 @@ impl Root {
                         )
                     })
             })
-            .when(!inventory_reply, |header| {
-                header.child(
-                    div()
-                        .id("picker-add-emoji")
-                        .w(px(102.))
-                        .h(px(40.))
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(color("--border-muted"))
-                        .bg(color("--control-secondary-background-default"))
-                        .hover(|style| style.bg(color("--control-secondary-background-hover")))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(16.))
-                        .line_height(px(20.))
-                        .font_weight(FontWeight(500.))
-                        .text_color(color("--control-secondary-text-default"))
-                        // Emoji are uploaded on the server's Emoji page.
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(guild) = this.guild {
-                                this.picker = None;
-                                this.open_server_settings_at(
-                                    guild,
-                                    super::server_settings::Page::Emoji,
-                                    cx,
-                                );
-                            }
-                        }))
-                        .child("Add Emoji"),
-                )
+            .when(tabless && show_sort, |header| {
+                header.child(div().mt(px(5.)).child(self.picker_sort_button(cx)))
+            })
+            .when_some(upload.filter(|_| tabless), |header, guild| {
+                header.child(div().mt(px(5.)).child(self.picker_upload_button(guild, cx)))
             });
         // `customGiftContent_gYY06b`: the title (body-md/semibold) and its line (body-sm/normal, 38px together), 10px
         // above the 468px search field, which has no tone selector or Add Emoji button beside it.
@@ -2593,6 +3083,7 @@ impl Root {
                             div()
                                 .flex_1()
                                 .min_w(px(0.))
+                                .overflow_hidden()
                                 .pr(px(12.))
                                 .child(search.clone()),
                         ),
@@ -2606,12 +3097,7 @@ impl Root {
             .map(|row| match row {
                 Row::Heading(section) | Row::Cells { section, .. } => *section,
             })
-            .filter(|_| {
-                picker
-                    .sections
-                    .first()
-                    .is_some_and(|section| section.key != "search")
-            });
+            .filter(|_| !picker.searching());
         let body = div()
             .relative()
             .flex_1()
@@ -2624,6 +3110,8 @@ impl Root {
                     .top_0()
                     .left_0()
                     .right(px(8.))
+                    .block_mouse_except_scroll()
+                    .debug_selector(|| "picker-sticky-heading".into())
                     .child(self.picker_heading(section, true, cx))
             }));
         let panel = if viewing_packs {
@@ -2678,6 +3166,10 @@ impl Root {
                     .bg(super::settings::client_theme::solid(
                         "--background-surface-high",
                     ))
+                    .when_some(
+                        super::theme_interactions::Popup::Picker.surface(),
+                        |panel, surface| surface.paint(panel),
+                    )
                     .shadow(vec![super::shadow_high()])
                     .overflow_hidden()
                     .flex()
@@ -2704,7 +3196,20 @@ impl Root {
                         }
                     }))
                     .when(!tabless, |this| {
-                        this.child(div().px(px(16.)).flex().gap(px(8.)).children(tabs))
+                        this.child(
+                            div()
+                                .px(px(16.))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .children(tabs)
+                                .when(show_sort, |bar| {
+                                    bar.child(div().flex_1()).child(self.picker_sort_button(cx))
+                                })
+                                .when_some(upload, |bar, guild| {
+                                    bar.child(self.picker_upload_button(guild, cx))
+                                }),
+                        )
                     })
                     .child(match current {
                         Tab::Gifs => self.gif_panel(window, cx),
@@ -2988,7 +3493,10 @@ impl Root {
                                             ),
                                     ),
                             )
-                    })),
+                    }))
+                    // The activity popout's picker is one of its portals: the pointer over it stays on the card. Last,
+                    // so no part of the picker hides it from the pointer.
+                    .when(inventory_reply, |d| d.child(self.inventory_child_probe(cx))),
             )
             // Over Forum Tag Editor (6), "Set your status" (5), and Shop gift checkout / Create Poll modals (3).
             .with_priority(if matches!(picker.target, Target::ForumTagEmoji) {
@@ -3057,13 +3565,21 @@ impl Root {
                 .text_size(px(16.))
                 .line_height(px(20.))
                 .text_color(color("--text-muted"))
-                .child("No emoji match your search")
+                .child(dc_intl::t("IxxiKF"))
                 .into_any_element();
         }
+        // Discord 920134 passes the account setting to each row. Limit
+        // requests to the same area as posters, not the full measurement
+        // buffer. The media player only advances tiles in the paint mask.
+        let animated = if self.pref_on("animate_emojis", true) {
+            picker.cell_range()
+        } else {
+            0..0
+        };
         list(
             picker.list.clone(),
-            cx.processor(|this, index, _, cx| {
-                let row = this.picker_row(index, cx);
+            cx.processor(move |this, index, _, cx| {
+                let row = this.picker_row(index, animated.contains(&index), cx);
                 // Rows are built after the parent view's image-demand flush.
                 if cfg!(target_os = "macos") {
                     this.flush_image_demands(cx);
@@ -3078,15 +3594,28 @@ impl Root {
 
 #[cfg(test)]
 mod tests {
-    use super::{EMOJIS, favorite_key, resolve_tone, search_unicode, tone_surrogate};
+    use super::{EMOJIS, favorite_key, resolve_tone, tone_surrogate, unicode_matches};
     use crate::ui::emoji_popout::Kind;
 
     #[test]
-    fn animated_custom_cells_request_a_still_before_hover() {
-        let item = super::Item::Custom { id: 42, name: "blob".into(), animated: true };
-        let (key, url) = item.still_asset(0).unwrap();
-        assert_eq!(key, item.image_key(0));
-        assert!(url.ends_with("/emojis/42.webp?size=128"));
+    fn a_cached_poster_does_not_replace_animated_picker_cells() {
+        use super::Item;
+        let custom = |animated| Item::Custom {
+            id: 42,
+            name: "mint".into(),
+            animated,
+        };
+        let item = custom(true);
+        assert_eq!(item.image_key(0), custom(false).image_key(0));
+        let (id, key) = item.preview_motion(true, true, false).unwrap();
+        assert_eq!(id, 42);
+        assert_eq!(key, "custom-animated:42");
+        assert_ne!(key, item.image_key(0));
+        assert_eq!(item.preview_motion(false, true, false), None);
+        assert_eq!(item.preview_motion(true, false, false), None);
+        assert_eq!(item.preview_motion(true, true, true), None);
+        assert_eq!(custom(false).preview_motion(true, true, false), None);
+        assert_eq!(Item::Unicode(0).preview_motion(true, true, false), None);
     }
 
     #[test]
@@ -3129,14 +3658,16 @@ mod tests {
     }
     #[test]
     fn search_ranks_exact_then_prefix_then_contains() {
-        let found = search_unicode("joy");
+        let mut ranked: Vec<_> = unicode_matches("joy").collect();
+        ranked.sort_by_key(|(rank, _)| *rank);
+        let found: Vec<_> = ranked.into_iter().map(|(_, index)| index).collect();
         assert_eq!(EMOJIS[usize::from(found[0])].names[0], "joy");
         assert!(
             found
                 .iter()
                 .any(|index| EMOJIS[usize::from(*index)].names.contains(&"joy_cat"))
         );
-        assert!(search_unicode("zzzz_nothing").is_empty());
+        assert!(unicode_matches("zzzz_nothing").next().is_none());
     }
 }
 
@@ -3238,12 +3769,14 @@ mod toggle_tests {
     fn an_empty_emoji_category_has_no_header_or_cells() {
         let sections = [
             Section {
+                availability: Default::default(),
                 key: "recent".to_owned(),
                 label: "Frequently Used".to_owned(),
                 icon: SectionIcon::Category("recent"),
                 items: Vec::new(),
             },
             Section {
+                availability: Default::default(),
                 key: "guild:1".to_owned(),
                 label: "Server".to_owned(),
                 icon: SectionIcon::Guild(1),

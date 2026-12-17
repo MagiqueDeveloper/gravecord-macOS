@@ -173,7 +173,8 @@ impl Root {
             return;
         }
         let editor = cx.new(|cx| {
-            let mut editor = crate::editor::Editor::new(super::editor_style(), cx);
+            let mut editor = crate::editor::Editor::search(super::editor_style(), cx);
+            editor.set_keeps_text(true);
             editor.set_placeholder(dc_intl::t("5prvKe").to_owned());
             editor
         });

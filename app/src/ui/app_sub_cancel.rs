@@ -404,6 +404,8 @@ impl Root {
                                 col.child(
                                     div()
                                         .min_h(px(68.))
+                                        .min_w(px(0.))
+                                        .overflow_hidden()
                                         .p(px(10.))
                                         .rounded(px(8.))
                                         .border_1()
@@ -547,6 +549,7 @@ impl Root {
     ) -> String {
         let other_input = cx.new(|cx| {
             let mut ed = Editor::new(editor_style(), cx);
+            ed.set_scrolling_single_line();
             ed.set_placeholder(dc_intl::t("s6tM8c").to_owned());
             ed
         });

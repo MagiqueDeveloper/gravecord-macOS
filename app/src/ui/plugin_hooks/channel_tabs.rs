@@ -509,7 +509,7 @@ impl Root {
         blocked: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        if blocked {
+        if !self.desktop_tabs_enabled || blocked {
             return false;
         }
         let Some(cfg) = config() else {
@@ -606,6 +606,9 @@ impl Root {
         is_top: bool,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        if !self.desktop_tabs_enabled {
+            return None;
+        }
         let cfg = config()?;
         let want_top = cfg.tab_bar_position == TabBarPosition::Top;
         if is_top != want_top {
@@ -732,6 +735,7 @@ impl Root {
 
         let bar = div()
             .id("channel-tabs-container")
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
             .w_full()
             .bg(color("--background-base-lowest"))
             .border_b_1()
@@ -880,6 +884,7 @@ impl Root {
                                     .on_mouse_down(
                                         MouseButton::Middle,
                                         cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
                                             this.channel_tabs_close_tab(tid, cx);
                                         }),
                                     )

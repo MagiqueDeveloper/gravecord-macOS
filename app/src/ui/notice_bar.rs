@@ -495,9 +495,11 @@ impl Root {
                         btn.cursor_pointer()
                             .hover(|style| style.bg(gpui::rgba(0xffffff1a)))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                let _ = this
-                                    .requests
-                                    .send(super::blocked::join_lurked_guild_request(guild));
+                                let (key, pending) = super::guild_join::lurker_join_write(
+                                    guild,
+                                    super::guild_join::source::NOTICE_BAR,
+                                );
+                                this.send_guild_join(key, pending);
                                 cx.notify();
                             }))
                     })

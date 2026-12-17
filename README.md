@@ -334,7 +334,7 @@ Plugin names are the ones the Plugins page shows. Plugins marked † can reach a
 | Experiments | Vencord | Megumin, V, Nickyux, BanTheNons, Nuckyz | Adds a Staff Only Experiments page where you can override experiment buckets and variants. |
 | ExportMessages | Equicord | veygax, dat_insanity | Saves messages to Downloads as text files and can export your friends list from the Friends header. |
 | ExpressionManager | Vencord | V, Nuckyz, Amelia, sadan | Clone stickers into your servers, and edit, delete or copy stickers and emoji from their menus. |
-| FakeNitro | Vencord | ArjixWasTaken, D3SOX, V, fawn, Captain, Nuckyz, AutumnVN, sadan | Stream quality part only: every Go Live resolution and frame rate, 1440p 60 and Source included, without Nitro or server boosts. |
+| FakeNitro | Vencord | ArjixWasTaken, D3SOX, V, fawn, Captain, Nuckyz, AutumnVN, sadan | Every Go Live resolution and frame rate, 1440p 60 and Source included, without Nitro or server boosts; and fake emojis and stickers: the custom ones the account may not use go out as CDN links and are drawn back as the real emoji or sticker. |
 | FakeProfileThemes | Vencord | Alyxia Sother, Remty | Encodes and decodes 3y3 profile theme colors hidden in user bios. |
 | FastDeleteChannels | Equicord | thororen | Displays quick trash icons on channel rows while holding the configured hotkey. |
 | FavoriteAnything | Equicord | Davri, nin0dev | Favourite attachments and files via star buttons or context menus and browse them in a Files picker tab. |
@@ -588,7 +588,7 @@ Plugin names are the ones the Plugins page shows. Plugins marked † can reach a
 
 ## Status
 
-gravecord-macOS is **pre-1.0**. It is a fork of [gravecord](https://github.com/LoreanXavier/gravecord) for macOS 15 and later on Apple Silicon. The current release is 0.5.0.
+gravecord-macOS is **pre-1.0**. It is a fork of [gravecord](https://github.com/LoreanXavier/gravecord) for macOS 15 and later on Apple Silicon. The current release is 0.5.1.
 
 - **Parity:** no screen is formally green yet. Pixel differences and layout probes are measured per screen; matching
   probes alone do not count as full parity.
@@ -715,9 +715,12 @@ build one yourself with `cargo xtask package --portable-zip`). A portable copy d
 
 ### Linux
 
-Linux is experimental. Prebuilt Linux binaries are not attached to GitHub releases yet. Windows binaries are on the
-Releases page, and Linux can be built and packaged from source with `cargo xtask package-linux` (`--arch`, `--appimage`)
-or `packaging/arch/PKGBUILD`. The packaging task produces three x86_64 outputs:
+Linux support is experimental. On x86_64 Arch Linux and CachyOS, look for the `.pkg.tar.zst` file under
+[**Nightly → Assets**](https://github.com/LoreanXavier/gravecord/releases/tag/nightly). Check its SHA-256
+against the release notes before installing. Download a new package to update a local install.
+
+You can also [build from source](docs/installer.md#linux) with `packaging/arch/PKGBUILD` or run
+`cargo xtask package-linux`. The packaging task can produce three x86_64 formats:
 
 - **AppImage** (`gravecord-<version>-x86_64.AppImage`), for any distribution. Make it executable and run it:
 
@@ -741,8 +744,8 @@ KWallet) when one is running.
 
 ## Automatic updates
 
-Only an installed copy updates itself: the install folder holds the setup's `install.manifest`. Portable folders and
-development builds never replace themselves.
+On Windows the updater runs for installs with `install.manifest` in the installation folder. Portable folders and
+development builds never replace themselves. See [Linux](#linux) for updates on each Linux package format.
 
 - **When it checks:** once when the app starts, then every hour. It also checks when you use the tray's update check
   or Check for Updates on Settings > gravecord-macOS > Updates.

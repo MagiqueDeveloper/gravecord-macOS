@@ -129,7 +129,7 @@ impl Root {
     ) {
         let new_guild_name = cx.new(|cx| {
             let mut ed = Editor::new(editor_style(), cx);
-            ed.set_single_line(true);
+            ed.set_scrolling_single_line();
             ed.set_placeholder(dc_intl::tr("Server Name").to_owned());
             ed
         });
@@ -686,6 +686,7 @@ impl Root {
                                         div()
                                             .flex_1()
                                             .min_w(px(0.))
+                                            .overflow_hidden()
                                             .child(modal.new_guild_name.clone()),
                                     ),
                             ),

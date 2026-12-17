@@ -27,7 +27,7 @@ use gpui::{
 use std::sync::Arc;
 
 /// What the Discover page shows (the router's `/discovery/servers`, `/discovery/applications` and an application's page).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Place {
     Servers,
     Apps,
@@ -215,7 +215,7 @@ impl Root {
         } else if key.starts_with("discover:apps:") || key.starts_with("discover:app:") {
             self.apps_fetched(key);
         } else if let Some(id) = key.strip_prefix("discover:lurk:") {
-            self.servers_lurked(id, key);
+            self.servers_lurked(id, key, cx);
         } else if let Some(id) = key.strip_prefix("discover:profile:") {
             self.servers_profile_fetched(id, key);
         } else if key == hubs::LOOKUP_KEY {
@@ -257,6 +257,7 @@ impl Root {
             style.caret = "--input-text-default".into();
             style.placeholder = "--input-placeholder-text-default".into();
             let mut editor = Editor::new(style, cx);
+            editor.set_scrolling_single_line();
             editor.set_placeholder("Search".into());
             editor.set_reports_all_edits(true);
             editor
@@ -330,22 +331,10 @@ impl Root {
     pub(super) fn discover_tile(&self, cx: &mut Context<Self>) -> AnyElement {
         let selected = self.discover_active();
         let group = SharedString::from("discover-row");
-        div()
-            .relative()
-            .w(px(72.))
-            .h(px(40.))
-            .flex_none()
-            .flex()
-            .justify_center()
+        crate::ui::rail_folders::tile()
             .group(group.clone())
             .child(
-                div()
-                    .absolute()
-                    .left(px(0.))
-                    .top(px(if selected { 0. } else { 10. }))
-                    .w(px(4.))
-                    .h(px(if selected { 40. } else { 20. }))
-                    .rounded_r(px(4.))
+                super::rail_folders::marker(if selected { 40. } else { 20. })
                     .bg(color("--text-strong"))
                     .when(!selected, |this| {
                         this.opacity(0.)
@@ -830,6 +819,7 @@ impl Root {
                     .flex_1()
                     .min_w(px(0.))
                     .h(px(18.))
+                    .overflow_hidden()
                     .child(editor.clone()),
             )
             .when(filled, |row| {

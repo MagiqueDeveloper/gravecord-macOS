@@ -1323,6 +1323,8 @@ pub(super) struct OpenMenu {
     pub own: bool,
     /// The search result's menu (module 847342) instead of the chat's (761304).
     pub search: bool,
+    /// Opened in the popped-out call window (its chat): drawn there, not in the main window.
+    pub in_popout: bool,
 }
 
 pub(super) struct ReactionOp {
@@ -1423,8 +1425,14 @@ impl Root {
         };
         let pinned = found.is_some_and(|known| known.pinned);
         let reacted = found.is_some_and(|known| !known.reactions.is_empty());
+        // The message's own server, not the one open in the main window: a message of the popped-out call's chat
+        // can be in another.
+        let guild = self.menu_guild(message);
         let channel = self.menu_channel(message).and_then(|channel| {
-            self.current_guild()?
+            self.stores
+                .guilds
+                .iter()
+                .find(|known| Some(known.id) == guild)?
                 .channels
                 .iter()
                 .find(|known| known.id == channel)
@@ -1487,10 +1495,10 @@ impl Root {
                 .and_then(super::plugin_hooks::show_message_embeds::menu_action),
             add_attachments: found.is_some_and(|known| self.can_add_attachments_to(known)),
             jump_to: found.is_some()
-                && self.guild.is_some()
+                && guild.is_some()
                 && super::plugin_hooks::jump_to::is_enabled(),
             last_active: found.is_some() && super::plugin_hooks::last_active::is_enabled(),
-            in_role: if self.guild.is_some() && super::plugin_hooks::in_role::is_enabled() {
+            in_role: if guild.is_some() && super::plugin_hooks::in_role::is_enabled() {
                 found.and_then(|known| {
                     super::plugin_hooks::in_role::role_mentions_in(&known.content)
                         .into_iter()
@@ -1516,7 +1524,7 @@ impl Root {
                 Some(Hit::Emoji { .. } | Hit::Sticker { .. }) => LinkKind::None,
                 None => LinkKind::None,
             },
-            no_thread: self.guild.is_none(),
+            no_thread: guild.is_none(),
             failed: self.send_state_of(message) == Some(super::send_state::SendState::Failed),
             image: matches!(&self.menu_extra.hit, Some(Hit::Media { url, .. }) if can_copy_image(url)),
             save_image: matches!(&self.menu_extra.hit, Some(Hit::Media { url, .. }) if can_save_image(url)),
@@ -1667,6 +1675,8 @@ impl Root {
         let Some(found) = found else {
             return;
         };
+        // The message's own server (`menu_guild`), which the main window need not have open.
+        let guild = self.guild_of_channel(found.channel_id);
         // Not in the pinned client: FullSearchContext opens a result's channel first
         // (`plugin_hooks/full_search_context.rs`).
         if matches!(action, Action::Edit | Action::Reply) {
@@ -1738,8 +1748,8 @@ impl Root {
                 self.repeat_message(&found, super::hover_bar::shift_held(), cx);
             }
             Action::PluginUnsuppressEmbeds => self.toggle_suppress_embeds(&found, cx),
-            Action::PluginViewRaw => self.open_view_raw_message(&found, self.guild, cx),
-            Action::PluginCopyRaw => self.copy_raw_message(&found, self.guild, cx),
+            Action::PluginViewRaw => self.open_view_raw_message(&found, guild, cx),
+            Action::PluginCopyRaw => self.copy_raw_message(&found, guild, cx),
             Action::PluginAddAttachments => {
                 self.add_attachments_pick_for(found.channel_id, message, cx);
             }
@@ -1788,7 +1798,7 @@ impl Root {
                 }
             }
             Action::PluginJumpToUserFirst | Action::PluginJumpToUserLast => {
-                if let Some(guild) = self.guild {
+                if let Some(guild) = guild {
                     self.jump_to_author_edge(
                         guild,
                         found.channel_id,
@@ -1803,7 +1813,7 @@ impl Root {
             }
             Action::PluginInRole => {
                 if let (Some(guild), Some(role_id)) = (
-                    self.guild,
+                    guild,
                     super::plugin_hooks::in_role::role_mentions_in(&found.content)
                         .into_iter()
                         .next(),
@@ -1828,9 +1838,7 @@ impl Root {
                 cx.write_to_clipboard(ClipboardItem::new_string(text))
             }
             Action::CopyLink => {
-                let guild = self
-                    .guild
-                    .map_or_else(|| "@me".to_owned(), |guild| guild.to_string());
+                let guild = guild.map_or_else(|| "@me".to_owned(), |guild| guild.to_string());
                 let link = format!(
                     "https://discord.com/channels/{guild}/{}/{message}",
                     found.channel_id
@@ -2584,6 +2592,10 @@ impl Root {
                         .max_h(px(max_height))
                         .rounded(px(8.))
                         .bg(color("--background-surface-higher"))
+                        .when_some(
+                            super::theme_interactions::Popup::Menu.surface(),
+                            |menu, surface| surface.paint(menu),
+                        )
                         .border_1()
                         .border_color(color(super::settings::client_theme::menu_border()))
                         .shadow(vec![super::shadow_high()])
@@ -2726,6 +2738,10 @@ impl Root {
                 .border_1()
                 .border_color(color(super::settings::client_theme::menu_border()))
                 .bg(color("--background-surface-higher"))
+                .when_some(
+                    super::theme_interactions::Popup::Menu.surface(),
+                    |menu, surface| surface.paint(menu),
+                )
                 .shadow(vec![super::shadow_high()])
                 .p(px(8.))
                 .flex()
@@ -3007,6 +3023,7 @@ impl Root {
             message,
             own,
             search: false,
+            in_popout: self.input_in_popout(cx),
         });
         self.request_quick_reaction_images();
         self.request_reaction_images(message);
@@ -3029,6 +3046,12 @@ impl Root {
                 .and_then(|channel| self.stores.messages.get(&channel))
                 .and_then(|list| list.iter().find(|known| known.id == message))
         })
+    }
+
+    /// The server of the message a menu is for, from its channel: none for a DM.
+    pub(super) fn menu_guild(&self, message: Id) -> Option<Id> {
+        self.menu_channel(message)
+            .and_then(|channel| self.guild_of_channel(channel))
     }
 
     /// The channel of the message a menu is for.
@@ -3099,6 +3122,7 @@ impl Root {
             message: id,
             own,
             search,
+            in_popout: self.input_in_popout(cx),
         });
         if !search {
             self.request_quick_reaction_images();

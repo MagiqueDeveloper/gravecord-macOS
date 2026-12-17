@@ -76,6 +76,12 @@ pub(in crate::ui) struct Spec {
     pub selected: Vec<Id>,
     pub required: bool,
     pub on_change: OnChange,
+    /// `selectionMode: "single"` with `closeOnSelect` (the OAuth2 server select, `eV` of 610056): the chosen
+    /// option's label stands in the field instead of tags, a pick replaces it and closes the list, and the chosen row
+    /// carries a check instead of a checkbox.
+    pub single: bool,
+    /// The field's placeholder (`placeholder`), `"Select..."` otherwise.
+    pub placeholder: Option<SharedString>,
 }
 
 /// The combobox that has the focus: its input, whether the list is open, the active row and the focused tag.
@@ -88,6 +94,9 @@ pub(in crate::ui) struct Focused {
     scroll: ScrollHandle,
     /// The tags and the input (`comboBoxInputScroller_vWC4bk`).
     tags_scroll: ScrollHandle,
+    /// Something was typed since the field took the focus. A single select opens with its chosen label in the input
+    /// and every option listed; typing filters (react-aria's `menuTrigger` showing all items until input).
+    typed: bool,
     _edits: Subscription,
     _blur: Subscription,
 }
@@ -314,13 +323,40 @@ struct Model {
     selected: Rc<Vec<Id>>,
     required: bool,
     on_change: OnChange,
+    single: bool,
 }
 
 impl Model {
-    fn shown(&self, query: &str) -> Vec<usize> {
+    /// The options the list shows: a single select lists them all until something is typed over its chosen label.
+    fn shown(&self, query: &str, typed: bool) -> Vec<usize> {
         let labels: Vec<&str> = self.labels.iter().map(String::as_str).collect();
-        filtered(&labels, query)
+        filtered(&labels, if self.single && !typed { "" } else { query })
     }
+
+    /// What a pick of `option` makes the selection.
+    fn pick(&self, option: Id) -> Option<Vec<Id>> {
+        if self.single {
+            picked_single(&self.selected, option, self.required)
+        } else {
+            picked(&self.order, &self.selected, option, self.required)
+        }
+    }
+
+    /// The chosen option's label, the text a single select shows and opens with.
+    fn chosen_label(&self) -> Option<String> {
+        let chosen = self.selected.first()?;
+        let at = self.order.iter().position(|id| id == chosen)?;
+        self.labels.get(at).cloned()
+    }
+}
+
+/// A pick in a single select (`qH` of 715022 in single mode): the option replaces the selection; picking the chosen
+/// option again leaves a required field as it is and clears an optional one.
+pub(in crate::ui) fn picked_single(selected: &[Id], option: Id, required: bool) -> Option<Vec<Id>> {
+    if selected == [option] {
+        return (!required).then(Vec::new);
+    }
+    Some(vec![option])
 }
 
 impl Root {
@@ -344,7 +380,7 @@ impl Root {
                 style.caret = "--input-text-default".into();
                 style.placeholder = "--input-placeholder-text-default".into();
                 let mut editor = Editor::new(style, cx);
-                editor.set_single_line(true);
+                editor.set_scrolling_single_line();
                 editor.set_reports_all_edits(true);
                 editor
             });
@@ -356,6 +392,7 @@ impl Root {
                     focused.nav.open = true;
                     focused.nav.active = None;
                     focused.tag = None;
+                    focused.typed = true;
                     focused.scroll.set_offset(gpui::point(px(0.), px(0.)));
                     cx.notify();
                 }
@@ -373,6 +410,7 @@ impl Root {
                 tag: None,
                 scroll: ScrollHandle::new(),
                 tags_scroll: ScrollHandle::new(),
+                typed: false,
                 _edits: edits,
                 _blur: blur,
             });
@@ -383,6 +421,23 @@ impl Root {
             window.focus(&focused.query.read(cx).focus_handle(cx), cx);
         }
         cx.notify();
+    }
+
+    /// A press on the field: it takes the focus and its list opens. A single select starts with its chosen label in
+    /// the input, every option still listed.
+    fn combobox_open(&mut self, model: &Model, window: &mut Window, cx: &mut Context<Self>) {
+        let fresh = self.combobox_focused(&model.key).is_none();
+        self.combobox_focus(&model.key, window, cx);
+        if fresh
+            && model.single
+            && let Some(label) = model.chosen_label()
+            && let Some(focused) = self.combobox.as_mut()
+        {
+            focused
+                .query
+                .update(cx, |editor, _| editor.set_text(&label));
+            focused.typed = false;
+        }
     }
 
     /// A press outside the field and its list (`eE` of 873200 and the dismiss of 561392): the list closes and the
@@ -397,6 +452,15 @@ impl Root {
     /// A new selection goes to the owner; the query stays (collapsible) and the list stays open (`closeOnSelect`).
     /// The input then scrolls into view beside the tags (the effect on `selectedOptions` in `a3` of 873200).
     fn combobox_apply(&mut self, model: &Model, next: Option<Vec<Id>>, cx: &mut Context<Self>) {
+        if model.single {
+            // `closeOnSelect`: the list closes and the field shows the chosen label again.
+            if let Some(next) = next {
+                (model.on_change)(self, next, cx);
+            }
+            self.combobox_blur(&model.key, cx);
+            cx.notify();
+            return;
+        }
         if let Some(next) = next {
             let input = next.len();
             (model.on_change)(self, next, cx);
@@ -463,7 +527,7 @@ impl Root {
             return;
         };
         let query = focused.query.read(cx).text().to_owned();
-        let shown = model.shown(&query);
+        let shown = model.shown(&query, focused.typed);
         let outcome = navigate(
             &mut focused.nav,
             key,
@@ -486,7 +550,7 @@ impl Root {
             }
             Outcome::Pick(row) => {
                 let option = model.order[shown[row]];
-                let next = picked(&model.order, &model.selected, option, model.required);
+                let next = model.pick(option);
                 self.combobox_apply(model, next, cx);
             }
         }
@@ -501,6 +565,8 @@ impl Root {
             selected,
             required,
             on_change,
+            single,
+            placeholder,
         } = spec;
         let model = Model {
             key: key.clone(),
@@ -509,17 +575,22 @@ impl Root {
             selected: Rc::new(selected.clone()),
             required,
             on_change,
+            single,
         };
+        let placeholder = placeholder.unwrap_or_else(|| dc_intl::tr(PLACEHOLDER).into());
+        let chosen_label = single.then(|| model.chosen_label()).flatten();
         let focused = self.combobox_focused(&key);
         let open = focused.is_some_and(|focused| focused.nav.open);
         let query = focused
             .map(|focused| focused.query.read(cx).text().to_owned())
             .unwrap_or_default();
-        let has_tags = !selected.is_empty();
+        let has_tags = !single && !selected.is_empty();
+        let typed = focused.is_some_and(|focused| focused.typed);
         let field_key = SharedString::from(format!("{key}/field"));
         let list_key = SharedString::from(format!("{key}/list"));
 
-        let tags = selected.iter().enumerate().filter_map(|(at, id)| {
+        let tagged: &[Id] = if single { &[] } else { &selected };
+        let tags = tagged.iter().enumerate().filter_map(|(at, id)| {
             let option = options.iter().find(|option| option.id == *id)?;
             let ring = focused.is_some_and(|focused| focused.tag == Some(at));
             let id = *id;
@@ -600,6 +671,8 @@ impl Root {
         let input_height = if has_tags { 30. } else { 38. };
         let input = div()
             .flex_1()
+            .min_w(px(0.))
+            .overflow_hidden()
             .min_h(px(input_height))
             .pl(px(if has_tags { 8. } else { 12. }))
             .pr(px(8.))
@@ -620,16 +693,27 @@ impl Root {
                                 .left_0()
                                 .whitespace_nowrap()
                                 .text_color(color("--input-placeholder-text-default"))
-                                .child(dc_intl::tr(PLACEHOLDER)),
+                                .child(placeholder.clone()),
                         )
                     })
                     .into_any_element(),
-                None => div()
-                    .h(px(20.))
-                    .whitespace_nowrap()
-                    .text_color(color("--input-placeholder-text-default"))
-                    .when(!has_tags, |row| row.child(dc_intl::tr(PLACEHOLDER)))
-                    .into_any_element(),
+                // A single select shows its chosen label; with nothing chosen, the placeholder.
+                None => match chosen_label {
+                    Some(label) => div()
+                        .h(px(20.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_color(color("--input-text-default"))
+                        .child(label)
+                        .into_any_element(),
+                    None => div()
+                        .h(px(20.))
+                        .whitespace_nowrap()
+                        .text_color(color("--input-placeholder-text-default"))
+                        .when(!has_tags, |row| row.child(placeholder.clone()))
+                        .into_any_element(),
+                },
             })
             // `min-width: 12ch`: twelve zeros set the narrowest the input gets.
             .child(
@@ -695,7 +779,7 @@ impl Root {
                     })
                     .cursor_text()
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.combobox_focus(&open_model.key, window, cx);
+                        this.combobox_open(&open_model, window, cx);
                     }))
                     .flex()
                     .items_center()
@@ -726,7 +810,7 @@ impl Root {
                         if shut {
                             cx.notify();
                         } else {
-                            this.combobox_focus(&toggle_model.key, window, cx);
+                            this.combobox_open(&toggle_model, window, cx);
                         }
                     })),
             )
@@ -746,8 +830,7 @@ impl Root {
             });
 
         let list = focused.filter(|focused| focused.nav.open).map(|focused| {
-            let labels: Vec<&str> = model.labels.iter().map(String::as_str).collect();
-            let shown = filtered(&labels, &query);
+            let shown = model.shown(&query, typed);
             let active = focused.nav.active.filter(|at| *at < shown.len());
             let mut options: Vec<Option<ComboOption>> = options.into_iter().map(Some).collect();
             let rows: Vec<AnyElement> = shown
@@ -823,13 +906,23 @@ impl Root {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(checkbox(checked)),
+                                    // A single select checks its chosen row (`select_check`, as the design
+                                    // system's select draws it); a multiple one shows each row's checkbox.
+                                    .map(|cell| {
+                                        if !single {
+                                            cell.child(checkbox(checked))
+                                        } else if checked {
+                                            cell.child(icon("select_check", 20., "--text-strong"))
+                                        } else {
+                                            cell
+                                        }
+                                    }),
                             )
                             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation()
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                let next = picked(&model.order, &model.selected, id, model.required);
+                                let next = model.pick(id);
                                 this.combobox_apply(&model, next, cx);
                             }))
                             .into_any_element(),
@@ -955,6 +1048,30 @@ fn checkbox(checked: bool) -> gpui::Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The single selection of the OAuth2 server select: a pick replaces the choice, the chosen option again keeps a
+    /// required choice, and the list shows every option until something is typed over the chosen label.
+    #[test]
+    fn a_single_select_replaces_its_choice_and_lists_all_until_typed() {
+        assert_eq!(picked_single(&[1], 2, true), Some(vec![2]));
+        assert_eq!(picked_single(&[], 2, true), Some(vec![2]));
+        assert_eq!(picked_single(&[2], 2, true), None);
+        assert_eq!(picked_single(&[2], 2, false), Some(Vec::new()));
+        let model = Model {
+            key: "s".into(),
+            order: Rc::new(vec![1, 2, 3]),
+            labels: Rc::new(vec!["Alpha".into(), "Beta".into(), "Gamma".into()]),
+            selected: Rc::new(vec![2]),
+            required: true,
+            on_change: Rc::new(|_, _, _| {}),
+            single: true,
+        };
+        assert_eq!(model.chosen_label().as_deref(), Some("Beta"));
+        // Opened with "Beta" in the input: all listed; typed, filtered.
+        assert_eq!(model.shown("Beta", false), vec![0, 1, 2]);
+        assert_eq!(model.shown("Gam", true), vec![2]);
+        assert_eq!(model.pick(3), Some(vec![3]));
+    }
 
     #[test]
     fn the_toggle_follows_715022() {

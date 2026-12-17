@@ -367,9 +367,10 @@ impl Rate {
             cuts: RateCuts::default(),
         }
     }
-    /// No delay-based estimate any more: only the loss-based control and REMB bound the target.
-    pub fn clear_delay_based(&mut self) {
+    /// Without transport-wide feedback, start at the top the receiver permits.
+    pub fn enter_fallback(&mut self, now: Instant) {
         self.delay = None;
+        self.target = self.receiver_ceiling(now);
     }
     /// Updates the rate bounds in place (live resolution / frame-rate switch), clamping the active target into the new
     /// range without discarding the learned bandwidth estimate.
@@ -396,14 +397,26 @@ impl Rate {
         self.cuts.delay += u64::from(target < self.target);
         self.target = target;
     }
-    /// A probe's result (`SetSendBitrate`, then `UpdateDelayBasedEstimate` with the same rate): the target is set to it
-    /// at once, up or down, and it caps the target from then on.
-    pub fn set_send_bitrate(&mut self, bitrate: u32) {
+    /// Retain the uncapped bandwidth measurement, but a probe says nothing
+    /// about how much the receiver can take. Respect the same REMB as the
+    /// loss step, including feedback received earlier in this very report.
+    pub fn set_send_bitrate(&mut self, bitrate: u32, now: Instant) {
         self.delay = Some(bitrate);
-        let target = bitrate.clamp(self.minimum, self.maximum);
-        self.cuts.probe += u64::from(target < self.target);
+        let probe = bitrate.clamp(self.minimum, self.maximum);
+        let target = probe.min(self.receiver_ceiling(now));
+        self.cuts.probe += u64::from(probe < self.target);
+        self.cuts.remb += u64::from(target < self.target && target < probe);
         self.target = target;
     }
+
+    fn receiver_ceiling(&self, now: Instant) -> u32 {
+        self.limit
+            .filter(|(_, at)| now.saturating_duration_since(*at) < Duration::from_secs(5))
+            .map_or(self.maximum, |(limit, _)| limit)
+            .min(self.estimate.unwrap_or(self.maximum))
+            .clamp(self.minimum, self.maximum)
+    }
+
     /// The delay-based estimate, for the log.
     pub fn delay_limit(&self) -> Option<u32> {
         self.delay
@@ -439,17 +452,11 @@ impl Rate {
         if let Some(estimate) = estimate {
             self.limit = Some((estimate, now));
         }
-        let ceiling = self
-            .limit
-            .filter(|(_, at)| now.duration_since(*at) < Duration::from_secs(5))
-            .map_or(self.maximum, |(limit, _)| limit.min(self.maximum))
+        let receiver = self.receiver_ceiling(now);
+        let ceiling = receiver
             .min(self.delay.unwrap_or(u32::MAX))
             .max(self.minimum);
-        let remb_ceiling = self
-            .limit
-            .filter(|(_, at)| now.duration_since(*at) < Duration::from_secs(5))
-            .is_some_and(|(limit, _)| limit < self.target);
-        self.cuts.remb += u64::from(remb_ceiling);
+        self.cuts.remb += u64::from(receiver < self.target);
         let mut target = self.target.min(ceiling);
         match loss {
             Some(loss) if loss > HIGH_LOSS => {
@@ -1312,6 +1319,43 @@ mod tests {
     }
 
     #[test]
+    fn a_bandwidth_probe_does_not_override_a_current_receiver_limit() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut rate = Rate::new(500_000, 9_000_000, start);
+        rate.observe(Some(0), Some(4_200_000));
+        assert_eq!(rate.tick(at(1000)), Some(3_780_000));
+
+        // #251: 60 fps, no packet loss, probes near 11 Mb/s. A subsecond
+        // overshoot used to open the encoder up to 9 Mb/s on every probe.
+        rate.set_send_bitrate(11_094_233, at(1800));
+        assert_eq!(rate.tick(at(1800)), None);
+        assert_eq!(rate.target, 3_780_000);
+        assert_eq!(rate.delay_limit(), Some(11_094_233));
+        rate.reconfigure(500_000, 8_000_000);
+        rate.set_send_bitrate(8_700_000, at(5999));
+        assert_eq!(rate.tick(at(5999)), None);
+
+        // The receiver has stopped sending REMB. A fresh probe can grow
+        // immediately once the same five-second limit the loss step uses expires.
+        rate.set_send_bitrate(8_800_000, at(6000));
+        assert_eq!(rate.tick(at(6000)), Some(8_000_000));
+    }
+
+    #[test]
+    fn a_receiver_limit_in_the_same_report_as_a_probe_is_not_skipped() {
+        let start = Instant::now();
+        let mut rate = Rate::new(500_000, 9_000_000, start);
+        rate.set_start(2_000_000);
+        rate.observe(None, Some(4_200_000));
+        rate.set_send_bitrate(10_000_000, start);
+        assert_eq!(rate.target, 3_780_000);
+        rate.observe(None, Some(480_000));
+        rate.set_send_bitrate(9_900_000, start);
+        assert_eq!(rate.target, 500_000);
+    }
+
+    #[test]
     fn a_probe_result_sets_the_target_at_once() {
         let start = Instant::now();
         let mut rate = Rate::new(500_000, 9_000_000, start);
@@ -1320,12 +1364,12 @@ mod tests {
         // A delay-based estimate only lowers the target; a probe raises it too, within the bounds.
         rate.delay_based(4_000_000);
         assert_eq!(rate.target, 1_000_000);
-        rate.set_send_bitrate(7_600_000);
+        rate.set_send_bitrate(7_600_000, start);
         assert_eq!(
             (rate.target, rate.delay_limit()),
             (7_600_000, Some(7_600_000))
         );
-        rate.set_send_bitrate(20_000_000);
+        rate.set_send_bitrate(20_000_000, start);
         assert_eq!(rate.target, 9_000_000);
     }
 }

@@ -20,9 +20,193 @@ use std::sync::Arc;
 const AVATAR: f32 = 40.;
 const FOLDER: f32 = 48.;
 const WIDTH: f32 = 72.;
+
+/// Keep culling, hit tests and drop targets in list order. A reversed row
+/// uses the negative x axis so "before" stays before the target.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Flow {
+    Down,
+    Across,
+    Reverse,
+}
+
+fn flow() -> Flow {
+    match super::horizontal_rail() {
+        Some(list) if list.reversed => Flow::Reverse,
+        Some(_) => Flow::Across,
+        None => Flow::Down,
+    }
+}
+
+impl Flow {
+    fn horizontal(self) -> bool {
+        self != Self::Down
+    }
+
+    fn start(self, bounds: Bounds<Pixels>) -> f32 {
+        f32::from(match self {
+            Self::Down => bounds.top(),
+            Self::Across => bounds.left(),
+            Self::Reverse => -bounds.right(),
+        })
+    }
+
+    fn length(self, bounds: Bounds<Pixels>) -> f32 {
+        f32::from(if self.horizontal() {
+            bounds.size.width
+        } else {
+            bounds.size.height
+        })
+    }
+
+    fn end(self, bounds: Bounds<Pixels>) -> f32 {
+        self.start(bounds) + self.length(bounds)
+    }
+
+    /// Wheel events update the handle before layout clamps it. Cull against
+    /// the position layout will draw, even after a delta larger than the list.
+    fn scrolled(self, offset: gpui::Point<Pixels>, max: gpui::Point<Pixels>) -> f32 {
+        let x = (-offset.x).clamp(px(0.), max.x);
+        f32::from(match self {
+            Self::Down => (-offset.y).clamp(px(0.), max.y),
+            Self::Across => x,
+            Self::Reverse => -x,
+        })
+    }
+
+    fn drag_point(self, bounds: Bounds<Pixels>, point: gpui::Point<Pixels>) -> (f32, f32) {
+        match self {
+            Self::Down => (f32::from(point.x - bounds.left()), f32::from(point.y)),
+            Self::Across => (f32::from(point.y - bounds.top()), f32::from(point.x)),
+            Self::Reverse => (f32::from(point.y - bounds.top()), -f32::from(point.x)),
+        }
+    }
+
+    fn space(self, length: f32) -> gpui::Div {
+        if self.horizontal() {
+            div().w(px(length)).h(px(WIDTH))
+        } else {
+            div().w(px(WIDTH)).h(px(length))
+        }
+    }
+
+    fn before(self, element: gpui::Div, length: f32) -> gpui::Div {
+        match self {
+            Self::Down => element.mt(px(length)),
+            Self::Across => element.ml(px(length)),
+            Self::Reverse => element.mr(px(length)),
+        }
+    }
+
+    fn line(self, end: bool) -> gpui::Div {
+        let line = div().absolute();
+        match (self, end) {
+            (Self::Down, false) => line.left(px(4.)).top(px(-6.)),
+            (Self::Down, true) => line.left(px(4.)).bottom_0(),
+            (Self::Across, false) => line.top(px(4.)).left(px(-6.)),
+            (Self::Across, true) => line.top(px(4.)).right_0(),
+            (Self::Reverse, false) => line.top(px(4.)).right(px(-6.)),
+            (Self::Reverse, true) => line.top(px(4.)).left_0(),
+        }
+    }
+}
+
+/// The 40px icon and all of its badges remain upright on either axis.
+pub(in crate::ui) fn tile() -> gpui::Div {
+    div()
+        .relative()
+        .w(px(if flow().horizontal() { AVATAR } else { WIDTH }))
+        .h(px(AVATAR))
+        .flex_none()
+        .flex()
+        .justify_center()
+}
+
+pub(super) fn marker(length: f32) -> gpui::Div {
+    let center = px((AVATAR - length) / 2.);
+    let marker = div().absolute();
+    match super::horizontal_rail() {
+        Some(list) if list.bottom => marker
+            .left(center)
+            .top(px(-16.))
+            .w(px(length))
+            .h(px(4.))
+            .rounded_b(px(4.)),
+        Some(_) => marker
+            .left(center)
+            .top(px(52.))
+            .w(px(length))
+            .h(px(4.))
+            .rounded_t(px(4.)),
+        None => marker
+            .left_0()
+            .top(center)
+            .w(px(4.))
+            .h(px(length))
+            .rounded_r(px(4.)),
+    }
+}
+
 /// Capture only: every server counts as unread without mentions (the dot beside a closed folder).
 #[cfg(feature = "capture")]
 static CAPTURE_UNREAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The gap between the rail's rows, and between the servers of an open folder.
+const GAP: f32 = 8.;
+
+thread_local! {
+    /// Where the first row of `rail_entries` starts in the rail's scrolled content, as last laid out.
+    static ENTRIES_TOP: std::cell::Cell<Option<(Flow, f32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The part of the rail's rows that is built, from the top of the first row: the view and a view's height on
+/// either side. `entries_top` is where the rows start in the scrolled content, `scrolled` how far that is scrolled.
+fn near_span(entries_top: f32, scrolled: f32, view: f32) -> (f32, f32) {
+    let top = scrolled - entries_top;
+    (top - view, top + 2. * view)
+}
+
+/// Whether a row of `height` at `top` lies outside the built part (everything is built when there is none).
+fn is_far(near: Option<(f32, f32)>, top: f32, height: f32) -> bool {
+    near.is_some_and(|(from, to)| top + height < from || top > to)
+}
+
+/// Server tiles in a row that are far from view: they take one empty box of their height and gaps.
+#[derive(Default)]
+struct FarRun {
+    tiles: usize,
+    /// The margin over the first tile, when the run starts with the first server of a folder.
+    lead: f32,
+}
+
+impl FarRun {
+    fn add(&mut self, lead: f32) {
+        if self.tiles == 0 {
+            self.lead = lead;
+        }
+        self.tiles += 1;
+    }
+
+    /// The height the run's tiles take with the gaps between them, and the margin over it.
+    fn take(&mut self) -> Option<(f32, f32)> {
+        let run = std::mem::take(self);
+        (run.tiles > 0).then(|| {
+            let tiles = run.tiles as f32;
+            (tiles * AVATAR + (tiles - 1.) * GAP, run.lead)
+        })
+    }
+
+    fn flush(&mut self, out: &mut Vec<AnyElement>) {
+        if let Some((height, lead)) = self.take() {
+            let axis = flow();
+            out.push(
+                axis.before(axis.space(height), lead)
+                    .flex_none()
+                    .into_any_element(),
+            );
+        }
+    }
+}
 
 /// `FOLDER_ITEM_ANIMATION_DURATION` (module 319060) and `--custom-folder-item-animation-duration` (150ms).
 const FOLDER_MS: f64 = 150.;
@@ -331,12 +515,84 @@ impl Root {
     }
 
     /// The rail's server entries: root servers and folders, in order.
+    /// Marks where the rows of `rail_entries` start: laid over the separator that precedes them.
+    pub(super) fn rail_entries_probe(&self) -> impl IntoElement {
+        let scroll = self.rail_scroll.clone();
+        canvas(
+            move |bounds: Bounds<Pixels>, _, _| {
+                let axis = flow();
+                let start = axis.end(bounds) - axis.start(scroll.bounds())
+                    + axis.scrolled(scroll.offset(), scroll.max_offset());
+                ENTRIES_TOP.set(Some((axis, start + GAP)));
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
+
+    /// The part of the rail's rows to build (`near_span`); `None` builds them all: before the first layout, while
+    /// a row is dragged (every row is a drop target) and while the keyboard moves through the rows.
+    fn rail_near(&self) -> Option<(f32, f32)> {
+        if self.rail_folders.drag.is_some() || self.keyboard_mode() {
+            return None;
+        }
+        #[cfg(feature = "capture")]
+        if crate::perf::legacy("rail") {
+            return None;
+        }
+        let axis = flow();
+        let view = axis.length(self.rail_scroll.bounds());
+        let (_, start) = ENTRIES_TOP
+            .get()
+            .filter(|(old, _)| *old == axis && view > 1.)?;
+        Some(near_span(
+            start,
+            axis.scrolled(self.rail_scroll.offset(), self.rail_scroll.max_offset()),
+            view,
+        ))
+    }
+
+    /// What building the tile of a server does besides drawing it, for a tile far from view: its icon stays asked
+    /// for, and its pill and mention badge keep their place in their transitions.
+    fn rail_item_far(&self, guild: &dc_state::Guild) {
+        let id = guild.id;
+        if self.images.get(&format!("guild:{id}")).is_none()
+            && let Some(hash) = guild.icon.as_deref()
+        {
+            self.images
+                .want(format!("guild:{id}"), super::guild_icon_url(id, hash));
+        }
+        let selected = self.guild == Some(id) && !self.in_favorites();
+        let counts = self.guild_rail_counts_as(guild, false);
+        let row_key = format!("guild-{id}");
+        // Not drawn: they move by the clock and ask for no frame.
+        motion::unseen(|| {
+            let hovered = motion::hovered(motion::rail::hover_key(&row_key));
+            motion::rail::pill_pose(
+                &row_key,
+                motion::rail::Mark::of(selected, hovered, counts.unread),
+            );
+            motion::badges::frame_with_tone(
+                motion::key(&("rail-badge", id)),
+                counts.mentions,
+                counts.high_mentions == 0,
+            );
+        });
+    }
+
     pub(super) fn rail_entries(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         FRAME.with(|frame| *frame.borrow_mut() = Frame::default());
         let roots = self.stores.folders.roots();
         FRAME.with(|frame| {
             frame.borrow_mut().last_root = roots.last().map(Item::id);
         });
+        let near = self.rail_near();
+        // The top of the next row, from the top of the first.
+        let mut top = 0.;
+        let mut far = FarRun::default();
         let mut out: Vec<AnyElement> = Vec::new();
         for item in roots {
             match item {
@@ -345,21 +601,35 @@ impl Root {
                         continue;
                     }
                     if let Some(guild) = self.stores.guild(*id) {
-                        out.push(
-                            self.rail_draggable(*id, false, None, AVATAR, cx, |this, cx| {
-                                this.rail_item(guild, cx).into_any_element()
-                            }),
-                        );
+                        if is_far(near, top, AVATAR) {
+                            self.rail_item_far(guild);
+                            far.add(0.);
+                        } else {
+                            far.flush(&mut out);
+                            out.push(self.rail_draggable(
+                                *id,
+                                false,
+                                None,
+                                AVATAR,
+                                cx,
+                                |this, cx| this.rail_item(guild, cx).into_any_element(),
+                            ));
+                        }
+                        top += AVATAR + GAP;
                     }
                 }
                 Item::Folder(folder) => {
                     if self.is_rail_folder_hidden(folder) {
                         continue;
                     }
-                    out.push(self.rail_folder(folder, cx));
+                    far.flush(&mut out);
+                    let (group, height) = self.rail_folder(folder, near, top, cx);
+                    out.push(group);
+                    top += height + GAP;
                 }
             }
         }
+        far.flush(&mut out);
         // The target over Add a Server: it sits in the rail's flow with no height, so the tile after it keeps its place.
         out.push(self.rail_below_last(cx));
         out
@@ -369,18 +639,21 @@ impl Root {
         let last = self.stores.folders.roots().last().map(Item::id);
         let line = (last.is_some() && self.rail_folders.over == last.map(Over::BelowLast))
             .then(|| drop_line(4., WIDTH - 8. - 8.));
-        div()
+        flow()
+            .space(0.)
             .relative()
             .flex_none()
-            .w(px(WIDTH))
-            .h(px(0.))
             // The flex gap that follows is the Add tile's own; this marker takes none.
-            .mb(px(-8.))
+            .map(|node| match flow() {
+                Flow::Down => node.mb(px(-GAP)),
+                Flow::Across => node.mr(px(-GAP)),
+                Flow::Reverse => node.ml(px(-GAP)),
+            })
             .child(
                 canvas(
                     |bounds, _, _| {
                         FRAME.with(|frame| {
-                            frame.borrow_mut().add_top = Some(f32::from(bounds.origin.y));
+                            frame.borrow_mut().add_top = Some(flow().start(bounds));
                         });
                     },
                     |_, _, _, _| {},
@@ -390,7 +663,7 @@ impl Root {
                 .left_0()
                 .size_full(),
             )
-            .children(line.map(|line| div().absolute().top(px(-6.)).left(px(4.)).child(line)))
+            .children(line.map(|line| flow().line(false).child(line)))
             .into_any_element()
     }
 
@@ -427,12 +700,15 @@ impl Root {
         };
         let over = self.rail_folders.over;
         let combine = over == Some(Over::Center(id));
-        let mut row = div()
+        let axis = flow();
+        let mut row = axis
+            .space(height)
             .id(SharedString::from(format!("rail-row-{id}")))
             .relative()
             .flex_none()
-            .w(px(WIDTH))
-            .h(px(height))
+            .when(axis.horizontal(), |v| {
+                v.flex().items_center().justify_center()
+            })
             .on_drag(drag, |drag, _, _, cx| {
                 cx.new(|_| Ghost { drag: drag.clone() })
             })
@@ -443,8 +719,8 @@ impl Root {
                             id,
                             folder,
                             parent,
-                            top: f32::from(bounds.origin.y),
-                            height: f32::from(bounds.size.height),
+                            top: axis.start(bounds),
+                            height: axis.length(bounds),
                         });
                     },
                     |_, _, _, _| {},
@@ -462,13 +738,7 @@ impl Root {
             row.child(body(self, cx))
         };
         if over == Some(Over::Above(id)) {
-            row = row.child(
-                div()
-                    .absolute()
-                    .top(px(-6.))
-                    .left(px(4.))
-                    .child(drop_line(4., WIDTH - 8.)),
-            );
+            row = row.child(axis.line(false).child(drop_line(4., WIDTH - 8.)));
         }
         if combine {
             row = row.child(
@@ -495,7 +765,7 @@ impl Root {
     /// folder preview (`folderHeaderSmall`, `folderDragPreview_RTMSuZ`).
     fn combine_preview(&self, id: Id) -> AnyElement {
         div()
-            .w(px(WIDTH))
+            .w(px(if flow().horizontal() { AVATAR } else { WIDTH }))
             .h(px(AVATAR))
             .flex()
             .justify_center()
@@ -573,7 +843,15 @@ impl Root {
     }
 
     /// An open or closed folder: the header row (the pill, the folder button) and, below, its servers.
-    fn rail_folder(&self, folder: &Folder, cx: &mut Context<Self>) -> AnyElement {
+    /// The folder's group and its height. `top` is where it starts among the rows; its servers outside `near` are
+    /// not built (`rail_entries`).
+    fn rail_folder(
+        &self,
+        folder: &Folder,
+        near: Option<(f32, f32)>,
+        top: f32,
+        cx: &mut Context<Self>,
+    ) -> (AnyElement, f32) {
         let id = folder.id;
         // Not in the pinned client: BetterFolders moves an open folder's servers out (`plugin_hooks/better_folders.rs`).
         let (expanded, listed) = Self::better_folders_rail(self.stores.folders.is_expanded(id));
@@ -625,12 +903,16 @@ impl Root {
             )
         });
         let hovered_over = over == Some(Over::Center(id)) || over == Some(Over::FolderEnd(id));
+        let axis = flow();
         let mut group = div()
             .relative()
             .flex_none()
-            .w(px(WIDTH))
             .flex()
-            .flex_col()
+            .map(|v| match axis {
+                Flow::Down => v.w(px(WIDTH)).flex_col(),
+                Flow::Across => v.h(px(WIDTH)).flex_row(),
+                Flow::Reverse => v.h(px(WIDTH)).flex_row_reverse(),
+            })
             .child(header);
         // The strip behind an open folder (`folderGroupBackground_RTMSuZ`): not drawn while the folder is dragged.
         if !dragging && (expanded || grow > 0.) {
@@ -638,10 +920,11 @@ impl Root {
             let positive = hovered_over && expanded;
             let strip = div()
                 .absolute()
-                .left(px(12.))
-                .top(px(0.))
-                .w(px(FOLDER))
-                .h(px(height))
+                .when_else(
+                    axis.horizontal(),
+                    |v| v.top(px(12.)).left_0().h(px(FOLDER)).w(px(height)),
+                    |v| v.left(px(12.)).top_0().w(px(FOLDER)).h(px(height)),
+                )
                 .rounded(px(16.))
                 .border_1()
                 .border_color(if positive {
@@ -664,15 +947,14 @@ impl Root {
                 ));
             group = group.child(strip);
         }
+        let mut height = FOLDER;
         if !dragging && grow > 0. {
-            let mut list = div()
-                .flex_none()
-                .w(px(WIDTH))
-                .h(px(n * FOLDER * grow))
-                .overflow_hidden()
-                .flex()
-                .flex_col()
-                .gap(px(8.));
+            height += n * FOLDER * grow;
+            // While the folder opens or closes its servers move: they are all built.
+            let near = near.filter(|_| grow == 1.);
+            let mut child_top = top + FOLDER;
+            let mut far = FarRun::default();
+            let mut children: Vec<AnyElement> = Vec::new();
             for (index, guild_id) in folder
                 .guilds
                 .iter()
@@ -682,18 +964,43 @@ impl Root {
                 let Some(guild) = self.stores.guild(*guild_id) else {
                     continue;
                 };
-                let child =
-                    self.rail_draggable(*guild_id, false, Some(id), AVATAR, cx, |this, cx| {
-                        this.rail_item(guild, cx).into_any_element()
-                    });
                 // `.folderGuildsList>:first-child { margin-top: calc(var(--space-xs) - var(--custom-folder-padding)) }`.
-                list = list.child(if index == 0 {
-                    div().mt(px(4.)).child(child).into_any_element()
+                let lead = if index == 0 { 4. } else { 0. };
+                child_top += lead;
+                if is_far(near, child_top, AVATAR) {
+                    self.rail_item_far(guild);
+                    far.add(lead);
                 } else {
-                    child
-                });
+                    far.flush(&mut children);
+                    let child =
+                        self.rail_draggable(*guild_id, false, Some(id), AVATAR, cx, |this, cx| {
+                            this.rail_item(guild, cx).into_any_element()
+                        });
+                    children.push(if index == 0 {
+                        axis.before(div(), 4.)
+                            .flex_none()
+                            .child(child)
+                            .into_any_element()
+                    } else {
+                        child
+                    });
+                }
+                child_top += AVATAR + GAP;
             }
-            group = group.child(list);
+            far.flush(&mut children);
+            group = group.child(
+                axis.space(n * FOLDER * grow)
+                    .flex_none()
+                    .overflow_hidden()
+                    .flex()
+                    .map(|v| match axis {
+                        Flow::Down => v.flex_col(),
+                        Flow::Across => v.flex_row(),
+                        Flow::Reverse => v.flex_row_reverse(),
+                    })
+                    .gap(px(GAP))
+                    .children(children),
+            );
         }
         if expanded && !dragging {
             let bottom_line = over == Some(Over::FolderEnd(id));
@@ -702,10 +1009,7 @@ impl Root {
                     canvas(
                         move |bounds: Bounds<Pixels>, _, _| {
                             FRAME.with(|frame| {
-                                frame
-                                    .borrow_mut()
-                                    .ends
-                                    .push((id, f32::from(bounds.origin.y + bounds.size.height)));
+                                frame.borrow_mut().ends.push((id, axis.end(bounds)));
                             });
                         },
                         |_, _, _, _| {},
@@ -715,15 +1019,9 @@ impl Root {
                     .left_0()
                     .size_full(),
                 )
-                .children(bottom_line.then(|| {
-                    div()
-                        .absolute()
-                        .bottom(px(0.))
-                        .left(px(4.))
-                        .child(drop_line(4., WIDTH - 8.))
-                }));
+                .children(bottom_line.then(|| axis.line(true).child(drop_line(4., WIDTH - 8.))));
         }
-        group.into_any_element()
+        (group.into_any_element(), height)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -834,7 +1132,7 @@ impl Root {
         let pill = (!expanded).then(|| {
             div()
                 .absolute()
-                .left(px(0.))
+                .left(px(if flow().horizontal() { 4. } else { 0. }))
                 .top(px(4.))
                 .w(px(4.))
                 .h(px(AVATAR))
@@ -846,14 +1144,14 @@ impl Root {
             high == 0,
             None,
         )
-        .map(|badge| badge.right(px(10.)));
+        .map(|badge| badge.right(px(if flow().horizontal() { -2. } else { 10. })));
         let upper_badge = (!expanded)
             .then(|| super::unread_dms::guild_media_badge(self.folder_media_state(&folder.guilds)))
             .flatten()
             .map(|(glyph, bg)| super::unread_dms::render_rail_upper_badge(glyph, bg, 10.));
         div()
             .relative()
-            .w(px(WIDTH))
+            .w(px(if flow().horizontal() { FOLDER } else { WIDTH }))
             .h(px(FOLDER))
             .flex_none()
             .flex()
@@ -880,8 +1178,8 @@ impl Root {
         let drag = event.drag(cx).clone();
         let source = (drag.id, drag.folder);
         let at = event.event.position;
-        let over = FRAME
-            .with(|frame| target_at(&frame.borrow(), source, f32::from(at.x), f32::from(at.y)));
+        let (cross, along) = flow().drag_point(self.rail_scroll.bounds(), at);
+        let over = FRAME.with(|frame| target_at(&frame.borrow(), source, cross, along));
         if self.rail_folders.drag != Some(source) || self.rail_folders.over != over {
             self.rail_folders.drag = Some(source);
             self.rail_folders.over = over;
@@ -918,7 +1216,7 @@ impl Root {
 fn placeholder(folder: bool) -> AnyElement {
     let size = if folder { FOLDER } else { AVATAR };
     div()
-        .w(px(WIDTH))
+        .w(px(if flow().horizontal() { size } else { WIDTH }))
         .h(px(size))
         .flex()
         .justify_center()
@@ -936,6 +1234,11 @@ fn placeholder(folder: bool) -> AnyElement {
 
 /// The green line of an upper target (`.target.dragOver:before`): 4px, 2px corners, a soft shadow.
 fn drop_line(height: f32, width: f32) -> gpui::Div {
+    let (height, width) = if flow().horizontal() {
+        (width, height)
+    } else {
+        (height, width)
+    };
     div()
         .w(px(width))
         .h(px(height))
@@ -1054,6 +1357,111 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_horizontal_row_uses_the_pointer_x_for_dragging_even_below_a_title_bar() {
+        use gpui::{point, size};
+        let rail = Bounds::new(point(px(12.), px(648.)), size(px(1024.), px(72.)));
+        let tile = Bounds::new(point(px(132.), px(648.)), size(px(40.), px(72.)));
+        let at = point(px(142.), px(678.));
+        for (axis, start, along, expected) in [
+            (Flow::Across, 132., 142., Over::Above(10)),
+            (Flow::Reverse, -172., -142., Over::Center(10)),
+        ] {
+            let (cross, pos) = axis.drag_point(rail, at);
+            assert_eq!((cross, pos), (30., along));
+            assert_eq!(axis.start(tile), start);
+            assert_eq!(axis.length(tile), 40.);
+            let frame = Frame {
+                rows: vec![RowRect {
+                    id: 10,
+                    folder: false,
+                    parent: None,
+                    top: axis.start(tile),
+                    height: axis.length(tile),
+                }],
+                ..Frame::default()
+            };
+            assert_eq!(target_at(&frame, (123, false), cross, pos), Some(expected));
+        }
+        assert_eq!(Flow::Down.drag_point(rail, at), (130., 678.));
+    }
+
+    #[test]
+    fn large_wheel_steps_keep_the_first_and_last_groups_visible() {
+        let max = gpui::point(px(2725.), px(3130.));
+        for (dx, dy, across, down) in [
+            (5250., 9120., 0., 0.),
+            (-480., -20., 480., 20.),
+            (-6400., -7780., 2725., 3130.),
+        ] {
+            let offset = gpui::point(px(dx), px(dy));
+            assert_eq!(Flow::Across.scrolled(offset, max), across);
+            assert_eq!(Flow::Down.scrolled(offset, max), down);
+            assert_eq!(Flow::Reverse.scrolled(offset, max), -across);
+        }
+    }
+
+    #[test]
+    fn changing_axis_does_not_reuse_the_other_viewport_for_culling() {
+        use gpui::{point, size};
+        let bounds = Bounds::new(point(px(0.), px(32.)), size(px(900.), px(72.)));
+        let offset = point(px(-2000.), px(0.));
+        let visible = |axis: Flow, start| {
+            near_span(
+                start,
+                axis.scrolled(offset, point(px(3000.), px(0.))),
+                axis.length(bounds),
+            )
+        };
+        assert_eq!(visible(Flow::Across, 100.), (1000., 3700.));
+        assert_eq!(visible(Flow::Reverse, -3000.), (100., 2800.));
+        assert_eq!(visible(Flow::Down, 0.), (-72., 144.));
+    }
+
+    #[test]
+    fn rows_within_a_view_of_the_view_are_near() {
+        // The rows start 200px into the content, the view is 600px high and scrolled by 2000px.
+        let near = Some(near_span(200., 2000., 600.));
+        assert_eq!(near, Some((1200., 3000.)));
+        // A tile that ends above the span or starts below it is far.
+        assert!(is_far(near, 1100., AVATAR));
+        assert!(!is_far(near, 1160., AVATAR));
+        assert!(!is_far(near, 3000., AVATAR));
+        assert!(is_far(near, 3001., AVATAR));
+        // With no span every row is built.
+        assert!(!is_far(None, 9000., AVATAR));
+    }
+
+    #[test]
+    fn far_tiles_keep_the_height_of_the_rows_they_stand_for() {
+        // Twelve tiles with their gaps take 12 * 40 + 11 * 8; cut into far runs around built tiles the column
+        // is as high, the gap between two of its children being the column's own.
+        let column = |built: &[usize]| {
+            let (mut far, mut children) = (FarRun::default(), Vec::new());
+            for tile in 0..12 {
+                if built.contains(&tile) {
+                    children.extend(far.take().map(|(height, _)| height));
+                    children.push(AVATAR);
+                } else {
+                    far.add(0.);
+                }
+            }
+            children.extend(far.take().map(|(height, _)| height));
+            children.iter().sum::<f32>() + (children.len() - 1) as f32 * GAP
+        };
+        let whole = 12. * AVATAR + 11. * GAP;
+        assert_eq!(column(&[]), whole);
+        assert_eq!(column(&[0, 1, 2]), whole);
+        assert_eq!(column(&[4, 5, 9]), whole);
+        assert_eq!(column(&(0..12).collect::<Vec<_>>()), whole);
+        // A run that starts with a folder's first server carries that server's margin.
+        let mut far = FarRun::default();
+        far.add(4.);
+        far.add(0.);
+        assert_eq!(far.take(), Some((2. * AVATAR + GAP, 4.)));
+        assert_eq!(far.take(), None);
+    }
 
     fn row(id: Id, folder: bool, parent: Option<Id>, top: f32, height: f32) -> RowRect {
         RowRect {

@@ -135,6 +135,7 @@ impl Root {
                     message,
                     own,
                     search: false,
+                    in_popout: false,
                 });
             }
         }

@@ -153,6 +153,7 @@ impl Root {
             .any(|f| f == "CREATOR_MONETIZABLE" || f == "CREATOR_MONETIZABLE_PROVISIONAL");
         let code = cx.new(|cx| {
             let mut ed = Editor::new(editor_style(), cx);
+            ed.set_scrolling_single_line();
             ed.set_placeholder("123456".to_owned());
             ed
         });
@@ -695,7 +696,13 @@ impl Root {
                                     })
                                     .flex()
                                     .items_center()
-                                    .child(div().flex_1().min_w_0().child(modal.code.clone())),
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .child(modal.code.clone()),
+                                    ),
                             )
                             .children(modal.error.as_ref().map(|err| {
                                 div()

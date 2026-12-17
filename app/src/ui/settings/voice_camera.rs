@@ -15,7 +15,7 @@ pub(in crate::ui) use background::BackgroundPage;
 
 use super::client_theme::solid;
 use super::{ButtonKind, Root, button, color, mask_icon};
-use crate::ui::video_tiles::render_image;
+use crate::ui::video_tiles::render_image_mirrored;
 use dc_media::Picture;
 use dc_media::camera::{Camera, CameraDevice};
 use gpui::{
@@ -25,13 +25,35 @@ use gpui::{
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const REPAINT: Duration = Duration::from_millis(100);
+/// How often the preview task looks whether the camera stopped when no picture wakes it.
+const IDLE_CHECK: Duration = Duration::from_millis(250);
+
+/// What the capture thread hands the preview: the newest picture, and the wake of the task that shows it. A wake with
+/// nobody waiting is kept for the next wait, so no picture is missed and each one is shown as soon as it arrives.
+#[derive(Default)]
+struct Latest {
+    picture: Mutex<Option<Picture>>,
+    wake: tokio::sync::Notify,
+}
+
+impl Latest {
+    fn store(&self, picture: Picture) {
+        *self.picture.lock().unwrap_or_else(|e| e.into_inner()) = Some(picture);
+        self.wake.notify_one();
+    }
+
+    fn take(&self) -> Option<Picture> {
+        self.picture
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+}
 
 /// A running Test Video.
 pub(in crate::ui) struct Test {
     camera: Option<Camera>,
-    /// The newest picture the capture thread delivered.
-    latest: Arc<Mutex<Option<Picture>>>,
+    latest: Arc<Latest>,
     image: Option<Arc<RenderImage>>,
     error: Option<String>,
     _task: Task<()>,
@@ -44,6 +66,18 @@ pub(in crate::ui) struct CameraPage {
     pub devices: Vec<CameraDevice>,
     pub test: Option<Test>,
     pub background: BackgroundPage,
+    /// A stopped test camera closing on a worker (closing joins its capture thread); whoever opens the camera next
+    /// waits for it, so the device is free by then.
+    pub closing: Option<Task<()>>,
+    /// Test Video pressed while the call's camera is on: the box shows the call's own picture, since the call holds
+    /// the device.
+    pub call_preview: bool,
+}
+
+/// The text of the select when there is no camera: the name of the disabled default device, `WKWARY` (module 754712
+/// `np`, through 74848's `getNoDevicesMessage`).
+pub(in crate::ui) fn no_cameras_label() -> &'static str {
+    dc_intl::tr("No Video Devices")
 }
 
 /// The stored camera id, if it is still one of `devices`; else the first device.
@@ -55,8 +89,21 @@ pub(in crate::ui) fn chosen(devices: &[CameraDevice]) -> Option<String> {
 }
 
 impl Root {
-    /// The newest picture of the running test camera, as an image.
+    /// The call's own camera picture, as the call view has it; noted as drawn so its pictures keep coming while
+    /// Settings covers the call.
+    fn call_camera_image(&self) -> Option<Arc<RenderImage>> {
+        let me = self.stores.current_user.as_ref()?.id;
+        let key = (me, dc_voice::VideoSource::Camera);
+        self.video_shown_unmasked(key, crate::ui::video_tiles::Shown::Contain(387., 218.));
+        self.video.images.image(&key).cloned()
+    }
+
+    /// A preview uses the call's existing camera, or a separate local test
+    /// if the camera hasn't been turned on in the call yet.
     pub(in crate::ui) fn camera_test_image(&self) -> Option<Arc<RenderImage>> {
+        if self.voice.camera.call_preview && self.call.as_ref().is_some_and(|call| call.camera) {
+            return self.call_camera_image();
+        }
         self.voice
             .camera
             .test
@@ -78,20 +125,68 @@ impl Root {
         );
         self.voice.camera.test = Some(Test {
             camera: None,
-            latest: Arc::new(Mutex::new(None)),
-            image: render_image(&picture),
+            latest: Arc::default(),
+            image: render_image_mirrored(
+                &picture,
+                !crate::ui::plugin_hooks::equi_tweaks::no_mirrored_camera(),
+            ),
             error: None,
             _task: Task::ready(()),
         });
         cx.notify();
     }
 
-    /// Closes the test camera and gives its image back (leaving the page, Stop Testing, a call's camera starting).
+    /// Capture harness: `camera-test synthetic` shows the synthetic picture in the preview; `camera-test state` reports
+    /// the listed cameras, the select's text and the preview.
+    #[cfg(feature = "capture")]
+    pub(crate) fn script_camera_test(&mut self, arg: &str, cx: &mut Context<Self>) -> String {
+        match arg {
+            "synthetic" => {
+                self.camera_test_synthetic(cx);
+                "synthetic".to_owned()
+            }
+            "stop" => {
+                self.camera_test_stop(cx);
+                "stopped".to_owned()
+            }
+            "state" => {
+                let devices = dc_voice::camera_devices();
+                let selected = chosen(&devices);
+                let label = devices
+                    .iter()
+                    .find(|device| Some(&device.id) == selected.as_ref())
+                    .map_or(no_cameras_label(), |device| device.name.as_str());
+                let names: Vec<&str> = devices.iter().map(|device| device.name.as_str()).collect();
+                let test = self.voice.camera.test.as_ref();
+                format!(
+                    "devices={names:?} select={label:?} running={} image={} error={:?} mirrored={}",
+                    test.is_some(),
+                    test.is_some_and(|test| test.image.is_some()),
+                    test.and_then(|test| test.error.as_deref()),
+                    !crate::ui::plugin_hooks::equi_tweaks::no_mirrored_camera(),
+                )
+            }
+            other => format!("unknown camera-test {other:?}"),
+        }
+    }
+
+    /// Closes the test camera and gives its image back (leaving the page, Stop Testing, a call's camera starting). The
+    /// camera closes on a worker, as [`CameraPage::closing`].
     pub(in crate::ui) fn camera_test_stop(&mut self, cx: &mut Context<Self>) {
-        if let Some(test) = self.voice.camera.test.take()
-            && let Some(image) = test.image
-        {
-            cx.drop_image(image, None);
+        self.voice.camera.call_preview = false;
+        if let Some(mut test) = self.voice.camera.test.take() {
+            if let Some(image) = test.image.take() {
+                cx.drop_image(image, None);
+            }
+            if let Some(camera) = test.camera.take() {
+                let previous = self.voice.camera.closing.take();
+                self.voice.camera.closing = Some(cx.background_executor().spawn(async move {
+                    if let Some(previous) = previous {
+                        previous.await;
+                    }
+                    drop(camera);
+                }));
+            }
         }
         cx.notify();
     }
@@ -100,24 +195,30 @@ impl Root {
         self.camera_test_stop(cx);
         // The stored Video Background is on the engine before the camera opens.
         self.video_background_restore(cx);
-        // The call's camera owns the device while it is on.
+        // The call's camera owns the device while it is on: the box shows the call's picture instead.
         if self.call.as_ref().is_some_and(|call| call.camera) {
+            self.voice.camera.call_preview = true;
+            cx.notify();
             return;
         }
         let devices = dc_voice::camera_devices();
         let device = chosen(&devices);
-        let latest: Arc<Mutex<Option<Picture>>> = Arc::new(Mutex::new(None));
+        let latest: Arc<Latest> = Arc::default();
         let sink = latest.clone();
+        let watched = latest.clone();
+        let closing = self.voice.camera.closing.take();
+        let mirror = !crate::ui::plugin_hooks::equi_tweaks::no_mirrored_camera();
         let task = cx.spawn(async move |this, cx| {
+            if let Some(closing) = closing {
+                closing.await;
+            }
             let opened = cx
                 .background_executor()
                 .spawn(async move {
                     if crate::inert::skip("camera") {
                         return Err(dc_media::Error::Unsupported("camera capture"));
                     }
-                    Camera::start(device.as_deref(), move |frame| {
-                        *sink.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame.preview);
-                    })
+                    Camera::start(device.as_deref(), move |frame| sink.store(frame.preview))
                 })
                 .await;
             let Ok(still) = this.update(cx, |root, cx| {
@@ -137,7 +238,13 @@ impl Root {
                 return;
             }
             loop {
-                cx.background_executor().timer(REPAINT).await;
+                // A picture wakes the task at once; without one it looks every IDLE_CHECK whether the camera stopped
+                // or the test ended.
+                {
+                    let woken = std::pin::pin!(watched.wake.notified());
+                    let idle = cx.background_executor().timer(IDLE_CHECK);
+                    futures_util::future::select(woken, idle).await;
+                }
                 let picture = this
                     .update(cx, |root, cx| {
                         let test = root.voice.camera.test.as_mut()?;
@@ -148,25 +255,20 @@ impl Root {
                             test.camera = None;
                             cx.notify();
                         }
-                        test.latest.lock().unwrap_or_else(|e| e.into_inner()).take()
+                        Some(test.latest.take())
                     })
-                    .ok();
+                    .ok()
+                    .flatten();
                 let Some(picture) = picture else {
+                    // The test is gone.
                     return;
                 };
                 let Some(picture) = picture else {
-                    // No new picture: stop when the test is gone.
-                    if this
-                        .update(cx, |root, _| root.voice.camera.test.is_none())
-                        .unwrap_or(true)
-                    {
-                        return;
-                    }
                     continue;
                 };
                 let image = cx
                     .background_executor()
-                    .spawn(async move { render_image(&picture) })
+                    .spawn(async move { render_image_mirrored(&picture, mirror) })
                     .await;
                 let alive = this
                     .update(cx, |root, cx| {
@@ -200,21 +302,26 @@ impl Root {
     /// `camera_video_preview`: the picture, and Test Video over an empty box.
     pub(super) fn camera_preview_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let test = self.voice.camera.test.as_ref();
-        let running = test.is_some();
-        let image = test.and_then(|test| test.image.clone());
-        let message = test.and_then(|test| test.error.clone());
         let in_call = self.call.as_ref().is_some_and(|call| call.camera);
+        let from_call = in_call && self.voice.camera.call_preview;
+        let running = test.is_some() || from_call;
+        let image = self.camera_test_image();
+        let message = test.and_then(|test| test.error.clone());
         div()
             .h(px(236.))
             .py(px(8.))
             .child(
+                // `cameraWrapper_3LYQ5J`: `--background-base-lower` with a 1px `--background-base-lowest` border and
+                // `--radius-xs` corners.
                 div()
                     .relative()
                     .w_full()
                     .h(px(220.))
                     .rounded(px(4.))
                     .overflow_hidden()
-                    .bg(solid("--background-base-low"))
+                    .border_1()
+                    .border_color(color("--background-base-lowest"))
+                    .bg(solid("--background-base-lower"))
                     .children(image.map(|image| {
                         gpui::img(image)
                             .size_full()
@@ -241,32 +348,32 @@ impl Root {
                             .items_center()
                             .justify_center()
                             .when(running, |this| this.items_end().pb(px(16.)))
-                            .when(!in_call, |this| {
-                                this.child(
-                                    div()
-                                        .id("camera-test")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if this.voice.camera.test.is_some() {
-                                                this.camera_test_stop(cx);
-                                            } else {
-                                                this.camera_test_start(cx);
-                                            }
-                                        }))
-                                        .child(button(
-                                            "camera-test-button",
-                                            if running {
-                                                dc_intl::tr("Stop Testing")
-                                            } else {
-                                                dc_intl::tr("Test Video")
-                                            },
-                                            if running {
-                                                ButtonKind::Secondary
-                                            } else {
-                                                ButtonKind::Primary
-                                            },
-                                        )),
-                                )
-                            }),
+                            .child(
+                                div()
+                                    .id("camera-test")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let from_call = this.voice.camera.call_preview
+                                            && this.call.as_ref().is_some_and(|call| call.camera);
+                                        if this.voice.camera.test.is_some() || from_call {
+                                            this.camera_test_stop(cx);
+                                        } else {
+                                            this.camera_test_start(cx);
+                                        }
+                                    }))
+                                    .child(button(
+                                        "camera-test-button",
+                                        if running {
+                                            dc_intl::tr("Stop Testing")
+                                        } else {
+                                            dc_intl::tr("Test Video")
+                                        },
+                                        if running {
+                                            ButtonKind::Secondary
+                                        } else {
+                                            ButtonKind::Primary
+                                        },
+                                    )),
+                            ),
                     ),
             )
             .into_any_element()
@@ -278,18 +385,14 @@ impl Root {
         bare: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let devices = if self.voice.camera.devices.is_empty() {
-            dc_voice::camera_devices()
-        } else {
-            self.voice.camera.devices.clone()
-        };
+        let devices = dc_voice::camera_devices();
         let selected = chosen(&devices);
         let open = self.voice.camera.open;
         let name = devices
             .iter()
             .find(|device| Some(&device.id) == selected.as_ref())
             .map(|device| device.name.clone())
-            .unwrap_or_else(|| "No Camera Detected".to_owned());
+            .unwrap_or_else(|| no_cameras_label().to_owned());
         let field = div()
             .id("camera-select")
             .h(px(40.))
@@ -304,7 +407,7 @@ impl Root {
             .items_center()
             .gap(px(8.))
             .on_click(cx.listener(|this, _, _, cx| {
-                this.voice.camera.devices = dc_voice::camera_devices();
+                this.voice.camera.devices = dc_voice::camera_devices_now();
                 this.voice.camera.open = !this.voice.camera.open;
                 if this.voice.camera.open {
                     this.voice
@@ -493,7 +596,7 @@ impl Root {
     /// The live picture of the preview modal: 430x242 (module 308229), fed by the same worker as Test Video.
     pub(in crate::ui) fn camera_preview_box(&self) -> AnyElement {
         let test = self.voice.camera.test.as_ref();
-        let image = test.and_then(|test| test.image.clone());
+        let image = self.camera_test_image();
         let message = test.and_then(|test| test.error.clone());
         div()
             .relative()

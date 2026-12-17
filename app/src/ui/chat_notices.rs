@@ -134,10 +134,15 @@ pub(super) enum Then {
     },
     /// Back to Login of module 784578 (and its close): `AGE_GATE_MODAL_CLOSE`, then the login.
     BackToLogin,
-    /// Accept of "Accept friend request?" (module 691464): the accept again with `confirm_stranger_request`.
+    /// Accept of "Accept friend request?" (module 691464): the accept again with `confirm_stranger_request`, from
+    /// the same place.
     AcceptStranger {
         user: Id,
+        location: &'static str,
     },
+    /// "Enter the verification zone." of module 49229's email verification alert: module 315982 `R`, the Claim
+    /// Account modal (110744).
+    ClaimAccount,
     /// Discard of "Discard unsaved changes?" (module 73028): the Edit Group modal closes without saving.
     DiscardGroupEdit,
     /// The confirm of modules 32167 and 413201 (`gF` of module 365258, after 413201 sets the activity default).
@@ -150,6 +155,8 @@ pub(super) enum Then {
     AcceptInvite {
         code: String,
         guild: Id,
+        /// The card's accept context (`guild_join.rs`).
+        context: Value,
     },
 }
 
@@ -572,8 +579,13 @@ pub(super) struct State {
     pub strangers: HashMap<Id, (bool, i64)>,
     /// The underage dialog (module 784578) was closed without a button: the next frame goes back to the login.
     pub back_to_login: bool,
-    /// Requests accepted at once whose answer has not come yet (put back if the server asks for the confirmation).
-    pub accepting: std::collections::HashSet<Id>,
+    /// Friend requests and accepts sent whose answer has not come yet, by request key (`relationship_write.rs`).
+    pub relationship_writes: HashMap<String, super::relationship_write::PendingWrite>,
+    /// Invite accepts and server joins sent whose answer has not come yet, by request key (`guild_join.rs`).
+    pub guild_joins: HashMap<String, super::guild_join::PendingJoin>,
+    /// `getInviteError` of `InviteStore` (module 299091): why the last accept of an invite failed, by invite key. Its
+    /// cards show it (`dg` of module 679636).
+    pub invite_accept_errors: HashMap<String, super::invite_embed::InviteAcceptError>,
 }
 
 /// A thread action of the context menu.
@@ -965,7 +977,8 @@ impl Root {
             Then::UploadLogs => self.voice_upload_logs(cx),
             Then::SaveSoundboardKeybind => self.soundboard_keybind_save(),
             Then::AcceptMessageRequest { channel } => self.mr_accept_now(channel, cx),
-            Then::AcceptStranger { user } => self.accept_stranger(user, cx),
+            Then::AcceptStranger { user, location } => self.accept_stranger(user, location, cx),
+            Then::ClaimAccount => self.open_claim_account_modal(false, cx),
             Then::OpenArticle { url } => {
                 self.chat_extra.alert = closed;
                 self.follow_link(url, url, cx);
@@ -1052,11 +1065,15 @@ impl Root {
             Then::DeauthorizeApp { application, token } => {
                 self.deauthorize_app(&application, &token, cx);
             }
-            Then::AcceptInvite { code, guild } => {
+            Then::AcceptInvite {
+                code,
+                guild,
+                context,
+            } => {
                 if self.at_guild_cap() {
                     self.open_guild_cap_upsell(cx);
                 } else {
-                    self.accept_invite_code(&code, guild);
+                    self.accept_invite_code(&code, guild, context);
                 }
             }
         }
@@ -1118,28 +1135,21 @@ impl Root {
             .topic_channel(channel)
             .and_then(|(known, _)| known.linked_lobby_application_id)
         {
-            let key = format!("linked-lobby-app:{app_id}");
-            if !self.fetched.contains_key(&key) && self.requested.insert(key.clone()) {
-                let _ = self.requests.send(crate::net::Request::Fetch {
-                    key,
-                    route: format!("/applications/public?application_ids={app_id}"),
-                });
-            }
+            self.request_public_application(app_id);
         }
         self.chat_extra.alert = Some(channel_topic_alert(channel));
         cx.notify();
     }
 
-    fn linked_lobby_application_name(&self, app_id: Id) -> Option<String> {
-        let key = format!("linked-lobby-app:{app_id}");
-        if let Some(name) = self.fetched.get(&key).and_then(|body| {
-            body.as_array()
-                .and_then(|list| list.first())
-                .or(Some(body))
-                .and_then(|entry| entry.get("name"))
-                .and_then(Value::as_str)
-                .filter(|name| !name.is_empty())
-        }) {
+    /// The topic sheet and channel header share the public application
+    /// record with each other and the rest of the client (429913).
+    pub(super) fn linked_lobby_application_name(&self, app_id: Id) -> Option<String> {
+        if let Some(name) = self
+            .public_application(app_id)
+            .or_else(|| self.fetched.get(&format!("coded-app:{app_id}")))
+            .and_then(|app| app["name"].as_str())
+            .filter(|name| !name.trim().is_empty())
+        {
             return Some(name.to_owned());
         }
         let target = app_id.to_string();

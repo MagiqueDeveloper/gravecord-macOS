@@ -256,6 +256,7 @@ impl Root {
         let shown = values.tag.clone().unwrap_or_default();
         let field = cx.new(|cx| {
             let mut editor = Editor::new(super::editor_style(), cx);
+            editor.set_scrolling_single_line();
             editor.set_placeholder("WUMP".to_owned());
             editor.set_text(&shown);
             editor
@@ -723,6 +724,8 @@ impl Root {
                                         div()
                                             .ml(px(8.))
                                             .w(px(84.))
+                                            .min_w(px(0.))
+                                            .overflow_hidden()
                                             .text_size(px(24.))
                                             .text_color(color("--text-default"))
                                             .children(field),

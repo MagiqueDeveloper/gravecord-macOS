@@ -11,19 +11,118 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, prelude::*, px,
 };
 use std::cell::RefCell;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 const ID: &str = "ScreenRecorder";
 
 struct Picker {
+    request: Arc<AtomicBool>,
+    starting: bool,
     include_audio: bool,
     loading: bool,
     sources: Vec<Source>,
     error: Option<String>,
 }
 
+impl Picker {
+    fn new() -> Self {
+        Self {
+            request: Arc::default(),
+            starting: false,
+            include_audio: true,
+            loading: true,
+            sources: Vec::new(),
+            error: None,
+        }
+    }
+
+    fn begin(&mut self) -> Option<Arc<AtomicBool>> {
+        if self.starting || self.loading {
+            return None;
+        }
+        self.starting = true;
+        self.error = None;
+        self.request = Arc::default();
+        Some(Arc::clone(&self.request))
+    }
+
+    fn accepts(&mut self, request: &Arc<AtomicBool>) -> bool {
+        if !self.starting || !Arc::ptr_eq(&self.request, request) {
+            return false;
+        }
+        self.starting = false;
+        true
+    }
+}
+
+impl Drop for Picker {
+    fn drop(&mut self) {
+        if self.starting {
+            self.request.store(true, Ordering::Release);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Destination {
+    user: Option<dc_state::Id>,
+    channel: Option<dc_state::Id>,
+    guild: Option<dc_state::Id>,
+}
+
 struct ActiveRecording {
-    worker: Option<dc_media::screen::Worker>,
+    worker: dc_media::screen::Worker,
+    stop: Arc<AtomicBool>,
+    destination: Destination,
     collector: RecordingCollector,
+}
+
+impl ActiveRecording {
+    /// Runs away from GPUI. An abandoned picker must not accumulate any more audio or video.
+    fn open(
+        settings: ScreenSettings,
+        stop: Arc<AtomicBool>,
+        destination: Destination,
+    ) -> dc_media::Result<Self> {
+        let collector = RecordingCollector::new(settings.audio);
+        let video_cb = {
+            let stop = Arc::clone(&stop);
+            let collector = collector.clone();
+            move |frame| {
+                if !stop.load(Ordering::Acquire) {
+                    collector.push_video(frame);
+                }
+            }
+        };
+        let audio_cb = {
+            let stop = Arc::clone(&stop);
+            let collector = collector.clone();
+            move |chunk: dc_media::screen::AudioChunk| {
+                if !stop.load(Ordering::Acquire) {
+                    collector.push_audio(&chunk.samples);
+                }
+            }
+        };
+        #[cfg(any(windows, target_os = "linux"))]
+        let opened = dc_media::screen::Worker::start_until(
+            settings,
+            settings.bitrate,
+            Arc::clone(&stop),
+            video_cb,
+            audio_cb,
+        );
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let opened = dc_media::screen::Worker::start(settings, video_cb, audio_cb);
+        opened.map(|worker| Self {
+            worker,
+            stop,
+            destination,
+            collector,
+        })
+    }
 }
 
 #[derive(Default)]
@@ -67,21 +166,41 @@ impl Root {
 
     fn screen_recorder_finish(
         &mut self,
-        mut rec: ActiveRecording,
+        rec: ActiveRecording,
         toast: &str,
         cx: &mut Context<Self>,
     ) {
-        drop(rec.worker.take());
-        let collector = rec.collector;
+        // Stop accepting packets immediately. Closing WGC and draining
+        // the encoder can take seconds, so join on the finalizer thread.
+        rec.stop.store(true, Ordering::Release);
+        let destination = rec.destination;
         let toast = toast.to_owned();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { collector.finish(&recordings_dir()) })
+                .spawn(async move {
+                    drop(rec.worker);
+                    rec.collector.finish(&recordings_dir())
+                })
                 .await;
             let _ = this.update(cx, |root, cx| match res {
                 Ok(path) => {
-                    root.attach_files(vec![path], cx);
+                    root.sync_channel_attachments();
+                    if destination.user != root.stores.current_user.as_ref().map(|user| user.id) {
+                        return;
+                    }
+                    if destination.channel == root.channel {
+                        root.attach_files(vec![path], cx);
+                    } else if let Some(channel) = destination.channel {
+                        root.attach_files_for_inactive_channel(
+                            channel,
+                            destination.guild,
+                            vec![path],
+                            cx,
+                        );
+                    } else {
+                        return;
+                    }
                     root.put_app_toast(toast, true, cx);
                 }
                 Err(err) => {
@@ -93,29 +212,40 @@ impl Root {
         cx.notify();
     }
 
-    fn screen_recorder_check_finished(&mut self, cx: &mut Context<Self>) -> bool {
+    fn screen_recorder_check_finished(
+        &mut self,
+        expected: &Arc<AtomicBool>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let finished = RECORDER.with(|r| {
             let mut st = r.borrow_mut();
-            let done = st.active.as_ref().is_some_and(|rec| {
-                rec.worker
-                    .as_ref()
-                    .is_some_and(dc_media::screen::Worker::finished)
-            });
-            if done { st.active.take() } else { None }
+            let rec = st.active.as_ref()?;
+            if !Arc::ptr_eq(&rec.stop, expected) {
+                return None;
+            }
+            if rec.worker.finished()
+                || !on()
+                || rec.destination.user != self.stores.current_user.as_ref().map(|u| u.id)
+            {
+                st.active.take()
+            } else {
+                None
+            }
         });
         if let Some(rec) = finished {
-            let toast = rec
-                .worker
-                .as_ref()
-                .and_then(dc_media::screen::Worker::error)
-                .map_or_else(
-                    || "Screen recording attached to composer.".to_owned(),
-                    |err| format!("{err}; screen recording attached to composer."),
-                );
+            let toast = rec.worker.error().map_or_else(
+                || "Screen recording attached to composer.".to_owned(),
+                |err| format!("{err}; screen recording attached to composer."),
+            );
             self.screen_recorder_finish(rec, &toast, cx);
             return false;
         }
-        RECORDER.with(|r| r.borrow().active.is_some())
+        RECORDER.with(|r| {
+            r.borrow()
+                .active
+                .as_ref()
+                .is_some_and(|r| Arc::ptr_eq(&r.stop, expected))
+        })
     }
 
     pub(in crate::ui) fn screen_recorder_plus_clicked(&mut self, cx: &mut Context<Self>) {
@@ -129,14 +259,9 @@ impl Root {
             return;
         }
 
-        RECORDER.with(|r| {
-            r.borrow_mut().picker = Some(Picker {
-                include_audio: true,
-                loading: true,
-                sources: Vec::new(),
-                error: None,
-            });
-        });
+        let picker = Picker::new();
+        let list_request = Arc::clone(&picker.request);
+        RECORDER.with(|r| r.borrow_mut().picker = Some(picker));
         cx.spawn(async move |this, cx| {
             let sources = cx
                 .background_executor()
@@ -150,7 +275,9 @@ impl Root {
                 .await;
             let _ = this.update(cx, |_, cx| {
                 RECORDER.with(|r| {
-                    if let Some(picker) = r.borrow_mut().picker.as_mut() {
+                    if let Some(picker) = r.borrow_mut().picker.as_mut()
+                        && Arc::ptr_eq(&picker.request, &list_request)
+                    {
                         picker.loading = false;
                         picker.sources = sources;
                     }
@@ -176,6 +303,9 @@ impl Root {
         include_audio: bool,
         cx: &mut Context<Self>,
     ) {
+        if !on() || cfg!(feature = "capture") {
+            return;
+        }
         let Some(settings) =
             ScreenSettings::unlocked(&source, Resolution::Source, 60, true, include_audio)
                 .or_else(|| {
@@ -194,77 +324,119 @@ impl Root {
             return;
         };
 
-        let collector = RecordingCollector::new(include_audio);
-        let video_cb = {
-            let collector = collector.clone();
-            move |frame| collector.push_video(frame)
+        let Some(stop) = RECORDER.with(|r| r.borrow_mut().picker.as_mut().and_then(Picker::begin))
+        else {
+            return;
         };
-        let audio_cb = {
-            let collector = collector.clone();
-            move |chunk: dc_media::screen::AudioChunk| collector.push_audio(&chunk.samples)
+        let destination = Destination {
+            channel: self.channel,
+            guild: self.guild,
+            user: self.stores.current_user.as_ref().map(|u| u.id),
         };
-
-        match dc_media::screen::Worker::start(settings, video_cb, audio_cb) {
-            Ok(worker) => {
-                RECORDER.with(|r| {
-                    let mut st = r.borrow_mut();
-                    st.picker = None;
-                    st.active = Some(ActiveRecording {
-                        worker: Some(worker),
-                        collector,
-                    });
-                });
-                cx.spawn(async move |this, cx| {
-                    loop {
-                        cx.background_executor()
-                            .timer(std::time::Duration::from_millis(250))
-                            .await;
-                        let Ok(keep_going) =
-                            this.update(cx, |root, cx| root.screen_recorder_check_finished(cx))
-                        else {
-                            break;
+        let request = Arc::clone(&stop);
+        cx.spawn(async move |this, cx| {
+            let mut result = Some(
+                cx.background_executor()
+                    .spawn(async move { ActiveRecording::open(settings, stop, destination) })
+                    .await,
+            );
+            let running = this
+                .update(cx, |root, cx| {
+                    let started = RECORDER.with(|r| {
+                        let mut st = r.borrow_mut();
+                        let Some(picker) = st.picker.as_mut() else {
+                            return false;
                         };
-                        if !keep_going {
-                            break;
+                        if !picker.accepts(&request) {
+                            return false;
                         }
+                        if !on()
+                            || destination.user != root.stores.current_user.as_ref().map(|u| u.id)
+                        {
+                            st.picker = None;
+                            return false;
+                        }
+                        match result.take() {
+                            Some(Ok(rec)) => {
+                                st.picker = None;
+                                st.active = Some(rec);
+                                true
+                            }
+                            Some(Err(err)) => {
+                                picker.error = Some(format!("Could not start recording: {err}"));
+                                false
+                            }
+                            None => false,
+                        }
+                    });
+                    if started {
+                        root.put_app_toast(
+                            "Recording started. Use + → Stop Recording when finished.".to_owned(),
+                            true,
+                            cx,
+                        );
                     }
+                    cx.notify();
+                    started
                 })
-                .detach();
-                self.put_app_toast(
-                    "Recording started. Use + -> Stop Recording when finished.".to_owned(),
-                    true,
-                    cx,
-                );
-                cx.notify();
+                .unwrap_or(false);
+            if let Some(Ok(rec)) = result {
+                rec.stop.store(true, Ordering::Release);
+                cx.background_executor()
+                    .spawn(async move {
+                        drop(rec);
+                    })
+                    .await;
+                return;
             }
-            Err(err) => {
-                RECORDER.with(|r| {
-                    if let Some(picker) = r.borrow_mut().picker.as_mut() {
-                        picker.error = Some(format!("Could not start recording: {err}"));
+            if !running {
+                return;
+            }
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(250))
+                    .await;
+                match this.update(cx, |root, cx| {
+                    root.screen_recorder_check_finished(&request, cx)
+                }) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(_) => {
+                        request.store(true, Ordering::Release);
+                        break;
                     }
-                });
-                cx.notify();
+                }
             }
-        }
+        })
+        .detach();
+        cx.notify();
     }
 
     pub(in crate::ui) fn screen_recorder_dialog(
         &self,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let (include_audio, loading, sources, error) = RECORDER.with(|r| {
+        let (include_audio, loading, starting, sources, error) = RECORDER.with(|r| {
             let st = r.borrow();
             let picker = st.picker.as_ref()?;
             Some((
                 picker.include_audio,
                 picker.loading,
+                picker.starting,
                 picker.sources.clone(),
                 picker.error.clone(),
             ))
         })?;
 
         let mut list = div().flex().flex_col().gap(px(6.));
-        if loading {
+        if starting {
+            list = list.child(
+                div()
+                    .text_size(px(14.))
+                    .text_color(color("--text-muted"))
+                    .child("Starting recording…"),
+            );
+        } else if loading {
             list = list.child(
                 div()
                     .text_size(px(14.))
@@ -306,46 +478,50 @@ impl Root {
             .flex()
             .flex_col()
             .gap(px(12.))
-            .child(
-                div()
-                    .id("screen-rec-audio-toggle")
-                    .px(px(10.))
-                    .py(px(8.))
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(color("--border-subtle"))
-                    .bg(color("--background-surface-high"))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(14.))
-                            .font_weight(FontWeight(500.))
-                            .text_color(color("--text-strong"))
-                            .child("Include system audio"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight(600.))
-                            .text_color(color(if include_audio {
-                                "--status-positive"
-                            } else {
-                                "--text-muted"
-                            }))
-                            .child(if include_audio { "On" } else { "Off" }),
-                    )
-                    .on_click(cx.listener(|_, _, _, cx| {
-                        RECORDER.with(|r| {
-                            if let Some(p) = r.borrow_mut().picker.as_mut() {
-                                p.include_audio = !p.include_audio;
-                            }
-                        });
-                        cx.notify();
-                    })),
-            )
+            .when(!starting, |body| {
+                body.child(
+                    div()
+                        .id("screen-rec-audio-toggle")
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(color("--border-subtle"))
+                        .bg(color("--background-surface-high"))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight(500.))
+                                .text_color(color("--text-strong"))
+                                .child("Include system audio"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight(600.))
+                                .text_color(color(if include_audio {
+                                    "--status-positive"
+                                } else {
+                                    "--text-muted"
+                                }))
+                                .child(if include_audio { "On" } else { "Off" }),
+                        )
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            RECORDER.with(|r| {
+                                if let Some(p) = r.borrow_mut().picker.as_mut()
+                                    && !p.starting
+                                {
+                                    p.include_audio = !p.include_audio;
+                                }
+                            });
+                            cx.notify();
+                        })),
+                )
+            })
             .when_some(error, |this, err| {
                 this.child(
                     div()
@@ -388,6 +564,25 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_a_picker_cancels_its_own_open_but_accepting_does_not_stop_the_worker() {
+        let mut first = Picker::new();
+        assert!(first.begin().is_none());
+        first.loading = false;
+        let a = first.begin().unwrap();
+        assert!(first.begin().is_none());
+        drop(first);
+        assert!(a.load(Ordering::Acquire));
+        let mut second = Picker::new();
+        second.loading = false;
+        let b = second.begin().unwrap();
+        assert!(!second.accepts(&a));
+        assert!(second.accepts(&b));
+        assert!(!second.accepts(&b));
+        drop(second);
+        assert!(!b.load(Ordering::Acquire));
+    }
 
     #[test]
     fn plus_label_toggles_between_start_and_stop_only_while_on() {

@@ -250,20 +250,17 @@ impl Shell {
             .map(|cached| std::mem::take(&mut cached.pictures))
             .unwrap_or_default();
         // With nothing kept from the last run there is nothing true to draw before READY: the connecting screen
-        // covers the window as the official's does (module 596339 `NU`), its spinner read or fetched off the UI thread.
+        // covers the window as the official's does (module 596339 `NU`), its bundled spinner decoded off the UI thread.
         // Capture builds: `GRAVECORD_NO_CONNECTING=1` starts as the build before the connecting screen did (a recording
         // run keeps the screen's work out of the server times it records), `GRAVECORD_NO_SPINNER=1` shows the screen
-        // without fetching and decoding its clip.
+        // without decoding its clip.
         let switch =
             |name: &str| cfg!(feature = "capture") && std::env::var(name).as_deref() == Ok("1");
         let connecting = cached.is_none() && !switch("GRAVECORD_NO_CONNECTING");
         if connecting && !switch("GRAVECORD_NO_SPINNER") {
             let spinner_tx = hook_tx.clone();
-            self.handle.spawn(async move {
-                let Ok(client) = dc_http::Client::new(Token::new(""), Identity::new()) else {
-                    return;
-                };
-                if let Some(clip) = crate::spinner::load(&client).await {
+            self.handle.spawn_blocking(move || {
+                if let Some(clip) = crate::spinner::load_cached() {
                     let _ = spinner_tx.send(net::Update::Spinner(std::sync::Arc::new(clip)));
                 }
             });
@@ -332,6 +329,7 @@ impl Shell {
     /// Ends the session and shows the login screen. `server`: the user asked to log out, so the token is retired at
     /// Discord too; a token Discord already refused is only dropped here.
     fn end_session(&mut self, server: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_account_session(cx);
         if let Some(session) = self.session.take() {
             session.abort();
         }
@@ -459,6 +457,7 @@ impl Shell {
         if crate::inert::skip("add account") {
             return;
         }
+        self.close_account_session(cx);
         if let Some(session) = self.session.take() {
             session.abort();
         }
@@ -466,6 +465,15 @@ impl Shell {
         crate::ui::start_cache::forget();
         self.switched = true;
         self.signed_in(token, window, cx);
+    }
+
+    /// The account session of the main view ends (`LOGOUT`): its call ends, its rings and every other looping sound
+    /// stop, and none of them can start again under the next session.
+    fn close_account_session(&mut self, cx: &mut Context<Self>) {
+        if let Screen::Main(root) = &self.screen {
+            root.update(cx, |root, cx| root.end_account_session(cx));
+        }
+        crate::sounds::end_session();
     }
 
     /// The signed in account's token goes into its own credential entry, so Switch Accounts can come back to it.
@@ -534,6 +542,7 @@ impl Shell {
             }
             return;
         };
+        self.close_account_session(cx);
         if let Some(session) = self.session.take() {
             session.abort();
         }
@@ -670,6 +679,12 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(target_os = "windows")]
+        if !matches!(self.screen, Screen::Main(_)) {
+            crate::ui::sync_opaque_window(window, cx);
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let _ = cx;
         let screen: AnyElement = match &self.screen {
             Screen::Empty => div().into_any_element(),
             Screen::Login(login) => login.clone().into_any_element(),

@@ -17,7 +17,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, TitlebarOptions, WeakEntity, Window, WindowBounds,
     WindowHandle, WindowOptions, div, list, px, size, svg,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
@@ -32,10 +32,7 @@ thread_local! {
     static RESIZE_DRAG: RefCell<Option<(f32, f32)>> = const { RefCell::new(None) };
     static RUNTIME_OPEN: RefCell<Option<(Option<Id>, Id)>> = const { RefCell::new(None) };
     static RESTORED_POPOUTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static PENDING_DM_OPEN: RefCell<Option<(Id, bool)>> = const { RefCell::new(None) };
 }
-
-const DM_OPEN_KEY: &str = "sidebar-chat:open-dm";
 
 pub(in crate::ui) fn on() -> bool {
     !crate::plugins::bypassed() && crate::plugins::with(|s| s.is_on(ID))
@@ -213,6 +210,7 @@ impl Root {
         channel_id: Id,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_pending_sidebar_dm();
         if !on() {
             return;
         }
@@ -233,27 +231,25 @@ impl Root {
         as_popout: bool,
         cx: &mut Context<Self>,
     ) {
-        if let Some(dm_id) = self
-            .stores
-            .private_channels
-            .iter()
-            .find(|dm| dm.recipients == [user_id])
-            .map(|dm| dm.id)
-        {
-            if as_popout {
-                self.sidebar_chat_toggle_popout(dm_id, cx);
-            } else {
-                self.sidebar_chat_open(None, dm_id, cx);
-            }
-            return;
+        self.cancel_pending_sidebar_dm();
+        if let Some(channel) = self.dm_channel_for_user(user_id) {
+            self.open_sidebar_dm(channel, as_popout, cx);
+        } else {
+            self.request_sidebar_dm(user_id, as_popout);
         }
-        PENDING_DM_OPEN.with(|slot| *slot.borrow_mut() = Some((user_id, as_popout)));
-        let _ = self.requests.send(Request::Rest {
-            key: Some(DM_OPEN_KEY.to_owned()),
-            method: reqwest::Method::POST,
-            route: "/users/@me/channels".to_owned(),
-            body: Some(json!({"recipients": [user_id.to_string()]})),
-        });
+    }
+
+    pub(in crate::ui) fn open_sidebar_dm(
+        &mut self,
+        channel: Id,
+        as_popout: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if as_popout {
+            self.sidebar_chat_toggle_popout(channel, cx);
+        } else {
+            self.sidebar_chat_open(None, channel, cx);
+        }
     }
 
     pub(in crate::ui) fn sidebar_chat_open_previous(&mut self, cx: &mut Context<Self>) {
@@ -270,6 +266,7 @@ impl Root {
     }
 
     pub(in crate::ui) fn sidebar_chat_close(&mut self, cx: &mut Context<Self>) {
+        self.cancel_pending_sidebar_dm();
         RUNTIME_OPEN.with(|slot| *slot.borrow_mut() = None);
         close_sidebar(persist_sidebar(), persist_popout_windows());
         cx.notify();
@@ -297,6 +294,7 @@ impl Root {
         channel_id: Id,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_pending_sidebar_dm();
         if !on() {
             return;
         }
@@ -392,27 +390,6 @@ impl Root {
         if let Some((_, ch)) = active_sidebar_channel() {
             self.ensure_sidebar_messages(ch);
         }
-    }
-
-    pub(in crate::ui) fn sidebar_chat_dm_created(
-        &mut self,
-        key: &str,
-        body: &Value,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if key != DM_OPEN_KEY {
-            return false;
-        }
-        if let Some((_, as_popout)) = PENDING_DM_OPEN.with(|slot| slot.borrow_mut().take())
-            && let Some(ch_id) = body["id"].as_str().and_then(|s| s.parse::<Id>().ok())
-        {
-            if as_popout {
-                self.sidebar_chat_toggle_popout(ch_id, cx);
-            } else {
-                self.sidebar_chat_open(None, ch_id, cx);
-            }
-        }
-        true
     }
 
     fn ensure_sidebar_messages(&self, channel_id: Id) {

@@ -209,7 +209,10 @@ impl Root {
         label: &str,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.open_coded_link_click(url, cx) || self.open_deep_link(url, cx) {
+        if self.open_coded_link_click(url, cx)
+            || self.open_oauth_link(url, cx)
+            || self.open_deep_link(url, cx)
+        {
             return true;
         }
         if let Some((guild, channel, message)) = message_link(url) {
@@ -284,6 +287,10 @@ impl Root {
         }
         // A game or App Directory link opens its modal or page (module 697794, `coded_link_cards.rs`).
         if self.open_coded_link_click(url, cx) {
+            return;
+        }
+        // An app or bot install link (`oauth2/authorize`) opens the consent modal in the app.
+        if self.open_oauth_link(url, cx) {
             return;
         }
         // A `discord://` link, or a discord.com link to a place of the app, opens there and never in a browser.

@@ -842,7 +842,7 @@ impl Root {
                 let mut style = super::editor_style();
                 style.text = "--text-strong".into();
                 let mut editor = Editor::new(style, cx);
-                editor.set_single_line(true);
+                editor.set_scrolling_single_line();
                 editor.set_placeholder(dc_intl::t("UyA6ST").to_owned());
                 editor.set_reports_all_edits(true);
                 editor
@@ -1172,8 +1172,13 @@ impl Root {
                                         if let Some(editor) =
                                             self.overlay_voice_switcher.search.clone()
                                         {
-                                            box_div
-                                                .child(div().flex_1().min_w(px(0.)).child(editor))
+                                            box_div.child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.))
+                                                    .overflow_hidden()
+                                                    .child(editor),
+                                            )
                                         } else {
                                             box_div
                                                 .text_color(if query.is_empty() {

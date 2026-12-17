@@ -306,13 +306,11 @@ impl Root {
         .into_any_element()
     }
 
-    /// The chips after the name, in the official order: tag, role icon, app tag.
-    pub(super) fn header_decorations(
+    pub(super) fn message_author_tag(
         &self,
         message: &Message,
         cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        let mut chips = Vec::new();
+    ) -> Option<AnyElement> {
         let author = &message.author;
         let id = message.id;
         // `y.Cw`: the server tag, which is a button opening the server's profile.
@@ -363,8 +361,21 @@ impl Root {
                         this.open_guild_tag_popout(guild, anchor, cx);
                     }
                 }));
-            chips.push(chip.into_any_element());
+            return Some(chip.into_any_element());
         }
+        None
+    }
+
+    /// The chips after the name, in the official order: tag, role icon, app tag.
+    pub(super) fn header_decorations(
+        &self,
+        message: &Message,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut chips = Vec::new();
+        let author = &message.author;
+        let id = message.id;
+        chips.extend(self.message_author_tag(message, cx));
         // `ey.A`: the role icon, 20px, 4px after the name, with the role's name in a tooltip.
         if let Some(guild) = self.current_guild()
             && let Some(member) = self.stores.members.get(guild.id, author.id)
@@ -1483,11 +1494,11 @@ impl Root {
                                 cx.notify();
                             }
                             GuildProfileCta::AdoptTag => {
-                                let new_tag = dc_state::ServerTag {
+                                let new_tag = std::sync::Arc::new(dc_state::ServerTag {
                                     guild_id: guild,
                                     badge: badge_hash.clone(),
                                     tag: adopted_tag.clone(),
-                                };
+                                });
                                 let _ = this.requests.send(Request::Rest {
                                     key: None,
                                     method: reqwest::Method::PUT,

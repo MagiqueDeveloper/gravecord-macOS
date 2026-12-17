@@ -4,6 +4,10 @@
 
 use crate::aliases::expand_aliases;
 use crate::color::{eval_numeric, parse_color, split_top_level};
+use crate::layout::{
+    PANEL_PROPS, Panel, ThemeLayout, derive_layout, discord_length_default, expand_box_shorthand,
+    panel_of_class,
+};
 use cssparser::{Parser, ParserInput, Token};
 use dc_tokens::Theme;
 use serde::{Deserialize, Serialize};
@@ -60,6 +64,38 @@ pub struct ThemeDiagnostics {
     pub unsupported_samples: Vec<String>,
 }
 
+/// Home tile paint is separate from the full-window wallpaper.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HomeFill {
+    Solid(u32),
+    Gradient(GradientSpec),
+    Image { url: String, contain: bool },
+}
+
+fn home_fill(vars: &HashMap<String, String>) -> Option<HomeFill> {
+    let get = |name: &str| vars.get(name).map_or("", |v| v.trim());
+    match get("--custom-dms-background") {
+        "color" => {
+            let paint = get("--dms-background-color");
+            if let Some(color) = parse_color(paint) {
+                return Some(HomeFill::Solid(color));
+            }
+            crate::color::strip_func(paint, "linear-gradient")?;
+            parse_linear_gradient(paint).map(HomeFill::Gradient)
+        }
+        "image" => {
+            let paint = get("--dms-background-image-url");
+            crate::color::strip_func(paint, "url")?;
+            let url = extract_css_url(paint)?;
+            Some(HomeFill::Image {
+                url,
+                contain: get("--dms-background-image-size") == "contain",
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Fully compiled theme state ready for `ui::color`, font loader, and backdrop rendering.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ResolvedTheme {
@@ -75,17 +111,38 @@ pub struct ResolvedTheme {
     pub font_faces: Vec<FontFaceSpec>,
     /// Window wallpaper / gradient / blur / shading configuration.
     pub background: ThemeBackground,
+    /// Floating-panel geometry, when the theme spaces the main window's panels apart.
+    pub layout: Option<ThemeLayout>,
+    /// A theme can style the direct messages tile independently of the window.
+    pub home_fill: Option<HomeFill>,
     /// Diagnostic counts & warnings for the user.
     pub diagnostics: ThemeDiagnostics,
 }
 
+/// A property declared on the body or the app overrides an inherited
+/// value before specificity or importance are compared on that element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum VariableScope {
+    Root,
+    Body,
+    App,
+}
+
 #[derive(Clone, Debug)]
 struct RawDecl {
+    scope: VariableScope,
     name: String,
     value: String,
     important: bool,
     specificity: u16,
     order: usize,
+}
+
+/// A box property declared on one of the main window's panels (`layout::Panel`).
+#[derive(Clone, Debug)]
+struct PanelDecl {
+    panel: Panel,
+    decl: RawDecl,
 }
 
 #[derive(Clone, Debug)]
@@ -94,6 +151,7 @@ struct ContainerBlock {
     decls: Vec<RawDecl>,
     bg_decls: Vec<RawDecl>,
     font_decls: Vec<RawDecl>,
+    panel_decls: Vec<PanelDecl>,
 }
 
 #[derive(Clone, Debug)]
@@ -110,6 +168,7 @@ struct CollectState {
     var_decls: Vec<RawDecl>,
     bg_decls: Vec<RawDecl>,
     font_decls: Vec<RawDecl>,
+    panel_decls: Vec<PanelDecl>,
     containers: Vec<ContainerBlock>,
     total_rules: usize,
     matched_rules: usize,
@@ -141,6 +200,7 @@ pub fn compile_stylesheets(sources: &[&str], base_theme: Theme) -> ResolvedTheme
     let mut extra_vars = state.var_decls.clone();
     let mut extra_bg = state.bg_decls.clone();
     let mut extra_font = state.font_decls.clone();
+    let mut extra_panel = state.panel_decls.clone();
     let mut activated_any = false;
     for block in &state.containers {
         if eval_container_cond(&block.cond, &resolved_vars) {
@@ -148,6 +208,7 @@ pub fn compile_stylesheets(sources: &[&str], base_theme: Theme) -> ResolvedTheme
             extra_vars.extend(block.decls.iter().cloned());
             extra_bg.extend(block.bg_decls.iter().cloned());
             extra_font.extend(block.font_decls.iter().cloned());
+            extra_panel.extend(block.panel_decls.iter().cloned());
         }
     }
     if activated_any {
@@ -177,20 +238,27 @@ pub fn compile_stylesheets(sources: &[&str], base_theme: Theme) -> ResolvedTheme
     let code_font = extract_code_font(&resolved_vars);
 
     // Resolve background image / gradient / blur / shading.
-    let bg_props = apply_decl_cascade(&extra_bg);
-    let background = extract_background(&resolved_vars, &bg_props);
+    let background = extract_background(&resolved_vars, &extra_bg);
+
+    // Floating-panel geometry from the rules aimed at the main window's panels.
+    let layout = derive_layout(
+        &panel_props(&extra_panel, &resolved_vars, base_theme),
+        crate::layout::ThemeShell::from_vars(&resolved_vars),
+    );
 
     let custom_vars_count = resolved_vars.len();
     let resolved_tokens = tokens.len();
     let font_faces_count = state.font_faces.len();
 
     ResolvedTheme {
+        home_fill: layout.and_then(|_| home_fill(&resolved_vars)),
         tokens,
         vars: resolved_vars,
         ui_font,
         code_font,
         font_faces: state.font_faces,
         background,
+        layout,
         diagnostics: ThemeDiagnostics {
             total_rules: state.total_rules,
             matched_rules: state.matched_rules,
@@ -271,6 +339,11 @@ fn parse_rule_list(
                 }
                 state.total_rules += 1;
                 let scope = match_selector_scope(&selector, base_theme);
+                let panels = if scope.is_none() {
+                    match_panel_selectors(&selector, base_theme)
+                } else {
+                    Vec::new()
+                };
                 let _ = parser.parse_nested_block(|nested| {
                     if let Some(scope) = scope {
                         state.matched_rules += 1;
@@ -280,6 +353,7 @@ fn parse_rule_list(
                             let order = state.order_seq;
                             if name.starts_with("--") {
                                 let d = RawDecl {
+                                    scope: scope.target,
                                     name,
                                     value,
                                     important,
@@ -295,6 +369,7 @@ fn parse_rule_list(
                                 && matches!(name.as_str(), "background" | "background-image")
                             {
                                 let d = RawDecl {
+                                    scope: VariableScope::Root,
                                     name,
                                     value,
                                     important,
@@ -308,6 +383,7 @@ fn parse_rule_list(
                                 }
                             } else if scope.allow_font && name == "font-family" {
                                 let d = RawDecl {
+                                    scope: VariableScope::Root,
                                     name,
                                     value,
                                     important,
@@ -321,12 +397,60 @@ fn parse_rule_list(
                                 }
                             }
                         }
+                    } else if !panels.is_empty() {
+                        state.matched_rules += 1;
+                        for (name, value, important) in parse_declaration_block(nested) {
+                            if !PANEL_PROPS.contains(&name.as_str()) {
+                                continue;
+                            }
+                            for (longhand, side) in expand_box_shorthand(&name, &value) {
+                                for &(panel, specificity) in &panels {
+                                    state.order_seq += 1;
+                                    // The shorthand in Midnight's popup rules is a solid fill.
+                                    // Put it on the same cascade as background-color, leaving
+                                    // panel images and gradients to the regular background code.
+                                    let name = if longhand == "background" {
+                                        if !matches!(
+                                            panel,
+                                            Panel::Menu
+                                                | Panel::Tooltip
+                                                | Panel::Picker
+                                                | Panel::Autocomplete
+                                                | Panel::Inbox
+                                                | Panel::Toolbar
+                                                | Panel::Suggestions
+                                        ) {
+                                            continue;
+                                        }
+                                        "background-color".to_owned()
+                                    } else {
+                                        longhand.clone()
+                                    };
+                                    let d = PanelDecl {
+                                        panel,
+                                        decl: RawDecl {
+                                            scope: VariableScope::Root,
+                                            name,
+                                            value: side.clone(),
+                                            important,
+                                            specificity,
+                                            order: state.order_seq,
+                                        },
+                                    };
+                                    if let Some(ref mut cb) = active_container {
+                                        cb.panel_decls.push(d);
+                                    } else {
+                                        state.panel_decls.push(d);
+                                    }
+                                }
+                            }
+                        }
                     } else {
                         state.unsupported_rules += 1;
                         if state.unsupported_samples.len() < 12 && !selector.is_empty() {
                             let compact = selector.split_whitespace().collect::<Vec<_>>().join(" ");
                             let clipped = if compact.len() > 72 {
-                                format!("{}...", &compact[..69])
+                                format!("{}...", &compact[..compact.floor_char_boundary(69)])
                             } else {
                                 compact
                             };
@@ -395,6 +519,25 @@ fn parse_at_rule(
                 Ok::<_, cssparser::ParseError<'_, ()>>(())
             });
         }
+        // `@property --x { initial-value: v }`: the value a toggle has when no rule sets it, below every rule.
+        "property" if has_block && !imports_only => {
+            let name = prelude.trim().to_owned();
+            let _ = parser.parse_nested_block(|nested| {
+                for (prop, value, _) in parse_declaration_block(nested) {
+                    if prop == "initial-value" && name.starts_with("--") {
+                        state.var_decls.push(RawDecl {
+                            scope: VariableScope::Root,
+                            name: name.clone(),
+                            value,
+                            important: false,
+                            specificity: 0,
+                            order: 0,
+                        });
+                    }
+                }
+                Ok::<_, cssparser::ParseError<'_, ()>>(())
+            });
+        }
         "media" if has_block => {
             let matches_media = imports_only || media_matches(&prelude, base_theme);
             let _ = parser.parse_nested_block(|nested| {
@@ -419,6 +562,7 @@ fn parse_at_rule(
                     decls: Vec::new(),
                     bg_decls: Vec::new(),
                     font_decls: Vec::new(),
+                    panel_decls: Vec::new(),
                 };
                 let _ = parser.parse_nested_block(|nested| {
                     parse_rule_list(nested, base_theme, state, false, Some(&mut block));
@@ -573,6 +717,7 @@ fn strip_important(s: &str) -> (&str, bool) {
 
 #[derive(Clone, Copy)]
 struct ScopeMatch {
+    target: VariableScope,
     specificity: u16,
     allow_bg: bool,
     allow_font: bool,
@@ -602,7 +747,10 @@ fn match_selector_scope(selector_list: &str, base_theme: Theme) -> Option<ScopeM
         if let Some(m) = match_single_selector(raw_sel.trim(), base_theme) {
             best = Some(match best {
                 Some(prev) => ScopeMatch {
-                    specificity: prev.specificity.max(m.specificity),
+                    target: prev.target.max(m.target),
+                    specificity: (prev.target, prev.specificity)
+                        .max((m.target, m.specificity))
+                        .1,
                     allow_bg: prev.allow_bg || m.allow_bg,
                     allow_font: prev.allow_font || m.allow_font,
                 },
@@ -611,6 +759,83 @@ fn match_selector_scope(selector_list: &str, base_theme: Theme) -> Option<ScopeM
         }
     }
     best
+}
+
+/// Recognize only these relationships, leaving unrelated ancestors to
+/// the unsupported-selector diagnostics. Root scopes are checked below.
+fn interaction_selector(parts: &[&str]) -> Option<(Panel, usize)> {
+    let hover = match parts {
+        [.., ".wrapper_TNyK-N:hover", ".link_TNyK-N"] => (Panel::ChannelHover, 2),
+        [.., ".wrapper_TNyK-N:hover", ".unread_TNyK-N"] => (Panel::UnreadDotHover, 2),
+        [.., ".typeThread_TNyK-N", ".unread_TNyK-N"] => (Panel::ThreadDot, 2),
+        [
+            ..,
+            ".wrapper_TNyK-N.typeThread_TNyK-N:hover",
+            ".unread_TNyK-N",
+        ] => (Panel::ThreadDotHover, 2),
+        [.., ".side_6zZYhF", ".item_6zZYhF:hover"] => (Panel::SettingsHover, 2),
+        [
+            ..,
+            ".vc-switch-container",
+            ".vc-switch-slider",
+            "rect[fill='white']" | "rect[fill=\"white\"]",
+        ] => (Panel::PluginThumbOff, 3),
+        [
+            ..,
+            ".vc-switch-container.vc-switch-checked",
+            ".vc-switch-slider",
+            "rect[fill='white']" | "rect[fill=\"white\"]",
+        ] => (Panel::PluginThumbOn, 3),
+        _ => return None,
+    };
+    Some(hover)
+}
+
+/// The main-window panels a selector list styles (`layout::Panel`), each with its specificity: a selector counts when
+/// its last compound names a known panel or message edge and everything before it is a root scope.
+fn match_panel_selectors(selector_list: &str, base_theme: Theme) -> Vec<(Panel, u16)> {
+    let cleaned = strip_css_comments(selector_list);
+    let mut out: Vec<(Panel, u16)> = Vec::new();
+    for raw_sel in split_top_level(&cleaned, ',') {
+        let segments: Vec<&str> = raw_sel
+            .split(|c: char| c.is_ascii_whitespace() || c == '>')
+            .filter(|s| !s.is_empty())
+            .collect();
+        let (panel, scopes, mut specificity) =
+            if let Some((panel, count)) = interaction_selector(&segments) {
+                (
+                    panel,
+                    &segments[..segments.len() - count],
+                    10u16 * count as u16,
+                )
+            } else {
+                let Some((last, scopes)) = segments.split_last() else {
+                    continue;
+                };
+                let Some(panel) = last.strip_prefix('.').and_then(panel_of_class) else {
+                    continue;
+                };
+                (panel, scopes, 10u16)
+            };
+        let mut scoped = true;
+        for seg in scopes {
+            match match_single_selector(seg, base_theme) {
+                Some(m) => specificity = specificity.saturating_add(m.specificity),
+                None => {
+                    scoped = false;
+                    break;
+                }
+            }
+        }
+        if !scoped {
+            continue;
+        }
+        match out.iter_mut().find(|(p, _)| *p == panel) {
+            Some(entry) => entry.1 = entry.1.max(specificity),
+            None => out.push((panel, specificity)),
+        }
+    }
+    out
 }
 
 fn match_single_selector(sel: &str, base_theme: Theme) -> Option<ScopeMatch> {
@@ -632,6 +857,7 @@ fn match_single_selector(sel: &str, base_theme: Theme) -> Option<ScopeMatch> {
         return None;
     }
 
+    let mut scope = VariableScope::Root;
     let mut specificity: u16 = 0;
     let mut allow_bg = false;
     let mut allow_font = false;
@@ -671,6 +897,7 @@ fn match_single_selector(sel: &str, base_theme: Theme) -> Option<ScopeMatch> {
                 continue;
             }
             if let Some(rest) = cursor.strip_prefix("body") {
+                scope = scope.max(VariableScope::Body);
                 saw_root_or_theme = true;
                 allow_bg = true;
                 allow_font = true;
@@ -684,6 +911,7 @@ fn match_single_selector(sel: &str, base_theme: Theme) -> Option<ScopeMatch> {
                 continue;
             }
             if let Some(rest) = cursor.strip_prefix("#app-mount") {
+                scope = VariableScope::App;
                 saw_root_or_theme = true;
                 allow_bg = true;
                 specificity = specificity.saturating_add(100);
@@ -786,6 +1014,7 @@ fn match_single_selector(sel: &str, base_theme: Theme) -> Option<ScopeMatch> {
     }
 
     saw_root_or_theme.then_some(ScopeMatch {
+        target: scope,
         specificity,
         allow_bg,
         allow_font,
@@ -841,7 +1070,8 @@ fn apply_decl_cascade(decls: &[RawDecl]) -> HashMap<String, String> {
         let replace = match best.get(d.name.as_str()) {
             None => true,
             Some(prev) => {
-                (d.important, d.specificity, d.order) >= (prev.important, prev.specificity, prev.order)
+                (d.scope, d.important, d.specificity, d.order)
+                    >= (prev.scope, prev.important, prev.specificity, prev.order)
             }
         };
         if replace {
@@ -863,6 +1093,37 @@ fn resolve_all_vars(raw: &HashMap<String, String>, base_theme: Theme) -> HashMap
     resolved
 }
 
+/// Each panel's winning box properties, `var()` expanded against the theme's variables.
+fn panel_props(
+    decls: &[PanelDecl],
+    vars: &HashMap<String, String>,
+    base_theme: Theme,
+) -> HashMap<(Panel, String), String> {
+    let mut best: HashMap<(Panel, &str), &RawDecl> = HashMap::new();
+    for PanelDecl { panel, decl } in decls {
+        let key = (*panel, decl.name.as_str());
+        let replace = best.get(&key).is_none_or(|prev| {
+            (decl.important, decl.specificity, decl.order)
+                >= (prev.important, prev.specificity, prev.order)
+        });
+        if replace {
+            best.insert(key, decl);
+        }
+    }
+    best.into_iter()
+        .map(|((panel, name), decl)| {
+            let value = expand_var_expr(
+                &decl.value,
+                vars,
+                &mut HashMap::new(),
+                &mut HashSet::new(),
+                base_theme,
+            );
+            ((panel, name.to_owned()), value)
+        })
+        .collect()
+}
+
 fn resolve_var_key(
     key: &str,
     raw: &HashMap<String, String>,
@@ -880,6 +1141,8 @@ fn resolve_var_key(
         expand_var_expr(val, raw, cache, visiting, base_theme)
     } else if let Some(packed) = base_theme.get(key) {
         format_packed_rgba(packed)
+    } else if let Some(length) = discord_length_default(key) {
+        length.to_owned()
     } else {
         String::new()
     };
@@ -1145,10 +1408,7 @@ fn first_usable_font_family(list: &str) -> Option<String> {
     None
 }
 
-fn extract_background(
-    vars: &HashMap<String, String>,
-    bg_props: &HashMap<String, String>,
-) -> ThemeBackground {
+fn extract_background(vars: &HashMap<String, String>, bg_decls: &[RawDecl]) -> ThemeBackground {
     let mut bg = ThemeBackground {
         opacity: 1.0,
         ..Default::default()
@@ -1174,20 +1434,39 @@ fn extract_background(
         }
     }
 
-    // 2. Fallback to `body` / `#app-mount` / `.bg_*` `background-image` / `background` rules
+    // 2. Fallback to `body` / `#app-mount` / `.bg_*` `background-image` / `background` rules. These name different
+    //    elements, so a `background: transparent` that clears one of them (Midnight's `body, #app-mount, .app_*`)
+    //    does not take away the picture another one carries (its `#app-mount .bg_*`): the winner is picked among
+    //    the declarations that carry a picture or a gradient.
     if !bg.is_active() {
-        for key in ["background-image", "background"] {
-            if let Some(raw) = bg_props.get(key) {
-                let expanded = expand_var_expr(raw, vars, &mut HashMap::new(), &mut HashSet::new(), Theme::Darker);
-                if let Some(u) = extract_css_url(&expanded) {
-                    bg.image_url = Some(u);
-                    break;
-                }
-                if let Some(grad) = parse_linear_gradient(&expanded) {
-                    bg.gradient = Some(grad);
-                    break;
-                }
+        let mut best: Option<(&RawDecl, Option<String>, Option<GradientSpec>)> = None;
+        for decl in bg_decls {
+            let expanded = expand_var_expr(
+                &decl.value,
+                vars,
+                &mut HashMap::new(),
+                &mut HashSet::new(),
+                Theme::Darker,
+            );
+            let url = extract_css_url(&expanded);
+            let gradient = url
+                .is_none()
+                .then(|| parse_linear_gradient(&expanded))
+                .flatten();
+            if url.is_none() && gradient.is_none() {
+                continue;
             }
+            let wins = best.as_ref().is_none_or(|(prev, ..)| {
+                (decl.important, decl.specificity, decl.order)
+                    >= (prev.important, prev.specificity, prev.order)
+            });
+            if wins {
+                best = Some((decl, url, gradient));
+            }
+        }
+        if let Some((_, url, gradient)) = best {
+            bg.image_url = url;
+            bg.gradient = gradient;
         }
     }
 
@@ -1247,11 +1526,9 @@ pub fn parse_linear_gradient(input: &str) -> Option<GradientSpec> {
         return None;
     }
 
-    let mut angle_deg = 180.0_f32;
-    let mut stop_start = 0usize;
-    let first = parts[0].trim();
-    if let Some(dir) = first.strip_prefix("to ").or_else(|| first.strip_prefix("TO ")) {
-        angle_deg = match dir.trim().to_ascii_lowercase().as_str() {
+    let first = parts[0].trim().to_ascii_lowercase();
+    let (angle_deg, colors) = if let Some(dir) = first.strip_prefix("to ") {
+        let angle = match dir.trim() {
             "top" => 0.0,
             "top right" | "right top" => 45.0,
             "right" => 90.0,
@@ -1260,45 +1537,56 @@ pub fn parse_linear_gradient(input: &str) -> Option<GradientSpec> {
             "bottom left" | "left bottom" => 225.0,
             "left" => 270.0,
             "top left" | "left top" => 315.0,
-            _ => 180.0,
+            _ => return None,
         };
-        stop_start = 1;
-    } else if matches!(
-        first.to_ascii_lowercase().as_str(),
-        s if s.ends_with("deg") || s.ends_with("rad") || s.ends_with("turn") || s.ends_with("grad")
-    ) && let Some((deg, false)) = eval_numeric(first)
-    {
-        angle_deg = deg;
-        stop_start = 1;
-    }
-
-    let mut raw_stops: Vec<(u32, Option<f32>)> = Vec::new();
-    for part in &parts[stop_start..] {
-        let p = part.trim();
-        if let Some(c) = parse_color(p) {
-            raw_stops.push((c, None));
-            continue;
+        (angle, &parts[1..])
+    } else if first.ends_with("deg") || first.ends_with("rad") || first.ends_with("turn") {
+        let (angle, false) = eval_numeric(&first)? else {
+            return None;
+        };
+        if !angle.is_finite() {
+            return None;
         }
-        // Split trailing percentage (e.g. `#1e1e2e 40%` or `rgba(0,0,0,0.5) 80%`)
-        if let Some(sp) = p.rfind(char::is_whitespace) {
-            let color_str = p[..sp].trim();
-            let pos_str = p[sp..].trim();
-            if let (Some(c), Some((pos, true))) = (parse_color(color_str), eval_numeric(pos_str)) {
-                raw_stops.push((c, Some((pos / 100.0).clamp(0.0, 1.0))));
-            }
-        }
-    }
-
-    if raw_stops.len() < 2 {
+        (angle, &parts[1..])
+    } else {
+        (180.0, parts.as_slice())
+    };
+    if colors.len() < 2 {
         return None;
     }
-    let last = (raw_stops.len() - 1) as f32;
-    let stops: Vec<(u32, f32)> = raw_stops
-        .into_iter()
-        .enumerate()
-        .map(|(i, (c, p))| (c, p.unwrap_or(i as f32 / last)))
-        .collect();
 
+    // CSS stop fix-up: interpolate each run between the surrounding fixed
+    // stops. Invalid colors must not silently change the remaining gradient.
+    let mut stops = Vec::with_capacity(colors.len());
+    let mut anchor = 0;
+    let mut start = 0.0_f32;
+    for (i, part) in colors.iter().enumerate() {
+        let (color, position) = match crate::color::split_ws_top_level(part).as_slice() {
+            [color] => (parse_color(color)?, None),
+            [color, position] => {
+                let (pos, true) = eval_numeric(position)? else {
+                    return None;
+                };
+                if !pos.is_finite() {
+                    return None;
+                }
+                (parse_color(color)?, Some((pos / 100.).clamp(0., 1.)))
+            }
+            _ => return None,
+        };
+        if i == 0 {
+            start = position.unwrap_or(0.);
+        } else if position.is_some() || i == colors.len() - 1 {
+            let end = position.unwrap_or(1.).max(start);
+            let step = (end - start) / (i - anchor) as f32;
+            for (offset, (_, pos)) in stops[anchor + 1..].iter_mut().enumerate() {
+                *pos = start + step * (offset + 1) as f32;
+            }
+            anchor = i;
+            start = end;
+        }
+        stops.push((color, start));
+    }
     Some(GradientSpec { angle_deg, stops })
 }
 
@@ -1464,6 +1752,553 @@ body {
             cv_res.background.blur_px,
             cv_res.background.shading,
             cv_res.tokens.get("--brand-500"),
+        );
+    }
+
+    #[test]
+    fn separated_input_reads_the_border_from_the_message_list() {
+        let css = r#"
+            body { --custom-chatbar: separated; }
+            @container body style(--custom-chatbar: separated) {
+                .chatContent_z_gUBg { border-radius: 0; border: none; }
+                .messagesWrapper_8AE1Qq {
+                    border-radius: 13px;
+                    border: 1px solid #224466;
+                    background-color: #112233;
+                }
+            }
+        "#;
+        let layout = compile_stylesheets(&[PANELS_CSS, css], Theme::Darker)
+            .layout
+            .unwrap();
+        assert_eq!(layout.radius, 13.);
+        assert_eq!(layout.border_width, 1.);
+        assert_eq!(layout.border_color, Some(0x224466ff));
+        assert_eq!(layout.background, Some(0x112233ff));
+        let normal = "body { --custom-chatbar: off; }";
+        let layout = compile_stylesheets(&[PANELS_CSS, css, normal], Theme::Darker)
+            .layout
+            .unwrap();
+        assert_eq!(layout.radius, 16.);
+        assert_eq!(layout.border_width, 2.);
+    }
+
+    #[test]
+    fn gradients_keep_explicit_stops_and_distribute_runs_between_them() {
+        let grad = parse_linear_gradient(
+            "linear-gradient(100grad, #f00 40%, #0f0, #00f 80%, transparent)",
+        )
+        .unwrap();
+        assert_eq!(grad.angle_deg, 90.);
+        assert_eq!(
+            grad.stops,
+            [
+                (0xff0000ff, 0.4),
+                (0x00ff00ff, 0.6),
+                (0x0000ffff, 0.8),
+                (0, 1.)
+            ]
+        );
+        let fade = parse_linear_gradient(
+            "linear-gradient(to right, color-mix(in hsl, #00ff00, transparent 90%) calc(20% + 20%), transparent)",
+        ).unwrap();
+        assert_eq!(fade.stops, [(0x00ff001a, 0.4), (0, 1.)]);
+        let reversed = parse_linear_gradient("linear-gradient(red 80%, blue 50%)").unwrap();
+        assert_eq!(reversed.stops[1].1, 0.8);
+    }
+
+    #[test]
+    fn invalid_gradients_do_not_silently_change_direction_or_drop_stops() {
+        for input in [
+            "linear-gradient(NaNdeg, red, #345)",
+            "linear-gradient(to nowhere, red, blue)",
+            "linear-gradient(90deg, red, invalid, blue)",
+            "linear-gradient(red NaN%, blue)",
+            "linear-gradient(to right, red, blue,)",
+        ] {
+            assert!(parse_linear_gradient(input).is_none(), "{input}");
+        }
+    }
+
+    #[test]
+    fn image_only_home_tile_does_not_become_a_wallpaper() {
+        let options = r#"body {
+            --custom-dms-icon: hide;
+            --custom-dms-background: image;
+            --art: url('https://example.org/icon.png');
+            --dms-background-image-url: var(--art);
+            --dms-background-image-size: contain;
+        }"#;
+        let theme = compile_stylesheets(&[PANELS_CSS, options], Theme::Darker);
+        assert_eq!(
+            theme.layout.unwrap().shell.home_icon,
+            crate::layout::HomeIcon::ImageOnly
+        );
+        assert_eq!(
+            theme.home_fill,
+            Some(super::HomeFill::Image {
+                url: "https://example.org/icon.png".to_owned(),
+                contain: true,
+            })
+        );
+        assert!(!theme.background.is_active());
+        assert!(
+            compile_stylesheets(&[options], Theme::Darker)
+                .home_fill
+                .is_none()
+        );
+        let hide = "body { --custom-dms-background: off; }";
+        let theme = compile_stylesheets(&[PANELS_CSS, options, hide], Theme::Darker);
+        assert_eq!(
+            theme.layout.unwrap().shell.home_icon,
+            crate::layout::HomeIcon::Hidden
+        );
+        assert!(theme.home_fill.is_none());
+    }
+
+    #[test]
+    fn highlighted_edges_follow_the_matching_theme_scope_and_cascade() {
+        let options = r#"
+            :root { --colors: on; --accent-2: #ef9896; --text-2: #e1def5; }
+            @container root style(--colors: on) {
+                .other, .mentioned_SY_P2T:before { background-color: var(--accent-2) !important; }
+                .replying_SY_P2T::before { background-color: var(--text-2); }
+            }
+            .mentioned_SY_P2T::before { background-color: red; }
+            .other .replying_SY_P2T::before { background-color: red; }
+        "#;
+        let shell = compile_stylesheets(&[PANELS_CSS, options], Theme::Darker)
+            .layout
+            .unwrap()
+            .shell;
+        assert_eq!(shell.mention_edge, Some(0xef9896ff));
+        assert_eq!(shell.reply_edge, Some(0xe1def5ff));
+        let disabled = ":root { --colors: off; }";
+        let shell = compile_stylesheets(&[PANELS_CSS, options, disabled], Theme::Darker)
+            .layout
+            .unwrap()
+            .shell;
+        assert_eq!(shell.mention_edge, Some(0xff0000ff));
+        assert_eq!(shell.reply_edge, None);
+    }
+
+    #[test]
+    fn only_explicit_standard_and_bundled_dm_icons_get_tints() {
+        let theme = r#"body {
+            --custom-dms-icon: off;
+            --accent: #334455;
+            --dms-icon-color-before: var(--accent);
+            --dms-icon-color-after: #fed;
+        }"#;
+        let shell = |extra: &str| {
+            compile_stylesheets(&[PANELS_CSS, theme, extra], Theme::Darker)
+                .layout
+                .unwrap()
+                .shell
+        };
+        let normal = shell("");
+        assert_eq!(normal.home_color, Some(0x334455ff));
+        assert_eq!(normal.home_selected, Some(0xffeeddff));
+        let unsupported =
+            shell("body { --custom-dms-icon: custom; --dms-icon-svg-url: url(other.svg); }");
+        assert_eq!(unsupported.home_icon, crate::layout::HomeIcon::Standard);
+        assert_eq!(
+            (unsupported.home_color, unsupported.home_selected),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn an_explicit_body_variable_takes_precedence_over_an_inherited_root_value() {
+        let preset = ":root { --border-hover: #333 !important; --gap: 14px; }";
+        let body = "body { --border-hover: #ff1155; --gap: 8px; }";
+        let parse = |extra: &str| {
+            compile_stylesheets(&[PANELS_CSS, body, preset, extra], Theme::Darker)
+                .layout
+                .unwrap()
+        };
+        let layout = parse("");
+        assert_eq!(layout.gap, 8.);
+        assert_eq!(layout.shell.border_hover, Some(0xff1155ff));
+        assert_eq!(
+            parse("body.theme-dark {--border-hover:#123;} body {--border-hover:#abc;}")
+                .shell
+                .border_hover,
+            Some(0x112233ff)
+        );
+        assert_eq!(
+            parse("body.theme-dark {--border-hover:#123;} body {--border-hover:#abc!important;}")
+                .shell
+                .border_hover,
+            Some(0xaabbccff)
+        );
+        assert_eq!(
+            parse("body {--border-hover:#123!important;} #app-mount {--border-hover:#def;}")
+                .shell
+                .border_hover,
+            Some(0xddeeffff)
+        );
+        assert_eq!(
+            parse(":root,body {--border-hover:#123;} body {--border-hover:#abc;}")
+                .shell
+                .border_hover,
+            Some(0xaabbccff)
+        );
+    }
+
+    #[test]
+    fn rows_follow_scoped_hover_margins_and_the_animation_setting() {
+        let rules = r#"
+        body {
+            --animations: on;
+            --list-item-transition: .18s ease-in;
+            --border-hover-transition: 120ms linear;
+            --edge: #abc;
+            --border-hover: var(--edge);
+        }
+        @container body style(--animations: on) {
+            .wrapper_TNyK-N:hover .link_TNyK-N,
+            .side_6zZYhF .item_6zZYhF:hover { margin-left: var(--gap); }
+            .container_J1Adu_:hover, .channel_zln_tS:hover { margin-left: 18px; }
+            .unread_TNyK-N { margin-left: -4px; }
+            .wrapper_TNyK-N:hover .unread_TNyK-N { margin-left: 4px; }
+            .typeThread_TNyK-N .unread_TNyK-N { margin-left: -8px; }
+            .wrapper_TNyK-N.typeThread_TNyK-N:hover .unread_TNyK-N { margin-left: 0px; }
+        }
+        .unrelated .wrapper_TNyK-N:hover .link_TNyK-N { margin-left: 30px !important; }
+        .other .channel_zln_tS:hover { margin-left: 25px; }
+        "#;
+        let load = |extra: &str| {
+            compile_stylesheets(&[PANELS_CSS, rules, extra], Theme::Darker)
+                .layout
+                .unwrap()
+                .shell
+        };
+        let enabled = load("");
+        assert_eq!(enabled.border_hover, Some(0xaabbccff));
+        assert_eq!(enabled.border_transition.ms, 120.);
+        let hover = enabled.list_hover.unwrap();
+        assert_eq!(hover.transition.ms, 180.);
+        assert_eq!(hover.channel, Some(10.));
+        assert_eq!(hover.setting, Some(10.));
+        assert_eq!(hover.member, Some(18.));
+        assert_eq!(hover.dm, Some(18.));
+        assert_eq!(hover.unread, Some([-4., 4.]));
+        assert_eq!(hover.thread_unread, Some([-8., 0.]));
+        assert!(load("body { --animations: off; }").list_hover.is_none());
+        assert_eq!(
+            load(".channel_zln_tS:hover { margin-left: 20px; }")
+                .list_hover
+                .unwrap()
+                .dm,
+            Some(20.)
+        );
+        assert!(
+            compile_stylesheets(&[rules], Theme::Darker)
+                .layout
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn plugin_switches_need_both_active_track_and_thumb_rules() {
+        let css = r#"
+        :root { --colors: on; --accent-2: #ffaacc; }
+        @container root style(--colors: on) {
+            .vc-switch-container { background-color: #333 !important; }
+            .vc-switch-container.vc-switch-checked { background-color: var(--accent-2) !important; }
+            .vc-switch-container .vc-switch-slider > svg > path { fill: #555; }
+            .vc-switch-container .vc-switch-slider rect[fill='white'] { fill: #ddd; }
+            .vc-switch-container.vc-switch-checked .vc-switch-slider rect[fill="white"] { fill: #111; }
+        }
+        "#;
+        let palette = |extra: &str| {
+            compile_stylesheets(&[PANELS_CSS, css, extra], Theme::Darker)
+                .layout
+                .unwrap()
+                .shell
+                .plugin_switch
+        };
+        let switch = palette("").unwrap();
+        assert_eq!(switch.track, [0x333333ff, 0xffaaccff]);
+        assert_eq!(switch.thumb, [0xddddddff, 0x111111ff]);
+        assert!(palette(":root { --colors: off; }").is_none());
+        let one_rule = ".vc-switch-container { background-color: #333; }";
+        assert!(
+            compile_stylesheets(&[PANELS_CSS, one_rule], Theme::Darker)
+                .layout
+                .unwrap()
+                .shell
+                .plugin_switch
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn panel_blur_uses_only_selected_popups_and_preserves_the_alpha() {
+        let rules = r#"
+        body { --panel-blur:on; --blur-amount:12px; --bg-floating:#12345688; }
+        @container body style(--panel-blur: on) {
+            .menu_M3qk4j, .tooltip_3_v8qp, .contentWrapper_58b0l2, .autocomplete_rg6La1,
+            .messagesPopoutWrap_6bgemo, .container_cbVzxY, .popover_DpHsW6.popover_DpHsW6 { background:var(--bg-floating); }
+            .menu_M3qk4j { background-color:#18233088; }
+            .other .tooltip_3_v8qp { background:#999 !important; }
+        }
+        .embedFull_XyW1ZT { border-radius: var(--radius-md); }
+        "#;
+        let load = |extra: &str| {
+            compile_stylesheets(&[PANELS_CSS, rules, extra], Theme::Darker)
+                .layout
+                .unwrap()
+                .shell
+        };
+        let shell = load("");
+        let surfaces = shell.popups.unwrap();
+        assert_eq!(surfaces.blur_px, 12.);
+        assert_eq!(surfaces.menu, Some(0x18233088));
+        for actual in [
+            surfaces.picker,
+            surfaces.tooltip,
+            surfaces.autocomplete,
+            surfaces.inbox,
+            surfaces.toolbar,
+            surfaces.suggestions,
+        ] {
+            assert_eq!(actual, Some(0x12345688));
+        }
+        assert_eq!(shell.embed_radius, Some(12.));
+        assert!(load("body { --panel-blur:off; }").popups.is_none());
+        assert_eq!(
+            load("body { --blur-amount:10000px; }")
+                .popups
+                .unwrap()
+                .blur_px,
+            64.
+        );
+        assert_eq!(
+            load("body { --blur-amount:0px; }").popups.unwrap().blur_px,
+            0.
+        );
+        assert_eq!(
+            load(".menu_M3qk4j { background: #111 !important; }")
+                .popups
+                .unwrap()
+                .menu,
+            Some(0x111111ff)
+        );
+        assert!(
+            compile_stylesheets(&[rules], Theme::Darker)
+                .layout
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn the_selector_sample_never_splits_a_multibyte_name() {
+        let sheet = format!(".{}üğüşiçö {{ margin-left: 18px; }}", "a".repeat(67));
+        let parsed = compile_stylesheets(&[&sheet], Theme::Darker);
+        assert!(parsed.diagnostics.unsupported_samples[0].ends_with("..."));
+    }
+
+    #[test]
+    fn panel_title_and_divider_options_use_resolved_values_and_safe_defaults() {
+        use crate::layout::TitlePosition;
+
+        let options = r#"
+            body {
+                --location: left;
+                --top-bar-button-position: off;
+                --top-bar-title-position: var(--location);
+                --subtle-top-bar-title: on;
+                --divider-thickness: calc(var(--gap) - 6px);
+            }
+        "#;
+        let shell = |css: &str| {
+            compile_stylesheets(&[PANELS_CSS, options, css], Theme::Darker)
+                .layout
+                .unwrap()
+                .shell
+        };
+        let left = shell("");
+        assert!(!left.chat_header_bar);
+        assert_eq!(left.title_position, TitlePosition::Left);
+        assert!(left.subtle_title);
+        assert_eq!(left.divider_thickness, Some(4.));
+        let hidden = shell("body { --top-bar-title-position: hide; --divider-thickness: 100px; }");
+        assert_eq!(hidden.title_position, TitlePosition::Hidden);
+        assert_eq!(hidden.divider_thickness, Some(8.));
+        let reset = shell(
+            "body { --top-bar-title-position: off; --subtle-top-bar-title: off; --divider-thickness: 50%; }",
+        );
+        assert_eq!(reset.title_position, TitlePosition::Center);
+        assert!(!reset.subtle_title);
+        assert_eq!(reset.divider_thickness, None);
+        assert!(
+            compile_stylesheets(&[options], Theme::Darker)
+                .layout
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn panel_options_follow_the_cascade_and_ignore_unknown_masks() {
+        let options = r#"
+            body {
+                --custom-window-controls: on;
+                --window-control-size: 14px;
+                --idle: #ffaa00;
+                --online: #00dd44;
+                --dnd: #cc3344;
+                --top-bar-height: var(--gap);
+                --top-bar-button-position: titlebar;
+                --custom-chatbar: separated;
+                --chatbar-height: 47px;
+                --custom-dms-icon: custom;
+                --dms-icon-svg-url: url('https://refact0r.github.io/midnight-discord/assets/Font_Awesome_5_solid_moon.svg');
+                --dms-icon-svg-size: 90%;
+                --dms-icon-color-before: var(--online);
+            }
+        "#;
+        let resolved = compile_stylesheets(&[PANELS_CSS, options], Theme::Darker);
+        let shell = resolved.layout.unwrap().shell;
+        assert!(shell.chat_header_bar);
+        assert_eq!(shell.top_gap, Some(10.));
+        assert_eq!(shell.control_size, Some(14.));
+        assert_eq!(
+            shell.control_colors,
+            [Some(0xffaa00ff), Some(0x00dd44ff), Some(0xcc3344ff)]
+        );
+        assert_eq!(shell.home_icon, crate::layout::HomeIcon::Moon);
+        assert_eq!(shell.home_color, Some(0x00dd44ff));
+        assert!((shell.home_size.unwrap() - 23.4).abs() < 0.01);
+        assert!(shell.separate_input);
+        assert_eq!(shell.input_height, Some(47.));
+        let override_css = r#"body {
+            --custom-window-controls: off;
+            --custom-chatbar: off;
+            --chatbar-height: 4000px;
+            --dms-icon-svg-url: url(unknown.svg);
+            --top-bar-button-position: off;
+        }"#;
+        let resolved = compile_stylesheets(&[PANELS_CSS, options, override_css], Theme::Darker);
+        let shell = resolved.layout.unwrap().shell;
+        assert!(!shell.chat_header_bar && !shell.separate_input);
+        assert!(shell.control_size.is_none());
+        assert_eq!(shell.input_height, Some(80.));
+        assert_eq!(shell.home_icon, crate::layout::HomeIcon::Standard);
+        assert!(
+            compile_stylesheets(&[options], Theme::Darker)
+                .layout
+                .is_none()
+        );
+    }
+
+    /// The floating-panel pattern of Midnight's `main.css` and `user-panel.css`: a panel rule listing the main
+    /// window's boxes among other selectors, margins in `var(--gap)`, a toggle declared with `@property`.
+    const PANELS_CSS: &str = r#"
+@property --small-user-panel { syntax: 'off | on'; inherits: false; initial-value: off; }
+body {
+    --gap: 10px;
+    --border-thickness: 2px;
+    --border-subtle: #ff0000;
+}
+.container_rhYbEd > .toolbar_rhYbEd,
+.guilds_pog62O,
+.sidebarList_pog62O,
+.chatContent_z_gUBg,
+.container_86es0b {
+    background-color: var(--background-base-lower);
+    border-radius: var(--radius-lg);
+    border: var(--border-thickness) solid var(--border-subtle);
+    &:hover { border-color: #00ff00; }
+}
+.guilds_pog62O:hover { margin-right: 99px; }
+.sidebar_pog62O { margin: 0 var(--gap) var(--gap) var(--gap); }
+.guilds_pog62O {
+    margin-bottom: calc(var(--custom-app-panels-height, 0) + var(--gap));
+    margin-right: var(--gap);
+}
+.container_86es0b { margin-left: var(--gap); }
+@container body style(--small-user-panel: on) {
+    .guilds_pog62O { margin-bottom: 0; }
+}
+"#;
+
+    #[test]
+    fn panel_rules_give_the_floating_layout() {
+        let res = compile_stylesheets(&[PANELS_CSS], Theme::Darker);
+        let layout = res.layout.expect("layout");
+        assert_eq!(layout.gap, 10.);
+        // `--radius-lg` is the official client's 16px when the theme leaves it alone.
+        assert_eq!(layout.radius, 16.);
+        assert_eq!(layout.border_width, 2.);
+        assert_eq!(layout.border_color, Some(0xff00_00ff));
+        assert_eq!(
+            layout.background,
+            Some(Theme::Darker.color("--background-base-lower"))
+        );
+        // `@property`'s `off` keeps the server list above the user panel.
+        assert!(!layout.rail_full_height);
+
+        let small = format!("{PANELS_CSS}\nbody {{ --small-user-panel: on; }}");
+        let res = compile_stylesheets(&[&small], Theme::Darker);
+        assert!(res.layout.expect("layout").rail_full_height);
+    }
+
+    #[test]
+    fn no_layout_without_space_between_panels() {
+        assert_eq!(compile_stylesheets(&[], Theme::Darker).layout, None);
+        let css = r#"
+.chatContent_z_gUBg { border-radius: 8px; border: 1px solid red; }
+.guilds_pog62O.extra_x { margin-right: 12px; }
+.wrapper .guilds_pog62O { margin-right: 12px; }
+.guilds_pog62O + div { margin-right: 12px; }
+"#;
+        assert_eq!(compile_stylesheets(&[css], Theme::Darker).layout, None);
+        let scoped = "#app-mount .theme-dark .guilds_pog62O { margin-right: var(--space-8); }";
+        assert_eq!(
+            compile_stylesheets(&[scoped], Theme::Darker)
+                .layout
+                .map(|l| l.gap),
+            Some(8.)
+        );
+    }
+
+    #[test]
+    fn property_initial_value_switches_container_blocks() {
+        let css = r#"
+@property --colors { syntax: 'off | on'; inherits: false; initial-value: on; }
+@container root style(--colors: on) {
+    .theme-dark { --background-brand: #123456; }
+}
+"#;
+        let res = compile_stylesheets(&[css], Theme::Darker);
+        assert_eq!(res.tokens.get("--background-brand"), Some(&0x1234_56ff));
+        let off = format!("{css}\n:root {{ --colors: off; }}");
+        let res = compile_stylesheets(&[&off], Theme::Darker);
+        assert_ne!(res.tokens.get("--background-brand"), Some(&0x1234_56ff));
+    }
+
+    #[test]
+    fn a_transparent_root_background_does_not_hide_the_wallpaper_layer() {
+        // Midnight's `background-image.css` and the end of its `main.css`.
+        let css = r#"
+body { --background-image: on; --background-image-url: url('https://example.com/iceland.jpg'); }
+@container body style(--background-image: on) {
+    #app-mount .bg_Fd0FEH { background: var(--background-image-url); background-size: cover; }
+}
+.app_QbT-Jy, #app-mount, body { background: transparent !important; }
+"#;
+        let res = compile_stylesheets(&[css], Theme::Darker);
+        assert_eq!(
+            res.background.image_url.as_deref(),
+            Some("https://example.com/iceland.jpg")
+        );
+        let off = css.replacen("--background-image: on", "--background-image: off", 1);
+        assert!(
+            !compile_stylesheets(&[&off], Theme::Darker)
+                .background
+                .is_active()
         );
     }
 }

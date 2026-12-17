@@ -116,7 +116,92 @@ fn group(title: &'static str) -> Div {
     div().flex().flex_col().gap(px(8.)).child(label(title))
 }
 
+#[derive(Clone, Copy)]
+enum EditableTile {
+    Avatar,
+    Decoration,
+    Banner,
+}
+
 impl Root {
+    // The three square image controls share module 930349's overlay.
+    // A removal appears on hover. A reset to the main profile stays visible.
+    fn profile_tile_button(
+        &self,
+        target: EditableTile,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<Div>> {
+        let (id, button, group, reset, restore, remove) = match target {
+            EditableTile::Avatar => (
+                "profile-editor-avatar-delete",
+                "profile-editor-avatar-delete-button",
+                "profile-editor-tile-avatar-group",
+                self.profile_editor_avatar_affordance()?,
+                "Y0mxy1",
+                "twB3fz",
+            ),
+            EditableTile::Decoration => (
+                "profile-editor-decoration-delete",
+                "profile-editor-decoration-delete-button",
+                "profile-editor-tile-decoration-group",
+                self.profile_editor_decoration_affordance()?,
+                "pJsnPf",
+                "2U4Bga",
+            ),
+            EditableTile::Banner => (
+                "profile-editor-banner-delete",
+                "profile-editor-banner-delete-button",
+                "profile-editor-tile-banner-group",
+                self.profile_editor_banner_affordance()?,
+                "jHlJNS",
+                "tT9n7D",
+            ),
+        };
+        let (glyph, tip, label) = if reset {
+            ("clips_retry", dc_intl::t("wgIPss"), dc_intl::t(restore))
+        } else {
+            ("clips_trash", dc_intl::t("N86XcP"), dc_intl::t(remove))
+        };
+        let control = crate::ui::keyboard::ring_when_focused(div().id(button))
+            .focusable()
+            .tab_index(0)
+            .aria_label(label)
+            .size(px(28.))
+            .rounded_full()
+            .bg(color("--control-overlay-secondary-background-default"))
+            .hover(|style| style.bg(color("--control-overlay-secondary-background-hover")))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(icon(glyph, 16., "--control-overlay-secondary-text-default"))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                match target {
+                    EditableTile::Avatar => this.profile_editor_drop_avatar(cx),
+                    EditableTile::Decoration => this.profile_editor_drop_decoration(cx),
+                    EditableTile::Banner => this.profile_editor_drop_banner(cx),
+                }
+            }));
+        Some(
+            self.with_tip(
+                id,
+                crate::ui::tooltip::Tip::text(tip, crate::ui::tooltip::Side::Top),
+                control,
+                cx,
+            )
+            .absolute()
+            .top(px(4.))
+            .right(px(4.))
+            .when(!reset, |button| {
+                button
+                    .opacity(0.)
+                    .group_hover(group, |style| style.opacity(1.))
+                    .in_focus(|style| style.opacity(1.))
+            }),
+        )
+    }
+
     pub(super) fn profile_editor_panel(
         &mut self,
         user: &User,
@@ -289,14 +374,9 @@ impl Root {
         .then(|| avatar_image.clone())
         .flatten();
         let banner = self.profile_editor_banner_color(open, user);
-        let effect = open
-            .pending
-            .profile_effect
-            .unwrap_or(open.saved.equipped.profile_effect);
-        let frame = open
-            .pending
-            .profile_frame
-            .unwrap_or(open.saved.equipped.profile_frame);
+        let equipped = open.preview_equipped();
+        let effect = equipped.profile_effect;
+        let frame = equipped.profile_frame;
         let premium = self.profile_editor_premium();
         let guild_mode = open.guild.is_some();
         let theme_pending = open
@@ -333,47 +413,7 @@ impl Root {
                         .map(|image| img(image).size(px(72.)).rounded_full()),
                 ),
         );
-        // Module 487233's affordance on the tile of module 930349: `deleteButtonWrapper_HhFoZE` 4px from the top and
-        // the end, shown on hover (`resetButton_HhFoZE`: always), an `sm` `overlay-secondary` icon button with the
-        // trash (Remove) or retry (Reset to Default) icon and that tooltip.
-        let affordance = self.profile_editor_avatar_affordance().map(|reset| {
-            let (glyph, tip, label) = if reset {
-                ("clips_retry", dc_intl::t("wgIPss"), dc_intl::t("Y0mxy1"))
-            } else {
-                ("clips_trash", dc_intl::t("N86XcP"), dc_intl::t("twB3fz"))
-            };
-            self.with_tip(
-                "profile-editor-avatar-delete",
-                crate::ui::tooltip::Tip::text(tip, crate::ui::tooltip::Side::Top),
-                div()
-                    .id("profile-editor-avatar-delete-button")
-                    .aria_label(label)
-                    .size(px(28.))
-                    .rounded_full()
-                    .bg(color("--control-overlay-secondary-background-default"))
-                    .hover(|style| style.bg(color("--control-overlay-secondary-background-hover")))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon(glyph, 16., "--control-overlay-secondary-text-default"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.profile_editor_drop_avatar(cx);
-                    })),
-                cx,
-            )
-            .absolute()
-            .top(px(4.))
-            .right(px(4.))
-            .when(!reset, |button| {
-                button
-                    .opacity(0.)
-                    .group_hover("profile-editor-tile-avatar-group", |style| {
-                        style.opacity(1.)
-                    })
-            })
-        });
+        let affordance = self.profile_tile_button(EditableTile::Avatar, cx);
         let avatar_tile = tile("profile-editor-tile-avatar", 100., 100.)
             .group("profile-editor-tile-avatar-group")
             .flex()
@@ -384,46 +424,7 @@ impl Root {
             .on_click(cx.listener(|this, _, _, cx| {
                 this.profile_editor_pick_image(super::upload::Target::Avatar, cx);
             }));
-        // Module 999618 on tile 930349: avatar decoration reset/remove affordance (`pJsnPf`,
-        // `2U4Bga`, `7v0T9P`, `HykynS`, `3Xph0/`, `SZPJG4`, `K77yQe`, `wgIPss`, `N86XcP`).
-        let deco_affordance = self.profile_editor_decoration_affordance().map(|reset| {
-            let (glyph, tip, label) = if reset {
-                ("clips_retry", dc_intl::t("wgIPss"), dc_intl::t("pJsnPf"))
-            } else {
-                ("clips_trash", dc_intl::t("N86XcP"), dc_intl::t("2U4Bga"))
-            };
-            self.with_tip(
-                "profile-editor-decoration-delete",
-                crate::ui::tooltip::Tip::text(tip, crate::ui::tooltip::Side::Top),
-                div()
-                    .id("profile-editor-decoration-delete-button")
-                    .aria_label(label)
-                    .size(px(28.))
-                    .rounded_full()
-                    .bg(color("--control-overlay-secondary-background-default"))
-                    .hover(|style| style.bg(color("--control-overlay-secondary-background-hover")))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon(glyph, 16., "--control-overlay-secondary-text-default"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.profile_editor_drop_decoration(cx);
-                    })),
-                cx,
-            )
-            .absolute()
-            .top(px(4.))
-            .right(px(4.))
-            .when(!reset, |button| {
-                button
-                    .opacity(0.)
-                    .group_hover("profile-editor-tile-decoration-group", |style| {
-                        style.opacity(1.)
-                    })
-            })
-        });
+        let deco_affordance = self.profile_tile_button(EditableTile::Decoration, cx);
         let deco_a11y = if user.avatar_decoration.is_some() {
             dc_intl::t("HykynS")
         } else {
@@ -654,6 +655,8 @@ impl Root {
 
         // `nG`: the banner over the profile's colour; the add badge while there is no picture.
         let banner_picture = tile("profile-editor-tile-banner-image", 100., 100.)
+            .group("profile-editor-tile-banner-group")
+            .aria_label(dc_intl::t("W86r+Q"))
             .bg(rgba((banner << 8) | 0xff))
             .flex()
             .items_center()
@@ -665,6 +668,15 @@ impl Root {
                     .object_fit(gpui::ObjectFit::Cover)
             }))
             .children(banner_image.is_none().then(plus_badge))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(color("--opacity-black-40"))
+                    .opacity(0.)
+                    .group_hover("profile-editor-tile-banner-group", |s| s.opacity(1.)),
+            )
+            .children(self.profile_tile_button(EditableTile::Banner, cx))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.profile_editor_pick_image(super::upload::Target::Banner, cx);
             }));

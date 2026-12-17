@@ -24,11 +24,11 @@ pub(crate) fn format_request_date(raw: &str) -> Option<String> {
 }
 
 pub(crate) fn sort_pending(
-    list: &mut [(User, u64)],
+    list: &mut [(&User, u64)],
     since_by_user: &HashMap<dc_state::Id, String>,
     incoming_kind: u64,
 ) {
-    list.sort_by_key(|(user, kind)| {
+    list.sort_by_cached_key(|(user, kind)| {
         let ts = since_by_user
             .get(&user.id)
             .and_then(|s| parse_since_ms(s))
@@ -55,11 +55,8 @@ mod tests {
 
     #[test]
     fn sorts_pending_requests_by_descending_since_timestamp() {
-        let mut list = vec![
-            (user(1, "older"), 3),
-            (user(2, "newest"), 4),
-            (user(3, "middle"), 3),
-        ];
+        let users = [user(1, "older"), user(2, "newest"), user(3, "middle")];
+        let mut list = [(&users[0], 3), (&users[1], 4), (&users[2], 3)];
         let mut since = HashMap::new();
         since.insert(1, "2026-01-01T10:00:00Z".to_owned());
         since.insert(2, "2026-03-10T15:30:00Z".to_owned());

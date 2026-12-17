@@ -791,8 +791,8 @@ impl Root {
                 color("--text-default").into(),
                 color("--input-placeholder-text-default").into(),
             );
-            let mut editor = Editor::new(style, cx);
-            editor.set_single_line(true);
+            let mut editor = Editor::search(style, cx);
+            editor.set_keeps_text(true);
             editor.set_placeholder(dc_intl::t!("fBRUk1").to_owned());
             editor
         });
@@ -838,8 +838,8 @@ impl Root {
                 color("--text-default").into(),
                 color("--input-placeholder-text-default").into(),
             );
-            let mut editor = Editor::new(style, cx);
-            editor.set_single_line(true);
+            let mut editor = Editor::search(style, cx);
+            editor.set_keeps_text(true);
             editor.set_placeholder(dc_intl::t!("5h0QOP").to_owned());
             editor
         });

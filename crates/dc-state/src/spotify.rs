@@ -319,6 +319,32 @@ const START_JITTER_MS: i64 = 1_500;
 pub const LISTEN_ALONG_GRACE_MS: u64 = 5 * 60 * 1000;
 /// `U` of module 655116: speaking this long in a voice channel while Spotify plays pauses it.
 pub const AUTO_PAUSE_MS: u64 = 30 * 1000;
+/// Delay before pausing local playback after the host's Spotify activity disappears near the host's track end.
+pub const HOST_PAUSE_DELAY_MS: i64 = 3_000;
+/// Delay before pausing local playback after the host's Spotify activity disappears mid-track.
+pub const HOST_PAUSE_MIDTRACK_DELAY_MS: i64 = 1_000;
+/// Settle window after a sync command finishes to ignore stale previous-track dealer frames.
+pub const STARTING_SETTLE_MS: i64 = 1_500;
+/// Upper bound spent in `SyncPhase::Starting` before normal divergence detection resumes.
+pub const STARTING_TIMEOUT_MS: i64 = 12_000;
+/// Same-track host start shift smaller than this is treated as presence clock jitter.
+pub const SAME_TRACK_SEEK_JITTER_MS: i64 = 750;
+/// Window before `host_end_ms` where end-of-track stop/autoplay enters `AwaitingNextTrack`.
+pub const TRACK_END_LEAD_MS: i64 = 4_000;
+/// Window after `host_end_ms` to tolerate autoplay/stop while awaiting the host's next presence update.
+pub const TRACK_END_TAIL_MS: i64 = 12_000;
+/// Drift within this bound is considered in sync without seeking.
+pub const DRIFT_DEADBAND_MS: i64 = 600;
+/// Above this drift magnitude we surface `Drifted` + Re-sync button rather than fighting a user scrub.
+pub const DRIFT_AUTO_SEEK_MAX_MS: i64 = 8_000;
+/// Large drift allowed to auto-seek even after `MAX_AUTO_SEEKS_PER_TRACK`.
+pub const DRIFT_LARGE_AUTO_SEEK_MS: i64 = 3_000;
+/// Minimum interval between automatic drift correction seeks.
+pub const DRIFT_COOLDOWN_MS: i64 = 12_000;
+/// Do not auto-seek when fewer than this many ms remain in the track.
+pub const DRIFT_MIN_REMAINING_MS: i64 = 12_000;
+/// Maximum small automatic drift seeks per track before requiring large drift or manual Re-sync.
+pub const MAX_AUTO_SEEKS_PER_TRACK: u8 = 2;
 /// Margin kept before the end of a track when clamping target `position_ms`.
 pub const POSITION_END_MARGIN_MS: i64 = 500;
 
@@ -334,6 +360,21 @@ fn parse_timestamp(value: &Value) -> Option<i64> {
     value
         .as_i64()
         .or_else(|| value.as_str()?.trim().parse::<i64>().ok())
+}
+
+fn is_local_spotify_activity(activity: &Value) -> bool {
+    let missing_sync = activity["sync_id"]
+        .as_str()
+        .is_none_or(|s| s.trim().is_empty());
+    let local_flag = activity["is_local"] == true || activity["metadata"]["is_local"] == true;
+    missing_sync || local_flag
+}
+
+fn format_artist_text(activity: &Value) -> String {
+    activity["state"]
+        .as_str()
+        .map(|s| s.replace("; ", ", "))
+        .unwrap_or_default()
 }
 
 /// `I.length > 128 ? I.substring(0, 125) + "..." : I`, counted in UTF-16 units like the JS string.
@@ -354,41 +395,140 @@ fn truncate_details(name: &str) -> String {
     cut
 }
 
-/// `r` of module 655116 (`{userId, partyId, trackId, startTime}`), with the account it plays on, the host's track
-/// end (for the player probe) and the guild the host's presence came from (for the member subscription).
+/// Privacy-safe transient issue surfaced while a Listen Along session reconnects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncIssue {
+    SocketDisconnected,
+    RateLimited,
+    DeviceUnavailable,
+    Transport,
+}
+
+/// Explicit state machine phase for an active Listen Along session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SyncPhase {
+    /// Waiting for an issued play/switch command to settle without firing `UserDiverged`.
+    Starting { generation: u64, deadline_ms: i64 },
+    /// Following the host within tolerance.
+    Synced,
+    /// Large unexplained listener offset (`|drift| > 8s`); offers one-click Re-sync without seek loops.
+    Drifted { drift_ms: i64 },
+    /// Near `host_end_ms` (`[-4s, +12s]`); tolerates end-of-track stop and Autoplay without ending sync.
+    AwaitingNextTrack { until_ms: i64 },
+    /// Host is playing a local Spotify file (`is_local` or missing `sync_id`).
+    HostLocalFile,
+    /// Host's Spotify activity disappeared; pauses locally after 3s and expires after 5 minutes.
+    HostPaused {
+        since_ms: i64,
+        offline: bool,
+        paused_locally: bool,
+    },
+    /// Listener manually paused or changed track mid-song (5s grace before stopping sync).
+    UserDiverged { until_ms: i64 },
+    /// Transport/device/rate-limit interruption awaiting automatic retry or reconnect.
+    Reconnecting {
+        reason: SyncIssue,
+        retry_at_ms: Option<i64>,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyncingWith {
     pub user_id: Id,
+    pub account_id: String,
     pub party_id: String,
     pub track_id: String,
+    pub resource: Resource,
     pub start_time: i64,
-    pub account_id: String,
+    pub host_start_ms: i64,
     pub host_end_ms: Option<i64>,
+    pub track_name: String,
+    pub artist_text: String,
     pub host_guild_id: Option<Id>,
+    pub prior_repeat: Option<String>,
+    pub generation: u64,
+    pub phase: SyncPhase,
+    pub last_drift_ms: Option<i64>,
+    pub auto_seeks_on_track: u8,
+    pub last_auto_seek_ms: Option<i64>,
+    pub host_ahead_bias_ms: i64,
+    prev_track_id: Option<String>,
+    settle_until_ms: Option<i64>,
+    /// Set while `Reconnecting` waits for an active device: the next active device retries once.
+    device_lost: bool,
+    /// Until when a sync play or seek of this session is in flight: closed-loop drift checks wait for its
+    /// verified result instead of issuing a competing seek that would abort it.
+    command_until_ms: Option<i64>,
 }
 
-/// What ending a listen-along leaves to do (`es` of module 655116).
+impl SyncingWith {
+    pub fn duration_ms(&self) -> Option<i64> {
+        self.host_end_ms
+            .map(|end| end.saturating_sub(self.host_start_ms))
+            .filter(|dur| *dur > 0)
+    }
+
+    pub fn is_starting(&self, now_ms: i64) -> bool {
+        matches!(self.phase, SyncPhase::Starting { deadline_ms, .. } if now_ms < deadline_ms)
+    }
+
+    pub fn is_host_paused_locally(&self) -> bool {
+        matches!(
+            self.phase,
+            SyncPhase::HostPaused {
+                paused_locally: true,
+                ..
+            }
+        )
+    }
+}
+
+/// Follow-up work after explicitly stopping or timing out a Listen Along session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StopAction {
-    /// The account whose session ended: its in-flight sync command is dropped.
-    pub account_id: String,
-    /// The active account, when its player is still on the shared track: it is paused.
     pub pause_account: Option<String>,
+    pub restore_repeat: Option<(String, String)>,
     pub host_guild_id: Option<Id>,
     pub host_user_id: Id,
+}
+
+/// Live-recomputable seek plan for same-track host seeks and closed-loop drift corrections.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeekPlan {
+    pub account_id: String,
+    pub device_id: String,
+    pub track_id: String,
+    pub position_ms: i64,
+    pub host_start_ms: i64,
+    pub host_end_ms: Option<i64>,
+    pub host_ahead_bias_ms: i64,
+    pub generation: u64,
 }
 
 /// What the host's presence asks of a listen-along (`syncWith(PresenceStore)` of module 655116).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SyncStep {
-    /// Not syncing, no active device, not the host, or nothing changed.
+    /// Not the host, partial update lacking activities, or nothing changed.
     Nothing,
-    /// The host's track or its start moved: play it at the host's position (`ea`).
+    /// The host's track moved (or local player must resume): play it at the host's position.
     Replay(Play),
-    /// The host has no Spotify activity: the five-minute timer (`j`) restarts.
-    HostGone,
-    /// The host's activity is there: the five-minute timer stops; the party may have moved.
+    /// Same track seeked by at least `SAME_TRACK_SEEK_JITTER_MS` while listener already plays it.
+    Seek(SeekPlan),
+    /// Host is playing a local file that cannot be synced over Web API.
+    HostLocalFile,
+    /// The host has no Spotify activity: pause locally after 3s and end after 5 minutes unless it returns.
+    HostGone { offline: bool },
+    /// The host's activity is there again on the same track/start: cancel grace timer.
     HostBack,
+}
+
+/// Result of closed-loop drift inspection against an observed local playback position.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DriftAction {
+    None,
+    Synced { drift_ms: i64 },
+    Seek(SeekPlan),
+    Drifted { drift_ms: i64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -450,6 +590,21 @@ impl Play {
     }
 }
 
+impl SeekPlan {
+    /// Recomputes a fresh clamped target `position_ms` at `server_now_ms` plus `lead_ms`.
+    pub fn live_position_ms(&self, server_now_ms: i64, lead_ms: i64) -> i64 {
+        let raw = server_now_ms
+            .saturating_sub(self.host_start_ms)
+            .saturating_add(self.host_ahead_bias_ms)
+            .saturating_add(lead_ms);
+        let duration = self
+            .host_end_ms
+            .map(|end| end.saturating_sub(self.host_start_ms))
+            .filter(|dur| *dur > 0);
+        clamp_position(raw, duration)
+    }
+}
+
 fn component(value: &str) -> String {
     use std::fmt::Write;
     let mut result = String::new();
@@ -492,15 +647,13 @@ pub struct SpotifyStore {
     player_order: Vec<String>,
     last_played_track: Option<String>,
     syncing: Option<SyncingWith>,
+    next_generation: u64,
     protocol_registered: bool,
     /// `W` of module 655116: the account whose player state is cleared at this time (the track's end plus `G`).
     track_end: Option<(String, i64)>,
     last_snapshot: Option<PlayerSnapshot>,
-    /// `Y` of module 655116: the account whose player state cleared it, and when the listen-along ends.
-    stop_at: Option<(String, i64)>,
-    /// `j` of module 655116: the host it waits for, and when the listen-along ends unless their activity comes
-    /// back. It only ends a session that still listens to that host (`r.userId === e`).
-    host_gone_at: Option<(Id, i64)>,
+    in_ad_break: bool,
+    pending_ad_resync: bool,
 }
 
 impl SpotifyStore {
@@ -530,6 +683,15 @@ impl SpotifyStore {
 
     pub fn syncing_with(&self) -> Option<&SyncingWith> {
         self.syncing.as_ref()
+    }
+
+    pub fn in_ad_break(&self) -> bool {
+        self.in_ad_break
+    }
+
+    /// Consumes the pending post-ad resync flag raised when playback exits `currently_playing_type == "ad"`.
+    pub fn take_ad_resync(&mut self) -> bool {
+        std::mem::take(&mut self.pending_ad_resync)
     }
 
     pub fn player(&self) -> Option<&Player> {
@@ -613,6 +775,137 @@ impl SpotifyStore {
         }
     }
 
+    /// Marks the session as reconnecting after `account`'s player connection dropped. Phases that wait on the
+    /// host or carry their own deadline (host paused, local file, next track, divergence) are kept.
+    pub fn set_sync_reconnecting(
+        &mut self,
+        account: &str,
+        reason: SyncIssue,
+        retry_at_ms: Option<i64>,
+    ) {
+        if let Some(sync) = self.syncing.as_mut()
+            && sync.account_id == account
+            && Self::interruptible(&sync.phase)
+        {
+            sync.phase = SyncPhase::Reconnecting {
+                reason,
+                retry_at_ms,
+            };
+        }
+    }
+
+    fn interruptible(phase: &SyncPhase) -> bool {
+        matches!(
+            phase,
+            SyncPhase::Starting { .. }
+                | SyncPhase::Synced
+                | SyncPhase::Drifted { .. }
+                | SyncPhase::Reconnecting { .. }
+        )
+    }
+
+    /// A sync play or seek of `generation` failed. Only the session's current command moves it to
+    /// `Reconnecting`: a failure of an older, preempted command or of any other player command changes nothing.
+    pub fn sync_command_failed(
+        &mut self,
+        generation: u64,
+        reason: SyncIssue,
+        retry_at_ms: Option<i64>,
+    ) -> bool {
+        let Some(sync) = self.syncing.as_mut() else {
+            return false;
+        };
+        if generation == 0 || sync.generation != generation || !Self::interruptible(&sync.phase) {
+            return false;
+        }
+        sync.phase = SyncPhase::Reconnecting {
+            reason,
+            retry_at_ms,
+        };
+        sync.command_until_ms = None;
+        let no_device = self.active_device().is_none();
+        if let Some(sync) = self.syncing.as_mut() {
+            sync.device_lost = no_device;
+        }
+        true
+    }
+
+    /// Whether a `Reconnecting` session should try again now, consumed when it says yes: a rate limit once its
+    /// wait is over, a missing device once a device is active again after none was. A lost player connection
+    /// retries when it reconnects and a failed command when the host's presence next moves.
+    pub fn take_reconnect(&mut self, now_ms: i64) -> bool {
+        let has_device = self.active_device().is_some();
+        let Some(sync) = self.syncing.as_mut() else {
+            return false;
+        };
+        let SyncPhase::Reconnecting {
+            reason,
+            retry_at_ms,
+        } = &mut sync.phase
+        else {
+            return false;
+        };
+        match reason {
+            SyncIssue::RateLimited => {
+                if retry_at_ms.is_some_and(|at| now_ms < at) {
+                    return false;
+                }
+                *retry_at_ms = Some(i64::MAX);
+                true
+            }
+            SyncIssue::DeviceUnavailable => {
+                if !has_device {
+                    sync.device_lost = true;
+                    return false;
+                }
+                std::mem::take(&mut sync.device_lost)
+            }
+            SyncIssue::SocketDisconnected | SyncIssue::Transport => false,
+        }
+    }
+
+    /// Marks the active sync command complete and trims `Starting` down to the 1500ms settle window.
+    pub fn confirm_sync(&mut self, generation: u64, drift_ms: Option<i64>, now_ms: i64) {
+        let Some(sync) = self.syncing.as_mut() else {
+            return;
+        };
+        if sync.generation != generation {
+            return;
+        }
+        if let Some(drift) = drift_ms {
+            sync.last_drift_ms = Some(drift);
+        }
+        sync.command_until_ms = None;
+        sync.settle_until_ms = Some(now_ms.saturating_add(STARTING_SETTLE_MS));
+        if matches!(
+            sync.phase,
+            SyncPhase::Starting { .. }
+                | SyncPhase::Reconnecting { .. }
+                | SyncPhase::Drifted { .. }
+                | SyncPhase::AwaitingNextTrack { .. }
+        ) {
+            sync.phase = match drift_ms {
+                Some(d) if d.abs() > DRIFT_AUTO_SEEK_MAX_MS => SyncPhase::Drifted { drift_ms: d },
+                _ => SyncPhase::Synced,
+            };
+        }
+    }
+
+    /// Rolls back an initial Listen Along start when its command fails before playback starts.
+    pub fn rollback_sync(&mut self, generation: u64) -> Option<(Id, Option<Id>)> {
+        if self
+            .syncing
+            .as_ref()
+            .is_some_and(|sync| sync.generation == generation)
+        {
+            let sync = self.syncing.take()?;
+            self.in_ad_break = false;
+            self.pending_ad_resync = false;
+            return Some((sync.user_id, sync.host_guild_id));
+        }
+        None
+    }
+
     pub fn controls(&self, me: Id, user: Id, activity: &Value) -> Controls {
         let target_track = activity["sync_id"].as_str();
         let same_track = target_track.is_some_and(|target| {
@@ -669,8 +962,8 @@ impl SpotifyStore {
             .is_some_and(|sync| sync.account_id == removed_account)
         {
             self.syncing = None;
-            self.stop_at = None;
-            self.host_gone_at = None;
+            self.in_ad_break = false;
+            self.pending_ad_resync = false;
         }
     }
 
@@ -723,8 +1016,8 @@ impl SpotifyStore {
             .is_some_and(|sync| !self.accounts.iter().any(|a| a.id == sync.account_id))
         {
             self.syncing = None;
-            self.stop_at = None;
-            self.host_gone_at = None;
+            self.in_ad_break = false;
+            self.pending_ad_resync = false;
         }
     }
 
@@ -885,18 +1178,74 @@ impl SpotifyStore {
         self.track_end.as_ref().map(|(_, at)| *at)
     }
 
-    /// When `Y` ends the listen-along: the listener's own playback stopped, lost its device or plays another track.
+    /// When a `UserDiverged` or `AwaitingNextTrack` deadline is next due.
     pub fn listen_along_stop_ms(&self) -> Option<i64> {
-        self.stop_at.as_ref().map(|(_, at)| *at)
+        match &self.syncing.as_ref()?.phase {
+            SyncPhase::UserDiverged { until_ms } | SyncPhase::AwaitingNextTrack { until_ms } => {
+                Some(*until_ms)
+            }
+            _ => None,
+        }
     }
 
-    /// When `j` ends the listen-along: the host's activity has been gone for five minutes.
-    pub fn host_gone_ms(&self) -> Option<i64> {
-        let (host, at) = self.host_gone_at?;
-        self.syncing
+    /// When the delayed local pause for `HostPaused` is due: `HOST_PAUSE_MIDTRACK_DELAY_MS` after the host's
+    /// activity went away mid-track, `HOST_PAUSE_DELAY_MS` around the host's track end (or without a known end),
+    /// where the activity briefly disappears between tracks.
+    pub fn host_pause_ms(&self) -> Option<i64> {
+        let sync = self.syncing.as_ref()?;
+        match &sync.phase {
+            SyncPhase::HostPaused {
+                since_ms,
+                paused_locally: false,
+                ..
+            } => {
+                let mid_track = sync.host_end_ms.is_some()
+                    && Self::near_host_track_end(sync, *since_ms).is_none();
+                let delay = if mid_track {
+                    HOST_PAUSE_MIDTRACK_DELAY_MS
+                } else {
+                    HOST_PAUSE_DELAY_MS
+                };
+                Some(since_ms.saturating_add(delay))
+            }
+            _ => None,
+        }
+    }
+
+    /// Fires the 3-second delayed local pause after the host pauses, marking `paused_locally = true`
+    /// so the resulting `!is_playing` echo never triggers `UserDiverged`.
+    pub fn trigger_host_pause(&mut self, now_ms: i64) -> Option<String> {
+        let due = self.host_pause_ms()?;
+        if now_ms < due {
+            return None;
+        }
+        let (account_id, track_id) = {
+            let sync = self.syncing.as_mut()?;
+            if let SyncPhase::HostPaused { paused_locally, .. } = &mut sync.phase {
+                *paused_locally = true;
+            }
+            (sync.account_id.clone(), sync.track_id.clone())
+        };
+        // A player that stopped at the end of the shared track keeps its `players` entry (the stopped frame is a
+        // handoff), so the latest snapshot decides: pausing a stopped player is refused by Spotify.
+        let still_playing = self
+            .last_snapshot
             .as_ref()
-            .is_some_and(|sync| sync.user_id == host)
-            .then_some(at)
+            .filter(|snap| snap.account_id == account_id)
+            .is_none_or(|snap| {
+                snap.is_playing
+                    && !snap.is_ad
+                    && snap
+                        .track
+                        .as_ref()
+                        .is_some_and(|track| track.matches_id(&track_id))
+            });
+        (still_playing
+            && self
+                .players
+                .iter()
+                .any(|player| player.account_id == account_id && player.matches_track(&track_id)))
+        .then_some(account_id)
     }
 
     /// `W` fired: the track should have ended and no new state came, so the player is cleared (`Z`). True when it
@@ -913,23 +1262,58 @@ impl SpotifyStore {
         true
     }
 
-    /// `Y` fired ("Stopping listening along"): stop (`f.A()`, `es`), then clear the account's player state (`Z`).
-    pub fn expire_listen_along(&mut self, now_ms: i64) -> Option<StopAction> {
-        let (account, at) = self.stop_at.clone()?;
-        if now_ms < at {
-            return None;
+    /// Expires `UserDiverged` (stopping Listen Along **without** wiping the listener's own playing track)
+    /// or `AwaitingNextTrack` (transitioning to `UserDiverged` if listener is on another track, else `HostPaused`).
+    pub fn expire_listen_along_action(&mut self, now_ms: i64) -> Option<StopAction> {
+        let phase = self.syncing.as_ref()?.phase.clone();
+        match phase {
+            SyncPhase::UserDiverged { until_ms } => {
+                if now_ms < until_ms {
+                    return None;
+                }
+                // Intentionally keep `self.players` and `self.last_snapshot` intact so the listener's
+                // own playing or paused track is never erased when Listen Along ends.
+                self.stop_sync_with_restore()
+            }
+            SyncPhase::AwaitingNextTrack { until_ms } => {
+                if now_ms < until_ms {
+                    return None;
+                }
+                let sync_account = self.syncing.as_ref()?.account_id.clone();
+                let sync_track = self.syncing.as_ref()?.track_id.clone();
+                let playing_other = self.players.iter().any(|player| {
+                    player.account_id == sync_account && !player.matches_track(&sync_track)
+                });
+                if let Some(sync) = self.syncing.as_mut() {
+                    sync.phase = if playing_other {
+                        SyncPhase::UserDiverged {
+                            until_ms: now_ms.saturating_add(LISTEN_ALONG_STOP_MS),
+                        }
+                    } else {
+                        SyncPhase::HostPaused {
+                            since_ms: now_ms,
+                            offline: false,
+                            paused_locally: false,
+                        }
+                    };
+                }
+                None
+            }
+            _ => None,
         }
-        let action = self.end_sync();
-        self.player_state(&player_event(&account, &Value::Null), now_ms);
-        action
     }
 
-    /// `j` fired: the host did not come back, so the listen-along stops (`f.A()`, `es`).
-    pub fn expire_host_gone(&mut self, now_ms: i64) -> Option<StopAction> {
-        if self.host_gone_ms().is_none_or(|at| now_ms < at) {
-            return None;
-        }
-        self.end_sync()
+    /// Convenience wrapper around [`Self::expire_listen_along_action`] returning `Some(pause_account)` when due.
+    pub fn expire_listen_along(&mut self, now_ms: i64) -> Option<Option<String>> {
+        self.expire_listen_along_action(now_ms)
+            .map(|action| action.pause_account)
+    }
+
+    fn near_host_track_end(sync: &SyncingWith, now_ms: i64) -> Option<i64> {
+        let end = sync.host_end_ms?;
+        let window_start = end.saturating_sub(TRACK_END_LEAD_MS);
+        let window_end = end.saturating_add(TRACK_END_TAIL_MS);
+        (now_ms >= window_start && now_ms <= window_end).then_some(window_end)
     }
 
     fn player_state(&mut self, data: &Value, now_ms: i64) {
@@ -961,6 +1345,20 @@ impl SpotifyStore {
             .position(|player| player.account_id == account);
         let position = data["position"].as_i64().unwrap_or(0);
         let playing = data["isPlaying"] == true;
+        let syncing_this_account = self
+            .syncing
+            .as_ref()
+            .is_some_and(|sync| sync.account_id == account);
+
+        if syncing_this_account {
+            if is_ad {
+                self.in_ad_break = true;
+            } else if self.in_ad_break {
+                self.in_ad_break = false;
+                self.pending_ad_resync = true;
+            }
+        }
+
         let raw_track = Track::from_value(&data["track"]);
         if let Some(ref raw) = raw_track {
             let repeat_state = data["actualRepeat"]
@@ -995,10 +1393,7 @@ impl SpotifyStore {
                 is_ad: true,
                 position_ms: position.max(0),
                 updated_at_ms: now_ms,
-                repeat_state: data["actualRepeat"]
-                    .as_str()
-                    .unwrap_or("off")
-                    .to_owned(),
+                repeat_state: data["actualRepeat"].as_str().unwrap_or("off").to_owned(),
                 shuffle: data["shuffle"].as_bool().unwrap_or(false),
                 volume_percent: data["volumePercent"].as_u64().unwrap_or(100).min(100) as u8,
             });
@@ -1027,17 +1422,66 @@ impl SpotifyStore {
             _ => None,
         };
 
-        // `Y`: a listen-along whose own playback stopped mid-track, lost its device, or plays another track ends
-        // five seconds later unless the shared track plays again.
-        if let Some(sync) = self.syncing.as_ref() {
-            let device_lost = data["device"].is_null();
-            let other_track = track
+        // Update Listen Along state machine phase from local player observations.
+        if let Some(sync) = self.syncing.as_mut()
+            && sync.account_id == account
+            && !is_ad
+        {
+            let on_target_playing = track.as_ref().is_some_and(|t| t.matches_id(&sync.track_id));
+            let off_track = track
                 .as_ref()
                 .is_some_and(|t| !t.matches_id(&sync.track_id));
-            if (!playing && position > 0) || device_lost || other_track {
-                self.stop_at = Some((account.to_owned(), now_ms + LISTEN_ALONG_STOP_MS));
-            } else {
-                self.stop_at = None;
+            let stale_prev_track = sync.settle_until_ms.is_some_and(|until| now_ms < until)
+                && track.as_ref().is_some_and(|t| {
+                    sync.prev_track_id
+                        .as_deref()
+                        .is_some_and(|prev| prev != sync.track_id && t.matches_id(prev))
+                });
+            let near_end_until = Self::near_host_track_end(sync, now_ms);
+            let stopped_or_lost = (!playing && position > 0) || data["device"].is_null();
+
+            if on_target_playing {
+                if matches!(
+                    sync.phase,
+                    SyncPhase::Starting { .. }
+                        | SyncPhase::UserDiverged { .. }
+                        | SyncPhase::AwaitingNextTrack { .. }
+                        | SyncPhase::Reconnecting { .. }
+                ) {
+                    sync.phase = SyncPhase::Synced;
+                }
+            } else if sync.is_starting(now_ms) || stale_prev_track {
+                // Ignore previous-track and stopped dealer frames while a play/switch command settles.
+            } else if matches!(sync.phase, SyncPhase::HostLocalFile) {
+                // Host is playing a local file; do not punish listener while waiting for next cloud track.
+            } else if let SyncPhase::HostPaused {
+                paused_locally: true,
+                ..
+            } = sync.phase
+            {
+                // Our own local pause echo is immune to `UserDiverged`; only starting another track diverges.
+                if off_track {
+                    sync.phase = SyncPhase::UserDiverged {
+                        until_ms: now_ms.saturating_add(LISTEN_ALONG_STOP_MS),
+                    };
+                }
+            } else if let Some(until_ms) = near_end_until
+                && (handoff || off_track || !playing)
+            {
+                // Near `host_end_ms`: tolerate end-of-track stop and Spotify Autoplay instead of killing sync.
+                sync.phase = SyncPhase::AwaitingNextTrack { until_ms };
+            } else if matches!(sync.phase, SyncPhase::AwaitingNextTrack { until_ms } if now_ms < until_ms)
+                && (handoff || off_track || !playing)
+            {
+                // Remain in `AwaitingNextTrack` until deadline expires or host sends next track.
+            } else if stopped_or_lost || off_track {
+                if !matches!(sync.phase, SyncPhase::UserDiverged { .. }) {
+                    sync.phase = SyncPhase::UserDiverged {
+                        until_ms: now_ms.saturating_add(LISTEN_ALONG_STOP_MS),
+                    };
+                }
+            } else if !handoff && matches!(sync.phase, SyncPhase::UserDiverged { .. }) {
+                sync.phase = SyncPhase::Synced;
             }
         }
 
@@ -1120,13 +1564,17 @@ impl SpotifyStore {
         })
     }
 
-    /// `ACTIVITY_SYNC` (`ea` of module 655116 with `n = true`): listen along to `user`'s Spotify `activity`.
+    fn next_gen(&mut self) -> u64 {
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        self.next_generation
+    }
+
+    /// Starts (or updates) a Listen Along session against `user`'s Spotify `activity`.
     pub fn start_sync(&mut self, user: Id, activity: &Value, now_ms: i64) -> Option<Play> {
         self.start_sync_with_metadata(user, activity, &activity["metadata"], None, now_ms)
     }
 
-    /// `ea` of module 655116: needs an active device, the activity's `sync_id` and a Spotify party; plays the track
-    /// at `now - timestamps.start` and makes it the shared track. `metadata.type` picks the resource (track if absent).
+    /// Starts (or updates) a Listen Along session with explicit resolved `metadata` and optional `host_guild_id`.
     pub fn start_sync_with_metadata(
         &mut self,
         user: Id,
@@ -1139,134 +1587,572 @@ impl SpotifyStore {
             .as_str()
             .filter(|p| p.starts_with(PARTY_PREFIX))?
             .to_owned();
-        let start_time = parse_timestamp(&activity["timestamps"]["start"]).unwrap_or(now_ms);
+        let host_start_ms = parse_timestamp(&activity["timestamps"]["start"]).unwrap_or(now_ms);
         let host_end_ms =
-            parse_timestamp(&activity["timestamps"]["end"]).filter(|&end| end > start_time);
-        let meta = if metadata.get("type").is_some_and(|v| !v.is_null()) {
-            metadata
+            parse_timestamp(&activity["timestamps"]["end"]).filter(|&end| end > host_start_ms);
+        let duration_ms = host_end_ms.map(|end| end.saturating_sub(host_start_ms));
+
+        let existing = self.syncing.clone();
+        let same_session = existing.as_ref().is_some_and(|prev| prev.user_id == user);
+        let host_ahead_bias_ms = if same_session {
+            existing.as_ref().map_or(0, |prev| prev.host_ahead_bias_ms)
         } else {
-            &activity["metadata"]
+            0
         };
-        let mut play = self.plan(activity, meta, now_ms.saturating_sub(start_time))?;
-        // `_ = false`, or left alone (`null`) when the account's player already has repeat off.
-        play.repeat = (!self
-            .players
-            .iter()
-            .any(|player| player.account_id == play.account_id && !player.repeat))
-        .then_some(false);
-        let kept_guild = host_guild_id.or_else(|| {
-            self.syncing
+        let target_pos = clamp_position(
+            now_ms
+                .saturating_sub(host_start_ms)
+                .saturating_add(host_ahead_bias_ms),
+            duration_ms,
+        );
+
+        let effective_meta =
+            if metadata.is_object() && metadata.get("type").is_some_and(|v| !v.is_null()) {
+                metadata
+            } else {
+                &activity["metadata"]
+            };
+        let mut play = self.plan(activity, effective_meta, target_pos)?;
+        let missing_type = effective_meta
+            .get("type")
+            .is_none_or(|value| value.is_null());
+        play.allow_episode_fallback = missing_type
+            && activity["state"]
+                .as_str()
+                .is_none_or(|s| s.trim().is_empty());
+
+        let same_account_session = existing
+            .as_ref()
+            .is_some_and(|prev| prev.account_id == play.account_id);
+        let prior_repeat = if same_account_session {
+            // Preserve the listener's original repeat state across host track changes.
+            existing.as_ref().and_then(|prev| prev.prior_repeat.clone())
+        } else if let Some(snap) = self
+            .last_snapshot
+            .as_ref()
+            .filter(|snap| snap.account_id == play.account_id)
+        {
+            if snap.repeat_state != "off" {
+                play.repeat = Some(false);
+                Some(snap.repeat_state.clone())
+            } else {
+                None
+            }
+        } else {
+            if !self
+                .players
+                .iter()
+                .any(|player| player.account_id == play.account_id && !player.repeat)
+            {
+                play.repeat = Some(false);
+            }
+            None
+        };
+        if same_account_session
+            && !self
+                .players
+                .iter()
+                .any(|player| player.account_id == play.account_id && !player.repeat)
+            && self
+                .last_snapshot
                 .as_ref()
-                .filter(|prev| prev.user_id == user)
-                .and_then(|prev| prev.host_guild_id)
+                .is_none_or(|snap| snap.account_id != play.account_id || snap.repeat_state != "off")
+        {
+            play.repeat = Some(false);
+        }
+
+        let generation = self.next_gen();
+        play.host_start_ms = Some(host_start_ms);
+        play.host_end_ms = host_end_ms;
+        play.host_ahead_bias_ms = host_ahead_bias_ms;
+        play.generation = generation;
+
+        let prev_track_id = existing
+            .as_ref()
+            .map(|prev| {
+                // A track taken over while no device was active is not the one still on the player.
+                if prev.track_id == play.track_id {
+                    prev.prev_track_id
+                        .clone()
+                        .unwrap_or_else(|| prev.track_id.clone())
+                } else {
+                    prev.track_id.clone()
+                }
+            })
+            .or_else(|| {
+                self.players
+                    .iter()
+                    .find(|p| p.account_id == play.account_id)
+                    .map(|p| p.track_id.clone())
+            });
+        let kept_guild = host_guild_id.or_else(|| {
+            same_session
+                .then(|| existing.as_ref().and_then(|prev| prev.host_guild_id))
+                .flatten()
         });
+
+        self.in_ad_break = false;
+        self.pending_ad_resync = false;
         self.syncing = Some(SyncingWith {
             user_id: user,
+            account_id: play.account_id.clone(),
             party_id,
             track_id: play.track_id.clone(),
-            start_time,
-            account_id: play.account_id.clone(),
+            resource: play.resource,
+            start_time: host_start_ms,
+            host_start_ms,
             host_end_ms,
+            track_name: activity["details"].as_str().unwrap_or_default().to_owned(),
+            artist_text: format_artist_text(activity),
             host_guild_id: kept_guild,
+            prior_repeat,
+            generation,
+            phase: SyncPhase::Starting {
+                generation,
+                deadline_ms: now_ms.saturating_add(STARTING_TIMEOUT_MS),
+            },
+            last_drift_ms: None,
+            auto_seeks_on_track: 0,
+            last_auto_seek_ms: None,
+            host_ahead_bias_ms,
+            prev_track_id,
+            settle_until_ms: None,
+            device_lost: false,
+            command_until_ms: Some(now_ms.saturating_add(STARTING_TIMEOUT_MS)),
         });
         Some(play)
     }
 
-    /// `es` of module 655116 (`ACTIVITY_SYNC_STOP`): the session ends; the active account is paused only if its
-    /// player is still on the shared track. Both timers go with it.
-    pub fn end_sync(&mut self) -> Option<StopAction> {
-        self.stop_at = None;
-        self.host_gone_at = None;
+    /// Stops Listen Along, returning the account to pause (only if still playing the shared track)
+    /// and the prior repeat mode to restore (only if we changed it and the user stayed on the shared track).
+    pub fn stop_sync_with_restore(&mut self) -> Option<StopAction> {
         let sync = self.syncing.take()?;
-        let pause_account = self
-            .active_device()
-            .map(|(account, _)| account.to_owned())
-            .filter(|account| {
-                self.players
-                    .iter()
-                    .any(|p| &p.account_id == account && p.matches_track(&sync.track_id))
-            });
+        self.in_ad_break = false;
+        self.pending_ad_resync = false;
+        let active_account = self.active_device().map(|(account, _)| account.to_owned());
+        let on_shared_player = active_account.as_deref().is_some_and(|account| {
+            self.players
+                .iter()
+                .any(|p| p.account_id == account && p.matches_track(&sync.track_id))
+        });
+        let on_shared_snapshot = self.last_snapshot.as_ref().is_some_and(|snap| {
+            snap.account_id == sync.account_id
+                && snap
+                    .track
+                    .as_ref()
+                    .is_some_and(|track| track.matches_id(&sync.track_id))
+        });
+        let pause_account = on_shared_player.then_some(active_account).flatten();
+        let restore_repeat = if on_shared_player || on_shared_snapshot {
+            sync.prior_repeat
+                .filter(|state| state != "off")
+                .map(|state| (sync.account_id, state))
+        } else {
+            None
+        };
         Some(StopAction {
-            account_id: sync.account_id,
             pause_account,
+            restore_repeat,
             host_guild_id: sync.host_guild_id,
             host_user_id: sync.user_id,
         })
     }
 
-    /// [`Self::end_sync`], returning only the account to pause.
+    /// Only pause if the active player still has the track we started together (655116 `es`).
     pub fn stop_sync(&mut self) -> Option<String> {
-        self.end_sync().and_then(|action| action.pause_account)
+        self.stop_sync_with_restore()
+            .and_then(|action| action.pause_account)
     }
 
-    /// The body of `syncWith(PresenceStore)` of module 655116 for the host's activity `J(userId)`.
+    /// Builds an immediate Re-sync action (bypassing drift cooldown and seek budget).
+    pub fn prepare_resync(&mut self, now_ms: i64) -> Option<SyncStep> {
+        let sync = self.syncing.as_ref()?.clone();
+        if matches!(sync.phase, SyncPhase::HostLocalFile) || sync.track_id.is_empty() {
+            return None;
+        }
+        let (account, device) = self.active_device()?;
+        let account_id = account.to_owned();
+        let device_id = device.id.clone();
+        let device_needs_activate = !device.server_active;
+        let pos = clamp_position(
+            now_ms
+                .saturating_sub(sync.host_start_ms)
+                .saturating_add(sync.host_ahead_bias_ms),
+            sync.duration_ms(),
+        );
+        let already_playing = self
+            .players
+            .iter()
+            .any(|p| p.account_id == account_id && p.matches_track(&sync.track_id));
+        if already_playing {
+            let generation = self.next_gen();
+            if let Some(cur) = self.syncing.as_mut() {
+                cur.generation = generation;
+                cur.account_id = account_id.clone();
+                cur.auto_seeks_on_track = 0;
+                cur.last_auto_seek_ms = Some(now_ms);
+                cur.command_until_ms = Some(now_ms.saturating_add(STARTING_TIMEOUT_MS));
+                cur.phase = SyncPhase::Starting {
+                    generation,
+                    deadline_ms: now_ms.saturating_add(STARTING_TIMEOUT_MS),
+                };
+            }
+            return Some(SyncStep::Seek(SeekPlan {
+                account_id,
+                device_id,
+                track_id: sync.track_id,
+                position_ms: pos,
+                host_start_ms: sync.host_start_ms,
+                host_end_ms: sync.host_end_ms,
+                host_ahead_bias_ms: sync.host_ahead_bias_ms,
+                generation,
+            }));
+        }
+        let generation = self.next_gen();
+        if let Some(cur) = self.syncing.as_mut() {
+            cur.generation = generation;
+            cur.account_id = account_id.clone();
+            cur.auto_seeks_on_track = 0;
+            cur.last_auto_seek_ms = None;
+            cur.command_until_ms = Some(now_ms.saturating_add(STARTING_TIMEOUT_MS));
+            cur.phase = SyncPhase::Starting {
+                generation,
+                deadline_ms: now_ms.saturating_add(STARTING_TIMEOUT_MS),
+            };
+        }
+        Some(SyncStep::Replay(Play {
+            account_id,
+            device_id,
+            track_id: sync.track_id,
+            resource: sync.resource,
+            position_ms: pos,
+            context_uri: None,
+            repeat: None,
+            host_start_ms: Some(sync.host_start_ms),
+            host_end_ms: sync.host_end_ms,
+            host_ahead_bias_ms: sync.host_ahead_bias_ms,
+            generation,
+            allow_episode_fallback: sync.artist_text.is_empty(),
+            device_needs_activate,
+        }))
+    }
+
+    /// Evaluates drift between `listener_pos_ms` and expected host position at `now_ms`.
+    pub fn evaluate_drift(&mut self, listener_pos_ms: i64, now_ms: i64) -> DriftAction {
+        if self.in_ad_break {
+            return DriftAction::None;
+        }
+        let Some(sync) = self.syncing.as_ref().cloned() else {
+            return DriftAction::None;
+        };
+        if !matches!(sync.phase, SyncPhase::Synced | SyncPhase::Drifted { .. })
+            || sync.command_until_ms.is_some_and(|until| now_ms < until)
+        {
+            return DriftAction::None;
+        }
+        let playing_target = self
+            .players
+            .iter()
+            .any(|p| p.account_id == sync.account_id && p.matches_track(&sync.track_id));
+        if !playing_target {
+            return DriftAction::None;
+        }
+        if let Some(end_ms) = sync.host_end_ms {
+            let remaining = end_ms.saturating_sub(now_ms);
+            if remaining <= TRACK_END_LEAD_MS {
+                if let Some(cur) = self.syncing.as_mut() {
+                    cur.phase = SyncPhase::AwaitingNextTrack {
+                        until_ms: end_ms.saturating_add(TRACK_END_TAIL_MS),
+                    };
+                }
+                return DriftAction::None;
+            }
+        }
+        let host_pos_ms = now_ms
+            .saturating_sub(sync.host_start_ms)
+            .saturating_add(sync.host_ahead_bias_ms);
+        let drift_ms = listener_pos_ms.saturating_sub(host_pos_ms);
+        let abs = drift_ms.abs();
+        if let Some(cur) = self.syncing.as_mut() {
+            cur.last_drift_ms = Some(drift_ms);
+        }
+        if abs <= DRIFT_DEADBAND_MS {
+            if let Some(cur) = self.syncing.as_mut() {
+                cur.phase = SyncPhase::Synced;
+            }
+            return DriftAction::Synced { drift_ms };
+        }
+        if abs > DRIFT_AUTO_SEEK_MAX_MS {
+            if let Some(cur) = self.syncing.as_mut() {
+                cur.phase = SyncPhase::Drifted { drift_ms };
+            }
+            return DriftAction::Drifted { drift_ms };
+        }
+        let cooldown_ok = sync
+            .last_auto_seek_ms
+            .is_none_or(|last| now_ms.saturating_sub(last) >= DRIFT_COOLDOWN_MS);
+        let budget_ok =
+            sync.auto_seeks_on_track < MAX_AUTO_SEEKS_PER_TRACK || abs > DRIFT_LARGE_AUTO_SEEK_MS;
+        let remaining_ok = sync
+            .host_end_ms
+            .is_none_or(|end| end.saturating_sub(now_ms) > DRIFT_MIN_REMAINING_MS);
+        if cooldown_ok
+            && budget_ok
+            && remaining_ok
+            && let Some((account, device)) = self.active_device()
+        {
+            let account_id = account.to_owned();
+            let device_id = device.id.clone();
+            let position_ms = clamp_position(host_pos_ms, sync.duration_ms());
+            if let Some(cur) = self.syncing.as_mut() {
+                cur.auto_seeks_on_track = cur.auto_seeks_on_track.saturating_add(1);
+                cur.last_auto_seek_ms = Some(now_ms);
+                cur.command_until_ms = Some(now_ms.saturating_add(STARTING_TIMEOUT_MS));
+                cur.phase = SyncPhase::Synced;
+            }
+            return DriftAction::Seek(SeekPlan {
+                account_id,
+                device_id,
+                track_id: sync.track_id,
+                position_ms,
+                host_start_ms: sync.host_start_ms,
+                host_end_ms: sync.host_end_ms,
+                host_ahead_bias_ms: sync.host_ahead_bias_ms,
+                generation: sync.generation,
+            });
+        }
+        DriftAction::None
+    }
+
+    /// Plays the host's current track (`ea` of module 655116). Without an active device the session still
+    /// takes the host's track and waits in `Reconnecting` until a device is back; a track that cannot be played
+    /// at all is held like a local file until the host moves on.
+    fn follow_host(
+        &mut self,
+        user: Id,
+        activity: &Value,
+        host_guild_id: Option<Id>,
+        now_ms: i64,
+    ) -> SyncStep {
+        if let Some(play) = self.start_sync_with_metadata(
+            user,
+            activity,
+            &activity["metadata"],
+            host_guild_id,
+            now_ms,
+        ) {
+            return SyncStep::Replay(play);
+        }
+        let no_device = self.active_device().is_none();
+        let Some(cur) = self.syncing.as_mut() else {
+            return SyncStep::Nothing;
+        };
+        if let Some(track) = activity["sync_id"]
+            .as_str()
+            .filter(|track| !track.trim().is_empty())
+            && track != cur.track_id
+        {
+            cur.prev_track_id = Some(std::mem::replace(&mut cur.track_id, track.to_owned()));
+            cur.auto_seeks_on_track = 0;
+            cur.last_auto_seek_ms = None;
+            cur.last_drift_ms = None;
+        }
+        if let Some(start) = parse_timestamp(&activity["timestamps"]["start"]) {
+            cur.start_time = start;
+            cur.host_start_ms = start;
+            cur.host_end_ms =
+                parse_timestamp(&activity["timestamps"]["end"]).filter(|&end| end > start);
+        }
+        if let Some(resource) = activity["metadata"]["type"]
+            .as_str()
+            .and_then(Resource::parse)
+        {
+            cur.resource = resource;
+        }
+        cur.track_name = activity["details"].as_str().unwrap_or_default().to_owned();
+        cur.artist_text = format_artist_text(activity);
+        if host_guild_id.is_some() {
+            cur.host_guild_id = host_guild_id;
+        }
+        cur.device_lost = no_device;
+        cur.phase = if no_device {
+            SyncPhase::Reconnecting {
+                reason: SyncIssue::DeviceUnavailable,
+                retry_at_ms: None,
+            }
+        } else {
+            SyncPhase::HostLocalFile
+        };
+        SyncStep::HostBack
+    }
+
     fn apply_host_activity(
         &mut self,
         activity: Option<&Value>,
         scope_guild: Option<Id>,
+        offline: bool,
         now_ms: i64,
     ) -> SyncStep {
         let Some(sync) = self.syncing.clone() else {
             return SyncStep::Nothing;
         };
-        if self.active_device().is_none() {
-            return SyncStep::Nothing;
-        }
         let Some(activity) = activity else {
-            self.host_gone_at = Some((
-                sync.user_id,
-                now_ms.saturating_add(LISTEN_ALONG_GRACE_MS as i64),
-            ));
-            return SyncStep::HostGone;
-        };
-        self.host_gone_at = None;
-        if scope_guild.is_some()
-            && let Some(cur) = self.syncing.as_mut()
-        {
-            cur.host_guild_id = scope_guild;
-        }
-        let track_moved = activity["sync_id"]
-            .as_str()
-            .is_some_and(|track| track != sync.track_id);
-        let start_moved = parse_timestamp(&activity["timestamps"]["start"])
-            .is_some_and(|start| start != sync.start_time);
-        if track_moved || start_moved {
-            if let Some(play) = self.start_sync_with_metadata(
-                sync.user_id,
-                activity,
-                &activity["metadata"],
-                scope_guild.or(sync.host_guild_id),
-                now_ms,
-            ) {
-                return SyncStep::Replay(play);
+            if let Some(cur) = self.syncing.as_mut() {
+                if let SyncPhase::HostPaused {
+                    offline: prev_offline,
+                    ..
+                } = &mut cur.phase
+                {
+                    *prev_offline = offline;
+                    return SyncStep::Nothing;
+                }
+                cur.phase = SyncPhase::HostPaused {
+                    since_ms: now_ms,
+                    offline,
+                    paused_locally: false,
+                };
             }
-            return SyncStep::HostBack;
-        }
+            return SyncStep::HostGone { offline };
+        };
         if let Some(party) = activity["party"]["id"].as_str()
             && party != sync.party_id
             && let Some(cur) = self.syncing.as_mut()
         {
             cur.party_id = party.to_owned();
         }
+        if scope_guild.is_some()
+            && let Some(cur) = self.syncing.as_mut()
+        {
+            cur.host_guild_id = scope_guild;
+        }
+        if is_local_spotify_activity(activity) {
+            if let Some(cur) = self.syncing.as_mut() {
+                cur.phase = SyncPhase::HostLocalFile;
+                cur.track_name = activity["details"].as_str().unwrap_or_default().to_owned();
+                cur.artist_text = format_artist_text(activity);
+            }
+            return SyncStep::HostLocalFile;
+        }
+        let new_track = activity["sync_id"].as_str().unwrap_or_default();
+        let new_start = parse_timestamp(&activity["timestamps"]["start"]);
+        let new_end = parse_timestamp(&activity["timestamps"]["end"]);
+        let track_moved = !new_track.is_empty() && new_track != sync.track_id;
+        let was_local = matches!(sync.phase, SyncPhase::HostLocalFile);
+        let was_paused_locally = sync.is_host_paused_locally();
+        let was_reconnecting = matches!(sync.phase, SyncPhase::Reconnecting { .. });
+        let listener_playing_same = self
+            .players
+            .iter()
+            .any(|p| p.account_id == sync.account_id && p.matches_track(&sync.track_id));
+
+        if track_moved || was_local {
+            return self.follow_host(
+                sync.user_id,
+                activity,
+                scope_guild.or(sync.host_guild_id),
+                now_ms,
+            );
+        }
+
+        if was_paused_locally || (was_reconnecting && !listener_playing_same) {
+            return self.follow_host(
+                sync.user_id,
+                activity,
+                scope_guild.or(sync.host_guild_id),
+                now_ms,
+            );
+        }
+
+        // Same track: check for a genuine host seek (>= 750ms) vs minor presence timestamp jitter.
+        if let Some(start) = new_start {
+            let delta = start.abs_diff(sync.host_start_ms) as i64;
+            if delta >= SAME_TRACK_SEEK_JITTER_MS {
+                let effective_end = new_end.filter(|&end| end > start).or(sync.host_end_ms);
+                if listener_playing_same && let Some((account, device)) = self.active_device() {
+                    let account_id = account.to_owned();
+                    let device_id = device.id.clone();
+                    let duration = effective_end
+                        .map(|end| end.saturating_sub(start))
+                        .filter(|dur| *dur > 0);
+                    let pos = clamp_position(
+                        now_ms
+                            .saturating_sub(start)
+                            .saturating_add(sync.host_ahead_bias_ms),
+                        duration,
+                    );
+                    let generation = self.next_gen();
+                    if let Some(cur) = self.syncing.as_mut() {
+                        cur.start_time = start;
+                        cur.host_start_ms = start;
+                        cur.host_end_ms = effective_end;
+                        cur.generation = generation;
+                        cur.last_auto_seek_ms = Some(now_ms);
+                        cur.command_until_ms = Some(now_ms.saturating_add(STARTING_TIMEOUT_MS));
+                        cur.phase = SyncPhase::Starting {
+                            generation,
+                            deadline_ms: now_ms.saturating_add(STARTING_TIMEOUT_MS),
+                        };
+                    }
+                    return SyncStep::Seek(SeekPlan {
+                        account_id,
+                        device_id,
+                        track_id: sync.track_id,
+                        position_ms: pos,
+                        host_start_ms: start,
+                        host_end_ms: effective_end,
+                        host_ahead_bias_ms: sync.host_ahead_bias_ms,
+                        generation,
+                    });
+                }
+                return self.follow_host(
+                    sync.user_id,
+                    activity,
+                    scope_guild.or(sync.host_guild_id),
+                    now_ms,
+                );
+            }
+        }
+
+        if let Some(cur) = self.syncing.as_mut() {
+            if let Some(details) = activity["details"].as_str()
+                && !details.is_empty()
+            {
+                cur.track_name = details.to_owned();
+            }
+            let artists = format_artist_text(activity);
+            if !artists.is_empty() {
+                cur.artist_text = artists;
+            }
+            if matches!(
+                cur.phase,
+                SyncPhase::HostPaused { .. } | SyncPhase::Reconnecting { .. }
+            ) {
+                cur.phase = SyncPhase::Synced;
+            }
+        }
         SyncStep::HostBack
     }
 
-    /// Re-reads the host's Spotify activity from the merged `PresenceStore` (`J(userId)`).
+    /// Evaluates the listened-to host's merged presence across all `PresenceStore` scopes so
+    /// per-guild `activity_restricted_guild_ids` updates never falsely fire `HostPaused`.
     pub fn evaluate_host_presence(&mut self, presence: &PresenceStore, now_ms: i64) -> SyncStep {
         let Some(host_id) = self.syncing.as_ref().map(|sync| sync.user_id) else {
             return SyncStep::Nothing;
         };
+        let offline = presence.is_user_offline(host_id);
         let found = presence
             .spotify_activity_merged(host_id)
             .map(|(scope, act)| (scope, act.clone()));
         match found {
-            Some((scope, activity)) => self.apply_host_activity(Some(&activity), scope, now_ms),
-            None => self.apply_host_activity(None, None, now_ms),
+            Some((scope, activity)) => {
+                self.apply_host_activity(Some(&activity), scope, false, now_ms)
+            }
+            None => self.apply_host_activity(None, None, offline, now_ms),
         }
     }
 
-    /// A `PRESENCE_UPDATE` of the host. Partial updates that omit `activities` are ignored unless the host went
-    /// offline or invisible.
+    /// A `PRESENCE_UPDATE` while listening along. Ignores partial updates that omit `activities`
+    /// unless the host went offline/invisible.
     pub fn presence_step(&mut self, event: &Value, now_ms: i64) -> SyncStep {
         let Some(sync) = self.syncing.as_ref() else {
             return SyncStep::Nothing;
@@ -1274,19 +2160,17 @@ impl SpotifyStore {
         if id(&event["user"]["id"]) != Some(sync.user_id) {
             return SyncStep::Nothing;
         }
-        let offline = matches!(
-            event["status"].as_str(),
-            Some("offline" | "invisible")
-        );
+        let offline = matches!(event["status"].as_str(), Some("offline" | "invisible"));
         if event.get("activities").is_none() && !offline {
             return SyncStep::Nothing;
         }
+        let scope_guild = id(&event["guild_id"]);
         let activity = if offline {
             None
         } else {
             self.syncing_user_activity(event).map(|(_, a)| a.clone())
         };
-        self.apply_host_activity(activity.as_ref(), id(&event["guild_id"]), now_ms)
+        self.apply_host_activity(activity.as_ref(), scope_guild, offline, now_ms)
     }
 
     pub fn syncing_user_activity<'a>(&self, event: &'a Value) -> Option<(Id, &'a Value)> {
@@ -1362,7 +2246,7 @@ mod tests {
     }
 
     fn player(store: &mut SpotifyStore, track: &str, position: i64, now: i64) {
-        store.dispatch("SPOTIFY_PLAYER_STATE", &json!({"accountId":"a","isPlaying":true,"track":{"id":track,"duration":200000},"position":position,"repeat":false,"device":{"id":"pc","type":"Computer"}}), now);
+        store.dispatch("SPOTIFY_PLAYER_STATE", &json!({"accountId":"a","isPlaying":true,"track":{"id":track,"duration":200000},"position":position,"repeat":false}), now);
     }
 
     #[test]
@@ -1380,32 +2264,147 @@ mod tests {
     }
 
     #[test]
+    fn starting_phase_ignores_old_track_and_stopped_frames() {
+        let mut store = playable();
+        player(&mut store, "old-track", 50_000, 100_000);
+        let mut host = activity();
+        host["sync_id"] = json!("new-track");
+        host["timestamps"] = json!({"start": 100_000, "end": 300_000});
+        let play = store.start_sync(2, &host, 100_000).unwrap();
+        assert!(matches!(
+            store.syncing_with().unwrap().phase,
+            SyncPhase::Starting { .. }
+        ));
+        // Old track and stopped frames during Starting must NOT fire UserDiverged.
+        player(&mut store, "old-track", 50_500, 100_500);
+        assert_eq!(store.listen_along_stop_ms(), None);
+        store.dispatch(
+            "SPOTIFY_PLAYER_STATE",
+            &json!({"accountId":"a","isPlaying":false,"track":{"id":"old-track"},"position":50_500,"device":{"id":"pc","type":"Computer"}}),
+            100_800,
+        );
+        assert_eq!(store.listen_along_stop_ms(), None);
+        // Confirming settles into Synced and tolerates a stale old-track frame inside the 1500ms settle window.
+        store.confirm_sync(play.generation, Some(50), 101_000);
+        assert_eq!(store.syncing_with().unwrap().phase, SyncPhase::Synced);
+        player(&mut store, "old-track", 51_000, 101_400);
+        assert_eq!(store.listen_along_stop_ms(), None);
+        // Once the new track plays, session stays Synced.
+        player(&mut store, "new-track", 1_600, 101_600);
+        assert_eq!(store.syncing_with().unwrap().phase, SyncPhase::Synced);
+    }
+
+    #[test]
+    fn same_track_host_seek_emits_seek_and_ignores_small_jitter() {
+        let mut store = playable();
+        store.start_sync(2, &activity(), 20_000).unwrap();
+        player(&mut store, "track", 10_000, 20_000);
+        let presence = |start: i64| {
+            let mut a = activity();
+            a["timestamps"]["start"] = json!(start);
+            json!({"user":{"id":"2"},"activities":[a]})
+        };
+        // Shift of 500ms (< 750ms jitter threshold) is ignored.
+        assert_eq!(
+            store.presence_step(&presence(10_500), 21_000),
+            SyncStep::HostBack
+        );
+        // Shift of 15_000ms (>= 750ms) while already playing emits Seek (not Replay!).
+        match store.presence_step(&presence(25_000), 50_000) {
+            SyncStep::Seek(plan) => {
+                assert_eq!(plan.track_id, "track");
+                assert_eq!(plan.position_ms, 25_000);
+                assert_eq!(plan.device_id, "pc");
+            }
+            other => panic!("expected SyncStep::Seek, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn position_ms_is_clamped_to_duration_minus_500ms() {
         assert_eq!(clamp_position(-500, Some(10_000)), 0);
         assert_eq!(clamp_position(9_800, Some(10_000)), 9_500);
         assert_eq!(clamp_position(50_000, Some(10_000)), 9_500);
         assert_eq!(clamp_position(500, Some(300)), 0);
+        let mut store = playable();
+        let play = store.start_sync(2, &activity(), 250_000).unwrap();
+        // Track duration is 200_000ms -> clamped to 199_500ms.
+        assert_eq!(play.position_ms, 199_500);
     }
 
-    /// `J(userId)` reads the merged presence: a newer activity-restricted guild does not hide the host, and an
-    /// activity `ea` cannot play (a local file has no `sync_id`) leaves the shared track as it is.
     #[test]
-    fn merged_presence_keeps_the_host_and_an_unplayable_activity_changes_nothing() {
+    fn track_end_autoplay_enters_awaiting_next_track_instead_of_stopping() {
+        let mut store = playable();
+        store.start_sync(2, &activity(), 20_000).unwrap();
+        player(&mut store, "track", 10_000, 20_000);
+        // host_end_ms is 210_000. At 209_000 (within [-4s, +12s]), Spotify Autoplay starts another track.
+        player(&mut store, "autoplay-next", 0, 209_000);
+        assert!(matches!(
+            store.syncing_with().unwrap().phase,
+            SyncPhase::AwaitingNextTrack { until_ms: 222_000 }
+        ));
+        assert!(store.syncing_with().is_some());
+        // Host switches to next track before deadline -> resumes seamlessly.
+        let mut next = activity();
+        next["sync_id"] = json!("host-next");
+        next["timestamps"] = json!({"start": 211_000, "end": 411_000});
+        assert!(matches!(
+            store.presence_step(&json!({"user":{"id":"2"},"activities":[next]}), 211_500),
+            SyncStep::Replay(Play { ref track_id, .. }) if track_id == "host-next"
+        ));
+    }
+
+    #[test]
+    fn host_pause_pauses_locally_after_1s_mid_track_without_triggering_user_diverged() {
+        let mut store = playable();
+        store.start_sync(2, &activity(), 20_000).unwrap();
+        player(&mut store, "track", 10_000, 20_000);
+        assert_eq!(
+            store.presence_step(&json!({"user":{"id":"2"},"activities":[]}), 30_000),
+            SyncStep::HostGone { offline: false }
+        );
+        assert_eq!(store.host_pause_ms(), Some(31_000));
+        assert_eq!(store.trigger_host_pause(30_999), None);
+        assert_eq!(store.trigger_host_pause(31_000).as_deref(), Some("a"));
+        assert_eq!(store.host_pause_ms(), None);
+        // Local pause dealer echo must NOT trigger UserDiverged.
+        store.dispatch(
+            "SPOTIFY_PLAYER_STATE",
+            &json!({"accountId":"a","isPlaying":false,"track":{"id":"track"},"position":21_000,"device":{"id":"pc","type":"Computer"}}),
+            31_100,
+        );
+        assert_eq!(store.listen_along_stop_ms(), None);
+        assert!(store.syncing_with().unwrap().is_host_paused_locally());
+        // Host resumes -> Replay!
+        let resumed = json!({"user":{"id":"2"},"activities":[activity()]});
+        assert!(matches!(
+            store.presence_step(&resumed, 40_000),
+            SyncStep::Replay(_)
+        ));
+    }
+
+    #[test]
+    fn host_local_file_relinked_track_and_merged_multi_guild_presence() {
         let mut store = playable();
         let mut presences = PresenceStore::default();
+        // Guild 100 has Spotify activity; Guild 200 is activity-restricted (empty activities).
         presences.dispatch(
             "PRESENCE_UPDATE",
             &json!({"guild_id":"100","user":{"id":"2"},"status":"online","activities":[activity()]}),
         );
         store.start_sync(2, &activity(), 20_000).unwrap();
-        // A regional relink of the shared track is the shared track.
+        // Listener plays regional relinked track matching canonical `track`.
         let relinked = player_event(
             "a",
             &json!({"is_playing":true,"progress_ms":10_000,"device":{"id":"pc","type":"Computer"},
                 "item":{"type":"track","id":"regional-id","linked_from":{"id":"track"},"name":"Song","duration_ms":200_000}}),
         );
         store.dispatch("SPOTIFY_PLAYER_STATE", &relinked, 20_000);
-        assert_eq!(store.listen_along_stop_ms(), None);
+        assert_eq!(store.syncing_with().unwrap().phase, SyncPhase::Synced);
+        assert!(store.player().unwrap().matches_track("track"));
+        assert!(store.player().unwrap().matches_track("regional-id"));
+
+        // Restricted guild emits newer update with empty activities -> merged presence keeps Guild 100!
         presences.dispatch(
             "PRESENCE_UPDATE",
             &json!({"guild_id":"200","user":{"id":"2"},"status":"online","activities":[]}),
@@ -1414,10 +2413,15 @@ mod tests {
             store.evaluate_host_presence(&presences, 22_000),
             SyncStep::HostBack
         );
+        assert_eq!(store.syncing_with().unwrap().phase, SyncPhase::Synced);
+
+        // Partial presence update without `activities` is ignored.
         assert_eq!(
             store.presence_step(&json!({"user":{"id":"2"},"status":"idle"}), 23_000),
             SyncStep::Nothing
         );
+
+        // Host switches to a local file (no sync_id).
         presences.dispatch(
             "PRESENCE_UPDATE",
             &json!({"guild_id":"100","user":{"id":"2"},"status":"online","activities":[
@@ -1426,18 +2430,87 @@ mod tests {
         );
         assert_eq!(
             store.evaluate_host_presence(&presences, 25_000),
-            SyncStep::HostBack
+            SyncStep::HostLocalFile
         );
-        let sync = store.syncing_with().unwrap();
-        assert_eq!((sync.track_id.as_str(), sync.start_time), ("track", 10_000));
+        assert_eq!(
+            store.syncing_with().unwrap().phase,
+            SyncPhase::HostLocalFile
+        );
+
+        // Host actually pauses in Guild 100 too -> now HostGone.
         presences.dispatch(
             "PRESENCE_UPDATE",
             &json!({"guild_id":"100","user":{"id":"2"},"status":"online","activities":[]}),
         );
         assert_eq!(
             store.evaluate_host_presence(&presences, 30_000),
-            SyncStep::HostGone
+            SyncStep::HostGone { offline: false }
         );
+    }
+
+    #[test]
+    fn drift_deadband_auto_seek_cooldown_and_large_drifted_phase() {
+        let mut store = playable();
+        let play = store.start_sync(2, &activity(), 20_000).unwrap();
+        player(&mut store, "track", 10_000, 20_000);
+        store.confirm_sync(play.generation, None, 20_000);
+        // Host at 10_000ms (start=10_000, now=20_000).
+        // Within 600ms deadband -> Synced.
+        assert_eq!(
+            store.evaluate_drift(10_450, 20_000),
+            DriftAction::Synced { drift_ms: 450 }
+        );
+        // 1_500ms drift -> auto Seek #1.
+        assert!(matches!(
+            store.evaluate_drift(11_500, 20_000),
+            DriftAction::Seek(SeekPlan {
+                position_ms: 10_000,
+                ..
+            })
+        ));
+        // Inside 12s cooldown -> suppressed.
+        assert_eq!(store.evaluate_drift(17_500, 25_000), DriftAction::None);
+        // After 12s cooldown -> auto Seek #2.
+        assert!(matches!(
+            store.evaluate_drift(24_000, 32_500),
+            DriftAction::Seek(_)
+        ));
+        // Budget exhausted (2 small seeks) -> small 1.2s drift after cooldown does not auto-seek.
+        assert_eq!(store.evaluate_drift(36_200, 45_000), DriftAction::None);
+        // Large drift (4s > 3s, <= 8s) still auto-seeks after cooldown.
+        assert!(matches!(
+            store.evaluate_drift(39_000, 45_000),
+            DriftAction::Seek(_)
+        ));
+        // Huge manual scrub (> 8s) enters Drifted without looping seeks.
+        assert_eq!(
+            store.evaluate_drift(75_000, 60_000),
+            DriftAction::Drifted { drift_ms: 25_000 }
+        );
+        assert_eq!(
+            store.syncing_with().unwrap().phase,
+            SyncPhase::Drifted { drift_ms: 25_000 }
+        );
+    }
+
+    #[test]
+    fn ad_break_suspends_divergence_and_triggers_resync_when_over() {
+        let mut store = playable();
+        store.start_sync(2, &activity(), 20_000).unwrap();
+        player(&mut store, "track", 10_000, 20_000);
+        let ad = player_event(
+            "a",
+            &json!({"is_playing":true,"currently_playing_type":"ad","progress_ms":5_000,"device":{"id":"pc","type":"Computer"}}),
+        );
+        store.dispatch("SPOTIFY_PLAYER_STATE", &ad, 25_000);
+        assert!(store.in_ad_break());
+        assert_eq!(store.listen_along_stop_ms(), None);
+        assert_eq!(store.evaluate_drift(5_000, 25_000), DriftAction::None);
+        // Ad ends -> sets pending_ad_resync.
+        player(&mut store, "track", 10_000, 55_000);
+        assert!(!store.in_ad_break());
+        assert!(store.take_ad_resync());
+        assert!(!store.take_ad_resync());
     }
 
     #[test]
@@ -1468,6 +2541,38 @@ mod tests {
         );
         assert!(store.syncing_with().is_none());
         assert!(store.snapshot().is_none());
+    }
+
+    #[test]
+    fn prior_repeat_is_restored_on_stop_only_when_still_on_shared_track() {
+        let mut store = playable();
+        store.dispatch(
+            "SPOTIFY_PLAYER_STATE",
+            &json!({"accountId":"a","isPlaying":true,"actualRepeat":"context","repeat":true,"track":{"id":"mine","duration":200000},"position":0}),
+            10_000,
+        );
+        let play = store.start_sync(2, &activity(), 15_000).unwrap();
+        assert_eq!(play.repeat, Some(false));
+        assert_eq!(
+            store.syncing_with().unwrap().prior_repeat.as_deref(),
+            Some("context")
+        );
+        player(&mut store, "track", 5_000, 15_000);
+        // Host switches track -> prior_repeat stays "context".
+        let mut next = activity();
+        next["sync_id"] = json!("track-2");
+        store.start_sync(2, &next, 20_000).unwrap();
+        assert_eq!(
+            store.syncing_with().unwrap().prior_repeat.as_deref(),
+            Some("context")
+        );
+        player(&mut store, "track-2", 0, 20_000);
+        let stopped = store.stop_sync_with_restore().unwrap();
+        assert_eq!(stopped.pause_account.as_deref(), Some("a"));
+        assert_eq!(
+            stopped.restore_repeat,
+            Some(("a".to_owned(), "context".to_owned()))
+        );
     }
 
     #[test]
@@ -1619,7 +2724,7 @@ mod tests {
         }
         assert_eq!(
             store.presence_step(&presence(json!([])), 22000),
-            SyncStep::HostGone
+            SyncStep::HostGone { offline: false }
         );
         let other = json!({"user": {"id": "3"}, "activities": []});
         assert_eq!(store.presence_step(&other, 22000), SyncStep::Nothing);
@@ -1843,21 +2948,19 @@ mod tests {
         // Playing the shared track again first cancels it.
         state(&mut store, &snapshot("Song", 12_000, true), 23_000);
         assert_eq!(store.listen_along_stop_ms(), None);
-        // Playing another track ends it five seconds later ("Stopping listening along"): nothing to pause, and
-        // the account's player state is cleared (`Z`) until its next state arrives.
+        // Switching to own track enters UserDiverged; expiring keeps listener's own track & snapshot!
         let mut other = snapshot("Other", 0, true);
         other["item"]["id"] = json!("other");
         state(&mut store, &other, 24_000);
         assert_eq!(store.expire_listen_along(28_999), None);
-        let action = store.expire_listen_along(29_000).unwrap();
-        assert_eq!(action.pause_account, None);
-        assert_eq!(action.account_id, "a");
+        assert_eq!(store.expire_listen_along(29_000), Some(None));
         assert!(store.syncing_with().is_none());
-        assert!(store.player().is_none());
-        assert_eq!(store.activity(7), None);
-        state(&mut store, &other, 30_000);
+        assert_eq!(store.player().unwrap().track_id, "other");
+        assert_eq!(
+            store.snapshot().unwrap().track.as_ref().unwrap().id,
+            "other"
+        );
         assert_eq!(store.activity(7).unwrap()["party"]["id"], "spotify:7");
-        assert_eq!(store.listen_along_stop_ms(), None);
     }
 
     #[test]
@@ -1896,126 +2999,9 @@ mod tests {
     /// The host's track ends and stops, the host starts the next track a while later, then stops, then the
     /// listener leaves. The listener's own player stopped at the end of the shared track and its device dropped
     /// out of the active list in between.
-    fn store_activity(track: &str, start: i64) -> Value {
-        let mut host = activity();
-        host["sync_id"] = json!(track);
-        host["timestamps"] = json!({"start": start, "end": start + 200_000});
-        host
-    }
-
-    fn host_presence(activities: Value) -> Value {
-        json!({"user":{"id":"2"},"status":"online","activities":activities})
-    }
-
-    /// `syncWith(PresenceStore)` of module 655116: a new track or a new start plays at `now - start` (no clamp, no
-    /// seek), a new party only moves the party, and nothing happens without an active device.
-    #[test]
-    fn the_host_track_start_and_party_follow_the_official_presence_rules() {
-        let mut store = playable();
-        store.start_sync(2, &activity(), 20_000).unwrap();
-        match store.presence_step(
-            &host_presence(json!([store_activity("next", 205_000)])),
-            206_500,
-        ) {
-            SyncStep::Replay(play) => {
-                assert_eq!((play.track_id.as_str(), play.position_ms), ("next", 1_500));
-                assert_eq!(play.device_id, "pc");
-            }
-            other => panic!("{other:?}"),
-        }
-        // The host seeks within the same track: the track is played again at the new position.
-        match store.presence_step(
-            &host_presence(json!([store_activity("next", 190_000)])),
-            207_000,
-        ) {
-            SyncStep::Replay(play) => assert_eq!(play.position_ms, 17_000),
-            other => panic!("{other:?}"),
-        }
-        assert_eq!(store.syncing_with().unwrap().start_time, 190_000);
-        let mut moved = store_activity("next", 190_000);
-        moved["party"]["id"] = json!("spotify:9");
-        assert_eq!(
-            store.presence_step(&host_presence(json!([moved])), 208_000),
-            SyncStep::HostBack
-        );
-        assert_eq!(store.syncing_with().unwrap().party_id, "spotify:9");
-        // Without an active device (`Q()` is null) presence changes are not followed, and no timer starts.
-        store.dispatch(
-            "SPOTIFY_SET_DEVICES",
-            &json!({"accountId":"a","devices":[]}),
-            209_000,
-        );
-        assert_eq!(
-            store.presence_step(
-                &host_presence(json!([store_activity("third", 209_000)])),
-                209_000
-            ),
-            SyncStep::Nothing
-        );
-        assert_eq!(
-            store.presence_step(&host_presence(json!([])), 209_000),
-            SyncStep::Nothing
-        );
-        assert_eq!(store.host_gone_ms(), None);
-        assert_eq!(store.syncing_with().unwrap().track_id, "next");
-    }
-
-    /// `j` of module 655116: every presence change without the host's activity restarts the five-minute timer; the
-    /// activity coming back stops it; when it fires the listen-along stops and pauses the shared track.
-    #[test]
-    fn the_host_gone_timer_restarts_and_ends_the_listen_along_after_five_minutes() {
-        let mut store = playable();
-        store.start_sync(2, &activity(), 20_000).unwrap();
-        player(&mut store, "track", 10_000, 20_000);
-        assert_eq!(
-            store.presence_step(&host_presence(json!([])), 30_000),
-            SyncStep::HostGone
-        );
-        assert_eq!(store.host_gone_ms(), Some(330_000));
-        assert_eq!(
-            store.presence_step(&json!({"user":{"id":"2"},"status":"offline"}), 60_000),
-            SyncStep::HostGone
-        );
-        assert_eq!(store.host_gone_ms(), Some(360_000));
-        assert_eq!(store.expire_host_gone(359_999), None);
-        assert!(store.syncing_with().is_some());
-        let action = store.expire_host_gone(360_000).unwrap();
-        assert_eq!(action.pause_account.as_deref(), Some("a"));
-        assert!(store.syncing_with().is_none());
-        assert_eq!(store.host_gone_ms(), None);
-
-        let mut store = playable();
-        store.start_sync(2, &activity(), 20_000).unwrap();
-        store.presence_step(&host_presence(json!([])), 30_000);
-        assert_eq!(
-            store.presence_step(&host_presence(json!([activity()])), 40_000),
-            SyncStep::HostBack
-        );
-        assert_eq!(store.host_gone_ms(), None);
-        assert_eq!(store.expire_host_gone(400_000), None);
-        assert!(store.syncing_with().is_some());
-    }
-
-    /// The five-minute timer of one host never ends a listen-along that moved to another host.
-    #[test]
-    fn the_host_gone_timer_of_a_previous_host_does_not_end_the_next_session() {
-        let mut store = playable();
-        store.start_sync(2, &activity(), 20_000).unwrap();
-        store.presence_step(&host_presence(json!([])), 30_000);
-        assert_eq!(store.host_gone_ms(), Some(330_000));
-        let mut other = activity();
-        other["party"]["id"] = json!("spotify:3");
-        store.start_sync(3, &other, 40_000).unwrap();
-        assert_eq!(store.host_gone_ms(), None);
-        assert_eq!(store.expire_host_gone(330_000), None);
-        assert_eq!(store.syncing_with().unwrap().user_id, 3);
-    }
-
-    /// The reported session: the host's track ends on the listener (stopped at 0), the host's activity goes away
-    /// in the friend scope while an older guild scope still has the finished track, then the host plays the next
-    /// track. The listener follows it at the host's position; leaving pauses it and leaves nothing.
     #[test]
     fn listen_along_follows_the_host_across_a_track_end_and_resets_on_leave() {
+        let host = 2;
         let guilt = json!({"type":2,"name":"Spotify","details":"Guilt Trip","state":"Kanye West",
             "sync_id":"guilt","party":{"id":"spotify:2"},"metadata":{"type":"track"},
             "timestamps":{"start":10_000,"end":253_000}});
@@ -2024,16 +3010,19 @@ mod tests {
             "timestamps":{"start":259_000,"end":406_000}});
         let friend = |activities: Value| json!({"user":{"id":"2"},"status":"online","activities":activities});
         let mut presences = PresenceStore::default();
+        // A guild-scoped entry from earlier, which no later update refreshes.
         presences.dispatch(
             "PRESENCE_UPDATE",
             &json!({"guild_id":"50","user":{"id":"2"},"status":"online","activities":[guilt.clone()]}),
         );
         presences.dispatch("PRESENCE_UPDATE", &friend(json!([guilt.clone()])));
+
         let mut store = playable();
         let play = store
-            .start_sync_with_metadata(2, &guilt, &guilt["metadata"], None, 20_000)
+            .start_sync_with_metadata(host, &guilt, &guilt["metadata"], None, 20_000)
             .unwrap();
         assert_eq!(play.position_ms, 10_000);
+        store.confirm_sync(play.generation, Some(20), 20_500);
         let frame = |playing: bool, track: &str, position: i64| {
             json!({"accountId":"a","isPlaying":playing,"track":{"id":track,"duration":243_000},
                 "position":position,"repeat":false,"device":{"id":"pc","type":"Computer","is_active":true}})
@@ -2043,128 +3032,302 @@ mod tests {
             &frame(true, "guilt", 230_000),
             240_000,
         );
-        assert_eq!(store.listen_along_stop_ms(), None);
+        assert_eq!(store.syncing_with().unwrap().phase, SyncPhase::Synced);
+
+        // The shared track ends on the listener: Spotify reports it stopped at position 0.
         store.dispatch("SPOTIFY_PLAYER_STATE", &frame(false, "guilt", 0), 253_100);
-        assert_eq!(store.listen_along_stop_ms(), None);
+        // The host's activity goes away (friend scope only).
         presences.dispatch("PRESENCE_UPDATE", &friend(json!([])));
         assert_eq!(
-            store.evaluate_host_presence(&presences, 254_000),
-            SyncStep::HostGone
+            store.evaluate_host_presence(&presences, 253_200),
+            SyncStep::HostGone { offline: false }
         );
+        // The delayed host pause must not send a pause to a player that already stopped: Spotify refuses it.
+        assert_eq!(store.trigger_host_pause(256_200), None);
+
+        // A device refresh lists the listener's device as inactive.
+        store.dispatch(
+            "SPOTIFY_SET_DEVICES",
+            &json!({"accountId":"a","devices":[{"id":"pc","name":"Desk PC","type":"Computer","is_active":false}]}),
+            257_000,
+        );
+        assert!(store.active_device().is_none());
+
+        // The host starts the next track.
         presences.dispatch("PRESENCE_UPDATE", &friend(json!([lift.clone()])));
-        match store.evaluate_host_presence(&presences, 261_000) {
-            SyncStep::Replay(play) => {
-                assert_eq!((play.track_id.as_str(), play.position_ms), ("lift", 2_000));
-            }
-            other => panic!("{other:?}"),
-        }
-        assert_eq!(store.host_gone_ms(), None);
-        store.dispatch("SPOTIFY_PLAYER_STATE", &frame(true, "lift", 2_100), 261_300);
-        assert_eq!(store.listen_along_stop_ms(), None);
-        assert_eq!(store.stop_sync().as_deref(), Some("a"));
-        assert!(store.syncing_with().is_none());
+        let (_, latest) = presences.spotify_activity_merged(host).unwrap();
+        assert_eq!(latest["sync_id"], "lift");
+        let _ = store.evaluate_host_presence(&presences, 260_000);
+        let sync = store.syncing_with().unwrap();
+        assert_eq!(sync.track_id, "lift");
+        assert_eq!(sync.track_name, "Lift Yourself");
         assert_eq!(
-            store.evaluate_host_presence(&presences, 262_000),
+            sync.phase,
+            SyncPhase::Reconnecting {
+                reason: SyncIssue::DeviceUnavailable,
+                retry_at_ms: None
+            }
+        );
+
+        // The device becomes active again: the next check plays the host's track at the host's position.
+        store.dispatch(
+            "SPOTIFY_SET_ACTIVE_DEVICE",
+            &json!({"accountId":"a","deviceId":"pc"}),
+            261_000,
+        );
+        let replay = match store.evaluate_host_presence(&presences, 261_000) {
+            SyncStep::Replay(play) => play,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(replay.track_id, "lift");
+        assert_eq!(replay.position_ms, 2_000);
+        assert_eq!(replay.host_start_ms, Some(259_000));
+        assert_eq!(replay.host_end_ms, Some(406_000));
+        store.confirm_sync(replay.generation, Some(40), 261_800);
+        store.dispatch("SPOTIFY_PLAYER_STATE", &frame(true, "lift", 3_000), 262_000);
+        assert_eq!(store.syncing_with().unwrap().phase, SyncPhase::Synced);
+
+        // The host stops: a listener that is still playing the shared track is paused.
+        presences.dispatch("PRESENCE_UPDATE", &friend(json!([])));
+        assert_eq!(
+            store.evaluate_host_presence(&presences, 300_000),
+            SyncStep::HostGone { offline: false }
+        );
+        assert_eq!(store.trigger_host_pause(303_000).as_deref(), Some("a"));
+
+        // Leaving clears the session and every deadline that hangs off it.
+        assert!(store.stop_sync_with_restore().is_some());
+        assert!(store.syncing_with().is_none());
+        assert_eq!(store.listen_along_stop_ms(), None);
+        assert_eq!(store.host_pause_ms(), None);
+        assert!(!store.in_ad_break());
+        presences.dispatch("PRESENCE_UPDATE", &friend(json!([lift])));
+        assert_eq!(
+            store.evaluate_host_presence(&presences, 310_000),
             SyncStep::Nothing
         );
     }
 
-    /// `Y` of module 655116 restarts on every offending frame of any account: paused mid-track, no device, or
-    /// another track. A device handoff (stopped at 0 with a device) or the shared track playing cancels it.
     #[test]
-    fn own_playback_stopping_or_moving_ends_the_listen_along_after_five_seconds() {
+    fn only_the_current_sync_command_can_interrupt_the_session() {
         let mut store = playable();
-        store.start_sync(2, &activity(), 20_000).unwrap();
+        let first = store.start_sync(2, &activity(), 20_000).unwrap();
+        let mut next = activity();
+        next["sync_id"] = json!("next");
+        next["timestamps"] = json!({"start": 30_000, "end": 230_000});
+        let second =
+            match store.presence_step(&json!({"user":{"id":"2"},"activities":[next]}), 30_500) {
+                SyncStep::Replay(play) => play,
+                other => panic!("{other:?}"),
+            };
+        // A failure of the preempted command, or of a command that is not a sync command, changes nothing.
+        assert!(!store.sync_command_failed(first.generation, SyncIssue::Transport, None));
+        assert!(!store.sync_command_failed(0, SyncIssue::Transport, None));
+        assert!(matches!(
+            store.syncing_with().unwrap().phase,
+            SyncPhase::Starting { .. }
+        ));
+        assert!(store.sync_command_failed(second.generation, SyncIssue::Transport, None));
+        // A failed command waits for an event: nothing retries it on its own.
+        assert!(!store.take_reconnect(31_000));
+        // The host's next presence plays the track again.
+        let again = json!({"user":{"id":"2"},"activities":[store_activity("next", 30_000)]});
+        assert!(matches!(
+            store.presence_step(&again, 32_000),
+            SyncStep::Replay(_)
+        ));
+
+        // A rate limit retries once its wait is over, and only once.
+        let generation = store.syncing_with().unwrap().generation;
+        assert!(store.sync_command_failed(generation, SyncIssue::RateLimited, Some(40_000)));
+        assert!(!store.take_reconnect(39_999));
+        assert!(store.take_reconnect(40_000));
+        assert!(!store.take_reconnect(40_001));
+
+        // A missing device retries once a device is active again after none was.
+        let generation = match store.presence_step(&again, 41_000) {
+            SyncStep::Replay(play) => play.generation,
+            other => panic!("{other:?}"),
+        };
+        assert!(store.sync_command_failed(generation, SyncIssue::DeviceUnavailable, None));
+        assert!(!store.take_reconnect(41_500));
         store.dispatch(
-            "SPOTIFY_PLAYER_STATE",
-            &json!({"accountId":"a","isPlaying":false,"position":0}),
-            21_000,
+            "SPOTIFY_SET_DEVICES",
+            &json!({"accountId":"a","devices":[{"id":"pc","type":"Computer","is_active":false}]}),
+            42_000,
         );
-        assert_eq!(store.listen_along_stop_ms(), Some(26_000));
+        assert!(!store.take_reconnect(42_000));
         store.dispatch(
-            "SPOTIFY_PLAYER_STATE",
-            &json!({"accountId":"a","isPlaying":false,"position":0,"device":{"id":"pc","type":"Computer"}}),
-            22_000,
+            "SPOTIFY_SET_ACTIVE_DEVICE",
+            &json!({"accountId":"a","deviceId":"pc"}),
+            43_000,
         );
-        assert_eq!(store.listen_along_stop_ms(), None);
-        player(&mut store, "elsewhere", 0, 23_000);
-        assert_eq!(store.listen_along_stop_ms(), Some(28_000));
-        player(&mut store, "elsewhere", 1_000, 24_000);
-        assert_eq!(store.listen_along_stop_ms(), Some(29_000));
-        player(&mut store, "track", 14_000, 25_000);
-        assert_eq!(store.listen_along_stop_ms(), None);
-        assert_eq!(store.expire_listen_along(40_000), None);
-        assert!(store.syncing_with().is_some());
+        assert!(store.take_reconnect(43_000));
+        assert!(!store.take_reconnect(43_100));
+
+        // A dropped player connection does not overwrite a phase that waits on the host.
+        assert_eq!(
+            store.presence_step(&json!({"user":{"id":"2"},"activities":[]}), 50_000),
+            SyncStep::HostGone { offline: false }
+        );
+        store.set_sync_reconnecting("a", SyncIssue::SocketDisconnected, None);
+        assert!(matches!(
+            store.syncing_with().unwrap().phase,
+            SyncPhase::HostPaused { .. }
+        ));
+        assert_eq!(store.host_pause_ms(), Some(51_000));
     }
 
-    /// Leaving ends the session from every state it can be in, and nothing of it is left: no session, no timer,
-    /// the own party again, and later frames or host presences do not bring it back.
+    fn store_activity(track: &str, start: i64) -> Value {
+        let mut host = activity();
+        host["sync_id"] = json!(track);
+        host["timestamps"] = json!({"start": start, "end": start + 200_000});
+        host
+    }
+
+    /// The listener's own player at the end of the shared track: stopped with the position at the end, or
+    /// Spotify autoplay moving on to another track. Neither is paused for the host and neither reconnects.
     #[test]
-    fn leaving_from_every_state_leaves_nothing_behind() {
-        type Enter = fn(&mut SpotifyStore);
-        let states: [(&str, Enter); 5] = [
-            ("playing", |store| player(store, "track", 10_000, 20_000)),
-            ("host paused", |store| {
-                player(store, "track", 10_000, 20_000);
-                store.presence_step(&host_presence(json!([])), 21_000);
-            }),
-            ("host gone", |store| {
-                store.presence_step(&json!({"user":{"id":"2"},"status":"offline"}), 21_000);
-            }),
-            ("play failed", |store| {
+    fn the_listeners_own_track_end_neither_pauses_nor_reconnects() {
+        for autoplay in [false, true] {
+            let mut store = playable();
+            let play = store.start_sync(2, &activity(), 20_000).unwrap();
+            store.confirm_sync(play.generation, Some(0), 20_100);
+            player(&mut store, "track", 10_000, 20_000);
+            if autoplay {
+                player(&mut store, "autoplay", 0, 210_100);
+            } else {
                 store.dispatch(
                     "SPOTIFY_PLAYER_STATE",
-                    &json!({"accountId":"a","isPlaying":false,"track":{"id":"mine","duration":200_000},
-                        "position":40_000,"device":{"id":"pc","type":"Computer"}}),
-                    21_000,
+                    &json!({"accountId":"a","isPlaying":false,"track":{"id":"track","duration":200_000},
+                        "position":200_000,"device":{"id":"pc","type":"Computer"}}),
+                    210_100,
                 );
-            }),
-            ("rate limited", |store| {
-                player(store, "mine", 40_000, 21_000);
-                store.presence_step(
-                    &host_presence(json!([store_activity("next", 205_000)])),
-                    206_000,
-                );
-            }),
-        ];
-        for (name, enter) in states {
-            let mut store = playable();
-            store.start_sync(2, &activity(), 20_000).unwrap();
-            enter(&mut store);
-            let action = store
-                .end_sync()
-                .unwrap_or_else(|| panic!("{name}: no session to end"));
-            assert_eq!(action.account_id, "a", "{name}");
-            assert_eq!(action.host_user_id, 2, "{name}");
-            assert!(store.syncing_with().is_none(), "{name}");
-            assert_eq!(store.listen_along_stop_ms(), None, "{name}");
-            assert_eq!(store.host_gone_ms(), None, "{name}");
-            assert!(!store.controls(7, 2, &activity()).same_user, "{name}");
-            player(&mut store, "mine", 50_000, 30_000);
-            store.dispatch(
-                "SPOTIFY_PLAYER_STATE",
-                &json!({"accountId":"a","isPlaying":false,"position":9_000}),
-                31_000,
-            );
-            assert_eq!(store.listen_along_stop_ms(), None, "{name}");
-            player(&mut store, "mine", 50_000, 32_000);
+            }
+            assert!(matches!(
+                store.syncing_with().unwrap().phase,
+                SyncPhase::AwaitingNextTrack { .. }
+            ));
             assert_eq!(
-                store.activity(7).unwrap()["party"]["id"],
-                "spotify:7",
-                "{name}"
+                store.presence_step(&json!({"user":{"id":"2"},"activities":[]}), 210_500),
+                SyncStep::HostGone { offline: false }
             );
-            assert_eq!(
-                store.presence_step(
-                    &host_presence(json!([store_activity("later", 33_000)])),
-                    33_000
-                ),
-                SyncStep::Nothing,
-                "{name}"
-            );
-            assert_eq!(store.expire_host_gone(i64::MAX), None, "{name}");
-            assert_eq!(store.expire_listen_along(i64::MAX), None, "{name}");
-            assert!(store.syncing_with().is_none(), "{name}");
-            assert_eq!(store.end_sync(), None, "{name}");
+            assert_eq!(store.trigger_host_pause(213_500), None);
+            assert!(!matches!(
+                store.syncing_with().unwrap().phase,
+                SyncPhase::Reconnecting { .. }
+            ));
+            let next = json!({"user":{"id":"2"},"activities":[store_activity("next", 215_000)]});
+            match store.presence_step(&next, 216_000) {
+                SyncStep::Replay(play) => {
+                    assert_eq!(play.track_id, "next");
+                    assert_eq!(play.position_ms, 1_000);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+    /// Around the host's track end the activity briefly disappears between tracks: the local pause waits the
+    /// full `HOST_PAUSE_DELAY_MS` there, and the next track arriving in time cancels it.
+    #[test]
+    fn host_pause_waits_longer_around_the_hosts_track_end() {
+        let mut store = playable();
+        let play = store.start_sync(2, &activity(), 20_000).unwrap();
+        store.confirm_sync(play.generation, Some(0), 20_100);
+        player(&mut store, "track", 198_000, 208_000);
+        assert_eq!(
+            store.presence_step(&json!({"user":{"id":"2"},"activities":[]}), 209_000),
+            SyncStep::HostGone { offline: false }
+        );
+        assert_eq!(store.host_pause_ms(), Some(212_000));
+        let next = json!({"user":{"id":"2"},"activities":[store_activity("next", 210_500)]});
+        assert!(matches!(
+            store.presence_step(&next, 211_000),
+            SyncStep::Replay(Play {
+                position_ms: 500,
+                ..
+            })
+        ));
+        assert_eq!(store.host_pause_ms(), None);
+    }
+
+    /// A drift check never issues a seek while the session's own play or seek is still being verified (it would
+    /// abort the verification); once the command is confirmed, drift correction resumes.
+    #[test]
+    fn drift_checks_wait_for_the_sync_command_in_flight() {
+        let mut store = playable();
+        let play = store.start_sync(2, &activity(), 20_000).unwrap();
+        player(&mut store, "track", 12_000, 20_000);
+        assert_eq!(store.syncing_with().unwrap().phase, SyncPhase::Synced);
+        assert_eq!(store.evaluate_drift(12_000, 20_000), DriftAction::None);
+        store.confirm_sync(play.generation, Some(2_000), 21_000);
+        assert!(matches!(
+            store.evaluate_drift(13_000, 21_000),
+            DriftAction::Seek(SeekPlan {
+                position_ms: 11_000,
+                ..
+            })
+        ));
+        // The drift seek is in flight until its own confirmation.
+        assert_eq!(store.evaluate_drift(40_000, 22_000), DriftAction::None);
+        store.confirm_sync(play.generation, Some(100), 22_500);
+        assert_eq!(
+            store.evaluate_drift(12_600, 22_500),
+            DriftAction::Synced { drift_ms: 100 }
+        );
+        // A failed command releases the guard as well.
+        let generation = store.syncing_with().unwrap().generation;
+        assert!(matches!(
+            store.prepare_resync(23_000),
+            Some(SyncStep::Seek(_))
+        ));
+        let generation_after = store.syncing_with().unwrap().generation;
+        assert_ne!(generation, generation_after);
+        assert!(store.sync_command_failed(generation_after, SyncIssue::Transport, None));
+        assert!(store.syncing_with().unwrap().command_until_ms.is_none());
+    }
+
+    /// Joining reads the host's timeline as it is now: the host started the track 52 s ago and scrubbed, and the
+    /// listener starts at the live position (52 s plus the time since), not at an older presence.
+    #[test]
+    fn joining_lands_at_the_hosts_live_position_on_a_fake_host_timeline() {
+        let host = 2;
+        let mut presences = PresenceStore::default();
+        // At 1_000_000 the host was 12 s into the track (friend scope)...
+        let early = store_activity("track", 988_000);
+        presences.dispatch(
+            "PRESENCE_UPDATE",
+            &json!({"user":{"id":"2"},"status":"online","activities":[early]}),
+        );
+        // ...then scrubbed to 52 s at 1_000_000; this update arrives only in a guild scope.
+        let scrubbed = store_activity("track", 948_000);
+        presences.dispatch(
+            "PRESENCE_UPDATE",
+            &json!({"guild_id":"50","user":{"id":"2"},"status":"online","activities":[scrubbed]}),
+        );
+        let (scope, latest) = presences.spotify_activity_merged(host).unwrap();
+        assert_eq!(scope, Some(50));
+        let mut store = playable();
+        // The click is handled 2.5 s later.
+        let now = 1_002_500;
+        let play = store
+            .start_sync_with_metadata(host, latest, &latest["metadata"], scope, now)
+            .unwrap();
+        assert_eq!(play.position_ms, 54_500);
+        // The worker recomputes the position when it sends the request: 400 ms later with a 300 ms lead.
+        assert_eq!(play.live_position_ms(now + 400, 300), 55_200);
+        // A start given in seconds or an end in place of the start would be far off; both stay as sent.
+        assert_eq!(play.host_start_ms, Some(948_000));
+        assert_eq!(play.host_end_ms, Some(1_148_000));
+        let sync = store.syncing_with().unwrap();
+        assert!(sync.is_starting(now));
+        // At 1_010_000 the host scrubs back to 12 s while the listener plays the track: a seek to 12 s.
+        player(&mut store, "track", 54_600, now + 100);
+        store.confirm_sync(play.generation, Some(100), now + 100);
+        let back = json!({"user":{"id":"2"},"activities":[store_activity("track", 998_000)]});
+        match store.presence_step(&back, 1_010_000) {
+            SyncStep::Seek(plan) => assert_eq!(plan.position_ms, 12_000),
+            other => panic!("{other:?}"),
         }
     }
 }

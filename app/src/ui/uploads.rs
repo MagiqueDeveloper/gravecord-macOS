@@ -542,8 +542,8 @@ impl Root {
                         {
                             let _ = apply(stored);
                         }
-                        if let Some(side) = root.thread_side.as_mut() {
-                            updated |= apply(&mut side.pending_files);
+                        for side in root.side_views_mut() {
+                            updated |= apply(&mut side.draft.pending_files);
                         }
                         if updated {
                             cx.notify();
@@ -555,7 +555,7 @@ impl Root {
         }
     }
 
-    fn attach_files_for_inactive_channel(
+    pub(super) fn attach_files_for_inactive_channel(
         &mut self,
         channel: dc_state::Id,
         guild: Option<dc_state::Id>,

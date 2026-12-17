@@ -404,11 +404,8 @@ impl Root {
                         }
                         gpui::StyledText::new(label).with_highlights(highlights)
                     })
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                    .on_click(cx.listener(move |this, _, _, cx| {
                         this.run_search(query.clone(), cx);
-                        if this.search.as_ref().is_some_and(|search| !search.focused) {
-                            window.focus(&this.focus, cx);
-                        }
                     }))
                     .into_any_element(),
             );
@@ -439,9 +436,6 @@ impl Root {
                             });
                         }
                         this.run_search(query, cx);
-                        if this.search.as_ref().is_some_and(|search| !search.focused) {
-                            window.focus(&this.focus, cx);
-                        }
                     }
                 }))
                 .into_any_element()

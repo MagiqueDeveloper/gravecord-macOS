@@ -167,7 +167,8 @@ impl Root {
         if let Some(emoji) = unicode.filter(|emoji| emoji.names.first() == Some(&name)) {
             return Some(emoji.surrogates.to_owned());
         }
-        let everywhere = dc_state::premium::PremiumType::from_wire(self.premium_wire())
+        let everywhere = self
+            .account_premium()
             .has(dc_state::premium::Feature::EmojisEverywhere);
         let here = self.guild;
         let guilds = here.and_then(|id| self.stores.guild(id)).into_iter().chain(

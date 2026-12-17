@@ -5,7 +5,7 @@
 #![allow(unsafe_code)]
 #![allow(non_snake_case)] // Custom COM interfaces preserve the Qedit.h method names.
 
-use super::{TIMEOUT, UNAVAILABLE};
+use super::{TIMEOUT, UNAVAILABLE, reason};
 use crate::camera::format::{self, Mode, PixelFormat, Target, valid_dimensions};
 use crate::camera::frame::{self, CaptureFormat, MAX_SAMPLE_BYTES};
 use crate::camera::{CameraDevice, DeviceRef};
@@ -547,7 +547,7 @@ fn run_graph(
     let (capture, receive, format) = unsafe {
         let source: IBaseFilter = moniker.BindToObject(None, None).map_err(|error| {
             debug!(?error, "DirectShow moniker BindToObject failed");
-            UNAVAILABLE
+            reason(error.code())
         })?;
         let graph: IGraphBuilder = CoCreateInstance(&CLSID_FilterGraph, None, CLSCTX_INPROC_SERVER)
             .map_err(|error| {
@@ -744,12 +744,13 @@ fn run_graph(
             }
             capture.control.Run().map_err(|error| {
                 debug!(?error, "DirectShow IMediaControl::Run failed");
-                UNAVAILABLE
+                reason(error.code())
             })?;
         }
         (capture, receive, format)
     };
-    opened();
+    // As with Media Foundation, the start succeeds with the first picture.
+    let mut first_picture = true;
     let first = if format.pixel != PixelFormat::Mjpeg && format.stride < 0 {
         format.stride.unsigned_abs() as usize * (format.height - 1)
     } else {
@@ -763,6 +764,14 @@ fn run_graph(
                 match frame::convert_to_rgba(&bytes, first, format, target.width, target.height) {
                     Ok(rgba) => {
                         last = Instant::now();
+                        if std::mem::take(&mut first_picture) {
+                            debug!(
+                                ?format,
+                                bottom_up = format.stride < 0,
+                                "DirectShow camera first picture"
+                            );
+                            opened();
+                        }
                         if !stop.load(Ordering::Acquire) {
                             emit(rgba)?;
                         }

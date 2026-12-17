@@ -107,7 +107,7 @@ impl Root {
             input.set_keeps_text(true);
             input.set_reports_all_edits(true);
             input.set_max_utf16(LIMIT);
-            input.set_single_line(true);
+            input.set_scrolling_single_line();
             input.set_placeholder(placeholder);
             input.set_text(&initial);
             input
@@ -185,7 +185,13 @@ impl Root {
                 window.focus(&input.read(cx).focus_handle(cx), cx);
                 cx.notify();
             }))
-            .child(div().flex_1().min_w(px(0.)).child(dialog.input.clone()));
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .child(dialog.input.clone()),
+            );
         let body = div()
             .flex()
             .flex_col()

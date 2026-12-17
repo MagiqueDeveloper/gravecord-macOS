@@ -61,7 +61,11 @@ fn configure(element: &str, encoder: &gst::Element, config: Config, gop: u32) {
     set("bitrate", kbps.to_value());
     match element {
         "vah264enc" | "vah264lpenc" => {
-            set("key-int-max", gop.to_value());
+            // VA-API caps `key-int-max` at 1024, and a larger value makes
+            // `set_property_from_value` panic instead of returning an error. A
+            // screen share's GOP is `SCREEN_GOP` (65535), so clamp it; 1024 is
+            // still about 17 seconds between keyframes at 60 fps.
+            set("key-int-max", gop.min(1024).to_value());
             set("b-frames", 0u32.to_value());
             choose("rate-control", "cbr");
         }

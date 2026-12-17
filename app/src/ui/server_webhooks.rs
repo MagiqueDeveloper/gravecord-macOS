@@ -124,6 +124,7 @@ impl Root {
         let name = webhook["name"].as_str().unwrap_or_default().to_owned();
         let field = cx.new(|cx| {
             let mut editor = Editor::new(super::editor_style(), cx);
+            editor.set_scrolling_single_line();
             editor.set_text(&name);
             editor
         });
@@ -475,7 +476,13 @@ impl Root {
                                                     .bg(color("--input-background-default"))
                                                     .flex()
                                                     .items_center()
-                                                    .child(div().w_full().child(open.name.clone())),
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .min_w(px(0.))
+                                                            .overflow_hidden()
+                                                            .child(open.name.clone()),
+                                                    ),
                                             ),
                                         )
                                         .child(

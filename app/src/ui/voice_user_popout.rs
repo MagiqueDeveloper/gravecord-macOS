@@ -904,14 +904,27 @@ impl Root {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(icon("conn_screen_stream", 16., "--interactive-text-active"))
+                .child(icon(
+                    "voice_view_eye_plus",
+                    16.,
+                    "--control-secondary-text-default",
+                ))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.request_watch_voice(guild, channel_id, owner, cx);
+                    cx.stop_propagation();
                     this.voice_hover_dismiss(cx);
+                    // Module 961272 passes forceMultiple for the eye button.
+                    // A stale popout must never watch the owner in a different room.
+                    if this
+                        .call
+                        .as_ref()
+                        .is_some_and(|call| (call.guild, call.channel) == (guild, channel_id))
+                    {
+                        this.watch_stream_with(owner, true, cx);
+                    }
                 }));
             self.with_tip(
                 format!("voice-user-watch-multi-tip-{owner}"),
-                super::tooltip::Tip::text("Watch multiple streams", super::tooltip::Side::Top),
+                super::tooltip::Tip::text(dc_intl::t("wCrzut"), super::tooltip::Side::Top),
                 btn,
                 cx,
             )

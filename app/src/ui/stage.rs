@@ -2144,7 +2144,7 @@ impl Root {
             .unwrap_or_default();
         let field = cx.new(|cx| {
             let mut editor = Editor::new(editor_style(), cx);
-            editor.set_single_line(true);
+            editor.set_scrolling_single_line();
             editor.set_reports_all_edits(true);
             // `ZwWruY`.
             editor.set_placeholder("The debate is over: diet is better than regular".to_owned());
@@ -2341,7 +2341,13 @@ impl Root {
             .px(px(12.))
             .flex()
             .items_center()
-            .child(div().flex_1().child(open.field.clone()));
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .child(open.field.clone()),
+            );
         // Module `660110`: only shown when `stage_speaking_age_gated()` (`418208.Vv`).
         // Teens (`2 | 6`) see info copy linking Learn More (`iWGjcg`); unverified users see warning linking confirmation (`edpbxy`).
         let age_notice = self.stores.account.stage_speaking_age_gated().then(|| {

@@ -58,6 +58,16 @@ impl Default for Frame {
     }
 }
 
+/// The gain applied to samples entering the analyser: `0` when muted or invalid, otherwise `volume` clamped to `0..=1`,
+/// matching how `createMediaElementSource(audio)` delivers post-volume, post-mute samples in Web Audio.
+pub(crate) fn playback_gain(volume: f32, muted: bool) -> f32 {
+    if muted || !volume.is_finite() {
+        0.
+    } else {
+        volume.clamp(0., 1.)
+    }
+}
+
 /// An `AnalyserNode` over a clip's samples, with its smoothing state (one per player, as the original makes one
 /// analyser per player).
 pub(crate) struct Analyser {
@@ -89,9 +99,14 @@ impl Analyser {
         }
     }
 
-    /// The analyser read at sample `at` of `samples` (what is being heard): the last [`FFT_SIZE`] samples before it,
-    /// silence before the clip's start, into `frame`.
-    pub(crate) fn read(&mut self, samples: &[f32], at: usize, frame: &mut Frame) {
+    /// The analyser read at sample `at` of `samples` (what is being heard) scaled by `gain` (`0..=1`): the last
+    /// [`FFT_SIZE`] samples before it, silence before the clip's start, into `frame`.
+    pub(crate) fn read(&mut self, samples: &[f32], at: usize, gain: f32, frame: &mut Frame) {
+        let gain = if gain.is_finite() {
+            gain.clamp(0., 1.)
+        } else {
+            0.
+        };
         let end = at.min(samples.len());
         let start = end.saturating_sub(FFT_SIZE);
         let lead = FFT_SIZE - (end - start);
@@ -99,7 +114,7 @@ impl Analyser {
             if index < lead {
                 0.
             } else {
-                samples[start + index - lead]
+                samples[start + index - lead] * gain
             }
         };
         // `getByteTimeDomainData` into a shorter array: its first `length` values of the newest `fftSize` samples.
@@ -227,6 +242,88 @@ pub(crate) fn bars(
     out
 }
 
+/// One device-pixel column of merged spectrograph bars: its column index from the canvas's left edge, vertical span
+/// in logical pixels, averaged top/bottom colours, and horizontal pixel coverage (`0..=1`) used as alpha so sub-pixel
+/// bars antialias like an HTML5 canvas instead of snapping or dropping in gpui's quad bounds snapping.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ColumnBar {
+    pub column: usize,
+    pub top: f32,
+    pub height: f32,
+    pub top_color: [u8; 3],
+    pub bottom_color: [u8; 3],
+    pub coverage: f32,
+}
+
+/// Merges logical [`Bar`]s onto device-pixel columns at `scale` (device pixels per logical pixel) by horizontal
+/// coverage. Empty columns are omitted.
+pub(crate) fn bar_columns(bars: &[Bar], width: f32, height: f32, scale: f32) -> Vec<ColumnBar> {
+    if bars.is_empty() || width <= 0. || height <= 0. || !scale.is_finite() || scale <= 0. {
+        return Vec::new();
+    }
+    let cols = (width * scale).ceil().max(0.) as usize;
+    if cols == 0 {
+        return Vec::new();
+    }
+    #[derive(Clone, Copy, Default)]
+    struct Accum {
+        coverage: f32,
+        height: f32,
+        top_rgb: [f32; 3],
+        bottom_rgb: [f32; 3],
+    }
+    let mut accum = vec![Accum::default(); cols];
+    for bar in bars {
+        if bar.width <= 0. || bar.height <= 0. {
+            continue;
+        }
+        let left_dp = bar.x * scale;
+        let right_dp = (bar.x + bar.width) * scale;
+        if right_dp <= 0. || left_dp >= cols as f32 {
+            continue;
+        }
+        let first = left_dp.floor().max(0.) as usize;
+        let last = (right_dp.ceil().min(cols as f32) as usize).min(cols);
+        for (col, slot) in accum.iter_mut().enumerate().take(last).skip(first) {
+            let cov = (right_dp.min((col + 1) as f32) - left_dp.max(col as f32)).max(0.);
+            if cov <= 0. {
+                continue;
+            }
+            slot.coverage += cov;
+            slot.height += bar.height * cov;
+            for ch in 0..3 {
+                slot.top_rgb[ch] += f32::from(bar.top_color[ch]) * cov;
+                slot.bottom_rgb[ch] += f32::from(bar.bottom_color[ch]) * cov;
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (column, slot) in accum.into_iter().enumerate() {
+        if slot.coverage <= 0. {
+            continue;
+        }
+        let merged_height = (slot.height / slot.coverage).clamp(0., height);
+        let channel = |sum: f32| (sum / slot.coverage).round().clamp(0., 255.) as u8;
+        out.push(ColumnBar {
+            column,
+            top: height - merged_height,
+            height: merged_height,
+            top_color: [
+                channel(slot.top_rgb[0]),
+                channel(slot.top_rgb[1]),
+                channel(slot.top_rgb[2]),
+            ],
+            bottom_color: [
+                channel(slot.bottom_rgb[0]),
+                channel(slot.bottom_rgb[1]),
+                channel(slot.bottom_rgb[2]),
+            ],
+            coverage: slot.coverage.clamp(0., 1.),
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,14 +340,23 @@ mod tests {
     }
 
     #[test]
+    fn playback_gain_follows_volume_and_mute() {
+        assert_eq!(playback_gain(0.5, false), 0.5);
+        assert_eq!(playback_gain(0.5, true), 0.);
+        assert_eq!(playback_gain(1.5, false), 1.);
+        assert_eq!(playback_gain(-0.2, false), 0.);
+        assert_eq!(playback_gain(f32::NAN, false), 0.);
+    }
+
+    #[test]
     fn the_analyser_reads_silence_as_the_node_does() {
         let mut analyser = Analyser::new();
         let mut frame = Frame::default();
-        analyser.read(&[0.; 4800], 4800, &mut frame);
+        analyser.read(&[0.; 4800], 4800, 1., &mut frame);
         assert!(frame.time.iter().all(|byte| *byte == 128));
         assert!(frame.frequency.iter().all(|byte| *byte == 0));
         // Before the clip's start the window is silence too.
-        analyser.read(&[0.5; 10], 0, &mut frame);
+        analyser.read(&[0.5; 10], 0, 1., &mut frame);
         assert!(frame.time.iter().all(|byte| *byte == 128));
     }
 
@@ -265,7 +371,7 @@ mod tests {
         let mut frame = Frame::default();
         // Smoothing reaches the steady value after a few reads.
         for step in 0..30 {
-            analyser.read(&samples, 10_000 + step * 800, &mut frame);
+            analyser.read(&samples, 10_000 + step * 800, 1., &mut frame);
         }
         let loudest = (0..BINS).max_by_key(|bin| frame.frequency[*bin]).unwrap();
         assert!((42..=43).contains(&loudest), "loudest bin {loudest}");
@@ -274,6 +380,116 @@ mod tests {
         // 0.02 of 128 swings the wave bytes about two and a half steps either way.
         assert!(frame.time.iter().any(|byte| *byte >= 130));
         assert!(frame.time.iter().any(|byte| *byte <= 125));
+    }
+
+    #[test]
+    fn analyser_scales_time_and_frequency_by_player_gain_and_flattens_when_muted() {
+        let samples: Vec<f32> = (0..48_000)
+            .map(|n| 0.8 * (std::f32::consts::TAU * 1000. * n as f32 / 48_000.).sin())
+            .collect();
+        let mut loud = Analyser::new();
+        let mut quiet = Analyser::new();
+        let mut loud_frame = Frame::default();
+        let mut quiet_frame = Frame::default();
+        for step in 0..30 {
+            let at = 10_000 + step * 800;
+            loud.read(&samples, at, playback_gain(1.0, false), &mut loud_frame);
+            quiet.read(&samples, at, playback_gain(0.15, false), &mut quiet_frame);
+        }
+        let peak_swing = |time: &[u8]| {
+            time.iter()
+                .map(|b| (i16::from(*b) - 128).abs())
+                .max()
+                .unwrap_or(0)
+        };
+        let loud_swing = peak_swing(&loud_frame.time);
+        let quiet_swing = peak_swing(&quiet_frame.time);
+        // 0.8 * 128 ~= 102 at unity; 0.8 * 0.15 * 128 ~= 15 at 0.15 gain.
+        assert!(loud_swing >= 95, "loud swing {loud_swing}");
+        assert!(
+            (12..=18).contains(&quiet_swing),
+            "quiet swing {quiet_swing}"
+        );
+        // At 0.15 gain (-16.5 dB), the side bins drop sharply compared to full-scale input.
+        let loud_peak_bin = *loud_frame.frequency.iter().max().unwrap();
+        let quiet_peak_bin = *quiet_frame.frequency.iter().max().unwrap();
+        assert_eq!(loud_peak_bin, 255);
+        assert!(
+            quiet_peak_bin < loud_peak_bin,
+            "quiet peak {quiet_peak_bin} should fall below saturated loud peak {loud_peak_bin}"
+        );
+
+        // Muting produces a flat center wave immediately and decays the spectrum to silence.
+        let mut muted_frame = loud_frame.clone();
+        loud.read(&samples, 35_000, playback_gain(1.0, true), &mut muted_frame);
+        assert!(muted_frame.time.iter().all(|byte| *byte == 128));
+        for step in 0..60 {
+            loud.read(
+                &samples,
+                35_000 + step * 800,
+                playback_gain(1.0, true),
+                &mut muted_frame,
+            );
+        }
+        assert!(muted_frame.frequency.iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn bar_columns_cover_every_pixel_with_fractional_coverage_at_1x_and_preserve_area() {
+        let frequency = vec![200u8; BINS];
+        let raw = bars(&frequency, 432., 60., [33, 150, 243], false);
+        let cols = bar_columns(&raw, 432., 60., 1.0);
+        // Every one of the 432 device-pixel columns is covered with no dropped moire gaps.
+        assert_eq!(cols.len(), 432);
+        for (expected_col, col) in cols.iter().enumerate() {
+            assert_eq!(col.column, expected_col);
+            assert!(
+                (0.42..=0.501).contains(&col.coverage),
+                "col {expected_col} coverage {} out of sub-pixel range",
+                col.coverage
+            );
+            assert!((col.height - 60.).abs() < 1e-3);
+        }
+        // Total coverage matches total logical bar area clipped to the 432 px canvas.
+        let expected_area: f32 = raw
+            .iter()
+            .map(|b| (b.x + b.width).min(432.) - b.x.min(432.))
+            .sum();
+        let actual_area: f32 = cols.iter().map(|c| c.coverage).sum();
+        assert!((actual_area - expected_area).abs() < 1e-2);
+    }
+
+    #[test]
+    fn bar_columns_handle_hidpi_and_wide_bars_with_exact_edge_coverage() {
+        // At 2x scale on 432 px, bar_width is 0.84375 dp and pitch is 1.84375 dp: no bar is dropped.
+        let frequency = vec![180u8; BINS];
+        let raw = bars(&frequency, 432., 60., [33, 150, 243], true);
+        let cols = bar_columns(&raw, 432., 60., 2.0);
+        let expected_area: f32 = raw
+            .iter()
+            .map(|b| ((b.x + b.width) * 2.).min(864.) - (b.x * 2.).min(864.))
+            .sum();
+        let actual_area: f32 = cols.iter().map(|c| c.coverage).sum();
+        assert!((actual_area - expected_area).abs() < 1e-2);
+        assert!(cols.iter().all(|c| c.coverage > 0. && c.coverage <= 1.));
+
+        // A single wide bar spanning [1.25, 3.75] device pixels has fractional edges and a solid interior pixel.
+        let single = [Bar {
+            x: 1.25,
+            width: 2.5,
+            top: 20.,
+            height: 40.,
+            top_color: [10, 20, 30],
+            bottom_color: [0, 10, 20],
+        }];
+        let merged = bar_columns(&single, 10., 60., 1.0);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].column, 1);
+        assert!((merged[0].coverage - 0.75).abs() < 1e-5);
+        assert_eq!(merged[1].column, 2);
+        assert!((merged[1].coverage - 1.0).abs() < 1e-5);
+        assert_eq!(merged[2].column, 3);
+        assert!((merged[2].coverage - 0.75).abs() < 1e-5);
     }
 
     #[test]

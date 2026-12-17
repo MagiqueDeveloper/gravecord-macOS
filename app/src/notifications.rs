@@ -37,6 +37,11 @@ impl SoundThrottle {
         self.scheduled = true;
         SoundAction::Schedule(interval.saturating_sub(elapsed.unwrap_or_default()))
     }
+    /// Leave any scheduled timer in charge of the throttle interval, but
+    /// discard the sound queued before Focus Mode or a session change.
+    pub fn cancel_pending(&mut self) {
+        self.pending = None;
+    }
     pub fn finish(&mut self, now: Instant) -> Option<&'static str> {
         self.scheduled = false;
         let sound = self.pending.take();
@@ -256,6 +261,14 @@ impl Runtime {
             call_buttons,
         }
     }
+    pub fn foreground(&self, fallback: bool) -> bool {
+        #[cfg(windows)]
+        if let Some(binding) = &self.binding {
+            return binding.foreground();
+        }
+        fallback
+    }
+
     pub fn attach(&mut self, window: &gpui::Window, _cx: &gpui::App) {
         if self.capture {
             return;
@@ -555,6 +568,21 @@ mod tests {
         );
         assert_eq!(throttle.finish(now + Duration::from_millis(1100)), None);
     }
+    #[test]
+    fn a_pending_sound_silenced_by_focus_mode_does_not_play_or_block_the_next_one() {
+        let mut throttle = SoundThrottle::default();
+        let now = Instant::now();
+        assert!(matches!(throttle.request("first", now), SoundAction::Play));
+        assert!(matches!(
+            throttle.request("second", now),
+            SoundAction::Schedule(_)
+        ));
+        throttle.cancel_pending();
+        let next = now + Duration::from_secs(1);
+        assert_eq!(throttle.finish(next), None);
+        assert!(matches!(throttle.request("third", next), SoundAction::Play));
+    }
+
     #[test]
     fn toast_text_cannot_insert_xml_or_enable_system_audio() {
         let xml = toast_xml("A & B", "</text><audio silent=\"false\"/>", None);

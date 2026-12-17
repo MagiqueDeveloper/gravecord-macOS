@@ -11,27 +11,37 @@ pub(super) struct Reading {
     pub ms: f64,
     /// Pixels that differ from the box's top-left pixel (the background it sits on).
     pub ink: usize,
+    /// Near-black pixels counted independently of ink. A black rectangle
+    /// against a grey chat can have exactly the same ink as the picture.
+    pub black: usize,
     /// Bounding box of those pixels (x0, y0, x1, y1), or `None` when the box is empty.
     pub extent: Option<(u32, u32, u32, u32)>,
     pub hash: u64,
 }
 
 /// The box's numbers in one frame.
-type BoxRead = (usize, Option<(u32, u32, u32, u32)>, u64);
+type BoxRead = (usize, Option<(u32, u32, u32, u32)>, u64, usize);
 
 pub(super) fn read_box(image: &RgbaImage, x: u32, y: u32, w: u32, h: u32) -> BoxRead {
     let (width, height) = image.dimensions();
-    let (x1, y1) = ((x + w).min(width), (y + h).min(height));
+    let (x1, y1) = (
+        x.saturating_add(w).min(width),
+        y.saturating_add(h).min(height),
+    );
     if x >= x1 || y >= y1 {
-        return (0, None, 0);
+        return (0, None, 0, 0);
     }
     let background = *image.get_pixel(x, y);
     let mut ink = 0;
+    let mut black = 0;
     let mut extent: Option<(u32, u32, u32, u32)> = None;
     let mut hash: u64 = 0xcbf29ce484222325;
     for py in y..y1 {
         for px in x..x1 {
             let pixel = image.get_pixel(px, py);
+            if pixel[0].max(pixel[1]).max(pixel[2]) < 16 && pixel[3] > 239 {
+                black += 1;
+            }
             for channel in 0..4 {
                 hash = (hash ^ u64::from(pixel[channel])).wrapping_mul(0x100000001b3);
             }
@@ -45,7 +55,7 @@ pub(super) fn read_box(image: &RgbaImage, x: u32, y: u32, w: u32, h: u32) -> Box
             }
         }
     }
-    (ink, extent, hash)
+    (ink, extent, hash, black)
 }
 
 /// What the sequence says: frames, those with ink, blanks after the first ink, changes of the ink's extent after the
@@ -78,8 +88,14 @@ pub(super) fn summarize(readings: &[Reading]) -> String {
             }
         }
     }
+    let max_black = readings.iter().map(|r| r.black).max().unwrap_or(0);
+    let black_step = readings
+        .windows(2)
+        .map(|p| p[0].black.abs_diff(p[1].black))
+        .max()
+        .unwrap_or(0);
     format!(
-        "frames={} first_ink_at_ms={} blank_after_first={blanks} longest_blank_run={longest_blank} ink_jumps={jumps} distinct={} worst_gap_ms={worst_gap:.1}",
+        "frames={} first_ink_at_ms={} blank_after_first={blanks} longest_blank_run={longest_blank} ink_jumps={jumps} distinct={} worst_gap_ms={worst_gap:.1} max_black={max_black} black_step={black_step}",
         readings.len(),
         first.map_or("never".to_owned(), |at| format!("{:.0}", readings[at].ms)),
         pictures.len(),
@@ -114,10 +130,11 @@ pub(super) async fn run(words: &[&str], window: AnyWindowHandle, cx: &mut AsyncA
                 .flatten()
         });
         if let Some(image) = image {
-            let (ink, extent, hash) = read_box(&image, x, y, w, h);
+            let (ink, extent, hash, black) = read_box(&image, x, y, w, h);
             readings.push(Reading {
                 ms: at,
                 ink,
+                black,
                 extent,
                 hash,
             });
@@ -148,6 +165,7 @@ mod tests {
         Reading {
             ms,
             ink,
+            black: 0,
             extent: None,
             hash,
         }
@@ -180,6 +198,29 @@ mod tests {
     }
 
     #[test]
+    fn a_black_flash_does_not_need_to_change_the_ink_count() {
+        let frames = [200u8, 0, 200].map(|red| {
+            let mut image = RgbaImage::from_pixel(16, 16, Rgba([53, 53, 53, 255]));
+            for x in 2..14 {
+                for y in 2..14 {
+                    image.put_pixel(x, y, Rgba([red, 0, 0, 255]));
+                }
+            }
+            let (ink, extent, hash, black) = read_box(&image, 0, 0, 16, 16);
+            Reading {
+                ms: 0.,
+                ink,
+                extent,
+                hash,
+                black,
+            }
+        });
+        let report = summarize(&frames);
+        assert!(report.contains("ink_jumps=0"));
+        assert!(report.contains("max_black=144 black_step=144"));
+    }
+
+    #[test]
     fn the_box_reads_its_ink_and_extent() {
         let mut image = RgbaImage::from_pixel(40, 40, Rgba([10, 10, 10, 255]));
         for x in 12..20 {
@@ -187,10 +228,10 @@ mod tests {
                 image.put_pixel(x, y, Rgba([250, 250, 250, 255]));
             }
         }
-        let (ink, extent, _) = read_box(&image, 5, 5, 30, 30);
+        let (ink, extent, _, _) = read_box(&image, 5, 5, 30, 30);
         assert_eq!(ink, 32);
         assert_eq!(extent, Some((12, 14, 19, 17)));
-        let (blank, none, _) = read_box(&image, 25, 25, 10, 10);
+        let (blank, none, _, _) = read_box(&image, 25, 25, 10, 10);
         assert_eq!((blank, none), (0, None));
     }
 }

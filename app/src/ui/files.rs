@@ -532,6 +532,10 @@ impl Root {
         let cards: Vec<AnyElement> = message
             .attachments
             .iter()
+            // FakeNitro's `filterAttachments`: a GIF named after a known sticker is drawn as that sticker.
+            .filter(|attachment| {
+                !super::plugin_hooks::fake_nitro::hides_attachment(attachment, &self.stores)
+            })
             .filter_map(|attachment| match kind(attachment) {
                 // A voice message draws its player in place of a card (`renderAudioComponent`, module 679636).
                 Kind::Audio if message.is_voice_message() => {

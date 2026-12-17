@@ -913,6 +913,9 @@ impl Root {
             self.images.shrink_sparse();
             super::image_retry::shrink_set_if_sparse(&mut self.requested);
         }
+        if reason == HiddenAgain {
+            self.inline_videos.borrow_mut().suspend();
+        }
         if matches!(reason, Hidden | HiddenAgain | Moderate | Critical) {
             self.clear_go_live_thumbnails(cx);
             self.release_idle_paused_videos(true, cx);

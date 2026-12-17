@@ -35,6 +35,76 @@ const PREVIEW_INTERVAL: Duration = Duration::from_millis(66);
 const IDLE_REPEAT: Duration = Duration::from_millis(500);
 /// A keyframe request on a still desktop re-encodes the last frame after this long.
 const KEYFRAME_WAIT: Duration = Duration::from_millis(100);
+/// How long after `GraphicsCaptureItem::Closed` a still-existing window or display is re-checked before treating the
+/// closure as an unexpected capture failure. A closing window can still return `true` from `IsWindow` briefly while
+/// `DestroyWindow` finishes.
+pub(super) const CLOSED_CONFIRM_GRACE: Duration = Duration::from_millis(250);
+/// Poll interval while waiting out [`CLOSED_CONFIRM_GRACE`] so a user stop or a finishing `DestroyWindow` exits promptly.
+const CLOSED_CONFIRM_POLL: Duration = Duration::from_millis(25);
+
+/// Result of checking whether a running capture and its underlying window or display are still live.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SourceState {
+    /// Capture is running and the source is alive.
+    Alive,
+    /// The capture session closed while the underlying source still exists; wait out [`CLOSED_CONFIRM_GRACE`] to
+    /// rule out a window that is mid-destruction.
+    Closing,
+    /// The shared window closed, the display went away, or the caller requested stop (normal quiet end).
+    Closed,
+    /// The system ended the capture session while the shared window or display still exists.
+    Failed,
+}
+
+/// How a capture backend's close signal relates to the underlying window or display.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ClosePolicy {
+    /// True when the close signal itself already confirms the source ended (DXGI Desktop Duplication after
+    /// `DUPLICATION_OUTPUT_GONE`, or Linux ScreenCast portal / PipeWire end). False for Windows Graphics Capture,
+    /// where `GraphicsCaptureItem::Closed` can arrive while the window or display still exists.
+    pub close_confirms_gone: bool,
+    /// True when `source_exists` is checked while capture is open (Win32 `IsWindow` on a window handle).
+    pub poll_source_while_open: bool,
+}
+
+/// Decides whether a capture is still live, waiting out window teardown, closed normally, or failed unexpectedly.
+///
+/// Matches the official client's `DesktopSourceEnd(endReason, errorCode)` distinction across modules 31595, 754712,
+/// 616356 (`ApplicationStreamingStore`), and 596339: a normal source end (`errorCode == null`) stops quietly, whereas
+/// an unexpected capture end while the source still exists transitions the share to failed.
+pub(super) fn classify_source_state(
+    stop_requested: bool,
+    closed_event: bool,
+    source_exists: bool,
+    policy: ClosePolicy,
+    closed_elapsed: Option<Duration>,
+) -> SourceState {
+    if stop_requested {
+        return SourceState::Closed;
+    }
+    if !closed_event {
+        return if policy.poll_source_while_open && !source_exists {
+            SourceState::Closed
+        } else {
+            SourceState::Alive
+        };
+    }
+    if policy.close_confirms_gone || !source_exists {
+        return SourceState::Closed;
+    }
+    if closed_elapsed.is_some_and(|elapsed| elapsed >= CLOSED_CONFIRM_GRACE) {
+        SourceState::Failed
+    } else {
+        SourceState::Closing
+    }
+}
+
+fn source_kind(source: super::SourceId) -> &'static str {
+    match source {
+        super::SourceId::Window(_) => "window",
+        super::SourceId::Display(_) => "display",
+    }
+}
 /// Waiting for the capture to start covers the system consent prompt.
 #[cfg(any(windows, target_os = "macos"))]
 const START_TIMEOUT: Duration = Duration::from_secs(30);
@@ -59,7 +129,8 @@ fn u8_to_codec(raw: u8) -> VideoCodec {
 }
 
 struct State {
-    stop: AtomicBool,
+    stop: Arc<AtomicBool>,
+    source_closed: AtomicBool,
     finished: AtomicBool,
     keyframe: AtomicBool,
     bitrate: AtomicU32,
@@ -70,6 +141,10 @@ struct State {
     codec_failure: AtomicU8,
     fell_back: AtomicBool,
     captured: AtomicU64,
+    /// Source pictures presented on the share's target cadence (`settings.fps`), including those skipped because
+    /// the encoder or pacer was behind (`held` / `gpu_mode && pending`), replaced in `Handoff`, or dropped by
+    /// `WindowDrop`. Idle repeats are not source pictures and do not increment this counter.
+    delivered: AtomicU64,
     hdr_frames: AtomicU64,
     hdr_capable: AtomicBool,
     encoded: AtomicU64,
@@ -87,6 +162,9 @@ struct State {
     cadence: Cadence,
     #[cfg(target_os = "macos")]
     frames: ScreenFrames,
+    /// Independent pacing grid for [`Self::delivered`] so counting source pictures never shifts [`Self::cadence`]
+    /// when GPU-direct or held frames are skipped before admission.
+    delivered_cadence: Cadence,
     /// The network side is behind: frames are skipped before they are encoded, never after.
     held: AtomicBool,
     /// One picture in this many is not encoded (the sender's congestion window); 0 drops none.
@@ -95,6 +173,8 @@ struct State {
     soundshare_failed: AtomicBool,
     /// Milliseconds since `origin` when the last fresh frame arrived from the capturer.
     last_fresh_ms: AtomicU64,
+    #[cfg(windows)]
+    capture_method: AtomicU8,
     origin: Instant,
 }
 
@@ -178,6 +258,26 @@ impl State {
     }
 }
 
+#[cfg(windows)]
+fn capture_method_to_u8(method: super::duplication::Method) -> u8 {
+    match method {
+        super::duplication::Method::GraphicsCapture => 0,
+        super::duplication::Method::Duplication => 1,
+        super::duplication::Method::GdiDisplay => 2,
+        super::duplication::Method::WindowFallback => 3,
+    }
+}
+
+#[cfg(all(test, windows))]
+fn u8_to_capture_method(raw: u8) -> super::duplication::Method {
+    match raw {
+        1 => super::duplication::Method::Duplication,
+        2 => super::duplication::Method::GdiDisplay,
+        3 => super::duplication::Method::WindowFallback,
+        _ => super::duplication::Method::GraphicsCapture,
+    }
+}
+
 pub struct Worker {
     state: Arc<State>,
     thread: Option<JoinHandle<()>>,
@@ -207,7 +307,7 @@ impl Worker {
         mut video: impl FnMut(EncodedFrame) + Send + 'static,
         audio: impl FnMut(AudioChunk) + Send + 'static,
     ) -> Result<Self> {
-        Self::start_inner(settings, bitrate, move |_, frame| video(frame), audio)
+        Self::start_until_tagged(settings, bitrate, Arc::default(), move |_, frame| video(frame), audio)
     }
 
     /// Tags each frame so a sender can discard earlier pictures queued across a concealment.
@@ -218,18 +318,69 @@ impl Worker {
         video: impl FnMut(u64, EncodedFrame) + Send + 'static,
         audio: impl FnMut(AudioChunk) + Send + 'static,
     ) -> Result<Self> {
-        Self::start_inner(settings, bitrate, video, audio)
+        Self::start_until_tagged(settings, bitrate, Arc::default(), video, audio)
+    }
+
+    /// Start on a background thread. The picker can set the same stop
+    /// flag while the OS is still waiting for a capture decision.
+    pub fn start_until(
+        settings: Settings,
+        bitrate: u32,
+        stop: Arc<AtomicBool>,
+        mut video: impl FnMut(EncodedFrame) + Send + 'static,
+        audio: impl FnMut(AudioChunk) + Send + 'static,
+    ) -> Result<Self> {
+        Self::start_until_tagged(settings, bitrate, stop, move |_, frame| video(frame), audio)
+    }
+
+    fn start_until_tagged(
+        settings: Settings,
+        bitrate: u32,
+        stop: Arc<AtomicBool>,
+        video: impl FnMut(u64, EncodedFrame) + Send + 'static,
+        audio: impl FnMut(AudioChunk) + Send + 'static,
+    ) -> Result<Self> {
+        #[cfg(windows)]
+        let policy = super::capture::CapturePolicy::from_env();
+        #[cfg(not(windows))]
+        let policy = ();
+        Self::start_inner(settings, bitrate, stop, policy, video, audio)
+    }
+
+    #[cfg(all(test, windows))]
+    pub(crate) fn start_with_policy(
+        settings: Settings,
+        stop: Arc<AtomicBool>,
+        policy: super::capture::CapturePolicy,
+        mut video: impl FnMut(EncodedFrame) + Send + 'static,
+        audio: impl FnMut(AudioChunk) + Send + 'static,
+    ) -> Result<Self> {
+        Self::start_inner(
+            settings,
+            settings.bitrate,
+            stop,
+            policy,
+            move |_, frame| video(frame),
+            audio,
+        )
     }
 
     fn start_inner(
         settings: Settings,
         bitrate: u32,
+        stop: Arc<AtomicBool>,
+        #[cfg(windows)] policy: super::capture::CapturePolicy,
+        #[cfg(not(windows))] _policy: (),
         video: impl FnMut(u64, EncodedFrame) + Send + 'static,
         audio: impl FnMut(AudioChunk) + Send + 'static,
     ) -> Result<Self> {
         settings.validate()?;
+        if stop.load(Ordering::Acquire) {
+            return Err(Error::unavailable("Screen capture cancelled"));
+        }
         let state = Arc::new(State {
-            stop: AtomicBool::new(false),
+            stop,
+            source_closed: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             keyframe: AtomicBool::new(true),
             bitrate: AtomicU32::new(settings.clamp_bitrate(bitrate)),
@@ -239,6 +390,7 @@ impl Worker {
             codec_failure: AtomicU8::new(0),
             fell_back: AtomicBool::new(false),
             captured: AtomicU64::new(0),
+            delivered: AtomicU64::new(0),
             hdr_frames: AtomicU64::new(0),
             hdr_capable: AtomicBool::new(false),
             encoded: AtomicU64::new(0),
@@ -251,26 +403,37 @@ impl Worker {
             cadence: Cadence::new(settings.fps),
             #[cfg(target_os = "macos")]
             frames: ScreenFrames::default(),
+            delivered_cadence: Cadence::new(settings.fps),
             held: AtomicBool::new(false),
             drop_every: AtomicU32::new(0),
             soundshare_failed: AtomicBool::new(false),
             last_fresh_ms: AtomicU64::new(0),
+            #[cfg(windows)]
+            capture_method: AtomicU8::new(0),
             origin: Instant::now(),
         });
         let (started_send, started) = mpsc::sync_channel::<Result<()>>(1);
         let worker = state.clone();
+        #[cfg(windows)]
+        let caller_desktop = super::gdi::ThreadDesktop::current();
         let thread = std::thread::Builder::new()
             .name("dc-media-screen".into())
             .spawn(move || {
+                #[cfg(windows)]
+                let _attached_desktop = caller_desktop.attach();
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run(
-                        &worker,
-                        settings,
-                        video,
-                        #[cfg(target_os = "macos")]
-                        audio,
-                        &started_send,
-                    )
+                    #[cfg(windows)]
+                    {
+                        run(&worker, settings, policy, video, &started_send)
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        run(&worker, settings, video, audio, &started_send)
+                    }
+                    #[cfg(not(any(windows, target_os = "macos")))]
+                    {
+                        run(&worker, settings, video, &started_send)
+                    }
                 }))
                 .unwrap_or_else(|_| Err(Error::failed("screen worker panicked")));
                 if let Err(error) = result {
@@ -300,44 +463,21 @@ impl Worker {
                 return Err(Error::failed("screen worker ended"));
             }
         }
+        if worker.state.stop.load(Ordering::Acquire) {
+            return Err(Error::unavailable("Screen capture cancelled"));
+        }
         #[cfg(any(windows, target_os = "linux"))]
         let worker = {
             let mut worker = worker;
             if settings.audio {
-                let pid = match settings.source {
-                    super::SourceId::Window(handle) => super::enumerate::window_pid(handle),
-                    super::SourceId::Display(_) => None,
-                };
-                let own = std::process::id();
-                let target = soundshare_target(pid, own);
-                let started = match target {
-                    Some(pid) => AudioCapture::start_process(pid, audio),
-                    None if carries_app_audio(
-                        target,
-                        &super::audio::audio_selection(),
-                        &own_binary(),
-                    ) =>
-                    {
-                        match super::app_audio::merge(audio) {
-                            Ok((pump, loopback)) => {
-                                worker._app_audio = Some(pump);
-                                AudioCapture::start(loopback)
-                            }
-                            Err(_) => {
-                                Err(Error::unavailable("system audio worker could not start"))
-                            }
-                        }
-                    }
-                    None => AudioCapture::start(audio),
-                };
-                match started {
-                    Ok(capture) => worker._audio = Some(capture),
-                    Err(_) => {
-                        worker
-                            .state
-                            .soundshare_failed
-                            .store(true, Ordering::Release);
-                    }
+                let started = start_audio(settings.source, audio);
+                worker._audio = started.capture;
+                worker._app_audio = started.pump;
+                if started.failed {
+                    worker
+                        .state
+                        .soundshare_failed
+                        .store(true, Ordering::Release);
                 }
             }
             worker
@@ -451,14 +591,34 @@ impl Worker {
         self.state.fell_back.load(Ordering::Acquire)
     }
 
-    /// Whether system audio capture failed to start while video capture kept running (`1001`).
+    /// Whether system audio capture failed to start, or broke and is being opened again, while video capture kept
+    /// running (`1001`).
     pub fn soundshare_failed(&self) -> bool {
+        #[cfg(any(windows, target_os = "linux"))]
+        if self
+            ._audio
+            .as_ref()
+            .is_some_and(|audio| audio.finished() || audio.failing())
+        {
+            return true;
+        }
         self.state.soundshare_failed.load(Ordering::Acquire)
     }
 
     /// Frames the capture API delivered that the pacing gate accepted.
     pub fn captured(&self) -> u64 {
         self.state.captured.load(Ordering::Acquire)
+    }
+
+    /// Source pictures delivered on the share's target cadence, including frames skipped while held or while the
+    /// encoder was busy. Excludes idle repeats on a still screen.
+    pub fn delivered(&self) -> u64 {
+        self.state.delivered.load(Ordering::Acquire)
+    }
+
+    #[cfg(all(test, windows))]
+    pub(crate) fn capture_method(&self) -> super::duplication::Method {
+        u8_to_capture_method(self.state.capture_method.load(Ordering::Acquire))
     }
 
     /// How long has elapsed since the capturer delivered a fresh frame.
@@ -488,6 +648,14 @@ impl Worker {
         self.state.finished.load(Ordering::Acquire)
     }
 
+    /// A finished share whose source closed (or that the caller stopped) is a normal stop. A worker failure leaves
+    /// both flags unset and reports its error separately.
+    pub fn source_closed(&self) -> bool {
+        self.finished()
+            && (self.state.source_closed.load(Ordering::Acquire)
+                || self.state.stop.load(Ordering::Acquire))
+    }
+
     /// Why the share ended by itself (source closed, capture or encoder failure), if it did.
     pub fn error(&self) -> Option<String> {
         self.state
@@ -496,10 +664,18 @@ impl Worker {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
-}
 
-impl Drop for Worker {
-    fn drop(&mut self) {
+    /// A new capture on the same stream can start only once the old device
+    /// and encoder have actually shut down. Run this off the transport loop.
+    pub fn stop_for_replacement(mut self, timeout: Duration) -> bool {
+        self.shutdown(timeout)
+    }
+
+    fn shutdown(&mut self, timeout: Duration) -> bool {
+        let Some(thread) = self.thread.take() else {
+            return true;
+        };
+        let started = Instant::now();
         self.state.stop.store(true, Ordering::Release);
         // Audio first: its thread calls back into user code.
         #[cfg(any(windows, target_os = "linux"))]
@@ -507,16 +683,29 @@ impl Drop for Worker {
             self._audio = None;
         }
         self._app_audio = None;
-        if let Some(thread) = self.thread.take()
-            && !join_within(thread, STOP_TIMEOUT)
-        {
+        let audio_ms = started.elapsed().as_millis() as u64;
+        let stopped = join_within(thread, timeout);
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        if stopped {
+            tracing::debug!(audio_ms, elapsed_ms, "screen capture stopped");
+        } else {
             tracing::warn!(
-                "screen capture thread did not stop within {STOP_TIMEOUT:?}; left to finish on its own"
+                audio_ms,
+                elapsed_ms,
+                ?timeout,
+                "screen capture shutdown not confirmed"
             );
         }
         *self.state.preview.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.state.local.lock().unwrap_or_else(|e| e.into_inner()) = None;
         crate::trim_scratch();
+        stopped
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.shutdown(STOP_TIMEOUT);
     }
 }
 
@@ -526,7 +715,7 @@ impl Drop for Worker {
 /// whole window. A thread that has not stopped by then is left to finish on its own.
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Joins `thread` if it ends within `timeout`; otherwise lets it go (detached) and returns `false`.
+/// Only a successful join authorizes a replacement. Detach a thread that misses its deadline.
 fn join_within(thread: JoinHandle<()>, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     while !thread.is_finished() {
@@ -535,8 +724,7 @@ fn join_within(thread: JoinHandle<()>, timeout: Duration) -> bool {
         }
         std::thread::sleep(Duration::from_millis(2));
     }
-    let _ = thread.join();
-    true
+    thread.join().is_ok()
 }
 
 /// Whose sound a share sends: for a shared window, only its process tree (the official `soundshareId`, the pid of
@@ -544,6 +732,93 @@ fn join_within(thread: JoinHandle<()>, timeout: Duration) -> bool {
 /// for a display (pid 1 in the official client) everything but this process tree. `None` means the whole machine.
 fn soundshare_target(window_pid: Option<u32>, own: u32) -> Option<u32> {
     window_pid.filter(|&pid| pid > 1 && pid != own)
+}
+
+/// The process a share of `source` hears (`getPidFromDesktopSource`): a window's, through a store app's frame to the
+/// app inside it; `None` for a display.
+#[cfg(any(windows, target_os = "linux"))]
+fn source_process(source: super::SourceId) -> Option<u32> {
+    match source {
+        #[cfg(windows)]
+        super::SourceId::Window(handle) => super::soundshare::window_process(handle),
+        #[cfg(not(windows))]
+        super::SourceId::Window(handle) => super::enumerate::window_pid(handle),
+        super::SourceId::Display(_) => None,
+    }
+}
+
+/// A share's sound as it started: the capture, the pump mixing gravecord's own media into a whole-machine capture,
+/// and whether a capture was wanted and refused.
+#[cfg(any(windows, target_os = "linux"))]
+pub(super) struct AudioStart {
+    pub(super) capture: Option<AudioCapture>,
+    pub(super) pump: Option<super::app_audio::Pump>,
+    pub(super) failed: bool,
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+impl AudioStart {
+    const NONE: Self = Self {
+        capture: None,
+        pump: None,
+        failed: false,
+    };
+}
+
+/// Starts the sound of a share of `source`. A window's process tree that cannot be captured stays unheard (soundshare
+/// failed, `1001`); the share never falls back to the whole machine, which would send every other application.
+#[cfg(any(windows, target_os = "linux"))]
+pub(super) fn start_audio(
+    source: super::SourceId,
+    audio: impl FnMut(AudioChunk) + Send + 'static,
+) -> AudioStart {
+    let pid = source_process(source);
+    // A window without a process is the native 0: no soundshare id, so no sound at all, and no failure either.
+    if cfg!(windows) && matches!(source, super::SourceId::Window(_)) && pid.is_none() {
+        tracing::info!("stream audio: the shared window has no process to hear");
+        return AudioStart::NONE;
+    }
+    let own = std::process::id();
+    let target = soundshare_target(pid, own);
+    let mut pump = None;
+    let started = match target {
+        Some(pid) => AudioCapture::start_process(pid, audio),
+        None if carries_app_audio(target, &super::audio::audio_selection(), &own_binary()) => {
+            match super::app_audio::merge(audio) {
+                Ok((merging, loopback)) => {
+                    pump = Some(merging);
+                    AudioCapture::start(loopback)
+                }
+                Err(_) => Err(Error::unavailable("system audio worker could not start")),
+            }
+        }
+        None => AudioCapture::start(audio),
+    };
+    // What the target is, for the log either way: a capture that starts can still hear nothing.
+    #[cfg(windows)]
+    let (image, access) = (
+        target.and_then(super::soundshare::image_name),
+        target.map(super::soundshare::access),
+    );
+    #[cfg(not(windows))]
+    let (image, access): (Option<String>, Option<()>) = (None, None);
+    match started {
+        Ok(capture) => {
+            tracing::info!(window_pid = ?pid, target = ?target, ?image, ?access, "stream audio capture started");
+            AudioStart {
+                capture: Some(capture),
+                pump,
+                failed: false,
+            }
+        }
+        Err(error) => {
+            tracing::warn!(window_pid = ?pid, target = ?target, ?image, ?access, %error, "stream audio capture did not start");
+            AudioStart {
+                failed: true,
+                ..AudioStart::NONE
+            }
+        }
+    }
 }
 
 /// Whether a share's sound includes what gravecord plays itself (a video, a voice message, a UI sound; never the call
@@ -694,6 +969,50 @@ fn open_encoder(
     }
 }
 
+/// The capture surface depends on the output size and pixel format, not
+/// the codec. Keep it running while reopening a compatible encoder. Switching
+/// to BGRA even briefly would queue a CPU frame during Media Foundation startup.
+#[cfg(any(windows, test))]
+fn reopen_capture(
+    was_direct: bool,
+    wants_direct: bool,
+    configure: impl FnOnce(bool) -> bool,
+) -> bool {
+    match (was_direct, wants_direct) {
+        (true, true) => true,
+        (false, false) => false,
+        (false, true) => configure(true),
+        (true, false) => {
+            configure(false);
+            false
+        }
+    }
+}
+
+/// A CPU picture already in flight when NV12 capture started is not a
+/// conversion failure. An idle repeat is stamped with now, so a still source
+/// can fall back and answer a keyframe request even if it never sends NV12.
+#[cfg(any(windows, test))]
+fn superseded_cpu_frame(
+    direct_since: Option<Instant>,
+    captured_at: Instant,
+    is_texture: bool,
+) -> bool {
+    !is_texture && direct_since.is_some_and(|since| captured_at < since)
+}
+
+fn record_source_delivery(
+    ready: bool,
+    stop: bool,
+    delivered_cadence: &Cadence,
+    delivered: &AtomicU64,
+    now: u64,
+) {
+    if ready && !stop && delivered_cadence.admit(now) {
+        delivered.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
 fn should_admit_frame(
     ready: bool,
     stop: bool,
@@ -712,6 +1031,7 @@ fn should_admit_frame(
 fn run(
     state: &Arc<State>,
     settings: Settings,
+    #[cfg(windows)] policy: super::capture::CapturePolicy,
     mut video: impl FnMut(u64, EncodedFrame),
     #[cfg(target_os = "macos")] audio: impl FnMut(AudioChunk) + Send + 'static,
     started: &mpsc::SyncSender<Result<()>>,
@@ -725,70 +1045,114 @@ fn run(
     // full-resolution staging allocation when zero-copy NV12 mode activates.
     let ready = Arc::new(AtomicBool::new(!cfg!(windows)));
     let gpu_active = Arc::new(AtomicBool::new(false));
-    let gate = state.clone();
-    let ready_gate = ready.clone();
-    let gpu_gate = gpu_active.clone();
     #[cfg(any(windows, target_os = "linux"))]
-    let pending_gate = handoff.clone();
-    let want = move || {
-        #[cfg(any(windows, target_os = "linux"))]
-        {
+    let make_want = || {
+        let gate = state.clone();
+        let ready_gate = ready.clone();
+        let gpu_gate = gpu_active.clone();
+        let pending_gate = handoff.clone();
+        move || {
+            let ready = ready_gate.load(Ordering::Acquire);
+            let stop = gate.stop.load(Ordering::Acquire);
+            let now = micros(gate.origin).max(1);
+            record_source_delivery(
+                ready,
+                stop,
+                &gate.delivered_cadence,
+                &gate.delivered,
+                now,
+            );
             should_admit_frame(
-                ready_gate.load(Ordering::Acquire),
-                gate.stop.load(Ordering::Acquire),
+                ready,
+                stop,
                 gate.held.load(Ordering::Acquire),
                 gpu_gate.load(Ordering::Acquire),
                 pending_gate.has_pending(),
                 &gate.cadence,
-                micros(gate.origin).max(1),
+                now,
             )
         }
-        #[cfg(target_os = "macos")]
-        {
+    };
+    #[cfg(any(windows, target_os = "linux"))]
+    let make_deliver = || {
+        let delivered = state.clone();
+        let newer = handoff.clone();
+        let send = frames_send.clone();
+        move |frame: Frame| {
+            delivered.captured.fetch_add(1, Ordering::AcqRel);
+            if frame.hdr {
+                delivered.hdr_frames.fetch_add(1, Ordering::AcqRel);
+            }
+            newer.deliver(frame, &send);
+        }
+    };
+    #[cfg(target_os = "macos")]
+    let (want, deliver, set_closed) = {
+        let gate = state.clone();
+        let ready_gate = ready.clone();
+        let gpu_gate = gpu_active.clone();
+        let want = move || {
             let _ = (&ready_gate, &gpu_gate);
-            if gate.stop.load(Ordering::Acquire) {
+            let stop = gate.stop.load(Ordering::Acquire);
+            let now = micros(gate.origin).max(1);
+            record_source_delivery(
+                true,
+                stop,
+                &gate.delivered_cadence,
+                &gate.delivered,
+                now,
+            );
+            if stop {
                 return false;
             }
             let held = gate.held.load(Ordering::Acquire);
-            let paced = || gate.cadence.admit(micros(gate.origin).max(1));
+            let paced = || gate.cadence.admit(now);
             gate.frames.wants_frame(held, paced)
-        }
+        };
+        let delivered = state.clone();
+        let deliver = move |frame: Frame| {
+            delivered.captured.fetch_add(1, Ordering::AcqRel);
+            if frame.hdr {
+                delivered.hdr_frames.fetch_add(1, Ordering::AcqRel);
+            }
+            delivered.frames.show(frame);
+        };
+        let closed = state.clone();
+        let set_closed = move |reason: String| {
+            *closed.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
+            closed.stop.store(true, Ordering::Release);
+        };
+        (want, deliver, set_closed)
     };
-    let delivered = state.clone();
+    // Close events are recorded by `Capture` and classified on this worker loop via `source_state` so a
+    // `GraphicsCaptureItem::Closed` on a still-existing window or display is not mistaken for a normal stop.
     #[cfg(any(windows, target_os = "linux"))]
-    let newer = handoff.clone();
-    let deliver = move |frame: Frame| {
-        delivered.captured.fetch_add(1, Ordering::AcqRel);
-        if frame.hdr {
-            delivered.hdr_frames.fetch_add(1, Ordering::AcqRel);
-        }
-        #[cfg(any(windows, target_os = "linux"))]
-        newer.deliver(frame, &frames_send);
-        #[cfg(target_os = "macos")]
-        delivered.frames.show(frame);
-    };
-    let closed = state.clone();
-    let set_closed = move |reason: String| {
-        *closed.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
-        closed.stop.store(true, Ordering::Release);
-    };
+    let on_closed = || {};
     // Declared BEFORE `last_frame` and `encoder` so reverse declaration drop order ALWAYS releases `encoder` (which
     // borrows `capture`'s `IMFDXGIDeviceManager`) and any pooled GPU `last_frame` strictly before `capture` drops.
-    #[cfg(any(windows, target_os = "linux"))]
-    #[cfg_attr(not(windows), allow(unused_mut))]
-    let mut capture = Capture::start(
+    #[cfg(windows)]
+    let mut capture = Capture::prepare_with_policy(
+        super::capture::StartParams {
+            source: settings.source,
+            cursor: settings.cursor,
+            fps: settings.fps,
+            policy,
+        },
+        &state.stop,
+        make_want(),
+        make_deliver(),
+        on_closed,
+    )?;
+    #[cfg(target_os = "linux")]
+    let capture = Capture::start(
         settings.source,
         settings.cursor,
         settings.fps,
         &state.stop,
-        want,
-        deliver,
-        move || set_closed("The shared window or display was closed".into()),
+        make_want(),
+        make_deliver(),
+        on_closed,
     )?;
-    #[cfg(any(windows, target_os = "linux"))]
-    state
-        .hdr_capable
-        .store(capture.hdr_capable(), Ordering::Release);
     #[cfg(target_os = "macos")]
     let (capture, audio_failed) = {
         let concealed = state.clone();
@@ -805,8 +1169,15 @@ fn run(
     state
         .soundshare_failed
         .store(audio_failed, Ordering::Release);
-    let _ = started.try_send(Ok(()));
-
+    #[cfg(windows)]
+    state.capture_method.store(
+        capture_method_to_u8(capture.method()),
+        Ordering::Release,
+    );
+    #[cfg(any(windows, target_os = "linux"))]
+    state
+        .hdr_capable
+        .store(capture.hdr_capable(), Ordering::Release);
     let clips_preset = settings.overrides.clips_preset;
     let mut active_codec = u8_to_codec(state.requested_codec.load(Ordering::Acquire));
     state
@@ -830,9 +1201,14 @@ fn run(
     let yuv_len = settings.width as usize * settings.height as usize * 3 / 2;
     let mut yuv: Vec<u8> = Vec::new();
     let mut last_frame: Option<Frame> = None;
+    // Whether this share ever showed a picture. `last_frame` is dropped after a failed readback, this is not.
+    #[cfg(windows)]
+    let mut delivered_once = false;
     let mut encoder: Option<Encoder> = None;
     #[cfg(windows)]
     let mut gpu_mode = false;
+    #[cfg(windows)]
+    let mut direct_since = None;
     let record_codec_failure = |state: &State, failed: VideoCodec| {
         if failed != VideoCodec::H264 {
             state
@@ -901,11 +1277,24 @@ fn run(
                 }
             }
         }
+        if state.stop.load(Ordering::Acquire) {
+            return Err(Error::unavailable("Screen capture cancelled"));
+        }
         ready.store(true, Ordering::Release);
+        capture.begin_frames()?;
+        tracing::info!(
+            method = ?capture.method(),
+            border_required = ?capture.border_required(),
+            "screen capture started"
+        );
     }
+    let _ = started.try_send(Ok(()));
+
     let mut last_encoded = Instant::now();
     let mut last_preview = Instant::now() - PREVIEW_INTERVAL;
-    let mut initial_preview_sent = false;
+    // Standalone clips have no stream tile. Don't allocate an upload thumbnail
+    // or its GPU readback surfaces until someone actually calls take_preview.
+    let mut initial_preview_sent = clips_preset;
     let mut initial_preview_attempts: u8 = 0;
     let mut keyframe_wait: Option<Instant> = None;
     let mut stats = ShareStats::new();
@@ -918,16 +1307,46 @@ fn run(
     // The last fresh frame and the stale-source steps taken since.
     let mut last_fresh = Instant::now();
     #[cfg(any(windows, target_os = "linux"))]
+    let recovery = |elapsed, taken, _opening: bool| {
+        #[cfg(windows)]
+        if _opening && matches!(settings.source, super::SourceId::Window(_)) {
+            return super::capture::opening_window_step(elapsed, taken);
+        }
+        stale_step(elapsed, taken)
+    };
+    #[cfg(any(windows, target_os = "linux"))]
     let mut stale_taken = 0u32;
+    #[cfg(windows)]
+    let mut wgc_silent = super::capture::WgcSilentTimer::default();
     let mut window = WindowDrop::default();
 
     while !state.stop.load(Ordering::Acquire) {
         capture.pump_events();
-        if !capture.is_source_alive() {
-            *state.error.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some("The shared window or display was closed".into());
-            state.stop.store(true, Ordering::Release);
-            break;
+        match capture.source_state(state.stop.load(Ordering::Acquire)) {
+            SourceState::Alive => {}
+            SourceState::Closing => {
+                std::thread::sleep(CLOSED_CONFIRM_POLL);
+                continue;
+            }
+            SourceState::Closed => {
+                if !state.stop.load(Ordering::Acquire) {
+                    *state.error.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some("The shared window or display was closed".into());
+                    state.source_closed.store(true, Ordering::Release);
+                }
+                break;
+            }
+            SourceState::Failed => {
+                tracing::warn!(
+                    source = source_kind(settings.source),
+                    captured = state.captured.load(Ordering::Relaxed),
+                    encoded = state.encoded.load(Ordering::Relaxed),
+                    "screen capture ended while the shared source still exists"
+                );
+                return Err(Error::unavailable(
+                    "Screen capture ended while the shared source still exists",
+                ));
+            }
         }
         let timeout = if keyframe_wait.is_some() {
             KEYFRAME_WAIT
@@ -952,8 +1371,36 @@ fn run(
                 Some(black_frame())
             }
         };
-        if state.stop.load(Ordering::Acquire) || epoch != state.frame_epoch() {
+        capture.pump_events();
+        if state.stop.load(Ordering::Acquire) {
+            break;
+        }
+        if epoch != state.frame_epoch() {
             continue;
+        }
+        match capture.source_state(false) {
+            SourceState::Alive => {}
+            SourceState::Closing => {
+                std::thread::sleep(CLOSED_CONFIRM_POLL);
+                continue;
+            }
+            SourceState::Closed => {
+                *state.error.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some("The shared window or display was closed".into());
+                state.source_closed.store(true, Ordering::Release);
+                break;
+            }
+            SourceState::Failed => {
+                tracing::warn!(
+                    source = source_kind(settings.source),
+                    captured = state.captured.load(Ordering::Relaxed),
+                    encoded = state.encoded.load(Ordering::Relaxed),
+                    "screen capture ended while the shared source still exists"
+                );
+                return Err(Error::unavailable(
+                    "Screen capture ended while the shared source still exists",
+                ));
+            }
         }
         let mut publish = |frame| {
             if epoch == state.frame_epoch() {
@@ -964,16 +1411,26 @@ fn run(
         let captured_at = fresh.as_ref().map_or_else(Instant::now, |frame| frame.at);
         let frame = match fresh {
             Some(frame) => {
-                // Allow the capture thread to read back the next cadence-admitted frame in parallel with YUV/encode.
+                #[cfg(windows)]
+                if let Some(gpu) = frame.gpu.as_ref()
+                    && !super::capture::gpu_frame_belongs_to_capture(gpu.capture_id, capture.id())
+                {
+                    // Stale GPU frame from a torn-down capture device: drop before touching `last_frame` or encoder.
+                    continue;
+                }
                 keyframe_wait = None;
                 last_fresh = Instant::now();
-                state.last_fresh_ms.store(
-                    state.origin.elapsed().as_millis() as u64,
-                    Ordering::Release,
-                );
+                state
+                    .last_fresh_ms
+                    .store(state.origin.elapsed().as_millis() as u64, Ordering::Release);
                 #[cfg(any(windows, target_os = "linux"))]
                 {
                     stale_taken = 0;
+                }
+                #[cfg(windows)]
+                {
+                    wgc_silent.reset();
+                    delivered_once = true;
                 }
                 last_frame = Some(frame);
                 if !window.fresh(state.drop_every.load(Ordering::Acquire)) {
@@ -1022,15 +1479,154 @@ fn run(
                 // Held frames are skipped on purpose; only a source that stopped delivering is stale.
                 #[cfg(any(windows, target_os = "linux"))]
                 {
-                    if state.held.load(Ordering::Acquire) {
+                    let held_now = state.held.load(Ordering::Acquire);
+                    #[cfg(windows)]
+                    let mut fallback_reason: Option<&'static str> = None;
+                    #[cfg(windows)]
+                    if capture.method() == super::duplication::Method::GraphicsCapture {
+                        let ever_delivered = delivered_once;
+                        let alive = capture.is_source_alive();
+                        let hidden = capture.is_source_hidden();
+                        if ever_delivered || held_now || hidden || !alive {
+                            wgc_silent.reset();
+                        } else {
+                            let elapsed = wgc_silent.advance(Instant::now());
+                            if super::capture::should_fallback_from_wgc(
+                                capture.method(),
+                                ever_delivered,
+                                elapsed,
+                                alive,
+                                hidden,
+                                held_now,
+                            ) {
+                                fallback_reason = Some("wgc_no_frame_timeout");
+                            }
+                        }
+                    }
+                    #[cfg(windows)]
+                    if let Some(reason) = fallback_reason {
+                        ready.store(false, Ordering::Release);
+                        if gpu_mode {
+                            gpu_mode = false;
+                            gpu_active.store(false, Ordering::Release);
+                            capture.set_gpu_output(None);
+                        }
+                        encoder = None;
+                        last_frame = None;
+                        capture.stop_delivery();
+                        handoff.drain(&frames);
+                        capture.replace_with_fallback(
+                            super::capture::StartParams {
+                                source: settings.source,
+                                cursor: settings.cursor,
+                                fps: settings.fps,
+                                policy,
+                            },
+                            reason,
+                            &state.stop,
+                            make_want(),
+                            make_deliver(),
+                            on_closed,
+                        )?;
+                        state.capture_method.store(
+                            capture_method_to_u8(capture.method()),
+                            Ordering::Release,
+                        );
+                        state
+                            .hdr_capable
+                            .store(capture.hdr_capable(), Ordering::Release);
+                        state.keyframe.store(true, Ordering::Release);
+                        stale_taken = 0;
                         last_fresh = Instant::now();
-                    } else if let Some(step) = stale_step(last_fresh.elapsed(), stale_taken) {
-                        tracing::debug!(?step, "screen share source is stale");
+                        wgc_silent.reset();
+                        ready.store(true, Ordering::Release);
+                        continue;
+                    }
+                    if held_now {
+                        last_fresh = Instant::now();
+                    } else if let Some(step) =
+                        recovery(last_fresh.elapsed(), stale_taken, last_frame.is_none())
+                    {
+                        tracing::debug!(
+                            ?step,
+                            captured = state.captured.load(Ordering::Relaxed),
+                            encoded = state.encoded.load(Ordering::Relaxed),
+                            "screen share source is stale"
+                        );
                         if !capture.refresh(step) {
-                            *state.error.lock().unwrap_or_else(|e| e.into_inner()) =
-                                Some("The shared window or display was closed".into());
-                            state.stop.store(true, Ordering::Release);
-                            break;
+                            match capture.source_state(state.stop.load(Ordering::Acquire)) {
+                                SourceState::Alive => {
+                                    #[cfg(windows)]
+                                    if capture.method()
+                                        == super::duplication::Method::GraphicsCapture
+                                        && !capture.is_source_hidden()
+                                        && !delivered_once
+                                    {
+                                        ready.store(false, Ordering::Release);
+                                        if gpu_mode {
+                                            gpu_mode = false;
+                                            gpu_active.store(false, Ordering::Release);
+                                            capture.set_gpu_output(None);
+                                        }
+                                        encoder = None;
+                                        last_frame = None;
+                                        capture.stop_delivery();
+                                        handoff.drain(&frames);
+                                        capture.replace_with_fallback(
+                                            super::capture::StartParams {
+                                                source: settings.source,
+                                                cursor: settings.cursor,
+                                                fps: settings.fps,
+                                                policy,
+                                            },
+                                            "wgc_refresh_failed",
+                                            &state.stop,
+                                            make_want(),
+                                            make_deliver(),
+                                            on_closed,
+                                        )?;
+                                        state.capture_method.store(
+                                            capture_method_to_u8(capture.method()),
+                                            Ordering::Release,
+                                        );
+                                        state
+                                            .hdr_capable
+                                            .store(capture.hdr_capable(), Ordering::Release);
+                                        state.keyframe.store(true, Ordering::Release);
+                                        stale_taken = 0;
+                                        last_fresh = Instant::now();
+                                        wgc_silent.reset();
+                                        ready.store(true, Ordering::Release);
+                                        continue;
+                                    }
+                                    return Err(Error::unavailable(
+                                        "screen capture could not refresh a live source",
+                                    ));
+                                }
+                                SourceState::Closing => {
+                                    std::thread::sleep(CLOSED_CONFIRM_POLL);
+                                    continue;
+                                }
+                                SourceState::Closed => {
+                                    if !state.stop.load(Ordering::Acquire) {
+                                        *state.error.lock().unwrap_or_else(|e| e.into_inner()) =
+                                            Some("The shared window or display was closed".into());
+                                        state.source_closed.store(true, Ordering::Release);
+                                    }
+                                    break;
+                                }
+                                SourceState::Failed => {
+                                    tracing::warn!(
+                                        source = source_kind(settings.source),
+                                        captured = state.captured.load(Ordering::Relaxed),
+                                        encoded = state.encoded.load(Ordering::Relaxed),
+                                        "screen capture ended while the shared source still exists"
+                                    );
+                                    return Err(Error::unavailable(
+                                        "Screen capture ended while the shared source still exists",
+                                    ));
+                                }
+                            }
                         }
                         stale_taken += 1;
                     }
@@ -1080,14 +1676,9 @@ fn run(
                 to = wanted_codec.label(),
                 "switching screen share encoder codec"
             );
-            // Release the scarce GPU encoder session before opening the replacement codec.
+            // Release the encoder session, but leave the capture input in
+            // place until the replacement has negotiated its surface type.
             encoder = None;
-            #[cfg(windows)]
-            if gpu_mode {
-                gpu_mode = false;
-                gpu_active.store(false, Ordering::Release);
-                capture.set_gpu_output(None);
-            }
             stats.keyframes = KeyframeWatch::default();
             active_codec = wanted_codec;
             state
@@ -1100,12 +1691,15 @@ fn run(
             // Opened at the rate asked for now, not the top: the first keyframe is sized for it.
             let bitrate = settings.clamp_bitrate(state.bitrate.load(Ordering::Acquire));
             #[cfg_attr(not(windows), allow(unused_mut))]
-            let mut try_open = |codec: VideoCodec| -> Result<(Encoder, bool)> {
-                let cfg = Config { codec, ..base_config };
+            let mut try_open = |codec: VideoCodec| -> Result<Encoder> {
+                let cfg = Config {
+                    codec,
+                    ..base_config
+                };
                 #[cfg(windows)]
                 if super::capture::gpu_encode_enabled()
                     && let Some(manager_raw) = capture.d3d11_manager_raw()
-                    && let Ok(mut enc) = Encoder::new_with_d3d11_preset(
+                    && let Ok(enc) = Encoder::new_with_d3d11_preset(
                         Config { bitrate, ..cfg },
                         gop_override,
                         capture.adapter_luid(),
@@ -1114,33 +1708,13 @@ fn run(
                         clips_preset,
                     )
                 {
-                    if enc.uses_d3d11()
-                        && capture.set_gpu_output(Some((settings.width, settings.height)))
-                    {
-                        return Ok((enc, true));
-                    } else if enc.uses_d3d11() {
-                        let _ = enc.disable_d3d11();
-                    }
-                    return Ok((enc, false));
+                    return Ok(enc);
                 }
                 open_encoder(&capture, cfg, bitrate, gop_override, clips_preset)
-                    .map(|enc| (enc, false))
             };
-            match try_open(active_codec) {
-                Ok((enc, used_gpu)) => {
-                    #[cfg(windows)]
-                    if used_gpu {
-                        gpu_mode = true;
-                        gpu_active.store(true, Ordering::Release);
-                        state.local_bt709.store(
-                            crate::picture::is_hd_bt709(settings.height),
-                            Ordering::Release,
-                        );
-                    }
-                    #[cfg(not(windows))]
-                    let _ = used_gpu;
-                    encoder = Some(enc);
-                }
+            #[cfg_attr(not(windows), allow(unused_mut))]
+            let mut opened = match try_open(active_codec) {
+                Ok(enc) => enc,
                 Err(error) if active_codec != VideoCodec::H264 => {
                     tracing::warn!(
                         codec = active_codec.label(),
@@ -1148,22 +1722,47 @@ fn run(
                     );
                     record_codec_failure(state, active_codec);
                     active_codec = VideoCodec::H264;
-                    let (enc, used_gpu) = try_open(VideoCodec::H264)?;
-                    #[cfg(windows)]
-                    if used_gpu {
-                        gpu_mode = true;
-                        gpu_active.store(true, Ordering::Release);
-                        state.local_bt709.store(
-                            crate::picture::is_hd_bt709(settings.height),
-                            Ordering::Release,
-                        );
-                    }
-                    #[cfg(not(windows))]
-                    let _ = used_gpu;
-                    encoder = Some(enc);
+                    try_open(VideoCodec::H264)?
                 }
                 Err(error) => return Err(error),
+            };
+            #[cfg(windows)]
+            {
+                let previous = gpu_mode;
+                gpu_mode = reopen_capture(previous, opened.uses_d3d11(), |direct| {
+                    capture.set_gpu_output(direct.then_some((settings.width, settings.height)))
+                });
+                if !gpu_mode
+                    && opened.uses_d3d11()
+                    && let Err(error) = opened.disable_d3d11()
+                {
+                    if active_codec == VideoCodec::H264 {
+                        return Err(error);
+                    }
+                    tracing::warn!(
+                        codec = active_codec.label(),
+                        "encoder CPU fallback failed ({error})"
+                    );
+                    record_codec_failure(state, active_codec);
+                    active_codec = VideoCodec::H264;
+                    continue;
+                }
+                if gpu_mode && !previous {
+                    direct_since = Some(Instant::now());
+                }
+                gpu_active.store(gpu_mode, Ordering::Release);
+                state.local_bt709.store(
+                    gpu_mode && crate::picture::is_hd_bt709(settings.height),
+                    Ordering::Release,
+                );
+                tracing::info!(
+                    codec = active_codec.label(),
+                    gpu_direct = gpu_mode,
+                    reused_surface = previous && gpu_mode,
+                    "screen share encoder reopened"
+                );
             }
+            encoder = Some(opened);
         }
         let Some(encoder_ref) = encoder.as_mut() else {
             continue;
@@ -1188,6 +1787,14 @@ fn run(
                 continue;
             }
             return Err(error);
+        }
+        #[cfg(windows)]
+        if gpu_mode
+            && encoder_ref.uses_d3d11()
+            && superseded_cpu_frame(direct_since, captured_at, frame.gpu.is_some())
+        {
+            // Keep the pending keyframe request for the first new texture.
+            continue;
         }
         #[cfg(windows)]
         if gpu_mode && (!encoder_ref.uses_d3d11() || frame.gpu.is_none()) {
@@ -1302,7 +1909,11 @@ fn run(
                 }
             }
             let encoding = Instant::now();
-            let encode_tex = capture.prepare_encode_gpu(gpu);
+            let Some(encode_tex) = capture.prepare_encode_gpu(gpu) else {
+                last_frame = None;
+                state.keyframe.store(true, Ordering::Release);
+                continue;
+            };
             let encoded = encoder_ref.encode_d3d11_at(&encode_tex, force, at);
             capture.finish_encode_gpu(gpu);
             match encoded {
@@ -1353,7 +1964,12 @@ fn run(
                                     "hardware encoder failed on CPU path ({err}); falling back to H.264"
                                 );
                                 encode_fallback_to_h264 = true;
-                                (convert_elapsed, re_encoding.elapsed(), None, Chroma::Interleaved)
+                                (
+                                    convert_elapsed,
+                                    re_encoding.elapsed(),
+                                    None,
+                                    Chroma::Interleaved,
+                                )
                             }
                             Err(err) => return Err(err),
                         }
@@ -1382,7 +1998,12 @@ fn run(
                         "hardware encoder failed ({err}); falling back to H.264"
                     );
                     encode_fallback_to_h264 = true;
-                    (convert_elapsed, encoding.elapsed(), None, Chroma::Interleaved)
+                    (
+                        convert_elapsed,
+                        encoding.elapsed(),
+                        None,
+                        Chroma::Interleaved,
+                    )
                 }
                 Err(err) => return Err(err),
             }
@@ -1563,9 +2184,7 @@ fn run(
                 crate::picture::is_hd_bt709(settings.height),
                 Ordering::Release,
             );
-            if local_nv12_ready
-                && let Some(sink) = local
-            {
+            if local_nv12_ready && let Some(sink) = local {
                 publish_local(&sink, settings.width, settings.height, local_chroma, &yuv);
             }
         } else if let Some(sink) = local {
@@ -1580,13 +2199,9 @@ fn run(
             let mut produced_preview = false;
             #[cfg(windows)]
             if let Some(gpu) = frame.gpu.as_ref() {
-                if let Some(downscaled) = capture.read_gpu_preview(
-                    gpu,
-                    frame_w,
-                    frame_h,
-                    PREVIEW_WIDTH,
-                    PREVIEW_HEIGHT,
-                ) {
+                if let Some(downscaled) =
+                    capture.read_gpu_preview(gpu, frame_w, frame_h, PREVIEW_WIDTH, PREVIEW_HEIGHT)
+                {
                     *state.preview.lock().unwrap_or_else(|e| e.into_inner()) =
                         Some((epoch, downscaled));
                     produced_preview = true;
@@ -1631,9 +2246,12 @@ fn run(
         }
     }
     // Always release the encoder and any pooled GPU frame before tearing down capture's D3D11 device & manager.
+    tracing::debug!("screen capture releasing encoder");
     drop(encoder);
     drop(last_frame);
+    tracing::debug!("screen capture closing device");
     drop(capture);
+    tracing::debug!("screen capture device closed");
     if let Some(error) = state
         .error
         .lock()
@@ -1815,20 +2433,163 @@ impl ShareStats {
 }
 
 /// One picture of `source`, for the picker: a single capture frame cut down to fit `max_width` x `max_height`.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 pub(super) fn thumbnail(
     source: super::SourceId,
     max_width: u32,
     max_height: u32,
 ) -> Result<Picture> {
-    // Minimized or cloaked windows produce no WGC frames until restored; fail immediately instead of stalling the
-    // picker's sequential thumbnail loop for 3 seconds per minimized application.
-    #[cfg(windows)]
-    if let super::SourceId::Window(hwnd) = source
-        && super::enumerate::is_window_minimized_or_cloaked(hwnd)
-    {
-        return Err(Error::unavailable("minimized window has no live preview"));
+    thumbnail_with_policy(
+        source,
+        max_width,
+        max_height,
+        super::capture::CapturePolicy::from_env(),
+    )
+}
+
+#[cfg(windows)]
+pub(super) fn thumbnail_with_policy(
+    source: super::SourceId,
+    max_width: u32,
+    max_height: u32,
+    policy: super::capture::CapturePolicy,
+) -> Result<Picture> {
+    use super::capture;
+    use super::gdi;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Gdi::HMONITOR;
+
+    const WGC_THUMBNAIL_TIMEOUT: Duration = Duration::from_millis(500);
+
+    match source {
+        super::SourceId::Window(hwnd_raw) => {
+            if super::enumerate::is_window_minimized_or_cloaked(hwnd_raw) {
+                return Err(Error::unavailable("minimized window has no live preview"));
+            }
+            let hwnd = HWND(hwnd_raw as usize as _);
+            let expected_identity = gdi::window_identity(hwnd)
+                .ok_or_else(|| Error::unavailable("Selected window is no longer available"))?;
+            if !gdi::window_display_affinity_allowed(hwnd) {
+                return Err(Error::unavailable("window does not allow screen capture"));
+            }
+
+            let verify_identity = || -> Result<()> {
+                if gdi::window_matches_identity(gdi::window_identity(hwnd), expected_identity) {
+                    Ok(())
+                } else {
+                    Err(Error::unavailable("Selected window was closed or replaced"))
+                }
+            };
+
+            let mut black_fallback: Option<(Vec<u8>, u32, u32)> = None;
+            let mut gdi_reason = "gdi_disabled";
+
+            if !policy.fail_gdi {
+                match gdi::print_window_once(hwnd, gdi::PRINT_WINDOW_THUMBNAIL_TIMEOUT) {
+                    Ok((bgra, w, h)) => {
+                        verify_identity()?;
+                        if !gdi::is_all_black_bgra(&bgra, w, h) {
+                            return thumbnail_from(&bgra, w, h, max_width, max_height);
+                        }
+                        // Preserve legitimate GDI black frames (classic GDI leaves alpha 0) in case no other method
+                        // produces a non-black picture, while still trying BitBlt/DXGI/WGC first.
+                        black_fallback = Some((bgra, w, h));
+                        let mut dib = None;
+                        if let Ok((blt, bw, bh)) = gdi::capture_window_bitblt(hwnd, false, &mut dib)
+                            && !gdi::is_all_black_bgra(&blt, bw, bh)
+                        {
+                            verify_identity()?;
+                            return thumbnail_from(&blt, bw, bh, max_width, max_height);
+                        }
+                        gdi_reason = "printwindow_black";
+                    }
+                    Err(gdi::PrintWindowError::DisplayAffinity) => {
+                        return Err(Error::unavailable("window does not allow screen capture"));
+                    }
+                    Err(_) => {
+                        let mut dib = None;
+                        if let Ok((bgra, w, h)) = gdi::capture_window_bitblt(hwnd, false, &mut dib)
+                        {
+                            verify_identity()?;
+                            if !gdi::is_all_black_bgra(&bgra, w, h) {
+                                return thumbnail_from(&bgra, w, h, max_width, max_height);
+                            }
+                            black_fallback = Some((bgra, w, h));
+                        }
+                        gdi_reason = "printwindow_failed";
+                    }
+                }
+            }
+
+            let mut saw_access_denied = false;
+            match capture::capture_wgc_once(source, WGC_THUMBNAIL_TIMEOUT, policy) {
+                Ok((bgra, w, h)) => {
+                    verify_identity()?;
+                    tracing::info!(
+                        method = "graphics_capture",
+                        source = "window",
+                        reason = gdi_reason,
+                        "captured picker thumbnail via fallback"
+                    );
+                    return thumbnail_from(&bgra, w, h, max_width, max_height);
+                }
+                Err(Error::WindowsCaptureDenied) => saw_access_denied = true,
+                Err(_) => {}
+            }
+
+            if let Some((bgra, w, h)) = black_fallback {
+                verify_identity()?;
+                return thumbnail_from(&bgra, w, h, max_width, max_height);
+            }
+            if saw_access_denied {
+                Err(Error::WindowsCaptureDenied)
+            } else {
+                Err(Error::unavailable("the source produced no picture"))
+            }
+        }
+        super::SourceId::Display(monitor_raw) => {
+            let monitor = HMONITOR(monitor_raw as usize as _);
+            if !policy.fail_gdi {
+                let mut dib = None;
+                if let Ok((bgra, w, h)) = gdi::capture_display_bitblt(monitor, false, &mut dib) {
+                    return thumbnail_from(&bgra, w, h, max_width, max_height);
+                }
+            }
+            if !policy.fail_duplication
+                && let Ok((bgra, w, h)) = capture::capture_display_duplication_once(monitor)
+            {
+                tracing::info!(
+                    method = "duplication",
+                    source = "display",
+                    reason = "gdi_failed",
+                    "captured picker thumbnail via fallback"
+                );
+                return thumbnail_from(&bgra, w, h, max_width, max_height);
+            }
+            match capture::capture_wgc_once(source, WGC_THUMBNAIL_TIMEOUT, policy) {
+                Ok((bgra, w, h)) => {
+                    tracing::info!(
+                        method = "graphics_capture",
+                        source = "display",
+                        reason = "gdi_and_dxgi_failed",
+                        "captured picker thumbnail via fallback"
+                    );
+                    thumbnail_from(&bgra, w, h, max_width, max_height)
+                }
+                Err(Error::WindowsCaptureDenied) => Err(Error::WindowsCaptureDenied),
+                Err(_) => Err(Error::unavailable("the source produced no picture")),
+            }
+        }
     }
+}
+
+/// One picture of `source`, for the picker: a single capture frame cut down to fit `max_width` x `max_height`.
+#[cfg(target_os = "linux")]
+pub(super) fn thumbnail(
+    source: super::SourceId,
+    max_width: u32,
+    max_height: u32,
+) -> Result<Picture> {
     let (send, receive) = mpsc::sync_channel::<Frame>(1);
     let cancel = AtomicBool::new(false);
     let captured = Arc::new(AtomicBool::new(false));
@@ -1938,6 +2699,14 @@ impl<T> Handoff<T> {
     fn newer(&self) -> Option<T> {
         self.newest.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
+
+    /// Drops every buffered frame from both `channel` and `newest`, used before tearing down a replaced D3D11 device.
+    #[cfg(any(windows, test))]
+    fn drain(&self, channel: &mpsc::Receiver<T>) {
+        while channel.try_recv().is_ok() {}
+        let _ = self.newer();
+        self.pending.store(false, Ordering::Release);
+    }
 }
 
 /// The sender's congestion window drops one fresh picture in `every`, as libwebrtc's `VideoStreamEncoder::OnFrame` does
@@ -1975,6 +2744,32 @@ mod tests {
     /// A capture thread stuck closing its session (an unanswered `StopCapture`) no longer holds the caller: stopping
     /// gives up after the limit and leaves it running. One that stops in time is joined.
     #[test]
+    fn an_abandoned_open_does_not_ask_the_os_for_video_or_audio() {
+        use crate::screen::{Resolution, Source, SourceId};
+        let source = Source {
+            id: SourceId::Window(u64::MAX),
+            name: "Cancelled test".into(),
+            width: 1280,
+            height: 720,
+            refresh_hz: 60,
+            icon: None,
+        };
+        let settings = Settings::new(&source, Resolution::P720, 30, true, true).unwrap();
+        let cancel = Arc::new(AtomicBool::new(true));
+        let result = Worker::start_until(
+            settings,
+            settings.bitrate,
+            cancel,
+            |_| panic!("video after cancellation"),
+            |_| panic!("sound after cancellation"),
+        );
+        let Some(error) = result.err() else {
+            panic!("unexpected capture")
+        };
+        assert!(error.to_string().contains("cancelled"), "{error}");
+    }
+
+    #[test]
     fn stopping_waits_a_bounded_time_for_the_capture_thread() {
         let (release, stuck) = mpsc::channel::<()>();
         let thread = std::thread::spawn(move || {
@@ -1991,6 +2786,9 @@ mod tests {
 
         let quick = std::thread::spawn(|| std::thread::sleep(Duration::from_millis(10)));
         assert!(join_within(quick, Duration::from_secs(2)));
+
+        let failed = std::thread::spawn(|| panic!("capture teardown failed"));
+        assert!(!join_within(failed, Duration::from_secs(2)));
     }
 
     #[test]
@@ -2237,6 +3035,24 @@ mod tests {
         assert_eq!(soundshare_target(Some(100), 100), None);
     }
 
+    /// The process a share hears: none for a display (the whole machine then), a window's own, and for a window without
+    /// a process no sound at all rather than the whole machine (the native 0 is no soundshare id).
+    #[cfg(windows)]
+    #[test]
+    fn a_window_share_hears_the_window_s_process_or_nothing() {
+        assert_eq!(source_process(super::super::SourceId::Display(0)), None);
+        let window = super::super::soundshare::hidden_window();
+        assert_eq!(
+            source_process(super::super::SourceId::Window(window)),
+            Some(std::process::id())
+        );
+        // A handle no window has.
+        let gone = super::super::SourceId::Window(0);
+        assert_eq!(source_process(gone), None);
+        let started = start_audio(gone, |_| panic!("no sound is captured"));
+        assert!(started.capture.is_none() && started.pump.is_none() && !started.failed);
+    }
+
     #[test]
     fn only_a_share_that_excludes_gravecord_has_its_media_mixed_in() {
         let system = AudioSelection::default();
@@ -2268,6 +3084,41 @@ mod tests {
         assert_eq!(carries_app_audio(None, &only_firefox, own), expected);
         assert_eq!(carries_app_audio(None, &without_gravecord, own), expected);
         assert!(!own_binary().is_empty());
+    }
+
+    #[test]
+    fn a_codec_change_keeps_the_live_nv12_capture_and_its_pending_picture() {
+        // A callback can run between dropping H.264 and opening HEVC. It
+        // must not see CPU staging when both encoders accept NV12.
+        let mut changes = Vec::new();
+        assert!(super::reopen_capture(true, true, |direct| {
+            changes.push(direct);
+            true
+        }));
+        assert!(changes.is_empty());
+        assert!(!super::reopen_capture(true, false, |direct| {
+            changes.push(direct);
+            true
+        }));
+        assert!(super::reopen_capture(false, true, |direct| {
+            changes.push(direct);
+            true
+        }));
+        assert_eq!(changes, [false, true]);
+        assert!(!super::reopen_capture(false, true, |_| false));
+        assert!(!super::reopen_capture(false, false, |_| unreachable!()));
+    }
+
+    #[test]
+    fn only_in_flight_bgra_frames_are_skipped_when_gpu_capture_starts() {
+        let old = Instant::now();
+        let direct = old + Duration::from_millis(50);
+        assert!(super::superseded_cpu_frame(Some(direct), old, false));
+        assert!(!super::superseded_cpu_frame(Some(direct), old, true));
+        assert!(!super::superseded_cpu_frame(Some(direct), direct, false));
+        assert!(!super::superseded_cpu_frame(None, old, false));
+        let repeat = direct + super::KEYFRAME_WAIT;
+        assert!(!super::superseded_cpu_frame(Some(direct), repeat, false));
     }
 
     #[test]
@@ -2405,5 +3256,567 @@ mod tests {
         drop(receive);
         handoff.deliver(11, &send);
         assert!(!handoff.has_pending());
+    }
+
+    #[test]
+    fn source_delivery_counts_cadence_paced_frames_even_when_held_or_encoder_busy() {
+        let delivered = AtomicU64::new(0);
+        let delivered_cadence = Cadence::new(60);
+        let admit_cadence = Cadence::new(60);
+
+        // Before capture is ready or after stop, nothing counts.
+        record_source_delivery(false, false, &delivered_cadence, &delivered, 1);
+        record_source_delivery(true, true, &delivered_cadence, &delivered, 1);
+        assert_eq!(delivered.load(Ordering::Acquire), 0);
+
+        // 144 Hz display for 1 second while GPU encoder is pending/held: delivered is capped at ~60,
+        // while `admit_cadence` is untouched.
+        let mut admitted = 0u64;
+        for i in 0..144u64 {
+            let now = 1 + i * 1_000_000 / 144;
+            record_source_delivery(true, false, &delivered_cadence, &delivered, now);
+            if should_admit_frame(true, false, true, true, true, &admit_cadence, now) {
+                admitted += 1;
+            }
+        }
+        assert_eq!(admitted, 0);
+        assert_eq!(admit_cadence.due.load(Ordering::Acquire), 0);
+        assert_eq!(delivered.load(Ordering::Acquire), 60);
+
+        // 24 FPS film for 1 second on a 60 FPS share counts all 24 delivered frames.
+        let film_delivered = AtomicU64::new(0);
+        let film_cadence = Cadence::new(60);
+        for i in 0..24u64 {
+            let now = 1 + i * 1_000_000 / 24;
+            record_source_delivery(true, false, &film_cadence, &film_delivered, now);
+        }
+        assert_eq!(film_delivered.load(Ordering::Acquire), 24);
+    }
+
+    #[test]
+    fn source_state_classification_distinguishes_real_close_from_unexpected_capture_end() {
+        let wgc_window = ClosePolicy {
+            close_confirms_gone: false,
+            poll_source_while_open: true,
+        };
+        let wgc_display = ClosePolicy {
+            close_confirms_gone: false,
+            poll_source_while_open: false,
+        };
+        let duplication_or_linux = ClosePolicy {
+            close_confirms_gone: true,
+            poll_source_while_open: false,
+        };
+        let short = Some(CLOSED_CONFIRM_GRACE.saturating_sub(Duration::from_millis(1)));
+        let settled = Some(CLOSED_CONFIRM_GRACE);
+
+        // User stop, source switch, or call leave stays quiet in every state.
+        for policy in [wgc_window, wgc_display, duplication_or_linux] {
+            for closed_event in [false, true] {
+                for source_exists in [false, true] {
+                    assert_eq!(
+                        classify_source_state(true, closed_event, source_exists, policy, settled),
+                        SourceState::Closed
+                    );
+                }
+            }
+        }
+
+        // Running capture without a close event.
+        assert_eq!(
+            classify_source_state(false, false, true, wgc_window, None),
+            SourceState::Alive
+        );
+        // A destroyed window ends quietly even before `GraphicsCaptureItem::Closed` is pumped.
+        assert_eq!(
+            classify_source_state(false, false, false, wgc_window, None),
+            SourceState::Closed
+        );
+        // Display captures stay alive while no close signal has fired.
+        assert_eq!(
+            classify_source_state(false, false, true, wgc_display, None),
+            SourceState::Alive
+        );
+        assert_eq!(
+            classify_source_state(false, false, false, wgc_display, None),
+            SourceState::Alive
+        );
+        assert_eq!(
+            classify_source_state(false, false, true, duplication_or_linux, None),
+            SourceState::Alive
+        );
+
+        // A genuinely closed window or removed display ends quietly immediately on `Closed`.
+        assert_eq!(
+            classify_source_state(false, true, false, wgc_window, Some(Duration::ZERO)),
+            SourceState::Closed
+        );
+        assert_eq!(
+            classify_source_state(false, true, false, wgc_display, Some(Duration::ZERO)),
+            SourceState::Closed
+        );
+
+        // A window (or display) still mid-destruction when `Closed` arrives waits out the grace window.
+        assert_eq!(
+            classify_source_state(false, true, true, wgc_window, None),
+            SourceState::Closing
+        );
+        assert_eq!(
+            classify_source_state(false, true, true, wgc_window, short),
+            SourceState::Closing
+        );
+        assert_eq!(
+            classify_source_state(false, true, true, wgc_display, short),
+            SourceState::Closing
+        );
+        // If `IsWindow` flips false during the grace window, it finishes quietly without an error.
+        assert_eq!(
+            classify_source_state(false, true, false, wgc_window, short),
+            SourceState::Closed
+        );
+
+        // `Closed` while the window or display still exists past the grace window is a capture failure.
+        assert_eq!(
+            classify_source_state(false, true, true, wgc_window, settled),
+            SourceState::Failed
+        );
+        assert_eq!(
+            classify_source_state(false, true, true, wgc_display, settled),
+            SourceState::Failed
+        );
+
+        // Desktop duplication (after DUPLICATION_OUTPUT_GONE) and Linux portal/PipeWire close quietly.
+        assert_eq!(
+            classify_source_state(false, true, false, duplication_or_linux, settled),
+            SourceState::Closed
+        );
+        assert_eq!(
+            classify_source_state(false, true, true, duplication_or_linux, settled),
+            SourceState::Closed
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn picker_thumbnail_captures_covered_window_without_wgc_and_without_leaking_handles() {
+        use super::super::capture::CapturePolicy;
+        use super::super::gdi;
+        use windows::Win32::UI::WindowsAndMessaging::WS_EX_NOACTIVATE;
+
+        let _guard = gdi::gdi_test_lock();
+        gdi::tests::on_hidden_desktop(move || {
+            // Green target window covered by a red window on top.
+            let host = gdi::tests::PumpedWindowHost::spawn(vec![
+                gdi::tests::TestWindowSpec {
+                    x: 40,
+                    y: 40,
+                    w: 160,
+                    h: 120,
+                    rgb: (0, 220, 0),
+                    ex_style: WS_EX_NOACTIVATE,
+                },
+                gdi::tests::TestWindowSpec {
+                    x: 40,
+                    y: 40,
+                    w: 160,
+                    h: 120,
+                    rgb: (220, 0, 0),
+                    ex_style: WS_EX_NOACTIVATE,
+                },
+            ]);
+            let target = super::super::SourceId::Window(host.hwnds[0].0 as usize as u64);
+            let deny_wgc = CapturePolicy {
+                deny_wgc: true,
+                fail_duplication: false,
+                ..CapturePolicy::default()
+            };
+            let center_of = || {
+                let first =
+                    thumbnail_with_policy(target, 160, 120, deny_wgc).expect("first thumbnail");
+                let rgba = first.cpu_bytes().expect("rgba bytes");
+                let center = ((first.height / 2) * first.width + (first.width / 2)) as usize * 4;
+                (rgba[center], rgba[center + 1], rgba[center + 2])
+            };
+            // A busy machine may paint the new windows a little later; until then they are black.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let (r, g, b) = loop {
+                let color = center_of();
+                if color != (0, 0, 0) || Instant::now() >= deadline {
+                    break color;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            assert!(
+                g > 180 && r < 40 && b < 40,
+                "expected green target thumbnail, got RGBA=({r},{g},{b})"
+            );
+
+            // Even with `fail_duplication: false`, disabling GDI + WGC fails for both covered and uncovered windows
+            // (proving window thumbnails never use cropped DXGI desktop duplication).
+            let gdi_fail_dxgi_enabled = CapturePolicy {
+                deny_wgc: true,
+                fail_duplication: false,
+                fail_gdi: true,
+                ..CapturePolicy::default()
+            };
+            let uncovered = super::super::SourceId::Window(host.hwnds[1].0 as usize as u64);
+            for window_source in [target, uncovered] {
+                let err = thumbnail_with_policy(window_source, 160, 120, gdi_fail_dxgi_enabled)
+                    .unwrap_err();
+                if super::super::duplication::os_build()
+                    >= super::super::duplication::GRAPHICS_CAPTURE_MIN_BUILD
+                {
+                    assert!(
+                        matches!(err, Error::WindowsCaptureDenied),
+                        "expected WindowsCaptureDenied, got {err:?}"
+                    );
+                }
+            }
+
+            // Repeated thumbnails must not grow the process GDI handle count.
+            let before = gdi::process_gdi_object_count();
+            for _ in 0..80 {
+                let pic = thumbnail_with_policy(target, 160, 120, deny_wgc).expect("thumbnail");
+                assert_eq!((pic.width, pic.height), (160, 120));
+            }
+            let after = gdi::process_gdi_object_count();
+            assert!(
+                after <= before + 16,
+                "GDI handles grew across 80 picker thumbnails: before={before}, after={after}"
+            );
+
+            // A window with display affinity is never captured (unconditional — no vacuous `if`).
+            let _excluded = gdi::TestDisplayAffinityGuard::exclude(host.hwnds[0]);
+            assert!(thumbnail_with_policy(target, 160, 120, deny_wgc).is_err());
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn worker_encodes_cpu_frames_from_window_fallback_on_hidden_desktop() {
+        use super::super::capture::CapturePolicy;
+        use super::super::gdi;
+        use super::super::{Resolution, Source, SourceId};
+        use windows::Win32::UI::WindowsAndMessaging::WS_EX_NOACTIVATE;
+
+        gdi::tests::on_hidden_desktop(|| {
+            let host = gdi::tests::PumpedWindowHost::spawn(vec![gdi::tests::TestWindowSpec {
+                x: 40,
+                y: 40,
+                w: 320,
+                h: 240,
+                rgb: (30, 190, 90),
+                ex_style: WS_EX_NOACTIVATE,
+            }]);
+            let source = Source {
+                id: SourceId::Window(host.hwnds[0].0 as usize as u64),
+                name: "Fallback test".into(),
+                width: 320,
+                height: 240,
+                refresh_hz: 60,
+                icon: None,
+            };
+            let settings = Settings::new(&source, Resolution::P480, 15, false, false).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let policy = CapturePolicy {
+                deny_wgc: true,
+                fail_duplication: true,
+                ..CapturePolicy::default()
+            };
+            let encoded_count = Arc::new(AtomicU64::new(0));
+            let seen = Arc::clone(&encoded_count);
+            let worker = Worker::start_with_policy(
+                settings,
+                stop,
+                policy,
+                move |frame| {
+                    if !frame.data.is_empty() {
+                        seen.fetch_add(1, Ordering::AcqRel);
+                    }
+                },
+                |_| {},
+            )
+            .expect("worker should start on window fallback when WGC is denied");
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while encoded_count.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(
+                encoded_count.load(Ordering::Acquire) >= 1,
+                "expected encoded H.264 output from CPU fallback path"
+            );
+            assert!(worker.captured() >= 1);
+
+            // Pause (hold) stops admitting new frames; drop stops cleanly.
+            worker.hold(true);
+            std::thread::sleep(Duration::from_millis(120));
+            let captured_while_held = worker.captured();
+            std::thread::sleep(Duration::from_millis(150));
+            assert_eq!(worker.captured(), captured_while_held);
+            drop(worker);
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_window_that_never_delivers_on_wgc_switches_to_fallback_after_five_seconds() {
+        use super::super::capture::CapturePolicy;
+        use super::super::duplication::Method;
+        use super::super::gdi;
+        use super::super::{Resolution, Source, SourceId};
+        use windows::Win32::UI::WindowsAndMessaging::WS_EX_NOACTIVATE;
+
+        gdi::tests::on_hidden_desktop(|| {
+            let host = gdi::tests::PumpedWindowHost::spawn(vec![gdi::tests::TestWindowSpec {
+                x: 40,
+                y: 40,
+                w: 320,
+                h: 240,
+                rgb: (10, 140, 220),
+                ex_style: WS_EX_NOACTIVATE,
+            }]);
+            let source = Source {
+                id: SourceId::Window(host.hwnds[0].0 as usize as u64),
+                name: "Silent WGC test".into(),
+                width: 320,
+                height: 240,
+                refresh_hz: 60,
+                icon: None,
+            };
+            let settings = Settings::new(&source, Resolution::P480, 15, false, false).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let policy = CapturePolicy {
+                fail_duplication: true,
+                simulate_wgc_silent: true,
+                ..CapturePolicy::default()
+            };
+            let encoded_count = Arc::new(AtomicU64::new(0));
+            let seen = Arc::clone(&encoded_count);
+            let worker = Worker::start_with_policy(
+                settings,
+                stop,
+                policy,
+                move |frame| {
+                    if !frame.data.is_empty() {
+                        seen.fetch_add(1, Ordering::AcqRel);
+                    }
+                },
+                |_| {},
+            )
+            .expect("worker starts in simulated WGC");
+
+            assert_eq!(worker.capture_method(), Method::GraphicsCapture);
+            // Before 5 s the worker stays on WGC.
+            std::thread::sleep(Duration::from_secs(2));
+            assert_eq!(worker.capture_method(), Method::GraphicsCapture);
+            assert_eq!(worker.captured(), 0);
+
+            // After 5 s without any frame on an alive visible window, the same stream switches to WindowFallback.
+            let deadline = Instant::now() + Duration::from_secs(6);
+            while (worker.capture_method() != Method::WindowFallback
+                || encoded_count.load(Ordering::Acquire) == 0)
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert_eq!(worker.capture_method(), Method::WindowFallback);
+            assert!(worker.captured() >= 1);
+            assert!(encoded_count.load(Ordering::Acquire) >= 1);
+            assert!(!worker.finished());
+            assert_eq!(worker.error(), None);
+            drop(worker);
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_still_window_that_already_delivered_stays_on_wgc_past_five_seconds() {
+        use super::super::capture::CapturePolicy;
+        use super::super::duplication::Method;
+        use super::super::gdi;
+        use super::super::{Resolution, Source, SourceId};
+        use windows::Win32::UI::WindowsAndMessaging::WS_EX_NOACTIVATE;
+
+        gdi::tests::on_hidden_desktop(|| {
+            let host = gdi::tests::PumpedWindowHost::spawn(vec![gdi::tests::TestWindowSpec {
+                x: 40,
+                y: 40,
+                w: 320,
+                h: 240,
+                rgb: (180, 120, 40),
+                ex_style: WS_EX_NOACTIVATE,
+            }]);
+            let source = Source {
+                id: SourceId::Window(host.hwnds[0].0 as usize as u64),
+                name: "Still WGC test".into(),
+                width: 320,
+                height: 240,
+                refresh_hz: 60,
+                icon: None,
+            };
+            let settings = Settings::new(&source, Resolution::P480, 15, false, false).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let policy = CapturePolicy {
+                fail_duplication: true,
+                simulate_wgc_one_frame: true,
+                ..CapturePolicy::default()
+            };
+            let encoded_count = Arc::new(AtomicU64::new(0));
+            let seen = Arc::clone(&encoded_count);
+            let worker = Worker::start_with_policy(
+                settings,
+                stop,
+                policy,
+                move |frame| {
+                    if !frame.data.is_empty() {
+                        seen.fetch_add(1, Ordering::AcqRel);
+                    }
+                },
+                |_| {},
+            )
+            .expect("worker starts in simulated WGC");
+
+            let first_deadline = Instant::now() + Duration::from_secs(3);
+            while worker.captured() == 0 && Instant::now() < first_deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(worker.captured(), 1);
+            assert_eq!(worker.capture_method(), Method::GraphicsCapture);
+
+            // Wait past the 5 s stale threshold while the window stays still: must NOT switch to fallback.
+            std::thread::sleep(Duration::from_millis(5_400));
+            assert_eq!(worker.capture_method(), Method::GraphicsCapture);
+            assert_eq!(worker.captured(), 1);
+            assert!(
+                encoded_count.load(Ordering::Acquire) >= 2,
+                "idle repeats should keep the stream alive"
+            );
+            assert!(!worker.finished());
+            assert_eq!(worker.error(), None);
+            drop(worker);
+        });
+    }
+
+    #[test]
+    fn handoff_drain_drops_buffered_and_overflow_frames_before_teardown() {
+        struct DropCount(Arc<AtomicU64>);
+        impl Drop for DropCount {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        let dropped = Arc::new(AtomicU64::new(0));
+        let (tx, rx) = mpsc::sync_channel::<DropCount>(1);
+        let handoff = Handoff::default();
+        handoff.deliver(DropCount(Arc::clone(&dropped)), &tx);
+        handoff.deliver(DropCount(Arc::clone(&dropped)), &tx);
+        assert!(handoff.has_pending());
+        assert_eq!(dropped.load(Ordering::Acquire), 0);
+
+        handoff.drain(&rx);
+        assert!(!handoff.has_pending());
+        assert_eq!(dropped.load(Ordering::Acquire), 2);
+        assert!(handoff.take(&rx, Duration::from_millis(1)).unwrap().is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failing_wgc_refresh_at_two_seconds_switches_to_fallback_instead_of_killing_stream() {
+        use super::super::capture::CapturePolicy;
+        use super::super::duplication::Method;
+        use super::super::gdi;
+        use super::super::{Resolution, Source, SourceId};
+        use windows::Win32::UI::WindowsAndMessaging::WS_EX_NOACTIVATE;
+
+        gdi::tests::on_hidden_desktop(|| {
+            let host = gdi::tests::PumpedWindowHost::spawn(vec![gdi::tests::TestWindowSpec {
+                x: 40,
+                y: 40,
+                w: 320,
+                h: 240,
+                rgb: (20, 180, 140),
+                ex_style: WS_EX_NOACTIVATE,
+            }]);
+            let source = Source {
+                id: SourceId::Window(host.hwnds[0].0 as usize as u64),
+                name: "Refresh fail WGC test".into(),
+                width: 320,
+                height: 240,
+                refresh_hz: 60,
+                icon: None,
+            };
+            let settings = Settings::new(&source, Resolution::P480, 15, false, false).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let policy = CapturePolicy {
+                fail_duplication: true,
+                simulate_wgc_silent: true,
+                simulate_wgc_refresh_fail: true,
+                ..CapturePolicy::default()
+            };
+            let encoded_count = Arc::new(AtomicU64::new(0));
+            let seen = Arc::clone(&encoded_count);
+            let worker = Worker::start_with_policy(
+                settings,
+                stop,
+                policy,
+                move |frame| {
+                    if !frame.data.is_empty() {
+                        seen.fetch_add(1, Ordering::AcqRel);
+                    }
+                },
+                |_| {},
+            )
+            .expect("worker starts in simulated WGC");
+
+            // At t = 2 s, `opening_window_step` triggers `Stale::Reset`, whose `refresh` returns `false`: the worker
+            // must switch to `WindowFallback` instead of terminating with an error.
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while (worker.capture_method() != Method::WindowFallback
+                || encoded_count.load(Ordering::Acquire) == 0)
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert_eq!(worker.capture_method(), Method::WindowFallback);
+            assert!(encoded_count.load(Ordering::Acquire) >= 1);
+            assert!(!worker.finished());
+            assert_eq!(worker.error(), None);
+            drop(worker);
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn genuinely_black_gdi_window_produces_black_thumbnail() {
+        use super::super::capture::CapturePolicy;
+        use super::super::gdi;
+        use windows::Win32::UI::WindowsAndMessaging::WS_EX_NOACTIVATE;
+
+        gdi::tests::on_hidden_desktop(|| {
+            let host = gdi::tests::PumpedWindowHost::spawn(vec![gdi::tests::TestWindowSpec {
+                x: 40,
+                y: 40,
+                w: 160,
+                h: 120,
+                rgb: (0, 0, 0),
+                ex_style: WS_EX_NOACTIVATE,
+            }]);
+            let target = super::super::SourceId::Window(host.hwnds[0].0 as usize as u64);
+            let policy = CapturePolicy {
+                deny_wgc: true,
+                fail_duplication: true,
+                ..CapturePolicy::default()
+            };
+            let pic = thumbnail_with_policy(target, 160, 120, policy)
+                .expect("a genuinely black GDI window must still produce a black thumbnail");
+            let rgba = pic.cpu_bytes().expect("rgba bytes");
+            assert_eq!((pic.width, pic.height), (160, 120));
+            assert!(
+                rgba.chunks_exact(4).all(|px| px == [0, 0, 0, 255]),
+                "expected solid opaque black RGBA thumbnail"
+            );
+        });
     }
 }

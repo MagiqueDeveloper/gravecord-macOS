@@ -493,6 +493,28 @@ pub fn guild_counts(stores: &Stores, guild: &Guild, now: DateTime<Utc>) -> Count
     counts
 }
 
+/// As [`guild_counts`], for a guild that is not drawn (a server far up or down a windowed rail): an answer cached
+/// within the last `COUNTS_TTL_MS` is taken as it is, without reading the guild's channels again to see that nothing
+/// was changed in place. An event still shows at once (`Stores::dispatch` clears the cache); what a caller changed
+/// in place without clearing it shows a quarter of a second later at most.
+pub fn guild_counts_unseen(stores: &Stores, guild: &Guild, now: DateTime<Utc>) -> Counts {
+    let now_ms = now.timestamp_millis();
+    let cache = stores
+        .counts_cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(entry) = cache.get(&guild.id)
+        && entry.channels == guild.channels.len()
+        && entry.threads == guild.threads.len()
+        && entry.now_ms <= now_ms
+        && now_ms < entry.until_ms
+    {
+        return entry.counts;
+    }
+    drop(cache);
+    guild_counts(stores, guild, now)
+}
+
 /// 458294 `W` for one guild.
 pub fn guild_counts_uncached(stores: &Stores, guild: &Guild, now: DateTime<Utc>) -> Counts {
     let mut counts = Counts::default();
@@ -938,6 +960,11 @@ mod tests {
     fn joined_threads_mark_the_guild_unread_unless_the_thread_or_guild_is_muted() {
         let mut stores = setup();
         thread(&mut stores, 2, false);
+        // Someone else's thread makes its parent unread too: read the parent, so only the thread counts.
+        stores.dispatch(
+            "MESSAGE_ACK",
+            &json!({"channel_id":"20","message_id":"60","mention_count":0}),
+        );
         // The thread's newest message (90) was never read.
         let now = Utc::now();
         assert!(guild_counts(&stores, &stores.guilds[0], now).unread);
@@ -1084,6 +1111,47 @@ mod tests {
             },
         );
         assert_eq!(guild_counts(&stores, &stores.guilds[0], now).mentions, 1);
+    }
+
+    #[test]
+    fn an_unseen_guild_keeps_its_cached_counts_for_a_quarter_second_and_no_longer() {
+        let mut stores = setup();
+        let now = Utc::now();
+        let before = guild_counts(&stores, &stores.guilds[0], now);
+        // Changed in place, with no event and no `invalidate_counts`.
+        let channel = stores.guilds[0].channels[0].id;
+        stores
+            .read_states
+            .states
+            .entry(channel)
+            .or_default()
+            .mention_count += 3;
+        let after = guild_counts_uncached(&stores, &stores.guilds[0], now);
+        assert_ne!(before, after);
+        // A drawn guild shows it at once; one that is not drawn within the cache's life.
+        let soon = now + chrono::Duration::milliseconds(COUNTS_TTL_MS - 1);
+        assert_eq!(
+            guild_counts_unseen(&stores, &stores.guilds[0], soon),
+            before
+        );
+        let later = now + chrono::Duration::milliseconds(COUNTS_TTL_MS);
+        assert_eq!(
+            guild_counts_unseen(&stores, &stores.guilds[0], later),
+            after
+        );
+        // An event clears the cache, so it shows at once there too.
+        let before = guild_counts(&stores, &stores.guilds[0], later);
+        stores
+            .read_states
+            .states
+            .entry(channel)
+            .or_default()
+            .mention_count += 1;
+        stores.invalidate_counts();
+        assert_ne!(
+            guild_counts_unseen(&stores, &stores.guilds[0], later),
+            before
+        );
     }
 
     /// Every kind of event that can change a guild's counts leaves the cached answer equal to a fresh one, and the

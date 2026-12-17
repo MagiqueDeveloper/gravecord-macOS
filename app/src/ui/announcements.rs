@@ -85,6 +85,197 @@ struct Target {
 
 pub(super) type StatsMap = HashMap<Id, FollowerStats>;
 
+/// Private text channels deny VIEW_CHANNEL to @everyone. A single role
+/// can grant it back, or carry Administrator. A role with only a server
+/// level VIEW_CHANNEL does not bypass the channel deny (module 891522).
+fn private_role_ids(guild: &dc_state::Guild, overwrites: &[permissions::Overwrite]) -> Vec<Id> {
+    let mut roles = Vec::new();
+    for (&id, &permissions) in &guild.role_permissions {
+        if id != guild.id && permissions & permissions::ADMINISTRATOR != 0 {
+            roles.push(id);
+        }
+    }
+    for entry in overwrites {
+        if entry.kind == 0 && entry.id != guild.id && entry.allow & permissions::VIEW_CHANNEL != 0 {
+            roles.push(entry.id);
+        }
+    }
+    roles.retain(|id| guild.roles.contains_key(id));
+    roles.sort_unstable_by_key(|id| {
+        (
+            std::cmp::Reverse(guild.role_info.get(id).map_or(0, |role| role.position)),
+            *id,
+        )
+    });
+    roles.dedup();
+    roles
+}
+
+impl Root {
+    fn private_channel_access(
+        &self,
+        guild: &dc_state::Guild,
+        channel: &Channel,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let roles = private_role_ids(guild, &channel.overwrites);
+        let mut people = Vec::new();
+        if let Some(owner) = guild.owner_id {
+            people.push(owner);
+        }
+        for entry in &channel.overwrites {
+            if entry.kind != 1 || Some(entry.id) == guild.owner_id {
+                continue;
+            }
+            if entry.allow & permissions::VIEW_CHANNEL != 0
+                || self
+                    .stores
+                    .members
+                    .get(guild.id, entry.id)
+                    .is_some_and(|member| {
+                        member.roles.iter().any(|role| {
+                            guild
+                                .role_permissions
+                                .get(role)
+                                .is_some_and(|bits| bits & permissions::ADMINISTRATOR != 0)
+                        })
+                    })
+            {
+                people.push(entry.id);
+            }
+        }
+        let mut access = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(6.))
+            .mt(px(16.));
+        let alone = people.len() == 1 && roles.is_empty();
+        let mut avatars = div().flex().items_center();
+        let mut count = 0;
+        for &id in &people {
+            let Some(user) = self
+                .stores
+                .users
+                .get(&id)
+                .or_else(|| self.stores.current_user.as_ref().filter(|u| u.id == id))
+                .or_else(|| {
+                    self.stores
+                        .members
+                        .get(guild.id, id)
+                        .map(|member| &member.user)
+                })
+            else {
+                continue;
+            };
+            let picture = self
+                .images
+                .get(&self.guild_avatar_source(user).0)
+                .or_else(|| self.images.get(&super::avatar_source(user).0))
+                .cloned();
+            let face = div()
+                .size(px(24.))
+                .rounded_full()
+                .bg(color("--background-base-lowest"))
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .text_color(color("--text-strong"));
+            let face = match picture {
+                Some(image) => face.child(img(image).size(px(24.))),
+                None => face.child(user.display_name().chars().take(1).collect::<String>()),
+            };
+            let entry =
+                self.profile_trigger(format!("access-user-{}-{id}", channel.id), id, face, cx);
+            avatars = avatars.child(div().when(count > 0, |el| el.ml(px(-5.))).child(entry));
+            count += 1;
+            if alone {
+                avatars = avatars.child(
+                    div()
+                        .ml(px(6.))
+                        .text_size(px(16.))
+                        .line_height(px(20.))
+                        .text_color(color("--text-default"))
+                        .child(self.guild_display_name(user)),
+                );
+                if self
+                    .stores
+                    .current_user
+                    .as_ref()
+                    .is_some_and(|me| me.id == id)
+                {
+                    avatars = avatars.child(
+                        div()
+                            .ml(px(4.))
+                            .text_size(px(16.))
+                            .line_height(px(20.))
+                            .text_color(color("--text-muted"))
+                            .child(dc_intl::t("rt0ERW")),
+                    );
+                }
+            }
+            if count == 5 {
+                break;
+            }
+        }
+        if count > 0 {
+            if people.len() > 5 && count == 5 {
+                avatars = avatars.child(
+                    div()
+                        .ml(px(4.))
+                        .text_size(px(12.))
+                        .text_color(color("--text-muted"))
+                        .child(format!("+{}", people.len() - 5)),
+                );
+            }
+            access = access.child(avatars);
+        }
+        for id in roles {
+            let tint = guild
+                .role_info
+                .get(&id)
+                .map(|role| role.color)
+                .filter(|c| *c != 0)
+                .unwrap_or(0x99aab5);
+            let rgb = tint << 8;
+            access = access.child(
+                div()
+                    .max_w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .h(px(26.))
+                    .px(px(7.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(rgba(rgb | 0x4d))
+                    .bg(rgba(rgb | 0x22))
+                    .child(
+                        div()
+                            .size(px(8.))
+                            .rounded_full()
+                            .flex_none()
+                            .bg(rgba(rgb | 0xff)),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(color("--text-strong"))
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .font_weight(FontWeight(500.))
+                            .child(guild.roles[&id].clone()),
+                    ),
+            );
+        }
+        access.into_any_element()
+    }
+}
+
 impl Root {
     /// `type === GUILD_ANNOUNCEMENT && guild.features.has(NEWS)`: the channel others can follow.
     pub(super) fn followable_channel(&self, channel: &Channel) -> bool {
@@ -110,11 +301,47 @@ impl Root {
     pub(super) fn channel_welcome(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let channel = self.current_channel()?;
         let guild = self.guild?;
-        let name = channel.name.clone();
+        let name = format!("#{}", channel.name);
         let target = channel.id;
-        // The hash for every kind: the capture of an announcement channel (stage-ann/ann-view) shows it too.
-        let glyph = "text_channel";
-        let can_edit = self.my_permission(guild, Some(channel), permissions::MANAGE_CHANNELS);
+        let facts = self.channel_icon_facts(channel, false);
+        let glyph = super::channel_icon::name(&facts);
+        let private = facts.private;
+        let known = self.stores.guild(guild)?;
+        let can_edit = self.my_permission(guild, Some(channel), permissions::MANAGE_CHANNELS)
+            || (private && self.my_permission(guild, Some(channel), permissions::MANAGE_ROLES));
+        let mut description = dc_intl::format(
+            if private { "QuwqjG" } else { "pYMVRT" },
+            &[("channelName", name.as_str().into())],
+        );
+        description.truncate(description.trim_end().len());
+        if let Some(topic) = channel
+            .topic
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            description.push(' ');
+            description.push_str(topic);
+        }
+        let button = |id: &'static str, glyph: &'static str, key: &'static str| {
+            div()
+                .id(id)
+                .h(px(32.))
+                .px(px(11.))
+                .rounded(px(8.))
+                .bg(rgba(0x97979f1f))
+                .hover(|s| s.bg(color("--background-mod-strong")))
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .cursor_pointer()
+                .text_size(px(14.))
+                .line_height(px(18.))
+                .font_weight(FontWeight(500.))
+                .text_color(color("--text-strong"))
+                .child(icon(glyph, 16., "--text-strong"))
+                .child(dc_intl::t(key))
+        };
         Some(
             div()
                 .pt(px(12.))
@@ -141,7 +368,10 @@ impl Root {
                                 .line_height(px(40.))
                                 .font_weight(FontWeight(700.))
                                 .text_color(color("--text-strong"))
-                                .child(format!("Welcome to #{name}!")),
+                                .child(dc_intl::format(
+                                    "I3R7Vn",
+                                    &[("channelName", name.as_str().into())],
+                                )),
                         )
                         .child(
                             div()
@@ -149,32 +379,41 @@ impl Root {
                                 .text_size(px(16.))
                                 .line_height(px(22.))
                                 .text_color(color("--text-default"))
-                                .child(format!("This is the start of the #{name} channel.")),
+                                .child(description),
                         )
                         .when(can_edit, |column| {
                             column.child(
-                                div().mt(px(12.)).flex().child(
-                                    div()
-                                        .id("channel-welcome-edit")
-                                        .h(px(32.))
-                                        .px(px(11.))
-                                        .rounded(px(8.))
-                                        .bg(rgba(0x97979f1f))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.))
-                                        .cursor_pointer()
-                                        .text_size(px(14.))
-                                        .line_height(px(18.))
-                                        .font_weight(FontWeight(500.))
-                                        .text_color(color("--text-strong"))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.open_channel_settings(target, window, cx)
-                                        }))
-                                        .child(icon("settings_edit_pencil", 16., "--text-strong"))
-                                        .child("Edit Channel"),
-                                ),
+                                div()
+                                    .mt(px(12.))
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(8.))
+                                    .when(private, |buttons| {
+                                        buttons.child(
+                                            button("channel-welcome-grant", "members", "dMJ3Y6")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.open_grant_channel_access(
+                                                        guild, target, false, cx,
+                                                    );
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        button(
+                                            "channel-welcome-edit",
+                                            "settings_edit_pencil",
+                                            "3gUsJb",
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.open_channel_settings(target, window, cx)
+                                            }),
+                                        ),
+                                    ),
                             )
+                        })
+                        .when(private, |column| {
+                            column.child(self.private_channel_access(known, channel, cx))
                         }),
                 )
                 .into_any_element(),
@@ -1128,6 +1367,41 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_welcome_lists_channel_grants_and_admins_once_in_role_order() {
+        use permissions::{ADMINISTRATOR, VIEW_CHANNEL, Overwrite};
+        let mut guild = dc_state::Guild {
+            id: 1,
+            ..Default::default()
+        };
+        for id in 1..=5 {
+            guild.roles.insert(id, id.to_string());
+        }
+        guild.role_permissions.insert(2, ADMINISTRATOR);
+        guild.role_permissions.insert(3, VIEW_CHANNEL);
+        guild.role_info.entry(4).or_default().position = 9;
+        let grant = |id, kind| Overwrite {
+            id,
+            kind,
+            allow: VIEW_CHANNEL,
+            deny: 0,
+        };
+        let overwrites = [
+            Overwrite {
+                id: 1,
+                kind: 0,
+                allow: 0,
+                deny: VIEW_CHANNEL,
+            },
+            grant(4, 0),
+            grant(2, 0),
+            grant(5, 1),
+            grant(6, 0),
+        ];
+        assert_eq!(private_role_ids(&guild, &overwrites), [4, 2]);
+        assert_eq!(private_role_ids(&guild, &overwrites[..1]), [2]);
+    }
 
     #[test]
     fn the_follow_success_lines_are_the_official_ones() {

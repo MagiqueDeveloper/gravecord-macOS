@@ -2,11 +2,11 @@
 //! and runtime hooks for remote `@import`/font/wallpaper fetches, hot-reload, and font registration.
 
 use super::client_theme::solid;
-use super::{ButtonKind, button, color, divider, render};
+use super::{color, render};
 use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
 use crate::themes::{self, StoreEntry};
-use crate::ui::{MONO, Root, editor_style};
+use crate::ui::{MONO, Root, editor_style, icon};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement, IntoElement,
@@ -18,7 +18,351 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
+mod preview;
+mod store;
+
+#[cfg(target_os = "windows")]
+fn material_supported(material: themes::BackgroundMaterial) -> bool {
+    use std::sync::OnceLock;
+    use themes::BackgroundMaterial::{Acrylic, Mica, Opaque};
+    use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
+    static BUILD: OnceLock<u32> = OnceLock::new();
+    let build = *BUILD.get_or_init(|| {
+        if std::env::var("GPUI_DISABLE_DIRECT_COMPOSITION").is_ok_and(|v| v == "1" || v == "true") {
+            return 0;
+        }
+        let mut info = OSVERSIONINFOW {
+            dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: the initialized structure has the size and lifetime RtlGetVersion requires.
+        if unsafe { windows::Wdk::System::SystemServices::RtlGetVersion(&mut info) }.is_ok() {
+            info.dwBuildNumber
+        } else {
+            0
+        }
+    });
+    match material {
+        Opaque => true,
+        Acrylic => build >= 17763,
+        Mica => build >= 22621,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn native_handle(window: &Window) -> Option<windows::Win32::Foundation::HWND> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return None;
+    };
+    Some(windows::Win32::Foundation::HWND(handle.hwnd.get() as *mut _))
+}
+
+#[cfg(target_os = "windows")]
+fn clear_mica(window: &Window) {
+    use windows::Win32::Graphics::Dwm::{DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_NONE, DwmSetWindowAttribute};
+    let Some(hwnd) = native_handle(window) else {
+        return;
+    };
+    // The GPUI Opaque and Blurred paths change the accent policy only.
+    // SAFETY: the handle belongs to this live window and the typed value
+    // remains alive for the synchronous DWM call.
+    let value = DWMSBT_NONE;
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            std::ptr::from_ref(&value).cast(),
+            size_of_val(&value) as u32,
+        )
+    };
+}
+
+// GPUI extends the client into the caption. With a translucent frame Windows can
+// still paint its own buttons under ours. Keep WS_BORDER: removing both halves
+// of WS_CAPTION changes the client insets, even on a maximized window.
+#[cfg(target_os = "windows")]
+fn glass_style(style: u32, glass: bool) -> Option<u32> {
+    use windows::Win32::UI::WindowsAndMessaging::{WS_BORDER, WS_DLGFRAME, WS_THICKFRAME};
+    let required = WS_BORDER.0 | WS_THICKFRAME.0;
+    if style & required != required {
+        return None;
+    }
+    let next = if glass {
+        style & !WS_DLGFRAME.0
+    } else {
+        style | WS_DLGFRAME.0
+    };
+    (next != style).then_some(next)
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MaterialPlan {
+    next: themes::BackgroundMaterial,
+    clear_mica: bool,
+    clear_acrylic_first: bool,
+    apply_appearance: bool,
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptionAction {
+    /// Fullscreen or non-standard window style: leave styles and tracked state alone.
+    Ignore,
+    /// Window already matches desired glass caption state: mark settled with no Win32 writes.
+    Settle(bool),
+    /// Write the new `GWL_STYLE` and refresh the frame; mark settled if `SetWindowLongW` succeeds.
+    Update { next_style: u32, glass: bool },
+}
+
+#[cfg(target_os = "windows")]
+fn caption_action(style: u32, glass: bool, is_fullscreen: bool) -> CaptionAction {
+    use windows::Win32::UI::WindowsAndMessaging::{WS_BORDER, WS_THICKFRAME};
+    let required = WS_BORDER.0 | WS_THICKFRAME.0;
+    if is_fullscreen || style & required != required {
+        return CaptionAction::Ignore;
+    }
+    match glass_style(style, glass) {
+        Some(next_style) => CaptionAction::Update { next_style, glass },
+        None => CaptionAction::Settle(glass),
+    }
+}
+
+/// Per-HWND backdrop and caption state. Kept with the window rather than `Root` so switching accounts,
+/// adding an account, or logging out onto the login screen reuses the real window state on the same HWND.
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct WindowSurfaceState {
+    material: themes::BackgroundMaterial,
+    suppressed_caption: bool,
+    caption_sync_queued: bool,
+}
+
+#[cfg(target_os = "windows")]
+impl WindowSurfaceState {
+    fn wants_glass(&self) -> bool {
+        self.material != themes::BackgroundMaterial::Opaque
+    }
+
+    fn sync_material(
+        &mut self,
+        translucent: bool,
+        configured: themes::BackgroundMaterial,
+        supported: bool,
+    ) -> MaterialPlan {
+        use themes::BackgroundMaterial::{Acrylic, Mica, Opaque};
+        let next = if translucent && configured != Opaque && supported {
+            configured
+        } else {
+            Opaque
+        };
+        if self.material == next {
+            return MaterialPlan {
+                next,
+                clear_mica: false,
+                clear_acrylic_first: false,
+                apply_appearance: false,
+            };
+        }
+        let prev = self.material;
+        self.material = next;
+        MaterialPlan {
+            next,
+            clear_mica: prev == Mica,
+            clear_acrylic_first: prev == Acrylic && next == Mica,
+            apply_appearance: true,
+        }
+    }
+
+    fn queue_caption_sync(&mut self, is_fullscreen: bool) -> bool {
+        if is_fullscreen
+            || self.caption_sync_queued
+            || self.wants_glass() == self.suppressed_caption
+        {
+            return false;
+        }
+        self.caption_sync_queued = true;
+        true
+    }
+
+    fn finish_caption_sync(&mut self, action: CaptionAction, style_written: bool) {
+        self.caption_sync_queued = false;
+        match action {
+            CaptionAction::Ignore => {}
+            CaptionAction::Settle(glass) => self.suppressed_caption = glass,
+            CaptionAction::Update { glass, .. } if style_written => {
+                self.suppressed_caption = glass;
+            }
+            CaptionAction::Update { .. } => {}
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+thread_local! {
+    static WINDOW_SURFACES: RefCell<std::collections::HashMap<usize, WindowSurfaceState>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+#[cfg(target_os = "windows")]
+fn sync_window_material_for_window(window: &Window, translucent: bool) -> bool {
+    use gpui::WindowBackgroundAppearance as Appearance;
+    use themes::BackgroundMaterial::{Acrylic, Mica, Opaque};
+    let Some(hwnd) = native_handle(window) else {
+        return false;
+    };
+    let key = hwnd.0 as usize;
+    let configured = if translucent {
+        themes::background_material()
+    } else {
+        Opaque
+    };
+    let supported = configured != Opaque && material_supported(configured);
+    let plan = WINDOW_SURFACES.with(|surfaces| {
+        let mut surfaces = surfaces.borrow_mut();
+        let state = surfaces.entry(key).or_default();
+        state.sync_material(translucent, configured, supported)
+    });
+    if plan.apply_appearance {
+        if plan.clear_mica {
+            clear_mica(window);
+        }
+        if plan.clear_acrylic_first {
+            window.set_background_appearance(Appearance::Opaque);
+        }
+        window.set_background_appearance(match plan.next {
+            Opaque => Appearance::Opaque,
+            Acrylic => Appearance::Blurred,
+            Mica => Appearance::MicaBackdrop,
+        });
+    }
+    plan.next != Opaque
+}
+
+#[cfg(target_os = "windows")]
+fn sync_glass_caption_for_window(window: &Window, cx: &mut gpui::App) {
+    let Some(hwnd) = native_handle(window) else {
+        return;
+    };
+    let key = hwnd.0 as usize;
+    let should_defer = WINDOW_SURFACES.with(|surfaces| {
+        let mut surfaces = surfaces.borrow_mut();
+        let state = surfaces.entry(key).or_default();
+        state.queue_caption_sync(window.is_fullscreen())
+    });
+    if !should_defer {
+        return;
+    }
+    // Applying a frame change can synchronously send a resize. Do it outside
+    // the render pass and never modify GPUI's temporary fullscreen styles.
+    window.defer(cx, move |window, _| {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_STYLE, GetWindowLongW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SWP_NOZORDER, SetWindowLongW, SetWindowPos,
+        };
+        let Some(hwnd) = native_handle(window) else {
+            WINDOW_SURFACES.with(|surfaces| {
+                if let Some(state) = surfaces.borrow_mut().get_mut(&key) {
+                    state.finish_caption_sync(CaptionAction::Ignore, false);
+                }
+            });
+            return;
+        };
+        let is_fullscreen = window.is_fullscreen();
+        let glass = WINDOW_SURFACES.with(|surfaces| {
+            surfaces
+                .borrow()
+                .get(&key)
+                .is_some_and(WindowSurfaceState::wants_glass)
+        });
+        let action = if is_fullscreen {
+            CaptionAction::Ignore
+        } else {
+            // SAFETY: synchronous style access for our live main window on its UI thread.
+            let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+            caption_action(style, glass, false)
+        };
+        let style_written = match action {
+            CaptionAction::Update { next_style, .. } => {
+                // SAFETY: modify one style bit only. The original style is nonzero.
+                unsafe { SetWindowLongW(hwnd, GWL_STYLE, next_style as i32) != 0 }
+            }
+            CaptionAction::Ignore | CaptionAction::Settle(_) => false,
+        };
+        WINDOW_SURFACES.with(|surfaces| {
+            let mut surfaces = surfaces.borrow_mut();
+            let state = surfaces.entry(key).or_default();
+            state.finish_caption_sync(action, style_written);
+        });
+        if style_written {
+            // SAFETY: refresh the same frame without moving, resizing or activating it.
+            let flags = SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER;
+            let _ = unsafe { SetWindowPos(hwnd, None, 0, 0, 0, 0, flags) };
+        }
+    });
+}
+
+/// Restores an opaque backdrop and standard caption style on screens without a `Root` (such as the login screen).
+#[cfg(target_os = "windows")]
+pub(in crate::ui) fn sync_opaque_window(window: &Window, cx: &mut gpui::App) {
+    sync_window_material_for_window(window, false);
+    sync_glass_caption_for_window(window, cx);
+}
+
+#[cfg(target_os = "windows")]
+impl Root {
+    pub(in crate::ui) fn sync_glass_caption(&self, window: &Window, cx: &mut Context<Self>) {
+        sync_glass_caption_for_window(window, cx);
+    }
+
+    fn sync_window_material(&mut self, window: &Window, translucent: bool) -> bool {
+        sync_window_material_for_window(window, translucent)
+    }
+}
+
+// A transparent theme on an opaque swap chain exposes the white DirectX
+// clear. Fill it with the current base palette, including while a wallpaper
+// loads. Under native glass keep enough tint for readable foreground text.
+fn frame_tint(base: gpui::Rgba, mut surface: gpui::Rgba, glass: bool) -> gpui::Rgba {
+    if surface.a >= 1. {
+        return surface;
+    }
+    let backing = if glass { 0.62 } else { 1. };
+    let alpha = surface.a + (1. - surface.a) * backing;
+    surface.a /= alpha;
+    let mut frame = base.blend(surface);
+    frame.a = alpha;
+    frame
+}
+
+impl Root {
+    pub(in crate::ui) fn frame_background(&mut self, window: &Window) -> gpui::Rgba {
+        let base = crate::ui::theme();
+        let fallback = gpui::rgba(base.color("--background-base-lowest"));
+        let surface = if super::client_theme::active().is_some() || themes::has_backdrop() {
+            fallback
+        } else if let Some(frame) = crate::ui::theme_layout()
+            .and_then(|_| themes::color_override("--app-frame-background", base))
+        {
+            crate::ui::with_saturation(frame)
+        } else {
+            color("--background-base-lowest")
+        };
+        #[cfg(target_os = "windows")]
+        let glass = self.sync_window_material(window, surface.a < 1.);
+        #[cfg(not(target_os = "windows"))]
+        let glass = {
+            let _ = window;
+            false
+        };
+        frame_tint(fallback, surface, glass)
+    }
+}
+
 const STORE_FETCH_KEY: &str = "theme:store:bd";
+const STORE_REPLACE_PREFIX: &str = "theme:store:replace:";
 const STORE_INSTALL_PREFIX: &str = "theme:store:install:";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -35,9 +379,9 @@ impl ThemesTab {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Local => "Local Themes",
-            Self::Store => "Theme Store",
-            Self::Online => "Online Themes",
+            Self::Local => "Installed",
+            Self::Store => "Store",
+            Self::Online => "Links",
             Self::QuickCss => "QuickCSS",
         }
     }
@@ -45,6 +389,11 @@ impl ThemesTab {
 
 struct ThemesUiState {
     tab: ThemesTab,
+    store_page: usize,
+    store_filter: store::Filter,
+    detail: Option<String>,
+    advanced: bool,
+    confirm: Option<String>,
     store_search: Option<Entity<Editor>>,
     online_editor: Option<Entity<Editor>>,
     quick_css_editor: Option<Entity<Editor>>,
@@ -58,6 +407,11 @@ impl Default for ThemesUiState {
     fn default() -> Self {
         Self {
             tab: ThemesTab::Local,
+            store_page: 0,
+            store_filter: store::Filter::All,
+            detail: None,
+            advanced: false,
+            confirm: None,
             store_search: None,
             online_editor: None,
             quick_css_editor: None,
@@ -91,57 +445,128 @@ fn open_themes_folder() {
     }
 }
 
-fn heading(text: &'static str) -> AnyElement {
+fn title(text: impl Into<SharedString>) -> gpui::Div {
     div()
-        .text_size(px(20.))
-        .line_height(px(24.))
+        .text_size(px(16.))
+        .line_height(px(21.))
         .font_weight(FontWeight(600.))
         .text_color(color("--text-strong"))
-        .child(text)
-        .into_any_element()
+        .child(text.into())
 }
 
 fn subtle(text: impl Into<SharedString>) -> gpui::Div {
     div()
         .text_size(px(14.))
-        .line_height(px(18.))
+        .line_height(px(19.))
         .text_color(color("--text-subtle"))
         .child(text.into())
 }
 
-fn small_btn(
-    id: impl Into<SharedString>,
-    label: &'static str,
-    kind: ButtonKind,
-) -> gpui::Stateful<gpui::Div> {
-    let elem_id: SharedString = id.into();
-    let inner_id: SharedString = format!("{elem_id}-btn").into();
-    div()
-        .id(elem_id)
-        .cursor_pointer()
-        .child(button(inner_id, label, kind))
+fn column() -> gpui::Div {
+    div().flex().flex_col().min_w(px(0.)).gap(px(6.))
 }
 
-fn tag_chip(text: impl Into<SharedString>, accent: bool) -> AnyElement {
+fn row() -> gpui::Div {
+    div().flex().items_center().min_w(px(0.)).gap(px(8.))
+}
+
+fn field() -> gpui::Div {
     div()
-        .px(px(7.))
-        .py(px(2.))
-        .rounded(px(4.))
-        .bg(if accent {
-            color("--background-brand")
-        } else {
-            color("--background-mod-subtle")
+        .rounded(px(8.))
+        .bg(solid("--input-background-default"))
+        .border_1()
+        .border_color(color("--input-border-default"))
+}
+
+fn control(id: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
+    let id: SharedString = id.into();
+    crate::ui::keyboard::inset_ring_when_focused(div().id(id))
+        .focusable()
+        .tab_index(0)
+        .cursor_pointer()
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(6.))
+        .text_size(px(14.))
+        .line_height(px(18.))
+        .font_weight(FontWeight(500.))
+        .text_color(color("--interactive-text-default"))
+}
+
+fn action(
+    id: impl Into<SharedString>,
+    label: &'static str,
+    symbol: Option<&'static str>,
+    primary: bool,
+) -> gpui::Stateful<gpui::Div> {
+    let (fg, base, hover) = if primary {
+        (
+            "--control-primary-text-default",
+            "--control-primary-background-default",
+            "--control-primary-background-hover",
+        )
+    } else {
+        (
+            "--control-secondary-text-default",
+            "--control-secondary-background-default",
+            "--control-secondary-background-hover",
+        )
+    };
+    control(id)
+        .px(px(12.))
+        .h(px(34.))
+        .rounded(px(8.))
+        .bg(color(base))
+        .text_color(color(fg))
+        .hover(move |s| s.bg(color(hover)))
+        .when_some(symbol, |item, glyph| item.child(icon(glyph, 16., fg)))
+        .child(label)
+}
+
+fn quiet(id: impl Into<SharedString>, label: &'static str) -> gpui::Stateful<gpui::Div> {
+    control(id)
+        .h(px(32.))
+        .rounded(px(6.))
+        .px(px(8.))
+        .text_color(color("--text-subtle"))
+        .hover(|s| {
+            s.bg(color("--background-mod-subtle"))
+                .text_color(color("--text-strong"))
         })
-        .text_size(px(11.))
-        .line_height(px(14.))
-        .font_weight(FontWeight(600.))
-        .text_color(if accent {
-            color("--white")
-        } else {
-            color("--text-muted")
+        .child(label)
+}
+
+fn segment(
+    id: impl Into<SharedString>,
+    label: &'static str,
+    selected: bool,
+) -> gpui::Stateful<gpui::Div> {
+    control(id)
+        .h(px(30.))
+        .px(px(10.))
+        .rounded(px(6.))
+        .when(selected, |item| {
+            item.bg(color("--background-mod-strong"))
+                .text_color(color("--text-strong"))
         })
-        .child(text.into())
-        .into_any_element()
+        .when(!selected, |item| {
+            item.text_color(color("--text-subtle"))
+                .hover(|s| s.bg(color("--background-mod-subtle")))
+        })
+        .child(label)
+}
+
+fn confirm(key: Option<String>) {
+    UI_STATE.with(|s| s.borrow_mut().confirm = key);
+}
+
+fn cancel(cx: &mut Context<Root>) -> gpui::Stateful<gpui::Div> {
+    quiet("themes-cancel", "Cancel").on_click(cx.listener(|_, _, _, cx| {
+        confirm(None);
+        cx.notify();
+    }))
 }
 
 impl Root {
@@ -239,7 +664,10 @@ impl Root {
             cx.notify();
             return true;
         }
-        if let Some(slug) = key.strip_prefix(STORE_INSTALL_PREFIX) {
+        if let Some(slug) = key
+            .strip_prefix(STORE_INSTALL_PREFIX)
+            .or_else(|| key.strip_prefix(STORE_REPLACE_PREFIX))
+        {
             UI_STATE.with(|s| {
                 s.borrow_mut().installing_ids.remove(slug);
             });
@@ -252,18 +680,9 @@ impl Root {
                 return true;
             };
             match std::str::from_utf8(&bytes) {
-                Ok(css) => match themes::install_local_theme(slug, css) {
-                    Ok(filename) => {
-                        let meta = dc_themes::parse_meta(css, slug);
-                        self.show_success_toast(
-                            format!("Installed & enabled {} ({filename})", meta.name),
-                            cx,
-                        );
-                    }
-                    Err(err) => {
-                        self.put_app_toast(format!("Install failed: {err}"), false, cx);
-                    }
-                },
+                Ok(css) => {
+                    self.themes_install(slug, css, key.starts_with(STORE_REPLACE_PREFIX), cx)
+                }
                 Err(_) => {
                     self.put_app_toast("Downloaded theme is not valid UTF-8 CSS.".to_owned(), false, cx);
                 }
@@ -293,657 +712,610 @@ impl Root {
         false
     }
 
-    /// Settings -> Gravecord -> Themes page.
-    pub(super) fn themes_page(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    #[cfg(feature = "capture")]
+    pub(in crate::ui) fn themes_field(&self) -> Option<Entity<Editor>> {
+        if self.settings.as_ref()?.page != super::Page::Themes {
+            return None;
+        }
+        UI_STATE.with(|s| {
+            let st = s.borrow();
+            match st.tab {
+                ThemesTab::Store if st.detail.is_none() => st.store_search.clone(),
+                ThemesTab::Online => st.online_editor.clone(),
+                ThemesTab::QuickCss => st.quick_css_editor.clone(),
+                _ => None,
+            }
+        })
+    }
+
+    fn themes_top(&self) {
+        if let Some(open) = self.settings.as_ref() {
+            open.content_spring.borrow_mut().abort();
+            open.content.set_offset(gpui::Point::default());
+        }
+    }
+
+    fn themes_select(&mut self, tab: ThemesTab, cx: &mut Context<Self>) {
+        UI_STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            st.tab = tab;
+            st.detail = None;
+            st.confirm = None;
+        });
+        if tab == ThemesTab::Store {
+            self.request_catalog(false);
+        }
+        self.themes_top();
+        cx.notify();
+    }
+
+    pub(super) fn themes_page(&mut self, width: f32, cx: &mut Context<Self>) -> Vec<AnyElement> {
         themes::init();
         let cfg = themes::config_snapshot();
         let active_tab = UI_STATE.with(|s| s.borrow().tab);
-        let base_theme = crate::ui::theme();
-        let diag = themes::diagnostics(base_theme);
-
-        // Master enable switch + top tab bar
-        let master = render::plain_switch(
+        let master = render::plugin_switch(
             "themes-master-switch".into(),
             cfg.enabled,
             |_, on| {
                 themes::set_master_enabled(on);
             },
             cx,
-        )
-        .into_any_element();
-
-        let master_row = div()
-            .flex()
-            .items_center()
-            .justify_between()
+        );
+        let top = row()
             .gap(px(16.))
             .child(
-                div()
+                column()
                     .flex_1()
-                    .min_w(px(0.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
+                    .gap(px(3.))
                     .child(
-                        div()
-                            .text_size(px(16.))
-                            .line_height(px(20.))
-                            .font_weight(FontWeight(500.))
-                            .text_color(color("--text-strong"))
-                            .child("Enable Custom Themes & QuickCSS"),
+                        title("Custom themes")
+                            .text_size(px(20.))
+                            .line_height(px(26.)),
                     )
-                    .child(subtle(
-                        "Load BetterDiscord & Vencord .theme.css files, Online Theme Links, Google Fonts, wallpapers, and live QuickCSS natively in GPUI.",
-                    )),
+                    .child(subtle(if cfg.enabled {
+                        "Use theme files, online stylesheets and QuickCSS."
+                    } else {
+                        "Styles are paused. Your selections are saved."
+                    })),
             )
             .child(master);
-
-        let tab_bar = div()
-            .flex()
+        let compact = width < 385.;
+        let tabs = row()
+            .w_full()
+            .gap(px(if compact { 12. } else { 24. }))
             .flex_wrap()
-            .gap(px(8.))
+            .border_b_1()
+            .border_color(color("--border-subtle"))
             .children(ThemesTab::ALL.iter().copied().map(|tab| {
                 let selected = tab == active_tab;
-                div()
-                    .id(SharedString::from(format!("themes-tab-{tab:?}")))
-                    .px(px(12.))
-                    .py(px(7.))
-                    .rounded(px(8.))
-                    .cursor_pointer()
-                    .bg(if selected {
+                control(format!("themes-tab-{tab:?}"))
+                    .text_size(px(if compact { 13. } else { 15. }))
+                    .h(px(39.))
+                    .border_b_2()
+                    .font_weight(FontWeight(600.))
+                    .border_color(if selected {
                         color("--background-brand")
                     } else {
-                        color("--background-mod-subtle")
+                        gpui::rgba(0)
                     })
-                    .text_size(px(14.))
-                    .line_height(px(18.))
-                    .font_weight(FontWeight(500.))
-                    .text_color(if selected {
-                        color("--white")
+                    .text_color(color(if selected {
+                        "--text-strong"
                     } else {
-                        color("--interactive-text-default")
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        UI_STATE.with(|s| s.borrow_mut().tab = tab);
-                        if tab == ThemesTab::Store && themes::mark_store_loading() {
-                            let _ = this.requests.send(Request::PluginFetchBytes {
-                                key: STORE_FETCH_KEY.to_owned(),
-                                url: themes::BETTERDISCORD_STORE_URL.to_owned(),
-                            });
-                        }
-                        cx.notify();
+                        "--text-subtle"
                     }))
+                    .hover(|s| s.text_color(color("--text-strong")))
                     .child(tab.label())
+                    .on_click(cx.listener(move |this, _, _, cx| this.themes_select(tab, cx)))
             }));
+        let panel = match active_tab {
+            ThemesTab::Local => self.themes_local_tab(&cfg, width, cx),
+            ThemesTab::Store => self.themes_store_tab(width, cx),
+            ThemesTab::Online => self.themes_online_tab(&cfg, cx),
+            ThemesTab::QuickCss => self.themes_quick_css_tab(&cfg, cx),
+        };
+        vec![
+            column()
+                .gap(px(16.))
+                .w_full()
+                .child(top)
+                .child(tabs)
+                .child(panel)
+                .into_any_element(),
+        ]
+    }
 
-        let mut out = vec![
-            heading("Themes"),
-            master_row.into_any_element(),
-            tab_bar.into_any_element(),
-            divider(),
-        ];
+    #[cfg(target_os = "windows")]
+    fn material_picker(
+        &self,
+        selected: themes::BackgroundMaterial,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use themes::BackgroundMaterial::{Acrylic, Mica, Opaque};
+        let choices = [(Opaque, "Off"), (Acrylic, "Acrylic"), (Mica, "Mica")];
+        let buttons = row()
+            .gap(px(2.))
+            .p(px(3.))
+            .rounded(px(9.))
+            .bg(solid("--input-background-default"))
+            .flex_none()
+            .children(
+                choices
+                    .into_iter()
+                    .filter(|(value, _)| material_supported(*value))
+                    .map(|(value, label)| {
+                        segment(
+                            format!("theme-material-{value:?}"),
+                            label,
+                            value == selected,
+                        )
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            themes::set_background_material(value);
+                            cx.notify();
+                        }))
+                    }),
+            );
+        let description = match selected {
+            Acrylic => "Blur the windows behind transparent themes.",
+            Mica => "Tint transparent themes with your desktop wallpaper.",
+            Opaque => "Choose a Windows effect for transparent themes.",
+        };
+        let stacked = width < 532.;
+        row()
+            .gap(px(12.))
+            .justify_between()
+            .when(stacked, |r| r.flex_col().items_start())
+            .child(
+                column()
+                    .gap(px(3.))
+                    .when(!stacked, |r| r.flex_1())
+                    .child(title("Background material"))
+                    .child(subtle(description)),
+            )
+            .child(buttons)
+            .into_any_element()
+    }
 
-        match active_tab {
-            ThemesTab::Local => out.extend(self.themes_local_tab(&cfg, &diag, cx)),
-            ThemesTab::Store => out.extend(self.themes_store_tab(cx)),
-            ThemesTab::Online => out.extend(self.themes_online_tab(&cfg, cx)),
-            ThemesTab::QuickCss => out.extend(self.themes_quick_css_tab(&cfg, &diag, cx)),
+    fn themes_pick_file(&mut self, cx: &mut Context<Self>) {
+        if crate::inert::skip("theme file picker") {
+            return;
         }
+        let picked = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let result = cx
+                .background_executor()
+                .spawn(async move { themes::read_import(&path) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok((slug, css)) => this.themes_install(&slug, &css, false, cx),
+                    Err(err) => this.put_app_toast(format!("Import failed. {err}"), false, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
 
-        // Diagnostics card whenever custom themes or QuickCSS are active
-        if cfg.has_any_active() {
-            out.push(divider());
-            out.push(self.themes_diagnostics_card(base_theme, &diag));
+    fn themes_install(&mut self, slug: &str, css: &str, replace: bool, cx: &mut Context<Self>) {
+        match themes::install_local_theme(slug, css, replace) {
+            Ok(_) => {
+                let meta = dc_themes::parse_meta(css, slug);
+                let message = if themes::config_snapshot().enabled {
+                    format!("{} installed and enabled", meta.name)
+                } else {
+                    format!("{} installed. Custom themes are paused.", meta.name)
+                };
+                self.show_success_toast(message, cx);
+            }
+            Err(err) => self.put_app_toast(format!("Install failed. {err}"), false, cx),
         }
-
-        out
     }
 
     fn themes_local_tab(
         &mut self,
-        _cfg: &themes::ThemesConfig,
-        _diag: &dc_themes::ThemeDiagnostics,
+        cfg: &themes::ThemesConfig,
+        width: f32,
         cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
+    ) -> AnyElement {
         let local = themes::local_themes_snapshot();
-        let dir_label = themes::themes_dir()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "%LOCALAPPDATA%\\gravecord\\themes".to_owned());
-
-        let actions = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(8.))
-            .child(
-                small_btn("themes-open-folder", "Open Themes Folder", ButtonKind::Primary)
-                    .on_click(cx.listener(|_, _, _, _| {
-                        open_themes_folder();
-                    })),
-            )
-            .child(
-                small_btn("themes-reload-local", "Reload Themes", ButtonKind::Secondary)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        themes::check_hot_reload();
-                        this.show_success_toast("Reloaded local themes".to_owned(), cx);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                small_btn("themes-refresh-cache", "Refresh Imports", ButtonKind::Secondary)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        themes::refresh_remote_cache();
-                        this.show_success_toast("Refreshing remote @import cache...".to_owned(), cx);
-                        cx.notify();
-                    })),
-            );
-
-        let mut out = vec![
-            subtle(format!(
-                "Drop BetterDiscord or Vencord .theme.css files into {dir_label}. Edits hot-reload automatically."
-            ))
-            .into_any_element(),
-            actions.into_any_element(),
-        ];
-
+        let (expanded, pending) = UI_STATE.with(|s| {
+            let st = s.borrow();
+            (st.advanced, st.confirm.clone())
+        });
+        let import = action("themes-import", "Import file", Some("inbox_upload"), false)
+            .on_click(cx.listener(|this, _, _, cx| this.themes_pick_file(cx)));
+        let folder = control("themes-open-folder")
+            .h(px(30.))
+            .text_color(color("--text-link"))
+            .hover(|s| s.underline())
+            .child(icon("plugin_folder", 16., "--text-link"))
+            .child("Open folder")
+            .on_click(cx.listener(|_, _, _, _| open_themes_folder()));
+        let mut page = column().gap(px(22.));
         if local.is_empty() {
-            out.push(
-                div()
-                    .p(px(16.))
-                    .rounded(px(8.))
-                    .bg(solid("--background-surface-high"))
-                    .border_1()
-                    .border_color(color("--border-subtle"))
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .text_size(px(15.))
-                            .font_weight(FontWeight(600.))
-                            .text_color(color("--text-strong"))
-                            .child("No local themes installed yet"),
-                    )
-                    .child(subtle(
-                        "Drop a .theme.css file into the themes folder, or open the Theme Store tab to install popular themes in one click.",
-                    ))
-                    .child(
-                        div().pt(px(4.)).child(
-                            small_btn("themes-go-store", "Browse Theme Store", ButtonKind::Primary)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    UI_STATE.with(|s| s.borrow_mut().tab = ThemesTab::Store);
-                                    if themes::mark_store_loading() {
-                                        let _ = this.requests.send(Request::PluginFetchBytes {
-                                            key: STORE_FETCH_KEY.to_owned(),
-                                            url: themes::BETTERDISCORD_STORE_URL.to_owned(),
-                                        });
-                                    }
-                                    cx.notify();
-                                })),
-                        ),
-                    )
-                    .into_any_element(),
-            );
-            return out;
-        }
-
-        let mut list = div().flex().flex_col().gap(px(10.));
-        for item in local {
-            let fname_toggle = item.filename.clone();
-            let fname_del = item.filename.clone();
-            let toggle = render::plain_switch(
-                SharedString::from(format!("theme-toggle-{}", item.filename)),
-                item.enabled,
-                move |_, on| {
-                    themes::toggle_local_theme(&fname_toggle, on);
-                },
-                cx,
-            )
-            .into_any_element();
-            let mut subtitle_parts = Vec::new();
-            if !item.meta.author.is_empty() {
-                subtitle_parts.push(format!("by {}", item.meta.author));
-            }
-            if !item.meta.version.is_empty() {
-                subtitle_parts.push(format!("v{}", item.meta.version));
-            }
-            subtitle_parts.push(item.filename.clone());
-            let subtitle_text = subtitle_parts.join(" · ");
-
-            let card = div()
-                .p(px(14.))
-                .rounded(px(8.))
-                .bg(solid("--background-surface-high"))
+            let stacked = width < 500.;
+            let browse = action("themes-go-store", "Browse themes", None, true)
+                .on_click(cx.listener(|this, _, _, cx| this.themes_select(ThemesTab::Store, cx)));
+            let buttons = row().flex_wrap().mt(px(6.)).child(browse).child(import);
+            let sample = div()
+                .flex_none()
+                .w(px(168.))
+                .h(px(105.))
+                .rounded(px(10.))
+                .overflow_hidden()
                 .border_1()
-                .border_color(if item.enabled {
-                    color("--background-brand")
-                } else {
-                    color("--border-subtle")
-                })
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(12.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .child(
-                            div()
-                                .text_size(px(15.))
-                                .font_weight(FontWeight(600.))
-                                .text_color(color("--text-strong"))
-                                .child(item.meta.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(color("--text-muted"))
-                                .child(subtitle_text),
-                        )
-                        .when(!item.meta.description.is_empty(), |d| {
-                            d.child(subtle(item.meta.description.clone()))
-                        }),
+                .border_color(color("--border-subtle"))
+                .child(preview::sample("catppuccin-mocha", true));
+            let empty=row().gap(px(22.)).p(px(if stacked{14.}else{24.})).rounded(px(12.))
+                .bg(solid("--background-surface-high")).border_1().border_color(color("--border-subtle"))
+                .when(!stacked,|r|r.child(sample))
+                .child(column().flex_1().child(title("No themes installed"))
+                    .child(subtle("Find a theme in the store or import a .theme.css file from your computer."))
+                    .child(buttons));
+            page = page.child(empty);
+        } else {
+            let count = local.len();
+            let mut list = column().gap(px(0.)).child(
+                row()
+                    .justify_between()
+                    .flex_wrap()
+                    .child(title(format!("Installed ({count})")))
+                    .child(import),
+            );
+            for item in local {
+                let filename = item.filename.clone();
+                let selected = pending.as_ref() == Some(&filename);
+                let toggle = render::plugin_switch(
+                    format!("theme-toggle-{filename}").into(),
+                    item.enabled,
+                    move |_, on| themes::toggle_local_theme(&item.filename, on),
+                    cx,
                 )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
+                .into_any_element();
+                let mut byline = Vec::new();
+                if !item.meta.author.is_empty() {
+                    byline.push(format!("by {}", item.meta.author));
+                }
+                if !item.meta.version.is_empty() {
+                    byline.push(format!("v{}", item.meta.version));
+                }
+                byline.push(filename.clone());
+                let mut details = column()
+                    .gap(px(2.))
+                    .flex_1()
+                    .child(title(item.meta.name).truncate())
+                    .child(subtle(byline.join("  ·  ")).text_size(px(13.)).truncate());
+                if !item.meta.description.is_empty() && width >= 460. {
+                    details = details.child(subtle(item.meta.description).truncate());
+                }
+                let mut entry = column()
+                    .gap(px(10.))
+                    .py(px(14.))
+                    .border_b_1()
+                    .border_color(color("--border-subtle"));
+                if selected {
+                    let label = format!("Delete {filename} from the themes folder?");
+                    entry = entry
+                        .child(subtle(label).text_color(color("--text-strong")))
                         .child(
-                            small_btn(
-                                SharedString::from(format!("theme-del-{}", item.filename)),
-                                "Delete",
-                                ButtonKind::Secondary,
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                match themes::delete_local_theme(&fname_del) {
-                                    Ok(()) => {
-                                        this.show_success_toast(
-                                            format!("Deleted {fname_del}"),
-                                            cx,
-                                        );
-                                    }
-                                    Err(err) => {
-                                        this.put_app_toast(format!("Delete failed: {err}"), false, cx);
-                                    }
-                                }
-                                cx.notify();
-                            })),
-                        )
-                        .child(toggle),
-                );
-            list = list.child(card);
+                            row().flex_wrap().child(cancel(cx)).child(
+                                action(
+                                    "themes-delete-confirm",
+                                    "Delete file",
+                                    Some("plugin_trash"),
+                                    false,
+                                )
+                                .text_color(color("--text-feedback-critical"))
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        confirm(None);
+                                        match themes::delete_local_theme(&filename) {
+                                            Ok(()) => this.show_success_toast(
+                                                format!("Deleted {filename}"),
+                                                cx,
+                                            ),
+                                            Err(err) => this.put_app_toast(
+                                                format!("Delete failed. {err}"),
+                                                false,
+                                                cx,
+                                            ),
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                        );
+                } else {
+                    let remove = quiet(format!("theme-del-{filename}"), "Delete").on_click(
+                        cx.listener(move |_, _, _, cx| {
+                            confirm(Some(filename.clone()));
+                            cx.notify();
+                        }),
+                    );
+                    entry = entry.child(
+                        row()
+                            .gap(px(12.))
+                            .child(details)
+                            .child(remove)
+                            .child(toggle),
+                    );
+                }
+                list = list.child(entry);
+            }
+            page = page.child(list);
         }
-        out.push(list.into_any_element());
-        out
+        page = page.child(
+            row()
+                .justify_between()
+                .flex_wrap()
+                .child(
+                    column()
+                        .gap(px(2.))
+                        .child(title("Themes folder"))
+                        .child(subtle(
+                            "File changes load automatically while this page is open.",
+                        )),
+                )
+                .child(folder),
+        );
+        #[cfg(target_os = "windows")]
+        if material_supported(themes::BackgroundMaterial::Acrylic) {
+            page = page.child(self.material_picker(cfg.background_material, width, cx));
+        }
+        let expand = control("themes-advanced")
+            .h(px(36.))
+            .text_color(color("--text-subtle"))
+            .hover(|s| s.text_color(color("--text-strong")))
+            .child(icon(
+                if expanded {
+                    "chevron_down"
+                } else {
+                    "plugin_chevron_right"
+                },
+                16.,
+                "--text-subtle",
+            ))
+            .child("Advanced")
+            .on_click(cx.listener(move |_, _, _, cx| {
+                UI_STATE.with(|s| s.borrow_mut().advanced = !expanded);
+                cx.notify();
+            }));
+        let mut tools = column()
+            .pt(px(9.))
+            .border_t_1()
+            .border_color(color("--border-subtle"))
+            .child(row().child(expand));
+        if expanded {
+            let rescan = action(
+                "themes-reload-local",
+                "Reload files",
+                Some("mod_refresh"),
+                false,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                themes::reload_all_local();
+                this.show_success_toast("Reloaded theme files".to_owned(), cx);
+                cx.notify();
+            }));
+            tools = tools.child(
+                row()
+                    .flex_wrap()
+                    .child(rescan)
+                    .child(Self::themes_refresh(cx)),
+            );
+            if cfg.has_any_active() {
+                let theme = crate::ui::theme();
+                tools =
+                    tools.child(self.themes_diagnostics_card(theme, &themes::diagnostics(theme)));
+            }
+        }
+        page.child(tools).into_any_element()
     }
 
-    fn themes_store_tab(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let search_ed = UI_STATE.with(|s| {
+    fn themes_refresh(cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        action("themes-refresh-cache", "Refresh imports", None, false).on_click(cx.listener(
+            |this, _, _, cx| {
+                themes::refresh_remote_cache();
+                this.show_success_toast("Cleared cached theme imports".to_owned(), cx);
+                cx.notify();
+            },
+        ))
+    }
+    fn themes_editor(
+        &self,
+        tab: ThemesTab,
+        initial: &str,
+        cx: &mut Context<Self>,
+    ) -> Entity<Editor> {
+        let quick = tab == ThemesTab::QuickCss;
+        UI_STATE.with(|s| {
             let mut st = s.borrow_mut();
-            if let Some(ed) = &st.store_search {
+            let slot = if quick {
+                &mut st.quick_css_editor
+            } else {
+                &mut st.online_editor
+            };
+            if let Some(ed) = slot.as_ref() {
                 return ed.clone();
             }
-            let ed = cx.new(|cx| {
-                let mut e = Editor::new(editor_style(), cx);
-                e.set_single_line(true);
-                e.set_spellcheck(false);
-                e.set_placeholder("Search themes (Catppuccin, Midnight, ClearVision, Nord...)".to_owned());
-                e
-            });
-            cx.subscribe(&ed, |_, _, event: &EditorEvent, cx| {
+            let ed =
+                cx.new(|cx| {
+                    let mut e = Editor::new(editor_style(), cx);
+                    e.set_single_line(false);
+                    e.set_enter_inserts_newline(true);
+                    e.set_spellcheck(false);
+                    e.set_reports_all_edits(true);
+                    e.set_tab_stop(true, cx);
+                    e.set_placeholder(if quick {
+                    ":root {\n  --background-base-low: #1e1e2e;\n  --text-default: #cdd6f4;\n}"
+                }else{
+                    "https://example.org/my.theme.css"
+                }.to_owned());
+                    e.set_text(initial);
+                    e
+                });
+            cx.subscribe(&ed, move |_, entity, event: &EditorEvent, cx| {
                 if matches!(event, EditorEvent::Edited) {
+                    confirm(None);
+                    if quick {
+                        themes::set_quick_css(entity.read(cx).text().to_owned());
+                    }
                     cx.notify();
                 }
             })
             .detach();
-            st.store_search = Some(ed.clone());
+            *slot = Some(ed.clone());
             ed
-        });
-
-        let query = search_ed.read(cx).text().trim().to_lowercase();
-        let (all_entries, loading, store_err) = themes::store_snapshot();
-        let local_files: HashSet<String> = themes::local_themes_snapshot()
-            .into_iter()
-            .map(|t| t.filename.to_ascii_lowercase())
-            .collect();
-        let installing = UI_STATE.with(|s| s.borrow().installing_ids.clone());
-
-        let filtered: Vec<StoreEntry> = all_entries
-            .into_iter()
-            .filter(|e| {
-                if query.is_empty() {
-                    return true;
-                }
-                e.name.to_lowercase().contains(&query)
-                    || e.author.to_lowercase().contains(&query)
-                    || e.description.to_lowercase().contains(&query)
-                    || e.tags.iter().any(|t| t.to_lowercase().contains(&query))
-            })
-            .take(36)
-            .collect();
-
-        let search_row = div()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .child(
-                div()
-                    .flex_1()
-                    .px(px(10.))
-                    .py(px(8.))
-                    .rounded(px(8.))
-                    .bg(solid("--input-background-default"))
-                    .border_1()
-                    .border_color(color("--border-subtle"))
-                    .child(search_ed),
-            )
-            .child(
-                small_btn(
-                    "themes-store-refresh",
-                    if loading { "Loading..." } else { "Load BetterDiscord Store" },
-                    ButtonKind::Secondary,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    let _ = this.requests.send(Request::PluginFetchBytes {
-                        key: STORE_FETCH_KEY.to_owned(),
-                        url: themes::BETTERDISCORD_STORE_URL.to_owned(),
-                    });
-                    cx.notify();
-                })),
-            );
-
-        let mut out = vec![
-            subtle(
-                "One-click install verified Vencord & BetterDiscord themes straight into your local themes folder.",
-            )
-            .into_any_element(),
-            search_row.into_any_element(),
-        ];
-
-        if let Some(err) = store_err {
-            out.push(
-                div()
-                    .px(px(12.))
-                    .py(px(8.))
-                    .rounded(px(6.))
-                    .bg(color("--background-feedback-mod-warning"))
-                    .text_size(px(13.))
-                    .text_color(color("--text-default"))
-                    .child(format!("BetterDiscord API notice: {err} (Curated catalog is still ready below.)"))
-                    .into_any_element(),
-            );
-        }
-
-        let mut grid = div().flex().flex_col().gap(px(10.));
-        for entry in filtered {
-            let slug = entry.id.clone();
-            let dl_url = entry.download_url.clone();
-            let expected_file = format!("{}.theme.css", slug.to_ascii_lowercase());
-            let is_installed = local_files.contains(&expected_file);
-            let is_installing = installing.contains(&slug);
-
-            let btn_label = if is_installing {
-                "Installing..."
-            } else if is_installed {
-                "Reinstall"
-            } else {
-                "Install & Enable"
-            };
-            let btn_kind = if is_installed {
-                ButtonKind::Secondary
-            } else {
-                ButtonKind::Primary
-            };
-
-            let mut meta_line = format!("by {}", entry.author);
-            if !entry.version.is_empty() {
-                meta_line.push_str(&format!(" · v{}", entry.version));
-            }
-            if entry.downloads > 0 {
-                meta_line.push_str(&format!(" · {} downloads", entry.downloads));
-            }
-
-            let mut tags_row = div().flex().flex_wrap().gap(px(4.));
-            if entry.curated {
-                tags_row = tags_row.child(tag_chip("Verified", true));
-            }
-            for t in &entry.tags {
-                tags_row = tags_row.child(tag_chip(t.clone(), false));
-            }
-
-            let card = div()
-                .p(px(14.))
-                .rounded(px(8.))
-                .bg(solid("--background-surface-high"))
-                .border_1()
-                .border_color(color("--border-subtle"))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(12.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(
-                                    div()
-                                        .text_size(px(15.))
-                                        .font_weight(FontWeight(600.))
-                                        .text_color(color("--text-strong"))
-                                        .child(entry.name.clone()),
-                                )
-                                .child(tags_row),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(color("--text-muted"))
-                                .child(meta_line),
-                        )
-                        .when(!entry.description.is_empty(), |d| {
-                            d.child(subtle(entry.description.clone()))
-                        }),
-                )
-                .child(
-                    small_btn(
-                        SharedString::from(format!("theme-store-install-{}", entry.id)),
-                        btn_label,
-                        btn_kind,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let already = UI_STATE.with(|s| !s.borrow_mut().installing_ids.insert(slug.clone()));
-                        if already {
-                            return;
-                        }
-                        let _ = this.requests.send(Request::PluginFetchBytes {
-                            key: format!("{STORE_INSTALL_PREFIX}{slug}"),
-                            url: dl_url.clone(),
-                        });
-                        cx.notify();
-                    })),
-                );
-            grid = grid.child(card);
-        }
-        out.push(grid.into_any_element());
-        out
+        })
     }
 
-    fn themes_online_tab(
-        &mut self,
-        cfg: &themes::ThemesConfig,
+    fn themes_clear(
+        &self,
+        tab: ThemesTab,
+        editor: Entity<Editor>,
         cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        let initial = cfg.online_urls.join("\n");
-        let ed = UI_STATE.with(|s| {
-            let mut st = s.borrow_mut();
-            if let Some(ed) = &st.online_editor {
-                return ed.clone();
-            }
-            let ed = cx.new(|cx| {
-                let mut e = Editor::new(editor_style(), cx);
-                e.set_single_line(false);
-                e.set_enter_inserts_newline(true);
-                e.set_spellcheck(false);
-                e.set_placeholder(
-                    "Paste HTTPS theme URLs (one per line), e.g.\nhttps://catppuccin.github.io/discord/dist/catppuccin-mocha.theme.css".to_owned(),
-                );
-                e.set_text(&initial);
-                e
-            });
-            st.online_editor = Some(ed.clone());
-            ed
-        });
-        let ed_apply = ed.clone();
-        let ed_clear = ed.clone();
+    ) -> AnyElement {
+        let key = tab.label();
+        let pending = UI_STATE.with(|s| s.borrow().confirm.as_deref() == Some(key));
+        if pending {
+            let label = if tab == ThemesTab::QuickCss {
+                "Delete CSS"
+            } else {
+                "Remove all links"
+            };
+            return row()
+                .flex_wrap()
+                .child(cancel(cx))
+                .child(
+                    action("themes-clear-confirm", label, None, false)
+                        .text_color(color("--text-feedback-critical"))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            confirm(None);
+                            editor.update(cx, |e, cx| {
+                                e.set_text("");
+                                cx.notify();
+                            });
+                            if tab == ThemesTab::QuickCss {
+                                themes::set_quick_css(String::new());
+                            } else {
+                                themes::set_online_urls(Vec::new());
+                            }
+                            cx.notify();
+                        })),
+                )
+                .into_any_element();
+        }
+        quiet("themes-clear", "Clear")
+            .on_click(cx.listener(move |_, _, _, cx| {
+                confirm(Some(key.to_owned()));
+                cx.notify();
+            }))
+            .into_any_element()
+    }
 
-        let actions = div()
-            .flex()
-            .gap(px(8.))
-            .child(
-                small_btn("themes-online-apply", "Apply Online Themes", ButtonKind::Primary)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let text = ed_apply.read(cx).text().to_owned();
-                        themes::set_online_urls_text(&text);
-                        this.show_success_toast("Saved online theme links".to_owned(), cx);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                small_btn("themes-online-refresh", "Refresh Cache", ButtonKind::Secondary)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        themes::refresh_remote_cache();
-                        this.show_success_toast("Re-downloading online themes...".to_owned(), cx);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                small_btn("themes-online-clear", "Clear All", ButtonKind::Secondary).on_click(
-                    cx.listener(move |_, _, _, cx| {
-                        ed_clear.update(cx, |e, _| e.set_text(""));
-                        themes::set_online_urls_text("");
-                        cx.notify();
-                    }),
-                ),
+    fn themes_online_tab(&self, cfg: &themes::ThemesConfig, cx: &mut Context<Self>) -> AnyElement {
+        let saved = cfg.online_urls.join("\n");
+        let editor = self.themes_editor(ThemesTab::Online, &saved, cx);
+        let input = editor.read(cx).text();
+        let parsed = themes::parse_online_links(input);
+        let changes = parsed.as_ref().is_ok_and(|urls| urls != &cfg.online_urls);
+        let show_clear = !input.is_empty() || !saved.is_empty();
+        let apply = editor.clone();
+        let mut panel=column().gap(px(12.)).child(column().gap(px(4.))
+            .child(title("Online themes"))
+            .child(subtle("Paste one HTTPS link to a CSS file per line. Later themes override earlier ones.")))
+            .child(field().p(px(12.)).min_h(px(148.)).font_family(MONO).child(editor.clone()));
+        if let Err(line) = parsed {
+            panel = panel.child(
+                subtle(format!(
+                    "Check the HTTPS link on line {line}. Your saved links are unchanged."
+                ))
+                .text_color(color("--text-feedback-critical")),
             );
-
-        vec![
-            subtle(
-                "Paste raw HTTPS links to Vencord or BetterDiscord .theme.css files (one per line). Links are fetched without Discord headers/cookies and cached locally.",
-            )
-            .into_any_element(),
-            div()
-                .p(px(10.))
-                .min_h(px(140.))
-                .rounded(px(8.))
-                .bg(solid("--input-background-default"))
-                .border_1()
-                .border_color(color("--border-subtle"))
-                .font_family(MONO)
-                .child(ed)
-                .into_any_element(),
-            actions.into_any_element(),
-        ]
+        }
+        let mut actions = row().flex_wrap();
+        if changes {
+            actions = actions.child(
+                action("themes-online-apply", "Save links", None, true).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        if let Ok(urls) = themes::parse_online_links(apply.read(cx).text()) {
+                            let normalized = urls.join("\n");
+                            themes::set_online_urls(urls);
+                            apply.update(cx, |e, cx| {
+                                e.set_text(&normalized);
+                                cx.notify();
+                            });
+                            confirm(None);
+                            this.show_success_toast("Saved online themes".to_owned(), cx);
+                            cx.notify();
+                        }
+                    },
+                )),
+            );
+        } else if !cfg.online_urls.is_empty() && parsed.is_ok() {
+            actions = actions.child(Self::themes_refresh(cx));
+        }
+        if show_clear {
+            actions = actions.child(self.themes_clear(ThemesTab::Online, editor, cx));
+        }
+        panel.child(actions).into_any_element()
     }
 
     fn themes_quick_css_tab(
-        &mut self,
+        &self,
         cfg: &themes::ThemesConfig,
-        _diag: &dc_themes::ThemeDiagnostics,
         cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        let initial = cfg.quick_css.clone();
-        let ed = UI_STATE.with(|s| {
-            let mut st = s.borrow_mut();
-            if let Some(ed) = &st.quick_css_editor {
-                return ed.clone();
-            }
-            let ed = cx.new(|cx| {
-                let mut e = Editor::new(editor_style(), cx);
-                e.set_single_line(false);
-                e.set_enter_inserts_newline(true);
-                e.set_spellcheck(false);
-                e.set_reports_all_edits(true);
-                e.set_placeholder(
-                    "/* Live QuickCSS (overrides active themes) */\n:root {\n  --background-base-low: #1e1e2e;\n  --background-base-lower: #181825;\n  --background-base-lowest: #11111b;\n  --brand-500: #cba6f7;\n  --text-default: #cdd6f4;\n}".to_owned(),
-                );
-                e.set_text(&initial);
-                e
-            });
-            cx.subscribe(&ed, |_, entity, event: &EditorEvent, cx| {
-                if matches!(event, EditorEvent::Edited) {
-                    let css = entity.read(cx).text().to_owned();
-                    themes::set_quick_css(css);
-                    cx.notify();
-                }
-            })
-            .detach();
-            st.quick_css_editor = Some(ed.clone());
-            ed
-        });
-        let ed_clear = ed.clone();
-
-        let toggle = render::plain_switch(
+    ) -> AnyElement {
+        let editor = self.themes_editor(ThemesTab::QuickCss, &cfg.quick_css, cx);
+        let toggle = render::plugin_switch(
             "themes-quickcss-switch".into(),
             cfg.quick_css_enabled,
-            |_, on| {
-                themes::set_quick_css_enabled(on);
-            },
+            |_, on| themes::set_quick_css_enabled(on),
             cx,
-        )
-        .into_any_element();
-
-        let header_row = div()
-            .flex()
-            .items_center()
-            .justify_between()
+        );
+        let header = row()
+            .gap(px(14.))
             .child(
-                div()
-                    .text_size(px(15.))
-                    .font_weight(FontWeight(600.))
-                    .text_color(color("--text-strong"))
-                    .child("Enable QuickCSS (live apply as you type)"),
+                column()
+                    .flex_1()
+                    .gap(px(4.))
+                    .child(title("Apply QuickCSS"))
+                    .child(subtle(if cfg.enabled && cfg.quick_css_enabled {
+                        "Changes save as you type and override other themes."
+                    } else {
+                        "Changes save as you type. Your CSS is currently paused."
+                    })),
             )
             .child(toggle);
-
-        let actions = div()
-            .flex()
-            .gap(px(8.))
-            .child(
-                small_btn("themes-quickcss-clear", "Clear QuickCSS", ButtonKind::Secondary)
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        ed_clear.update(cx, |e, _| e.set_text(""));
-                        themes::set_quick_css(String::new());
-                        cx.notify();
-                    })),
-            );
-
-        vec![
-            header_row.into_any_element(),
-            div()
-                .p(px(10.))
-                .min_h(px(220.))
-                .rounded(px(8.))
-                .bg(solid("--input-background-default"))
-                .border_1()
-                .border_color(color("--border-subtle"))
+        let mut panel = column().gap(px(12.)).child(header).child(
+            field()
+                .p(px(12.))
+                .min_h(px(212.))
                 .font_family(MONO)
-                .child(ed)
-                .into_any_element(),
-            actions.into_any_element(),
-        ]
+                .child(editor.clone()),
+        );
+        if !cfg.quick_css.is_empty() {
+            panel = panel.child(
+                row()
+                    .justify_between()
+                    .flex_wrap()
+                    .child(Self::themes_refresh(cx))
+                    .child(self.themes_clear(ThemesTab::QuickCss, editor, cx)),
+            );
+        }
+        panel.into_any_element()
     }
 
     fn themes_diagnostics_card(
@@ -966,7 +1338,7 @@ impl Root {
         };
 
         let summary = format!(
-            "{} color tokens applied · {} custom vars · {} @import(s) · {} @font-face(s)",
+            "{} colors · {} variables · {} imports · {} font faces",
             diag.resolved_tokens,
             diag.custom_vars_count,
             diag.import_urls.len(),
@@ -987,7 +1359,7 @@ impl Root {
                     .text_size(px(14.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
-                    .child("Active Theme Engine Status"),
+                    .child("Active styles"),
             )
             .child(subtle(summary))
             .child(subtle(format!(
@@ -1009,7 +1381,7 @@ impl Root {
                 )
             };
             card = card.child(subtle(format!(
-                "{} Chromium-DOM structural CSS rules skipped (not applicable to native GPUI){sample_preview}",
+                "Skipped {} browser-specific CSS rules{sample_preview}",
                 diag.unsupported_rules
             )));
         }
@@ -1022,4 +1394,194 @@ fn decode_b64_field(body: &Value) -> Option<Vec<u8>> {
     use base64::Engine as _;
     let b64 = body["b64"].as_str()?;
     base64::engine::general_purpose::STANDARD.decode(b64).ok()
+}
+
+#[cfg(test)]
+mod material_tests {
+    use super::frame_tint;
+    use gpui::rgba;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn glass_hides_only_the_caption_and_restores_even_when_cleared_by_earlier_root() {
+        use super::{CaptionAction, caption_action, glass_style};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+            WS_SYSMENU, WS_THICKFRAME,
+        };
+        let controls = WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+        for state in [0, WS_MAXIMIZE.0] {
+            let normal = controls.0 | WS_CAPTION.0 | state;
+            let hidden = glass_style(normal, true).unwrap();
+            assert_eq!(normal ^ hidden, WS_DLGFRAME.0);
+            assert_eq!(hidden, controls.0 | WS_BORDER.0 | state);
+            // Already cleared by an earlier Root: asking for glass is a no-op, asking for opaque restores WS_DLGFRAME.
+            assert_eq!(glass_style(hidden, true), None);
+            assert_eq!(glass_style(hidden, false), Some(normal));
+            assert_eq!(glass_style(normal, false), None);
+            // Fullscreen / missing frame bits are never modified.
+            assert_eq!(glass_style(0, false), None);
+            assert_eq!(glass_style(0, true), None);
+            assert_eq!(caption_action(hidden, false, true), CaptionAction::Ignore);
+            assert_eq!(
+                caption_action(hidden, true, false),
+                CaptionAction::Settle(true)
+            );
+            assert_eq!(
+                caption_action(hidden, false, false),
+                CaptionAction::Update {
+                    next_style: normal,
+                    glass: false,
+                }
+            );
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn window_surface_state_transitions_across_roots_and_settles() {
+        use super::{CaptionAction, MaterialPlan, WindowSurfaceState, caption_action};
+        use crate::themes::BackgroundMaterial::{Acrylic, Mica, Opaque};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            WS_BORDER, WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
+        };
+        let normal = (WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CAPTION).0;
+        let hidden = (WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_BORDER).0;
+
+        // Shared HWND state survives across Root replacements (account switch / logout).
+        let mut surface = WindowSurfaceState::default();
+        // Cold start on opaque screen: settled, does nothing.
+        assert_eq!(
+            surface.sync_material(false, Opaque, false),
+            MaterialPlan {
+                next: Opaque,
+                clear_mica: false,
+                clear_acrylic_first: false,
+                apply_appearance: false,
+            }
+        );
+        assert!(!surface.queue_caption_sync(false));
+
+        // First Root applies Mica and clears WS_DLGFRAME.
+        assert_eq!(
+            surface.sync_material(true, Mica, true),
+            MaterialPlan {
+                next: Mica,
+                clear_mica: false,
+                clear_acrylic_first: false,
+                apply_appearance: true,
+            }
+        );
+        assert!(surface.queue_caption_sync(false));
+        // Duplicate render before defer runs does not re-queue.
+        assert!(!surface.queue_caption_sync(false));
+        let action = caption_action(normal, surface.wants_glass(), false);
+        assert_eq!(
+            action,
+            CaptionAction::Update {
+                next_style: hidden,
+                glass: true,
+            }
+        );
+        surface.finish_caption_sync(action, true);
+        // Settled Mica state does nothing on subsequent frames (including a second Root wanting Mica).
+        assert_eq!(
+            surface.sync_material(true, Mica, true),
+            MaterialPlan {
+                next: Mica,
+                clear_mica: false,
+                clear_acrylic_first: false,
+                apply_appearance: false,
+            }
+        );
+        assert!(!surface.queue_caption_sync(false));
+
+        // Account switch or logout to Opaque on the same HWND clears Mica and restores WS_DLGFRAME.
+        assert_eq!(
+            surface.sync_material(false, Opaque, false),
+            MaterialPlan {
+                next: Opaque,
+                clear_mica: true,
+                clear_acrylic_first: false,
+                apply_appearance: true,
+            }
+        );
+        // While fullscreen, caption style is not queued or touched.
+        assert!(!surface.queue_caption_sync(true));
+        // Once out of fullscreen, caption restore queues and settles.
+        assert!(surface.queue_caption_sync(false));
+        let restore = caption_action(hidden, surface.wants_glass(), false);
+        assert_eq!(
+            restore,
+            CaptionAction::Update {
+                next_style: normal,
+                glass: false,
+            }
+        );
+        surface.finish_caption_sync(restore, true);
+        // Settled Opaque state does nothing on subsequent frames.
+        assert!(!surface.queue_caption_sync(false));
+        assert!(!surface.sync_material(false, Opaque, false).apply_appearance);
+
+        // Acrylic -> Mica clears acrylic first, and Mica -> Acrylic clears mica.
+        assert_eq!(
+            surface.sync_material(true, Acrylic, true),
+            MaterialPlan {
+                next: Acrylic,
+                clear_mica: false,
+                clear_acrylic_first: false,
+                apply_appearance: true,
+            }
+        );
+        assert_eq!(
+            surface.sync_material(true, Mica, true),
+            MaterialPlan {
+                next: Mica,
+                clear_mica: false,
+                clear_acrylic_first: true,
+                apply_appearance: true,
+            }
+        );
+        assert_eq!(
+            surface.sync_material(true, Acrylic, true),
+            MaterialPlan {
+                next: Acrylic,
+                clear_mica: true,
+                clear_acrylic_first: false,
+                apply_appearance: true,
+            }
+        );
+
+        // If WS_DLGFRAME was already cleared by an earlier Root while state says not suppressed,
+        // caption_action settles without rewriting styles so later frames do nothing.
+        let mut fresh = WindowSurfaceState::default();
+        fresh.sync_material(true, Mica, true);
+        assert!(fresh.queue_caption_sync(false));
+        let already_clear = caption_action(hidden, fresh.wants_glass(), false);
+        assert_eq!(already_clear, CaptionAction::Settle(true));
+        fresh.finish_caption_sync(already_clear, false);
+        assert!(!fresh.queue_caption_sync(false));
+    }
+
+    #[test]
+    fn transparent_themes_have_a_readable_base_without_whitening_opaque_themes() {
+        for token in [0x18191cff, 0xfdfdfdff] {
+            let base = rgba(token);
+            assert_eq!(frame_tint(base, rgba(0), false), base);
+            let opaque = rgba(0x42aaffff);
+            assert_eq!(frame_tint(base, opaque, true), opaque);
+            let clear = frame_tint(base, rgba(0), true);
+            assert_eq!(clear.r, base.r);
+            assert!(clear.a > 0.5 && clear.a < 1.);
+            let tint = rgba(0x55222244);
+            assert_eq!(frame_tint(base, tint, false), base.blend(tint));
+            let composed = frame_tint(base, tint, true);
+            assert!(composed.a > clear.a && composed.a < 1.);
+            assert!(
+                (composed.r * composed.a - (tint.r * tint.a + base.r * (1. - tint.a) * clear.a))
+                    .abs()
+                    < 0.0001
+            );
+        }
+    }
 }

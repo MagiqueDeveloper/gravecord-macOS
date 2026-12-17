@@ -21,6 +21,8 @@
 //! tooltip, a toast, a coachmark: [`layer_probe`]) lies over it.
 //!
 //! The provider players (`provider_player.rs`) use the same boxes and the same paint-time placement.
+//! The chat's Spotify windows also step aside when the owning window loses activation. Windows can bring an
+//! owned popup forward ahead of the owner's first frame on Alt+Tab, so keep the still until that frame is drawn.
 use super::Root;
 use dc_webhost::{Area, Placement, Placer, WebHost};
 use gpui::{
@@ -427,10 +429,18 @@ pub(super) struct WebFrames {
     /// The pictures the views took of their pages, drawn while a view is away ([`Root::web_frame_still`]).
     pub(super) stills: Stills,
     frames: HashMap<String, Frame>,
+    /// A native surface may show only after its owner drew a frame since activation.
+    owner_drawn: bool,
     /// The channel/DM whose frames are currently cached; changing it closes all open frames immediately.
     channel: Option<dc_state::Id>,
     /// Monotonic frame counter used to pick the least-recently-seen hidden frame if `MAX_FRAMES` is reached.
     tick: u64,
+}
+
+/// On the first frame back the still moves with the chat. Do not raise
+/// the live popup while the window manager is switching applications.
+fn may_show_player(active: bool, owner_drawn: bool, layered: bool) -> bool {
+    active && owner_drawn && !layered
 }
 
 /// Pure channel + LRU slot reconciliation so unit tests exercise the exact same eviction rules as
@@ -446,6 +456,9 @@ fn reconcile_slots(
     if *cached_channel != current_channel {
         *cached_channel = current_channel;
         closed.extend(frames.drain().map(|(anchor, _)| anchor));
+        // These placements were painted in the channel we just left.
+        // The new channel's sweep will request any players it needs.
+        return closed;
     }
     *tick = tick.wrapping_add(1);
     let now = *tick;
@@ -559,7 +572,7 @@ impl WebFrames {
                 let mut record = painted.borrow_mut();
                 let reused = super::regions::reused_views_this_frame();
                 record.finish(&reused);
-                let needs_open = record.has_unlinked_frame();
+                let needs_open = window.is_window_active() && record.has_unlinked_frame();
                 if record.last_hits.is_empty() && record.layered.is_empty() && !needs_open {
                     return;
                 }
@@ -568,7 +581,7 @@ impl WebFrames {
                 window.on_next_frame(move |window, cx| {
                     let mut record = painted.borrow_mut();
                     let layers_changed = record.test_layers(window);
-                    let needs_open = record.has_unlinked_frame();
+                    let needs_open = window.is_window_active() && record.has_unlinked_frame();
                     drop(record);
                     if layers_changed || needs_open {
                         cx.notify(root);
@@ -887,12 +900,33 @@ impl Root {
         !self.web_frames.painted.borrow().layered.contains(anchor)
     }
 
+    /// Hide before the application stops drawing, even when it is minimized
+    /// immediately. Keep the player and its playback state in the same host.
+    pub(super) fn web_frames_activation(&mut self, active: bool, cx: &mut Context<Self>) {
+        let frames = &mut self.web_frames;
+        frames.owner_drawn = false;
+        if frames.frames.is_empty() && !frames.painted.borrow().has_unlinked_frame() {
+            return;
+        }
+        if !active {
+            for frame in frames.frames.values_mut() {
+                if frame.visible
+                    && let Some(web) = frame.web.as_ref()
+                {
+                    web.set_visible(false);
+                    frame.visible = false;
+                }
+            }
+        }
+        cx.notify();
+    }
+
     /// Called every frame: opens, shows, hides and closes the views from where their boxes were drawn in the last
     /// frame. Where a view sits is not set here: the box's paint sends it ([`Painted::place`]).
     ///
     /// Frames stay alive (hidden and suspended by WebView2) while scrolling within the same channel/DM so
     /// scrolling back never reloads Spotify embeds; switching channels tears them all down immediately.
-    pub(super) fn web_frames_frame(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn web_frames_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let current_channel = self.channel;
         // A chat without frames costs a frame nothing here.
         if self.web_frames.frames.is_empty()
@@ -923,9 +957,14 @@ impl Root {
         for anchor in evicted {
             painted.unlink(&anchor);
         }
+        let active = window.is_window_active();
+        let drawn = std::mem::replace(&mut self.web_frames.owner_drawn, active);
+        if active && !drawn {
+            cx.on_next_frame(window, |_, _, cx| cx.notify());
+        }
         let mut failed = Vec::new();
         for (anchor, frame) in self.web_frames.frames.iter_mut() {
-            let visible = !painted.layered.contains(anchor);
+            let visible = may_show_player(active, drawn, painted.layered.contains(anchor));
             let Some(placement) = painted.last_place(anchor) else {
                 // Scrolled out of the viewport within the same channel: Painted::finish already hid
                 // the popup and suspended WebView2 rendering; keep the frame parked until the user
@@ -940,6 +979,7 @@ impl Root {
                 continue;
             };
             match frame.web.as_ref() {
+                None if !active || !drawn => continue,
                 None => {
                     let Some(dir) = crate::storage::data_dir().map(|dir| dir.join("webview"))
                     else {
@@ -997,6 +1037,7 @@ impl Root {
         stills.retain(|anchor| !anchor.starts_with("webframe:") || frames.contains_key(anchor));
         stills.release(cx);
         if redraw {
+            super::regions::wake_kinds(cx, &[super::regions::Kind::Messages]);
             cx.notify();
         }
     }
@@ -1006,6 +1047,16 @@ impl Root {
 mod tests {
     use super::*;
     use gpui::{point, size};
+
+    #[test]
+    fn switching_back_presents_the_owner_before_the_live_embed() {
+        assert!(may_show_player(true, true, false));
+        assert!(!may_show_player(false, true, false));
+        assert!(!may_show_player(false, false, false));
+        assert!(!may_show_player(true, false, false));
+        assert!(!may_show_player(true, true, true));
+        assert!(may_show_player(true, true, false));
+    }
 
     fn spotify(kind: &str, provider: &str, url: &str) -> dc_state::Embed {
         dc_state::Embed {
@@ -1215,7 +1266,7 @@ mod tests {
     #[test]
     fn same_channel_scroll_keeps_frames_alive_and_channel_switch_clears_them() {
         let mut frames = HashMap::new();
-        let mut cached_channel = None;
+        let mut cached_channel = Some(100);
         let mut tick = 0;
 
         let mut built = HashMap::new();
@@ -1247,17 +1298,27 @@ mod tests {
             assert!(frames.contains_key("webframe:m1:0"));
         }
 
-        // Switching to another DM/channel clears all frames from the previous channel immediately.
+        // The old player is visible in the last paint when the channel changes.
+        // It must be closed without creating another host for its stale bounds.
         let evicted = reconcile_slots(
             &mut frames,
             &mut cached_channel,
             Some(200),
             &mut tick,
-            &empty,
+            &built,
         );
         assert_eq!(evicted, vec!["webframe:m1:0".to_owned()]);
         assert!(frames.is_empty());
         assert_eq!(cached_channel, Some(200));
+        let evicted = reconcile_slots(
+            &mut frames,
+            &mut cached_channel,
+            Some(200),
+            &mut tick,
+            &built,
+        );
+        assert!(evicted.is_empty());
+        assert!(frames.contains_key("webframe:m1:0"));
     }
 
     #[test]

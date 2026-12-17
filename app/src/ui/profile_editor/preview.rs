@@ -337,15 +337,9 @@ impl Root {
             || matches!(open.pending.avatar, Some(None)))
         .then(|| self.profile_editor_avatar_image(user))
         .flatten();
-        let effect = open
-            .pending
-            .profile_effect
-            .unwrap_or(open.saved.equipped.profile_effect);
-        let frame = open
-            .pending
-            .profile_frame
-            .unwrap_or(open.saved.equipped.profile_frame);
-        let styled_name = user.display_name_styles.is_some();
+        let equipped = open.preview_equipped();
+        let effect = equipped.profile_effect;
+        let frame = equipped.profile_frame;
         let prompt = open.prompt;
         let (name, pronouns, bio) = (open.name.clone(), open.pronouns.clone(), open.bio.clone());
         let username = user.username.clone();
@@ -372,19 +366,6 @@ impl Root {
             Some(theme) => blend(theme.primary, theme.overlay),
             None => rgba((banner << 8) | 0xff),
         };
-        // `Y` of module 641318: interactive banner hover overlay (`N0bC3P` "Change Banner" or
-        // `O1sT5v` "Unlock Banner" with pencil / Nitro wheel icon).
-        let can_edit_banner = !guild_upsell;
-        let banner_label = if can_edit_banner {
-            dc_intl::t("N0bC3P")
-        } else {
-            dc_intl::t("O1sT5v")
-        };
-        let banner_icon = if can_edit_banner {
-            "clips_pencil"
-        } else {
-            "nitro_wheel"
-        };
         let banner_fill = div()
             .id("profile-editor-preview-banner")
             .group("profile-editor-preview-banner-group")
@@ -401,40 +382,56 @@ impl Root {
                     .h(px(140.))
                     .rounded_t(px(16.))
                     .object_fit(gpui::ObjectFit::Cover)
-            }))
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .rounded_t(px(16.))
-                    .bg(color("--opacity-black-40"))
-                    .opacity(0.)
-                    .group_hover("profile-editor-preview-banner-group", |s| s.opacity(1.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(6.))
-                    .child(
-                        gpui::svg()
-                            .path(format!("icons/{banner_icon}.svg"))
-                            .size(px(16.))
-                            .text_color(rgba(0xffffffff)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight(600.))
-                            .text_color(rgba(0xffffffff))
-                            .child(banner_label),
-                    ),
-            )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if can_edit_banner {
-                    this.profile_editor_pick_image(super::upload::Target::Banner, cx);
-                } else {
-                    this.profile_editor_open_guild_upsell(cx);
-                }
             }));
+        let banner_fill = if !nitro && !guild_upsell {
+            self.profile_editor_banner_control(banner_fill, cx)
+        } else {
+            let can_edit_banner = !guild_upsell;
+            let banner_label = if can_edit_banner {
+                dc_intl::t("N0bC3P")
+            } else {
+                dc_intl::t("O1sT5v")
+            };
+            let banner_icon = if can_edit_banner {
+                "clips_pencil"
+            } else {
+                "nitro_wheel"
+            };
+            banner_fill
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded_t(px(16.))
+                        .bg(color("--opacity-black-40"))
+                        .opacity(0.)
+                        .group_hover("profile-editor-preview-banner-group", |s| s.opacity(1.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.))
+                        .child(
+                            gpui::svg()
+                                .path(format!("icons/{banner_icon}.svg"))
+                                .size(px(16.))
+                                .text_color(rgba(0xffffffff)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight(600.))
+                                .text_color(rgba(0xffffffff))
+                                .child(banner_label),
+                        ),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if can_edit_banner {
+                        this.profile_editor_pick_image(super::upload::Target::Banner, cx);
+                    } else {
+                        this.profile_editor_open_guild_upsell(cx);
+                    }
+                }))
+        };
         let avatar_ring = card_fill(
             div()
                 .absolute()
@@ -453,6 +450,9 @@ impl Root {
             .left(px(avatar_x))
             .top(px(avatar_y))
             .size(px(avatar_size))
+            // The banner is a sibling behind the top half of the avatar. Stopping a
+            // click on release is too late for its hover overlay and press handlers.
+            .block_mouse_except_scroll()
             .child(self.decorated_avatar_custom(
                 user,
                 crate::ui::member_avatars::AvatarOptions {
@@ -531,11 +531,13 @@ impl Root {
                 .on_click(cx.listener(|this, _, _, cx| {
                     cx.stop_propagation();
                     if let Some(open) = this.profile_editor.as_mut() {
+                        open.banner_menu_open = false;
                         open.avatar_menu_open = !open.avatar_menu_open;
                     }
                     cx.notify();
                 }))
                 .when(menu_open, |el| {
+                    let el = el.child(self.anchor_probe("profile-editor-avatar-actions-trigger"));
                     // `B` of module 641318 in a `Popout` (module 265872: `position` right, `align` top, `spacing` 8):
                     // deferred so that the card's fields draw under it and cannot take its clicks.
                     el.child(
@@ -566,6 +568,29 @@ impl Root {
                                             .flex()
                                             .flex_col()
                                             .gap(px(2.))
+                                            .on_mouse_down_out(cx.listener(
+                                                |this, event: &gpui::MouseDownEvent, _, cx| {
+                                                    // The trigger itself toggles on release.
+                                                    if this
+                                                        .tip_anchors
+                                                        .borrow()
+                                                        .get(
+                                                            "profile-editor-avatar-actions-trigger",
+                                                        )
+                                                        .is_some_and(|at| {
+                                                            at.contains(&event.position)
+                                                        })
+                                                    {
+                                                        return;
+                                                    }
+                                                    if let Some(open) = this.profile_editor.as_mut()
+                                                    {
+                                                        open.avatar_menu_open = false;
+                                                        cx.stop_propagation();
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            ))
                                             .on_click(|_, _, cx| cx.stop_propagation())
                                             .child(
                                                 div()
@@ -695,20 +720,47 @@ impl Root {
                 this.open_custom_status_with(custom_is_empty.then_some(prompt), window, cx);
             }));
 
-        let name_row = if styled_name {
+        // 927071 uses the styled text as an in-place editor's preview.
+        // Its focus handle must be present even before the input is drawn.
+        use gpui::Focusable as _;
+        let name_focus = name.read(cx).focus_handle(cx);
+        let name_row = if user.display_name_styles.is_some() && !name_focus.is_focused(window) {
+            let text = name.read(cx).text().trim();
+            let preview = if text.is_empty() {
+                if open_guild.is_some() {
+                    user.display_name()
+                } else {
+                    &user.username
+                }
+            } else {
+                text
+            };
             div()
+                .id("profile-editor-styled-name")
+                .h(px(32.))
+                .track_focus(&name_focus)
+                .cursor_text()
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    crate::editor::Editor::focus_on_padding(&name, cx),
+                )
                 .text_size(px(24.))
                 .line_height(px(32.))
                 .font_weight(FontWeight(600.))
                 .text_color(palette.token("--text-strong"))
                 .child(name_styles::name(
                     "profile-editor-name",
-                    user.display_name().to_owned(),
+                    preview.to_owned(),
                     user.display_name_styles.as_deref(),
                     name_styles::Display::Animated,
                 ))
         } else {
-            div().h(px(32.)).child(name)
+            div()
+                .id("profile-editor-name-field")
+                .min_w(px(0.))
+                .h(px(32.))
+                .overflow_hidden()
+                .child(name)
         };
         // `usernameAndPronounsRow_C2XpHA.hasPronouns_C2XpHA` (6px apart, wrapping 4px apart): the handle, `dotSpacer`
         // (4px, 1px aside), the pronouns field that hugs its text (`hugContents_CJLDJI`: 5px of padding, `-5px`
@@ -740,9 +792,10 @@ impl Root {
                 div()
                     .w(pronouns_width + px(10.))
                     .max_w_full()
+                    .min_w(px(0.))
                     .mx(px(-5.))
                     .px(px(5.))
-                    .child(pronouns),
+                    .child(div().w_full().min_w(px(0.)).overflow_hidden().child(pronouns)),
             )
             .children(server_tag)
             .children(badge_pill)
@@ -1120,10 +1173,7 @@ impl Root {
     /// The frame the editor previews: the pending choice, else the saved one, once its product is in.
     fn profile_editor_frame(&self) -> Option<super::super::profile_frames::Frame> {
         let open = self.profile_editor.as_ref()?;
-        let sku = open
-            .pending
-            .profile_frame
-            .unwrap_or(open.saved.equipped.profile_frame)?;
+        let sku = open.preview_equipped().profile_frame?;
         self.frame_of_sku(&sku.to_string())
     }
 
@@ -1199,7 +1249,7 @@ impl Root {
         palette: &dm_profile::Palette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let tag = user.tag.clone();
+        let tag = user.tag.as_deref();
         let open = self.profile_editor.as_ref()?;
         let eligible = self.profile_editor_eligible_tags();
         let any_tag_server = !eligible.is_empty()
@@ -1211,7 +1261,7 @@ impl Root {
         if tag.is_none() && !any_tag_server {
             return None;
         }
-        let tag_guild_id = tag.as_ref().map(|tag| tag.guild_id);
+        let tag_guild_id = tag.map(|tag| tag.guild_id);
         let placeholder = tag.is_none();
         let editable = open.guild.is_none();
         let expanded = open.tag_select_open && editable;
@@ -1227,7 +1277,7 @@ impl Root {
                     .items_center()
                     .gap(px(2.))
                     .children(badge.map(|image| img(image).size(px(14.))))
-                    .child(tinted_text(tag.tag, 12., 16., 500., text_default))
+                    .child(tinted_text(tag.tag.clone(), 12., 16., 500., text_default))
             }
             None => div().italic().child(tinted_text(
                 dc_intl::t!("Pdd1nd"),
@@ -1475,7 +1525,13 @@ impl Root {
                         .items_center()
                         .gap(px(8.))
                         .child(tinted_icon("search", 16., color("--icon-subtle")))
-                        .child(div().flex_1().min_w(px(0.)).child(search_editor)),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .child(search_editor),
+                        ),
                 )
                 .child(
                     div()
@@ -1529,7 +1585,7 @@ impl Root {
         if !nitro && !changed {
             return None;
         }
-        let saving = open.saving;
+        let saving = open.saving.is_some();
         // 974504: Save is `disabled: !canSubmit`.
         let can_submit = self.profile_editor_can_submit();
         let save_error = (!nitro).then(|| open.error.clone()).flatten();
@@ -1680,6 +1736,7 @@ impl Root {
             open.pending = super::save::Pending::new(open.guild);
             open.avatar_image = None;
             open.banner_image = None;
+            open.banner_menu_open = false;
             open.picker = None;
             open.banner_color = None;
             open.tag_select_open = false;
@@ -1689,7 +1746,8 @@ impl Root {
             open.widget_confirm_remove = None;
             open.board_widgets = open.saved.widgets.clone();
             open.error = None;
-            open.bio_edit = super::BioEdit::default();
+            open.bio_edit = super::InlineEdit::default();
+            open.name_edit = super::InlineEdit::default();
             let (name, pronouns, bio) =
                 (open.name.clone(), open.pronouns.clone(), open.bio.clone());
             let (saved_pronouns, saved_bio) = (open.saved.pronouns.clone(), open.saved.bio.clone());

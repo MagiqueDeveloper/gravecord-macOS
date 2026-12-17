@@ -1068,11 +1068,11 @@ impl Root {
     }
 
     /// Module 427080 for an event: from an event link (`invite` none, module 484724) or from an invite that carries
-    /// one (`cr`'s `ly` branch, whose Join accepts the invite).
+    /// one (`cr`'s `ly` branch, whose Join accepts the invite; `invite` is its key and the card's channel and message).
     pub(super) fn scheduled_event_card(
         &self,
         event: &dc_state::scheduled_events::ScheduledEvent,
-        invite: Option<String>,
+        invite: Option<(String, Id, Id)>,
         invite_body: Option<&Value>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1127,7 +1127,10 @@ impl Root {
             match decision {
                 EventButton::Join if !member => match &invite {
                     // `onAcceptInstantInvite` of `cr`: the invite is accepted.
-                    Some(key) => this.accept_invite_code(key, guild_id),
+                    Some((key, channel, message)) => {
+                        let context = this.card_accept_context(key, *channel, *message);
+                        this.accept_invite_code(key, guild_id, context)
+                    }
                     // `joinGuild` as a lurker: this client does not lurk, so the link is out of reach.
                     None => this.show_inaccessible_link(false),
                 },

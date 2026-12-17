@@ -128,6 +128,8 @@ pub enum EndReason {
     Unavailable,
     /// No reason given, or one this build does not know.
     Other,
+    /// Windows denied access to our screen. Retrying the socket cannot grant access.
+    CaptureDenied,
     /// Our own connection to it failed or timed out.
     Failed,
 }
@@ -513,6 +515,11 @@ impl Tracker {
             StreamEvent::Connected if self.role == Role::Watch => self.set(StreamStatus::Live),
             StreamEvent::Ended { reason } => self.ended(match reason {
                 DisconnectReason::Requested => EndReason::UserRequested,
+                DisconnectReason::Failed(crate::stream_conn::SCREEN_CAPTURE_DENIED)
+                    if self.role == Role::Send =>
+                {
+                    EndReason::CaptureDenied
+                }
                 _ => EndReason::Failed,
             }),
             _ => None,
@@ -692,6 +699,85 @@ mod tests {
         assert!(rendezvous.expired(now + RENDEZVOUS_TIMEOUT));
         let shown = format!("{:?}", rendezvous.feed(&server).unwrap());
         assert!(!shown.contains("discord.media") && !shown.contains("session"));
+    }
+
+    /// Module 616356 `STREAM_UPDATE` (as `STREAM_CREATE`): `rtcStreams[key].viewerIds = viewer_ids`, which
+    /// `getViewerIds` hands the viewer pile and the picture-in-picture of the stream we send.
+    #[test]
+    fn our_stream_takes_its_viewers_from_stream_update() {
+        let now = Instant::now();
+        let key = StreamKey::parse("guild:1:2:3").unwrap();
+        let mut tracker = Tracker::new(key, Role::Send, 3, "s".into(), now);
+        let gateway = |name: &str, data: Value| parse_dispatch(name, &data).unwrap();
+        tracker.dispatch(
+            &gateway(
+                "STREAM_CREATE",
+                json!({"stream_key": "guild:1:2:3", "rtc_server_id": "900", "viewer_ids": [], "paused": false}),
+            ),
+            now,
+        );
+        tracker.dispatch(
+            &gateway(
+                "STREAM_SERVER_UPDATE",
+                json!({"stream_key": "guild:1:2:3", "endpoint": "x.discord.media", "token": "t"}),
+            ),
+            now,
+        );
+        tracker.connection(&crate::StreamEvent::Live { privacy_code: None });
+        let one = tracker
+            .dispatch(
+                &gateway(
+                    "STREAM_UPDATE",
+                    json!({"stream_key": "guild:1:2:3", "viewer_ids": ["7"], "paused": false}),
+                ),
+                now,
+            )
+            .update
+            .expect("a viewer came: the app hears of it");
+        assert_eq!((one.role, one.status), (Role::Send, StreamStatus::Live));
+        assert_eq!((one.viewers, one.viewer_ids), (1, vec![7]));
+        let three = tracker
+            .dispatch(
+                &gateway(
+                    "STREAM_UPDATE",
+                    json!({"stream_key": "guild:1:2:3", "viewer_ids": ["7", "8", "9"], "paused": false}),
+                ),
+                now,
+            )
+            .update
+            .unwrap();
+        assert_eq!((three.viewers, three.viewer_ids), (3, vec![7, 8, 9]));
+        let same = tracker.dispatch(
+            &gateway(
+                "STREAM_UPDATE",
+                json!({"stream_key": "guild:1:2:3", "viewer_ids": ["7", "8", "9"], "paused": false}),
+            ),
+            now,
+        );
+        assert!(same.update.is_none(), "the same viewers change nothing");
+        let other = tracker.dispatch(
+            &gateway(
+                "STREAM_UPDATE",
+                json!({"stream_key": "guild:1:2:4", "viewer_ids": [], "paused": false}),
+            ),
+            now,
+        );
+        assert!(
+            other.update.is_none(),
+            "another stream's viewers are not ours"
+        );
+        assert_eq!(tracker.current().viewer_ids, vec![7, 8, 9]);
+        let gone = tracker
+            .dispatch(
+                &gateway(
+                    "STREAM_UPDATE",
+                    json!({"stream_key": "guild:1:2:3", "viewer_ids": [], "paused": false}),
+                ),
+                now,
+            )
+            .update
+            .unwrap();
+        assert!(gone.viewer_ids.is_empty());
     }
 
     #[test]
@@ -926,6 +1012,23 @@ mod tests {
             now,
         );
         assert_eq!(tracker.status(), StreamStatus::Ended(EndReason::Other));
+    }
+
+    #[test]
+    fn windows_capture_denial_only_ends_the_local_sender_with_a_permission_error() {
+        let reason = crate::DisconnectReason::Failed(crate::stream_conn::SCREEN_CAPTURE_DENIED);
+        assert!(crate::ended_locally(&reason));
+        let event = crate::StreamEvent::Ended { reason };
+        let key = StreamKey::parse("call:2:3").unwrap();
+        for (role, expected) in [
+            (Role::Send, EndReason::CaptureDenied),
+            (Role::Watch, EndReason::Failed),
+        ] {
+            let mut tracker = Tracker::new(key, role, 9, "s".into(), Instant::now());
+            let first = tracker.connection(&event).unwrap();
+            assert_eq!(first.status, StreamStatus::Ended(expected));
+            assert!(tracker.connection(&event).is_none());
+        }
     }
 
     #[test]

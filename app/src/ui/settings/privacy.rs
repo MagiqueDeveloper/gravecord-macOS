@@ -434,8 +434,8 @@ impl Root {
             return;
         }
         let editor = cx.new(|cx| {
-            let mut editor = crate::editor::Editor::new(crate::ui::editor_style(), cx);
-            editor.set_single_line(true);
+            let mut editor = crate::editor::Editor::search(crate::ui::editor_style(), cx);
+            editor.set_keeps_text(true);
             editor.set_placeholder_message("Search my servers");
             editor
         });

@@ -11,7 +11,8 @@ use super::model::Choice;
 use super::render::{plain_switch, select_field_open};
 use super::voice::{
     KEYBOARD_KEY, MOUSE_BUTTON, RawModifierTrack, WINDOWS, push_recorded_part,
-    release_recorded_part, resolved_modifier_codes, shortcut_down, shortcut_text, windows_code,
+    release_recorded_part, resolved_key_down_parts, resolved_key_up_parts, resolved_modifier_codes,
+    shortcut_down, shortcut_text, windows_code,
 };
 use super::{Page, Root, color, mask_icon};
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
@@ -112,8 +113,14 @@ const ACTIONS: &[(&str, &str, &str)] = &[
         "Toggle overlay interactivity lock.",
     ),
     (OVERLAY_CHAT, "Activate Overlay Chat", ""),
+    (
+        TOGGLE_SCREEN_SHARE,
+        "Toggle Screen Share",
+        "Toggle to start/stop streaming in your current voice channel. Streams can only be started with this keybind if Discord recognizes the game you are currently playing.",
+    ),
 ];
 
+const TOGGLE_SCREEN_SHARE: &str = "TOGGLE_GO_LIVE_STREAMING";
 const INSTANT_SCREEN_SHARE: &str = "INSTANT_SCREEN_SHARE";
 
 /// The label an action's row shows, `Keybind` for one this build does not list.
@@ -334,7 +341,19 @@ fn label_of(action: &str) -> &'static str {
         .copied()
         .chain(plugin_action())
         .find(|(value, ..)| *value == action)
-        .map_or("", |(_, label, _)| label)
+        .map_or("", |(_, label, _)| dc_intl::tr(label))
+}
+
+/// A Push to Talk keybind went down or up: whether any of them is held now. Each one counts apart, so letting go of one
+/// leaves the input open while another is held (`CC` of module 596339 adds and deletes ids in its set and forces the
+/// input while the set is not empty).
+fn talk_held(talking: &mut HashSet<String>, id: &str, down: bool) -> bool {
+    if down {
+        talking.insert(id.to_owned());
+    } else {
+        talking.remove(id);
+    }
+    !talking.is_empty()
 }
 
 /// What a keybind does in this client when it goes down or up.
@@ -346,6 +365,7 @@ pub(in crate::ui) enum Effect {
     ToggleStreamerMode,
     ToggleVoiceChat,
     ToggleCamera,
+    ToggleScreenShare,
     /// `PUSH_TO_TALK` and its priority form: the microphone is open while held.
     Talk(bool),
     /// `PUSH_TO_MUTE`: the microphone is closed while held.
@@ -360,17 +380,19 @@ pub(in crate::ui) enum Effect {
     InstantScreenshare,
 }
 
-/// The decision of `ACTIONS`' callbacks (`U[action]`, module 532624): toggles act on the key going down, holds on
+/// The decision of the keybind actions (`CO` of module 596339, registered with `KEYBINDS_REGISTER_GLOBAL_KEYBIND_ACTIONS`):
+/// a toggle has `keyEvents: {keyup: true, keydown: false}` and acts on the key going up, a hold has both and acts on
 /// both edges, and a hold only counts in the voice mode it is for. None: the keybind is stored and does nothing
-/// here (the overlay and camera actions, which this client has no engine for).
+/// here (the overlay chat action, which this client has no engine for).
 pub(in crate::ui) fn effect(action: &str, down: bool, push_to_talk: bool) -> Option<Effect> {
     match action {
-        "TOGGLE_MUTE" => down.then_some(Effect::ToggleMute),
-        "TOGGLE_DEAFEN" => down.then_some(Effect::ToggleDeafen),
-        "TOGGLE_VOICE_MODE" => down.then_some(Effect::ToggleVoiceMode),
-        "TOGGLE_STREAMER_MODE" => down.then_some(Effect::ToggleStreamerMode),
-        "TOGGLE_VOICE_CHANNEL_CHAT" => down.then_some(Effect::ToggleVoiceChat),
-        "TOGGLE_CAMERA" => down.then_some(Effect::ToggleCamera),
+        "TOGGLE_MUTE" => (!down).then_some(Effect::ToggleMute),
+        "TOGGLE_DEAFEN" => (!down).then_some(Effect::ToggleDeafen),
+        "TOGGLE_VOICE_MODE" => (!down).then_some(Effect::ToggleVoiceMode),
+        "TOGGLE_STREAMER_MODE" => (!down).then_some(Effect::ToggleStreamerMode),
+        "TOGGLE_VOICE_CHANNEL_CHAT" => (!down).then_some(Effect::ToggleVoiceChat),
+        "TOGGLE_CAMERA" => (!down).then_some(Effect::ToggleCamera),
+        TOGGLE_SCREEN_SHARE => (!down).then_some(Effect::ToggleScreenShare),
         "PUSH_TO_TALK" | "PUSH_TO_TALK_PRIORITY" => push_to_talk.then_some(Effect::Talk(down)),
         "PUSH_TO_MUTE" => (!push_to_talk).then_some(Effect::PushToMute(down)),
         OVERLAY_LOCK => (!down).then_some(Effect::ToggleOverlayLock),
@@ -405,11 +427,17 @@ pub(in crate::ui) enum Source {
 /// over the hook's down and up before the window's down of the same press.
 const HANDOFF: Duration = Duration::from_millis(250);
 
-/// Who owns the keybind's press now, and which source ended the last one and when.
+/// Who owns the keybind's press now, which source ended the last one and when, whether the hook holds the keybind
+/// down, and whether the next up of the press is one the hook made up when it stopped ([`Press::synthetic_up`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Press {
     owner: Option<Source>,
     released: Option<(Source, Instant)>,
+    /// The hook's last report for this keybind was a down.
+    hook_down: bool,
+    /// The hook owning the press was stopped or given another shortcut: its up says the keybind is no longer
+    /// registered, not that the keys went up.
+    synthetic_up: bool,
 }
 
 /// One press of a keybind can be reported by both the hook and, while the window is focused, the window's own keys.
@@ -417,6 +445,14 @@ struct Press {
 /// one of the two never reports it. A down from one source shortly after the other ended a press ([`HANDOFF`]) is that
 /// same press arriving late, and does nothing. Returns whether the event acts and the keybind's state afterwards.
 fn claim(press: Press, source: Source, down: bool, now: Instant) -> (bool, Press) {
+    let press = Press {
+        hook_down: if source == Source::Hook {
+            down
+        } else {
+            press.hook_down
+        },
+        ..press
+    };
     if down {
         let late = press
             .released
@@ -428,6 +464,7 @@ fn claim(press: Press, source: Source, down: bool, now: Instant) -> (bool, Press
             true,
             Press {
                 owner: Some(source),
+                synthetic_up: false,
                 ..press
             },
         );
@@ -438,10 +475,124 @@ fn claim(press: Press, source: Source, down: bool, now: Instant) -> (bool, Press
             Press {
                 owner: None,
                 released: Some((source, now)),
+                ..press
             },
         );
     }
     (false, press)
+}
+
+/// What the window losing the focus does to a keybind's press.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Blur {
+    /// The window does not own the press: nothing changes.
+    Keep,
+    /// The hook holds the keys down too: it owns the press from now on and its up ends it.
+    ToHook,
+    /// The hook already saw the keys go up: the press ends now, as a real release.
+    Release,
+    /// No hook watches the keybind, so the release will never be seen: the press ends without a release a toggle
+    /// could act on (a hold still lets go).
+    Cancel,
+}
+
+fn blur(press: Press, hooked: bool) -> Blur {
+    match (press.owner, hooked, press.hook_down) {
+        (Some(Source::Window), true, true) => Blur::ToHook,
+        (Some(Source::Window), true, false) => Blur::Release,
+        (Some(Source::Window), false, _) => Blur::Cancel,
+        _ => Blur::Keep,
+    }
+}
+
+/// Whether an action acts at once on both edges (`keyEvents.keydown && keyEvents.keyup` in module 532624): the holds.
+/// Every other action acts on one edge, [`SUPERSEDE`] later, unless a longer keybind took the press ([`superseded`]).
+fn acts_on_both_edges(action: &str) -> bool {
+    matches!(
+        action,
+        "PUSH_TO_TALK"
+            | "PUSH_TO_TALK_PRIORITY"
+            | "VAD_PRIORITY"
+            | "PUSH_TO_MUTE"
+            | SOUNDBOARD_HOLD
+    )
+}
+
+/// The `setTimeout(..., 10)` of module 532624's keybind callback: how long a one-edge keybind waits before acting,
+/// and how long it then stays in the list the others look at.
+const SUPERSEDE: Duration = Duration::from_millis(10);
+
+/// The check module 532624 runs for a one-edge keybind once [`SUPERSEDE`] has passed: another keybind that fired
+/// meanwhile, whose shortcut is longer and holds every `[type, code]` of this one, takes the press and this one does
+/// nothing (Toggle Mute on F8 stays quiet when Shift+F8 toggles deafen).
+fn superseded(shortcut: &[[u32; 3]], others: &[&[[u32; 3]]]) -> bool {
+    others.iter().any(|other| {
+        shortcut.len() < other.len()
+            && shortcut
+                .iter()
+                .all(|part| other.iter().any(|o| o[0] == part[0] && o[1] == part[1]))
+    })
+}
+
+/// Whether a bind of the default in-window shortcuts (module 775121, `mod+shift+m` for instance) is left out because a
+/// keybind has the same keys: `getRegistrableBinds` drops the binds the keybind list names (`setGetKeybindList`, every
+/// stored keybind) and `validateKeybind` unbinds one when a keybind with its keys is registered, so the keybind alone
+/// acts on them. Sides do not matter (`hasBind` drops `left `/`right `); a keybind with a mouse button, a Windows key
+/// or more than one main key never matches a bind.
+pub(in crate::ui) fn shadows_bind(
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    key: &str,
+    list: &[Keybind],
+) -> bool {
+    let key_code = match key {
+        "plus" => Some(187),
+        "minus" => Some(189),
+        other => windows_code(other),
+    };
+    let Some(key_code) = key_code else {
+        return false;
+    };
+    list.iter().any(|keybind| {
+        let (mut has_ctrl, mut has_alt, mut has_shift) = (false, false, false);
+        let mut mains = Vec::new();
+        for &[kind, code, _] in &keybind.shortcut {
+            if !matches!(kind, KEYBOARD_KEY | dc_hotkey::KEYBOARD_MODIFIER_KEY) {
+                return false;
+            }
+            match code {
+                16 | 160 | 161 => has_shift = true,
+                17 | 162 | 163 => has_ctrl = true,
+                18 | 164 | 165 => has_alt = true,
+                91 | 92 => return false,
+                main => mains.push(main),
+            }
+        }
+        mains == [key_code] && has_ctrl == ctrl && has_alt == alt && has_shift == shift
+    })
+}
+
+/// What module 775121 binds now: its binds leave out the keys of every keybind ([`shadows_bind`]), and none is bound
+/// while it is disabled (the Soundboard Keybind modal). The desktop menu's accelerators are not part of it.
+pub(in crate::ui) struct LayoutBinds {
+    keybinds: Vec<Keybind>,
+    disabled: bool,
+}
+
+impl LayoutBinds {
+    /// Whether a bind of the default shortcuts, declared by module `source`, with these keys acts.
+    pub(in crate::ui) fn bound(
+        &self,
+        source: &str,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        key: &str,
+    ) -> bool {
+        source == "desktop menu"
+            || !(self.disabled || shadows_bind(ctrl, alt, shift, key, &self.keybinds))
+    }
 }
 
 /// The shortcut has Alt in it (either side, or the generic code).
@@ -451,11 +602,9 @@ fn has_alt(shortcut: &[[u32; 3]]) -> bool {
         .any(|&[_, part, _]| matches!(part, 18 | 164 | 165))
 }
 
-/// Whether the focused window keeps a key down from the rest of the window and from Windows. A bound combo with Alt
-/// would otherwise go on as `WM_SYSCHAR`, which `DefWindowProc` turns into a menu mnemonic search (`SC_KEYMENU`) that
-/// beeps when the window has no menu. Only keystrokes that complete a registered keybind with Alt in it are kept;
-/// characters typed with AltGr (which Windows reports as Ctrl+Alt) are text and pass, as do Alt+F4 and Alt+Space,
-/// which stay the system's.
+/// Suppress the menu beep for a bound Alt combo. Also keep a bound
+/// Ctrl+Numpad chord from triggering the default Ctrl+digit navigation.
+/// AltGr text and the two system shortcuts still reach Windows.
 fn window_keeps_key(
     key: &str,
     alt: bool,
@@ -463,17 +612,23 @@ fn window_keeps_key(
     held: &[u32],
     shortcuts: &[Vec<[u32; 3]>],
 ) -> bool {
-    if !alt || altgr_text || matches!(key, "f4" | "space") {
+    if altgr_text || (alt && matches!(key, "f4" | "space")) {
         return false;
     }
-    let Some(code) = windows_code(key) else {
+    // The down handler has just appended the physical key. Resolving again
+    // with an empty history gets the second press wrong when both are down.
+    let Some(code) = super::voice::held_key_code(key, held) else {
         return false;
     };
     shortcuts.iter().any(|shortcut| {
-        shortcut
-            .iter()
-            .any(|&[kind, part, _]| kind == KEYBOARD_KEY && part == code)
-            && has_alt(shortcut)
+        let keypad_ctrl = matches!(code, 96..=111)
+            && shortcut
+                .iter()
+                .any(|&[_, part, _]| matches!(part, 17 | 162 | 163));
+        ((alt && has_alt(shortcut)) || keypad_ctrl)
+            && shortcut
+                .iter()
+                .any(|&[kind, part, _]| kind == KEYBOARD_KEY && part == code)
             && shortcut_down(shortcut, held)
     })
 }
@@ -495,11 +650,16 @@ pub(in crate::ui) struct State {
     select_scroll: gpui::ScrollHandle,
     /// The keybinds whose keys are down in the window right now.
     active: HashSet<String>,
-    hooks: Vec<(String, dc_hotkey::Hook)>,
+    /// The running hooks, with the shortcut each watches.
+    hooks: Vec<(String, Vec<[u32; 3]>, dc_hotkey::Hook)>,
     /// Who reported the press of each keybind, and who ended the last one ([`claim`]).
     presses: HashMap<String, Press>,
+    /// The one-edge keybinds that fired in the last [`SUPERSEDE`]s (`x` of module 532624), oldest first.
+    fired: Vec<String>,
     /// `PUSH_TO_MUTE` is held.
     pub temp_mute: bool,
+    /// The Push to Talk keybinds held down (`held` of `CC` in module 596339).
+    talking: HashSet<String>,
 }
 
 impl State {
@@ -583,12 +743,23 @@ impl Root {
             .filter(|(_, _, shortcut)| dc_hotkey::supports_global_shortcut(shortcut))
             .collect();
         let old = std::mem::take(&mut self.settings_extra.kb.hooks);
-        let mut kept: Vec<(String, dc_hotkey::Hook)> = Vec::new();
-        for (id, hook) in old {
-            match wanted.iter().find(|(wanted_id, ..)| *wanted_id == id) {
-                Some((_, _, shortcut)) => {
+        let mut kept: Vec<(String, Vec<[u32; 3]>, dc_hotkey::Hook)> = Vec::new();
+        for (id, current, hook) in old {
+            let wanted_shortcut = wanted
+                .iter()
+                .find(|(wanted_id, ..)| *wanted_id == id)
+                .map(|(_, _, shortcut)| shortcut.clone());
+            if wanted_shortcut.as_ref() != Some(&current)
+                && let Some(press) = self.settings_extra.kb.presses.get_mut(&id)
+                && press.owner == Some(Source::Hook)
+            {
+                // The up a hook sends for a held keybind as it stops, or as its shortcut changes, is no release.
+                press.synthetic_up = true;
+            }
+            match wanted_shortcut {
+                Some(shortcut) => {
                     hook.set_shortcut(shortcut.clone());
-                    kept.push((id, hook));
+                    kept.push((id, shortcut, hook));
                 }
                 // Stopping lets go of a held keybind (`on_change(false)`).
                 None => hook.stop(),
@@ -596,7 +767,7 @@ impl Root {
         }
         #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         for (id, action, shortcut) in &wanted {
-            if kept.iter().any(|(kept_id, _)| kept_id == id) {
+            if kept.iter().any(|(kept_id, ..)| kept_id == id) {
                 continue;
             }
             let updates = self.updates.clone();
@@ -614,7 +785,7 @@ impl Root {
                     });
                 },
             ) {
-                Ok(hook) => kept.push((id.clone(), hook)),
+                Ok(hook) => kept.push((id.clone(), shortcut.clone(), hook)),
                 Err(error) => tracing::warn!("keybind hook not started: {error}"),
             }
         }
@@ -623,8 +794,9 @@ impl Root {
         self.settings_extra.kb.hooks = kept;
     }
 
-    /// The Soundboard Keybind modal (module 29681), from the soundboard's TIP line: the keybinds are off while it is
-    /// open (`m.A.disable()`).
+    /// The Soundboard Keybind modal (module 29681), from the soundboard's TIP line. While it is open the default
+    /// in-window shortcuts are off (`m.A.disable()`, module 775121, [`LayoutBinds`]); the keybinds stay on, apart from
+    /// while its recorder records.
     pub(in crate::ui) fn open_soundboard_keybind(&mut self) {
         let original = soundboard_hold().map(|keybind| keybind.shortcut);
         self.chat_extra.alert = Some(crate::ui::chat_notices::soundboard_keybind_alert(original));
@@ -638,7 +810,7 @@ impl Root {
             .map(|keybind| shortcut_text(&keybind.shortcut))
     }
 
-    fn soundboard_keybind_open(&self) -> bool {
+    pub(in crate::ui) fn soundboard_keybind_open(&self) -> bool {
         self.chat_extra
             .alert
             .as_ref()
@@ -759,27 +931,117 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let presses = &mut self.settings_extra.kb.presses;
-        let press = presses.get(id).copied().unwrap_or_default();
-        let (acts, press) = claim(press, source, down, Instant::now());
+        let before = presses.get(id).copied().unwrap_or_default();
+        let (acts, mut press) = claim(before, source, down, Instant::now());
+        let synthetic = acts && !down && before.synthetic_up;
+        if acts && !down {
+            press.synthetic_up = false;
+        }
         presses.insert(id.to_owned(), press);
-        if !acts {
-            return;
+        if acts {
+            self.kb_act(id, down, synthetic, cx);
+        }
+    }
+
+    /// The press or release of a keybind that owns it. `synthetic`: the release is a hook stopping, or the window
+    /// losing a press it alone saw, not keys going up.
+    fn kb_act(&mut self, id: &str, down: bool, synthetic: bool, cx: &mut Context<Self>) {
+        // A Push to Talk keybind let go stops counting whatever else applies (deleted meanwhile, the other mode).
+        if !down && self.settings_extra.kb.talking.contains(id) {
+            let any = talk_held(&mut self.settings_extra.kb.talking, id, false);
+            super::voice::set_push_to_talk_held(super::voice::Talk::Keybind, any);
+            self.ptt_held_changed();
         }
         let Some(keybind) = load().into_iter().find(|keybind| keybind.id == id) else {
             return;
         };
-        if !keybind.enabled
-            || self.keybinds_page_visible()
-            || self.voice_is_recording()
-            || self.soundboard_keybind_open()
-        {
+        let holds = acts_on_both_edges(&keybind.action);
+        // Unregistering acts only for a hold that is down (`isPressed` in `j` of module 532624): it lets go.
+        if synthetic && !holds {
+            return;
+        }
+        // While the Keybinds page is on screen every keybind is off (`enableAll(false)` from the custom keybinds
+        // category's `initialize`), and the recorders take every key; a hold already down still lets go.
+        let off = !keybind.enabled || self.keybinds_page_visible() || self.is_recording_shortcut();
+        if off && (down || !holds) {
             return;
         }
         let push_to_talk = self.kb_push_to_talk();
         let Some(effect) = effect(&keybind.action, down, push_to_talk) else {
             return;
         };
-        tracing::info!("keybind {} down={down} -> {effect:?}", keybind.action);
+        if holds {
+            let effect = match effect {
+                Effect::Talk(held) => {
+                    Effect::Talk(talk_held(&mut self.settings_extra.kb.talking, id, held))
+                }
+                other => other,
+            };
+            self.kb_apply(&keybind.action, down, effect, cx);
+            return;
+        }
+        // A one-edge keybind waits, so that a longer keybind fired by the same keys can take the press.
+        self.settings_extra.kb.fired.push(id.to_owned());
+        let id = id.to_owned();
+        let action = keybind.action;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SUPERSEDE).await;
+            let _ = this.update(cx, |this, cx| {
+                this.kb_after_wait(&id, &action, down, effect, cx)
+            });
+        })
+        .detach();
+    }
+
+    /// [`SUPERSEDE`] after a one-edge keybind fired: it acts unless a longer keybind holding its keys fired meanwhile
+    /// ([`superseded`]), and stays among the fired ones for as long again.
+    fn kb_after_wait(
+        &mut self,
+        id: &str,
+        action: &str,
+        down: bool,
+        effect: Effect,
+        cx: &mut Context<Self>,
+    ) {
+        let list = load();
+        let shortcut_of = |id: &str| {
+            list.iter()
+                .find(|keybind| keybind.id == id)
+                .map(|keybind| keybind.shortcut.as_slice())
+        };
+        let taken = shortcut_of(id).is_some_and(|mine| {
+            let others: Vec<&[[u32; 3]]> = self
+                .settings_extra
+                .kb
+                .fired
+                .iter()
+                .filter(|other| *other != id)
+                .filter_map(|other| shortcut_of(other))
+                .collect();
+            superseded(mine, &others)
+        });
+        if taken {
+            self.kb_forget_fired(id);
+            return;
+        }
+        self.kb_apply(action, down, effect, cx);
+        let id = id.to_owned();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SUPERSEDE).await;
+            let _ = this.update(cx, |this, _| this.kb_forget_fired(&id));
+        })
+        .detach();
+    }
+
+    fn kb_forget_fired(&mut self, id: &str) {
+        let fired = &mut self.settings_extra.kb.fired;
+        if let Some(at) = fired.iter().position(|fired| fired == id) {
+            fired.remove(at);
+        }
+    }
+
+    fn kb_apply(&mut self, action: &str, down: bool, effect: Effect, cx: &mut Context<Self>) {
+        tracing::info!("keybind {action} down={down} -> {effect:?}");
         match effect {
             Effect::ToggleMute => self.toggle_self_mute(cx),
             Effect::ToggleDeafen => self.toggle_self_deaf(cx),
@@ -804,8 +1066,8 @@ impl Root {
                 }
             }
             Effect::Talk(held) => {
-                super::voice::set_push_to_talk_held(held);
-                self.ptt_held_changed(held);
+                super::voice::set_push_to_talk_held(super::voice::Talk::Keybind, held);
+                self.ptt_held_changed();
             }
             Effect::PushToMute(held) => {
                 self.settings_extra.kb.temp_mute = held;
@@ -817,6 +1079,7 @@ impl Root {
             Effect::ToggleOverlayLock => self.overlay_toggle_lock(cx),
             Effect::SoundboardHold(down) => self.soundboard_hold_keybind(down, cx),
             Effect::SoundboardToggle => self.soundboard_toggle_keybind(cx),
+            Effect::ToggleScreenShare => self.toggle_screen_share_keybind(cx),
             Effect::InstantScreenshare => self.instant_screenshare_keybind_trigger(cx),
         }
         cx.notify();
@@ -838,24 +1101,16 @@ impl Root {
             } else {
                 self.settings_extra.kb.active.remove(&keybind.id);
             }
-            // With a hook running the hook reports it, with the window's keys included. An Alt combo is reported by
-            // the window too, as a fallback for the focused window (issue #66); `kb_fire` lets the press act once.
-            let hooked = self
-                .settings_extra
-                .kb
-                .hooks
-                .iter()
-                .any(|(hooked, _)| *hooked == keybind.id);
-            if !hooked || has_alt(&keybind.shortcut) {
-                edges.push((keybind.id.clone(), down));
-            }
+            // The focused window reports every keybind it sees, hooked or not, so a keybind works in the focused
+            // window whether or not the hook reports it there; [`claim`] folds the two reports into one press.
+            edges.push((keybind.id.clone(), down));
         }
         for (id, down) in edges {
             self.kb_fire(&id, down, Source::Window, cx);
         }
     }
 
-    /// Whether a key down in the focused window completes a registered keybind with Alt in it, and so is kept from
+    /// Whether this Alt or Ctrl+Numpad chord completes a keybind and should be kept from
     /// the rest of the window and from Windows ([`window_keeps_key`]). `altgr_text` is gpui's
     /// `prefer_character_input`: the modifiers held change the character the key types.
     pub(in crate::ui) fn kb_window_keeps(
@@ -863,37 +1118,80 @@ impl Root {
         keystroke: &gpui::Keystroke,
         altgr_text: bool,
     ) -> bool {
-        // While a shortcut is recorded the recorder takes every key itself.
-        if self.settings_extra.kb.recording.is_some() || self.voice_is_recording() {
+        let alt = keystroke.modifiers.alt;
+        let ctrl = keystroke.modifiers.control;
+        if altgr_text || !(alt || ctrl) || self.is_recording_shortcut() {
             return false;
         }
-        let shortcuts: Vec<Vec<[u32; 3]>> = load()
-            .into_iter()
-            .filter(registered)
-            .map(|keybind| keybind.shortcut)
-            .collect();
-        window_keeps_key(
-            &keystroke.key,
-            keystroke.modifiers.alt,
-            altgr_text,
-            &self.kb_held(),
-            &shortcuts,
-        )
+        let held = self.kb_held();
+        let keypad = ctrl
+            && matches!(
+                super::voice::held_key_code(&keystroke.key, &held),
+                Some(96..=111)
+            );
+        if !alt && !keypad {
+            return false;
+        }
+        let mut shortcuts = Vec::new();
+        shortcuts.extend(load().into_iter().filter(registered).map(|k| k.shortcut));
+        // The clip and push-to-talk settings live outside the custom list.
+        #[cfg(windows)]
+        if keypad {
+            for binding in [self.hooked_clip_shortcut(), self.active_ptt_shortcut()]
+                .into_iter()
+                .flatten()
+            {
+                shortcuts.push(binding.to_vec());
+            }
+        }
+        window_keeps_key(&keystroke.key, alt, altgr_text, &held, &shortcuts)
     }
 
-    /// The window lost the focus: the keys it saw go no further, so a press only it reported ends now; the hook's own
-    /// presses go on until the hook sees their release.
+    /// The window lost the focus and its keys go no further: a press only it reported is handed to the hook when the
+    /// hook holds the keys too, ends as a release when the hook already saw them go up, and ends without a release
+    /// when no hook watches the keybind ([`blur`]). The hook's own presses go on until the hook sees their release.
     pub(in crate::ui) fn kb_window_blur(&mut self, cx: &mut Context<Self>) {
-        let owned: Vec<String> = self
+        let outcomes: Vec<(String, Blur)> = self
             .settings_extra
             .kb
             .presses
             .iter()
-            .filter(|(_, press)| press.owner == Some(Source::Window))
-            .map(|(id, _)| id.clone())
+            .map(|(id, press)| (id.clone(), blur(*press, self.kb_hooked(id))))
+            .filter(|(_, outcome)| *outcome != Blur::Keep)
             .collect();
-        for id in owned {
-            self.kb_fire(&id, false, Source::Window, cx);
+        for (id, outcome) in outcomes {
+            match outcome {
+                Blur::Keep => {}
+                Blur::ToHook => {
+                    if let Some(press) = self.settings_extra.kb.presses.get_mut(&id) {
+                        press.owner = Some(Source::Hook);
+                    }
+                }
+                Blur::Release => self.kb_fire(&id, false, Source::Window, cx),
+                Blur::Cancel => {
+                    if let Some(press) = self.settings_extra.kb.presses.get_mut(&id) {
+                        press.synthetic_up = true;
+                    }
+                    self.kb_fire(&id, false, Source::Window, cx);
+                }
+            }
+        }
+    }
+
+    /// Whether a hook watches the keybind.
+    fn kb_hooked(&self, id: &str) -> bool {
+        self.settings_extra
+            .kb
+            .hooks
+            .iter()
+            .any(|(hooked, ..)| hooked == id)
+    }
+
+    /// What module 775121 binds now, for the window's own shortcuts.
+    pub(in crate::ui) fn kb_layout_binds(&self) -> LayoutBinds {
+        LayoutBinds {
+            keybinds: load(),
+            disabled: self.soundboard_keybind_open(),
         }
     }
 
@@ -917,7 +1215,9 @@ impl Root {
         }
         if keystroke.key == "escape" {
             self.kb_stop_recording();
-        } else if let Some(code) = windows_code(&keystroke.key) {
+        } else if let Some(code) =
+            resolved_key_down_parts(&keystroke.key, &self.settings_extra.kb.held)
+        {
             if self.has_modifier_record_tap() {
                 for modifier in current_mods {
                     self.kb_record_part(KEYBOARD_KEY, modifier, cx);
@@ -930,7 +1230,10 @@ impl Root {
     }
 
     pub(in crate::ui) fn kb_key_up(&mut self, keystroke: &gpui::Keystroke) {
-        if let Some(code) = windows_code(&keystroke.key) {
+        if self.settings_extra.kb.held.is_empty() {
+            return;
+        }
+        if let Some(code) = resolved_key_up_parts(&keystroke.key, &self.settings_extra.kb.held) {
             self.kb_release(KEYBOARD_KEY, code);
         }
     }
@@ -1271,7 +1574,7 @@ impl Root {
             .into_any_element()
     }
 
-    /// The action list of one row: the field and, open, the 13 options of `ACTIONS`.
+    /// The action list of one row: the field and, open, the options of `ACTIONS`.
     fn kb_select(&self, keybind: &Keybind, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let open = self.setting_choices.get(SELECT_OPEN) == Some(&Choice::On(true))
             && self.settings_extra.kb.select_for == keybind.id;
@@ -1784,9 +2087,21 @@ mod tests {
     }
 
     #[test]
-    fn toggles_act_on_the_press_and_holds_on_both_edges() {
-        assert_eq!(effect("TOGGLE_MUTE", true, false), Some(Effect::ToggleMute));
-        assert_eq!(effect("TOGGLE_MUTE", false, false), None);
+    fn toggles_act_on_the_release_and_holds_on_both_edges() {
+        // `keyEvents: {keyup: true, keydown: false}` for every toggle of module 596339.
+        for (action, toggle) in [
+            ("TOGGLE_MUTE", Effect::ToggleMute),
+            ("TOGGLE_DEAFEN", Effect::ToggleDeafen),
+            ("TOGGLE_VOICE_MODE", Effect::ToggleVoiceMode),
+            ("TOGGLE_STREAMER_MODE", Effect::ToggleStreamerMode),
+            ("TOGGLE_VOICE_CHANNEL_CHAT", Effect::ToggleVoiceChat),
+            ("TOGGLE_CAMERA", Effect::ToggleCamera),
+            (TOGGLE_SCREEN_SHARE, Effect::ToggleScreenShare),
+        ] {
+            assert_eq!(effect(action, true, false), None, "{action}");
+            assert_eq!(effect(action, false, false), Some(toggle), "{action}");
+            assert!(!acts_on_both_edges(action), "{action}");
+        }
         assert_eq!(effect("PUSH_TO_TALK", true, true), Some(Effect::Talk(true)));
         assert_eq!(
             effect("PUSH_TO_TALK", false, true),
@@ -1799,9 +2114,250 @@ mod tests {
             Some(Effect::PushToMute(true))
         );
         assert_eq!(effect("PUSH_TO_MUTE", true, true), None);
-        assert_eq!(effect("TOGGLE_CAMERA", true, false), Some(Effect::ToggleCamera));
-        assert_eq!(effect("TOGGLE_CAMERA", false, false), None);
+        for hold in [
+            "PUSH_TO_TALK",
+            "PUSH_TO_TALK_PRIORITY",
+            "VAD_PRIORITY",
+            "PUSH_TO_MUTE",
+            SOUNDBOARD_HOLD,
+        ] {
+            assert!(acts_on_both_edges(hold), "{hold}");
+        }
         assert_eq!(effect("UNASSIGNED", true, false), None);
+        assert_eq!(effect("UNASSIGNED", false, false), None);
+    }
+
+    /// Toggle Deafen pressed twice by the hook alone (the window in the background, or focused without Alt) deafens
+    /// and then undeafens: each press acts once, on its release.
+    #[test]
+    fn each_press_of_a_toggle_acts_once_on_its_release() {
+        let t = Instant::now();
+        let mut press = Press::default();
+        let mut toggles = 0;
+        for n in 0..2u64 {
+            let at = t + Duration::from_millis(400 * n);
+            let (acts, next) = claim(press, Source::Hook, true, at);
+            assert!(acts);
+            assert_eq!(effect("TOGGLE_DEAFEN", true, false), None);
+            let (acts, next) = claim(next, Source::Hook, false, at + Duration::from_millis(80));
+            assert!(acts);
+            if effect("TOGGLE_DEAFEN", false, false) == Some(Effect::ToggleDeafen) {
+                toggles += 1;
+            }
+            press = next;
+        }
+        assert_eq!(toggles, 2, "the second press undeafens");
+        assert_eq!(press.owner, None);
+        assert!(!press.hook_down);
+    }
+
+    #[test]
+    fn a_longer_keybind_fired_by_the_same_keys_takes_the_press() {
+        const SHIFT: u32 = 160;
+        const F8: u32 = 119;
+        let mute: &[[u32; 3]] = &[[0, F8, 1]];
+        let deafen: &[[u32; 3]] = &[[0, SHIFT, 1], [0, F8, 1]];
+        // Shift+F8 also completes F8: the shorter keybind gives way, the longer one acts.
+        assert!(superseded(mute, &[deafen]));
+        assert!(!superseded(deafen, &[mute]));
+        // Alone, or beside an unrelated keybind, a keybind acts.
+        assert!(!superseded(mute, &[]));
+        assert!(!superseded(mute, &[&[[0, SHIFT, 1], [0, 120, 1]]]));
+        // Equal keys are not longer; the platform field does not count, the device type does.
+        assert!(!superseded(mute, &[&[[0, F8, 1]]]));
+        assert!(superseded(mute, &[&[[0, F8, 0], [0, SHIFT, 0]]]));
+        assert!(!superseded(mute, &[&[[1, F8, 1], [0, SHIFT, 1]]]));
+    }
+
+    #[test]
+    fn a_hook_stopping_mid_press_is_no_release() {
+        let t = Instant::now();
+        let (_, mut press) = claim(Press::default(), Source::Hook, true, t);
+        // `kb_sync_hooks` marks it as the hook stops (a recorder starts, the keybind is edited).
+        press.synthetic_up = true;
+        let (acts, press) = claim(press, Source::Hook, false, t);
+        assert!(acts, "the owner's up still ends the press");
+        assert!(press.synthetic_up, "kb_fire reads the flag, then clears it");
+        // A new press starts clean.
+        let (acts, press) = claim(
+            Press {
+                owner: None,
+                ..press
+            },
+            Source::Hook,
+            true,
+            t + Duration::from_secs(1),
+        );
+        assert!(acts);
+        assert!(!press.synthetic_up);
+    }
+
+    #[test]
+    fn a_bound_keypad_chord_keeps_its_own_digit_without_shadowing_navigation() {
+        let alt = vec![vec![[0, ALT, 1], [0, 99, 1]]];
+        assert!(window_keeps_key("3", true, false, &[ALT, 99], &alt));
+        assert!(!window_keeps_key("3", true, false, &[ALT, 51], &alt));
+        assert!(!window_keeps_key("3", true, false, &[ALT, 99, 51], &alt));
+        assert!(window_keeps_key("3", true, false, &[ALT, 51, 99], &alt));
+        let mut numpad = keybind("0", "TOGGLE_MUTE", false);
+        numpad.shortcut = vec![[0, CTRL, 1], [0, 99, 1]];
+        let bound = vec![numpad.shortcut.clone()];
+        assert!(!shadows_bind(true, false, false, "3", &[numpad]));
+        assert!(window_keeps_key("3", false, false, &[CTRL, 99], &bound));
+        assert!(!window_keeps_key("3", false, false, &[CTRL, 51], &bound));
+        assert!(!window_keeps_key("3", false, false, &[CTRL, 99], &[]));
+        assert!(!window_keeps_key("3", true, true, &[CTRL, ALT, 99], &bound));
+        assert!(!window_keeps_key(
+            "3",
+            false,
+            false,
+            &[99],
+            &[vec![[0, 99, 1]]]
+        ));
+    }
+
+    #[test]
+    fn the_hook_tracks_its_own_keys_whoever_owns_the_press() {
+        let t = Instant::now();
+        let (_, press) = claim(Press::default(), Source::Window, true, t);
+        assert!(!press.hook_down);
+        let (acts, press) = claim(press, Source::Hook, true, t);
+        assert!(!acts);
+        assert!(
+            press.hook_down,
+            "the hook holds the keys although the window owns the press"
+        );
+        let (_, press) = claim(press, Source::Hook, false, t);
+        assert!(!press.hook_down);
+        assert_eq!(press.owner, Some(Source::Window));
+    }
+
+    #[test]
+    fn blurring_hands_a_window_press_over_or_ends_it() {
+        let t = Instant::now();
+        let (_, window_only) = claim(Press::default(), Source::Window, true, t);
+        let (_, both) = claim(window_only, Source::Hook, true, t);
+        let (_, hook_released) = claim(both, Source::Hook, false, t);
+        // The hook still holds the keys: it reports the release later.
+        assert_eq!(blur(both, true), Blur::ToHook);
+        // The hook saw the keys go up first: the press ends as a release now.
+        assert_eq!(blur(hook_released, true), Blur::Release);
+        // Nothing will ever report the release.
+        assert_eq!(blur(window_only, false), Blur::Cancel);
+        // Presses the window does not own are the hook's.
+        let (_, hook_owned) = claim(Press::default(), Source::Hook, true, t);
+        assert_eq!(blur(hook_owned, true), Blur::Keep);
+        assert_eq!(blur(Press::default(), true), Blur::Keep);
+        // Handed over, the hook's up ends the press once and the window's later up does nothing.
+        let handed = Press {
+            owner: Some(Source::Hook),
+            ..both
+        };
+        let (acts, handed) = claim(handed, Source::Window, false, t);
+        assert!(!acts);
+        let (acts, handed) = claim(handed, Source::Hook, false, t);
+        assert!(acts);
+        assert_eq!(handed.owner, None);
+    }
+
+    /// Two Push to Talk keybinds held: letting go of one keeps the input open until the other goes up too.
+    #[test]
+    fn push_to_talk_stays_held_while_any_keybind_is() {
+        let mut talking = HashSet::new();
+        assert!(talk_held(&mut talking, "1", true));
+        assert!(talk_held(&mut talking, "2", true));
+        assert!(talk_held(&mut talking, "1", false));
+        assert!(!talk_held(&mut talking, "2", false));
+        assert!(
+            !talk_held(&mut talking, "2", false),
+            "a second up changes nothing"
+        );
+    }
+
+    /// Focused, a Ctrl+M toggle is reported by the hook and by the window, in either order and with either one's
+    /// release coming first: the press acts once on its down and once on its up, so the toggle fires once.
+    #[test]
+    fn a_focused_press_reported_twice_toggles_once() {
+        let t = Instant::now();
+        let (hook, window) = (Source::Hook, Source::Window);
+        let orders = [
+            [(hook, true), (window, true), (window, false), (hook, false)],
+            [(window, true), (hook, true), (hook, false), (window, false)],
+            [(hook, true), (hook, false), (window, true), (window, false)],
+            [(window, true), (window, false), (hook, true), (hook, false)],
+        ];
+        for order in orders {
+            let mut press = Press::default();
+            let mut toggles = 0;
+            for (source, down) in order {
+                let (acts, next) = claim(press, source, down, t);
+                if acts && effect("TOGGLE_MUTE", down, false).is_some() {
+                    toggles += 1;
+                }
+                press = next;
+            }
+            assert_eq!(toggles, 1, "{order:?}");
+            assert_eq!(press.owner, None, "{order:?}");
+        }
+    }
+
+    /// The default in-window Toggle Mute (`mod+shift+m`, module 14214) and a Toggle Mute keybind on Ctrl+Shift+M
+    /// would both toggle on one press while the window is focused, undoing each other.
+    #[test]
+    fn a_keybind_on_a_default_shortcut_takes_its_keys() {
+        const SHIFT: u32 = 160;
+        let mut ctrl_shift_m = keybind("0", "TOGGLE_MUTE", false);
+        ctrl_shift_m.shortcut = vec![[0, CTRL, 1], [0, SHIFT, 1], [0, M, 1]];
+        let list = vec![ctrl_shift_m.clone()];
+        assert!(shadows_bind(true, false, true, "m", &list));
+        // Right-hand modifiers and the generic codes are the same keys (`hasBind` drops the side).
+        let mut right = ctrl_shift_m.clone();
+        right.shortcut = vec![[0, 163, 1], [0, 161, 1], [0, M, 1]];
+        assert!(shadows_bind(true, false, true, "m", &[right]));
+        let mut generic = ctrl_shift_m.clone();
+        generic.shortcut = vec![[0, 17, 1], [2, 16, 1], [0, M, 1]];
+        assert!(shadows_bind(true, false, true, "m", &[generic]));
+        // Other keys, more or fewer modifiers, a Windows key or a mouse button leave the bind alone.
+        assert!(!shadows_bind(true, false, true, "d", &list));
+        assert!(!shadows_bind(true, false, false, "m", &list));
+        assert!(!shadows_bind(true, true, true, "m", &list));
+        let mut with_win = ctrl_shift_m.clone();
+        with_win.shortcut.push([0, 91, 1]);
+        assert!(!shadows_bind(true, false, true, "m", &[with_win]));
+        let mut with_mouse = ctrl_shift_m.clone();
+        with_mouse.shortcut.push([MOUSE_BUTTON, 3, 1]);
+        assert!(!shadows_bind(true, false, true, "m", &[with_mouse]));
+        assert!(!shadows_bind(true, false, true, "m", &[]));
+        // `setGetKeybindList` names every stored keybind, a disabled one too.
+        let mut disabled = ctrl_shift_m;
+        disabled.enabled = false;
+        assert!(shadows_bind(true, false, true, "m", &[disabled]));
+        // The plus bind is the equals key.
+        let mut ctrl_equals = keybind("1", "TOGGLE_DEAFEN", false);
+        ctrl_equals.shortcut = vec![[0, CTRL, 1], [0, 187, 1]];
+        assert!(shadows_bind(true, false, false, "plus", &[ctrl_equals]));
+    }
+
+    #[test]
+    fn the_default_shortcuts_skip_shadowed_binds_and_go_quiet_while_disabled() {
+        const SHIFT: u32 = 160;
+        let mut deafen = keybind("0", "TOGGLE_DEAFEN", false);
+        deafen.shortcut = vec![[0, CTRL, 1], [0, SHIFT, 1], [0, 68, 1]];
+        let layout = LayoutBinds {
+            keybinds: vec![deafen],
+            disabled: false,
+        };
+        assert!(!layout.bound("14214", true, false, true, "d"));
+        assert!(layout.bound("14214", true, false, true, "m"));
+        // The desktop menu's accelerators are not module 775121's.
+        let mut reload = keybind("1", "TOGGLE_MUTE", false);
+        reload.shortcut = vec![[0, CTRL, 1], [0, 82, 1]];
+        let layout = LayoutBinds {
+            keybinds: vec![reload],
+            disabled: true,
+        };
+        assert!(layout.bound("desktop menu", true, false, false, "r"));
+        assert!(!layout.bound("14214", true, false, true, "m"), "disabled");
     }
 
     #[test]
@@ -1818,12 +2374,37 @@ mod tests {
     }
 
     #[test]
-    fn the_action_list_is_the_captured_one() {
+    fn toggle_screen_share_can_be_assigned_and_is_not_an_instant_share_plugin_bind() {
+        let mut bind = keybind("21", TOGGLE_SCREEN_SHARE, false);
+        let loaded = parse(&to_json(std::slice::from_ref(&bind)));
+        assert_eq!(loaded, std::slice::from_ref(&bind));
+        assert!(registered(&bind));
+        assert!(bound_system_wide(&bind));
+        assert_ne!(bind.action, INSTANT_SCREEN_SHARE);
+        assert_eq!(effect(&bind.action, true, true), None);
+        assert_eq!(
+            effect(&bind.action, false, true),
+            Some(Effect::ToggleScreenShare)
+        );
+        bind.enabled = false;
+        assert!(!registered(&bind));
+        bind.enabled = true;
+        bind.shortcut.clear();
+        assert!(!registered(&bind));
+    }
+
+    #[test]
+    fn the_action_list_includes_the_native_share_toggle() {
         let labels: Vec<&str> = ACTIONS.iter().map(|(_, label, _)| *label).collect();
-        assert_eq!(labels.len(), 13);
+        assert_eq!(labels.len(), 14);
         assert_eq!(labels[0], "Unassigned");
         assert_eq!(labels[7], "Toggle VAD");
         assert_eq!(labels[12], "Activate Overlay Chat");
+        assert_eq!(labels[13], "Toggle Screen Share");
+        assert_eq!(
+            label_of(TOGGLE_SCREEN_SHARE),
+            action_label(TOGGLE_SCREEN_SHARE)
+        );
     }
 
     #[test]

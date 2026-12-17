@@ -12,6 +12,71 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// The keybind can start a stream without a picker only for the same
+/// foreground game window in the same voice session. Enumeration is async.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ShareGame {
+    guild: Id,
+    channel: Id,
+    session: String,
+    application: Id,
+    pid: u32,
+    window: u64,
+    started_at: Option<u64>,
+}
+
+fn detected_game(game: &dc_state::running_games::Game, foreground: u32) -> Option<Id> {
+    if foreground == 0
+        || game.pid != Some(foreground)
+        || game.hidden
+        || game.is_launcher
+        || game.add
+    {
+        return None;
+    }
+    game.id.as_ref()?.parse().ok().filter(|id| *id != 0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GameShortcut {
+    Cancel,
+    Picker,
+    Start,
+}
+
+impl ShareGame {
+    fn resolve(&self, current: Option<&Self>, source: Option<SourceId>) -> GameShortcut {
+        if current != Some(self) {
+            GameShortcut::Cancel
+        } else if source == Some(SourceId::Window(self.window)) {
+            GameShortcut::Start
+        } else {
+            GameShortcut::Picker
+        }
+    }
+}
+
+#[cfg(all(windows, not(feature = "capture")))]
+fn foreground_game_window() -> Option<(u32, u64)> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    // SAFETY: both functions query a borrowed window handle. The output pointer
+    // is valid for the duration of GetWindowThreadProcessId.
+    unsafe {
+        let window = GetForegroundWindow();
+        if window.0.is_null() {
+            return None;
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(window, Some(&mut pid));
+        (pid != 0).then_some((pid, window.0 as usize as u64))
+    }
+}
+
+#[cfg(any(not(windows), feature = "capture"))]
+fn foreground_game_window() -> Option<(u32, u64)> {
+    None
+}
+
 pub(super) struct GameShare {
     pub name: String,
     pub application_id: Option<String>,
@@ -95,7 +160,50 @@ impl Root {
             .is_none_or(|call| self.game_stream_destination(call.guild, call.channel, false))
     }
 
+    fn current_share_game(&self) -> Option<ShareGame> {
+        let call = self.call.as_ref().filter(|call| call.connected)?;
+        let game = self.panel_running_game()?;
+        let (pid, window) = foreground_game_window()?;
+        Some(ShareGame {
+            guild: call.guild,
+            channel: call.channel,
+            session: self.stream_identity()?.1,
+            application: detected_game(&game, pid)?,
+            window,
+            pid,
+            started_at: game.start,
+        })
+    }
+
+    /// Module 596339, TOGGLE_GO_LIVE_STREAMING. Source enumeration runs
+    /// asynchronously. A new voice session or foreground game cancels it.
+    pub(super) fn go_live_from_keybind(&mut self, cx: &mut Context<Self>) {
+        if let Some(game) = self.current_share_game() {
+            self.prepare_game_share(None, Some(game), cx);
+        } else {
+            self.open_go_live_from_keybind(cx);
+        }
+    }
+
+    fn open_go_live_from_keybind(&mut self, cx: &mut Context<Self>) {
+        self.open_go_live(cx);
+        if self.go_live.is_some() && !crate::storage::is_capture_run() {
+            let _ = self
+                .updates
+                .send(crate::net::Update::Tray(crate::tray::Action::Show));
+        }
+    }
+
     pub(super) fn open_game_share(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prepare_game_share(Some(window), None, cx);
+    }
+
+    fn prepare_game_share(
+        &mut self,
+        window: Option<&mut Window>,
+        hotkey_game: Option<ShareGame>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(game) = self.panel_running_game() else {
             return;
         };
@@ -107,8 +215,7 @@ impl Root {
         }
         let choose_channel = self.call.is_none();
         let search = cx.new(|cx| {
-            let mut editor = Editor::new(editor_style(), cx);
-            editor.set_single_line(true);
+            let mut editor = Editor::search(editor_style(), cx);
             editor.set_placeholder_message(dc_intl::t!("3jvv+6"));
             editor
         });
@@ -129,7 +236,7 @@ impl Root {
             }
             cx.notify();
         });
-        if choose_channel {
+        if choose_channel && let Some(window) = window {
             window.focus(&search.read(cx).focus_handle(cx), cx);
         }
         self.go_live_generation += 1;
@@ -155,20 +262,55 @@ impl Root {
                 .spawn(async move { game_source(pid, name) })
                 .await;
             let _ = root.update(cx, |root, cx| {
-                let Some(state) = root
+                if root
                     .go_live
-                    .as_mut()
-                    .filter(|state| state.generation == generation)
-                else {
+                    .as_ref()
+                    .is_none_or(|state| state.generation != generation)
+                {
+                    return;
+                }
+                if let Some(expected) = &hotkey_game {
+                    let current = root
+                        .current_share_game()
+                        .filter(|_| root.game_stream_allowed() && !root.own_stream_active());
+                    match expected.resolve(current.as_ref(), result.as_ref().map(|(src, _)| src.id))
+                    {
+                        GameShortcut::Start => {}
+                        GameShortcut::Cancel => {
+                            root.close_go_live(cx);
+                            return;
+                        }
+                        GameShortcut::Picker => {
+                            root.close_go_live(cx);
+                            root.open_go_live_from_keybind(cx);
+                            return;
+                        }
+                    }
+                }
+                let Some(state) = root.go_live.as_mut() else {
                     return;
                 };
                 state.fetching = false;
                 if let Some((source, preview)) = result {
                     let game = state.game.as_mut().unwrap();
                     game.source = Some(source);
-                    game.preview = preview.as_ref().and_then(super::video_tiles::render_image);
+                    if let Some(expected) = &hotkey_game {
+                        game.pending_channel = Some((expected.guild, expected.channel));
+                    } else {
+                        game.preview = preview.as_ref().and_then(super::video_tiles::render_image);
+                    }
                 }
                 root.game_share_pending(cx);
+                if hotkey_game.is_some()
+                    && root
+                        .go_live
+                        .as_ref()
+                        .is_some_and(|state| state.generation == generation)
+                {
+                    // An unavailable source or preset must not arm a later auto-start.
+                    root.close_go_live(cx);
+                    root.open_go_live_from_keybind(cx);
+                }
                 cx.notify();
             });
         })
@@ -328,6 +470,8 @@ impl Root {
             .as_ref()
             .and_then(super::video_tiles::render_image);
         let started = super::voice_video::Started {
+            #[cfg(target_os = "linux")]
+            _pick: None,
             name: game.name.clone(),
             info: source,
             quality: (resolution_used, fps_used),
@@ -532,5 +676,112 @@ impl Root {
                 .child(body)
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GameShortcut, ShareGame, SourceId, detected_game};
+    use dc_state::running_games::Game;
+
+    #[test]
+    fn a_shortcut_may_only_start_a_recognized_foreground_game() {
+        let game = Game {
+            pid: Some(71),
+            id: Some("105".to_owned()),
+            ..Game::default()
+        };
+        assert_eq!(detected_game(&game, 71), Some(105));
+        assert_eq!(detected_game(&game, 0), None);
+        assert_eq!(detected_game(&game, 73), None);
+        for other in [
+            Game {
+                is_launcher: true,
+                ..game.clone()
+            },
+            Game {
+                hidden: true,
+                ..game.clone()
+            },
+            Game {
+                add: true,
+                ..game.clone()
+            },
+            Game {
+                id: None,
+                ..game.clone()
+            },
+            Game {
+                id: Some("0".into()),
+                ..game.clone()
+            },
+            Game { pid: None, ..game },
+        ] {
+            assert_eq!(detected_game(&other, 71), None);
+        }
+    }
+
+    #[test]
+    fn a_delayed_window_lookup_cannot_share_a_different_source_or_call() {
+        let original = ShareGame {
+            guild: 10,
+            channel: 20,
+            session: "call".into(),
+            application: 30,
+            pid: 40,
+            window: 50,
+            started_at: Some(60),
+        };
+        let window = Some(SourceId::Window(original.window));
+        assert_eq!(
+            original.resolve(Some(&original), window),
+            GameShortcut::Start
+        );
+        for source in [
+            None,
+            Some(SourceId::Window(51)),
+            Some(SourceId::Display(50)),
+        ] {
+            assert_eq!(
+                original.resolve(Some(&original), source),
+                GameShortcut::Picker
+            );
+        }
+        assert_eq!(original.resolve(None, window), GameShortcut::Cancel);
+        for changed in [
+            ShareGame {
+                guild: 11,
+                ..original.clone()
+            },
+            ShareGame {
+                channel: 21,
+                ..original.clone()
+            },
+            ShareGame {
+                session: "new".into(),
+                ..original.clone()
+            },
+            ShareGame {
+                application: 31,
+                ..original.clone()
+            },
+            ShareGame {
+                pid: 41,
+                ..original.clone()
+            },
+            ShareGame {
+                window: 51,
+                ..original.clone()
+            },
+            ShareGame {
+                started_at: Some(61),
+                ..original.clone()
+            },
+        ] {
+            assert_eq!(
+                original.resolve(Some(&changed), window),
+                GameShortcut::Cancel
+            );
+        }
     }
 }

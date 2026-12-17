@@ -339,7 +339,7 @@ impl Root {
             style.size = 16.;
             style.line_height = 22.;
             let mut editor = Editor::new(style, cx);
-            editor.set_single_line(true);
+            editor.set_scrolling_single_line();
             editor.set_reports_all_edits(true);
             editor.set_text("1");
             editor
@@ -922,7 +922,13 @@ impl Root {
                                                 .border_color(color("--input-border-active")),
                                         )
                                     })
-                                    .children(open.field.clone()),
+                                    .children(open.field.clone().map(|field| {
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .overflow_hidden()
+                                            .child(field)
+                                    })),
                             )
                             .child(plus),
                     )

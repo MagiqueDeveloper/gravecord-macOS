@@ -677,7 +677,26 @@ pub(super) struct State {
     pub scroll: gpui::ScrollHandle,
 }
 
+impl Drop for State {
+    fn drop(&mut self) {
+        self.cancel_pick();
+    }
+}
+
 impl State {
+    fn cancel_pick(&mut self) {
+        self.pick_cancel.store(true, Ordering::Release);
+        if let Step::Chosen(source) = std::mem::take(&mut self.step) {
+            screen::discard_pick(source.id);
+        }
+    }
+
+    fn shows_preview(&self, generation: u64, id: SourceId) -> bool {
+        self.generation == generation
+            && !self.pick_cancel.load(Ordering::Acquire)
+            && matches!(&self.step, Step::Chosen(source) if source.id == id)
+    }
+
     pub(super) fn new(generation: u64, account: Account) -> Self {
         Self {
             game: None,
@@ -1067,7 +1086,7 @@ impl Root {
             })
             .map(|guild| guild.premium_tier);
         Account {
-            premium: self.premium_wire(),
+            premium: self.account_premium_wire(),
             guild_tier,
             stream_quality_bypass: super::plugin_hooks::fake_nitro_stream_quality(),
         }
@@ -1098,15 +1117,11 @@ impl Root {
 
     /// Closes the picker and releases its cached preview and thumbnail images.
     pub(super) fn close_go_live(&mut self, cx: &mut Context<Self>) {
-        if let Some(state) = self.go_live.take() {
-            state.pick_cancel.store(true, Ordering::Release);
-            if matches!(state.step, Step::Chosen(_)) && self.own_started().is_none() {
-                screen::forget_pick();
-            }
-            if let Some(preview) = state.preview {
+        if let Some(mut state) = self.go_live.take() {
+            if let Some(preview) = state.preview.take() {
                 cx.drop_image(preview, None);
             }
-            if let Some(preview) = state.game.and_then(|game| game.preview) {
+            if let Some(preview) = state.game.take().and_then(|game| game.preview) {
                 cx.drop_image(preview, None);
             }
         }
@@ -1119,7 +1134,10 @@ impl Root {
         let Some(state) = self.go_live.as_mut() else {
             return;
         };
-        state.pick_cancel.store(true, Ordering::Release);
+        state.cancel_pick();
+        if let Some(image) = state.preview.take() {
+            cx.drop_image(image, None);
+        }
         let cancel = Arc::new(AtomicBool::new(false));
         state.pick_cancel = cancel.clone();
         state.step = Step::Picking { window };
@@ -1141,38 +1159,47 @@ impl Root {
                     async move { screen::pick(window, &cancel) }
                 })
                 .await;
-            let _ = this.update(cx, |root, cx| {
-                let Some(state) = root.go_live.as_mut().filter(|state| {
-                    state.generation == generation && Arc::ptr_eq(&state.pick_cancel, &cancel)
-                }) else {
-                    return;
-                };
-                match picked {
-                    Ok(id) => {
-                        let (width, height) = size.unwrap_or((1920, 1080));
-                        state.step = Step::Chosen(Source {
-                            id,
-                            name: if window {
-                                "Window".to_owned()
-                            } else {
-                                dc_intl::tr("Entire Screen").to_owned()
-                            },
-                            width,
-                            height,
-                            refresh_hz: 0,
-                            icon: None,
-                        });
-                        root.go_live_preview(generation, id, cx);
-                    }
-                    Err(error) => {
-                        state.step = Step::Choose;
-                        if !matches!(error, dc_media::Error::Failed(_)) {
-                            root.put_app_toast(error.to_string(), false, cx);
+            let choice = picked.as_ref().ok().copied();
+            let accepted = this
+                .update(cx, |root, cx| {
+                    let Some(state) = root.go_live.as_mut().filter(|state| {
+                        state.generation == generation
+                            && Arc::ptr_eq(&state.pick_cancel, &cancel)
+                            && !cancel.load(Ordering::Acquire)
+                    }) else {
+                        return false;
+                    };
+                    match picked {
+                        Ok(id) => {
+                            let (width, height) = size.unwrap_or((1920, 1080));
+                            state.step = Step::Chosen(Source {
+                                id,
+                                name: if window {
+                                    "Window".to_owned()
+                                } else {
+                                    dc_intl::tr("Entire Screen").to_owned()
+                                },
+                                width,
+                                height,
+                                refresh_hz: 0,
+                                icon: None,
+                            });
+                            root.go_live_preview(generation, id, cx);
+                        }
+                        Err(error) => {
+                            state.step = Step::Choose;
+                            if !matches!(error, dc_media::Error::Failed(_)) {
+                                root.put_app_toast(error.to_string(), false, cx);
+                            }
                         }
                     }
-                }
-                cx.notify();
-            });
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            if !accepted && let Some(id) = choice {
+                screen::discard_pick(id);
+            }
         })
         .detach();
     }
@@ -1183,10 +1210,9 @@ impl Root {
             loop {
                 let shown = this
                     .update(cx, |root, _| {
-                        root.go_live.as_ref().is_some_and(|state| {
-                            state.generation == generation
-                                && matches!(&state.step, Step::Chosen(source) if source.id == id)
-                        })
+                        root.go_live
+                            .as_ref()
+                            .is_some_and(|state| state.shows_preview(generation, id))
                     })
                     .unwrap_or(false);
                 if !shown {
@@ -1208,7 +1234,7 @@ impl Root {
                     match root
                         .go_live
                         .as_mut()
-                        .filter(|state| state.generation == generation)
+                        .filter(|state| state.shows_preview(generation, id))
                     {
                         Some(state) => {
                             if let Some(old) = state.preview.replace(image) {
@@ -1229,13 +1255,8 @@ impl Root {
 
     /// Back to the two choices; the source given is let go.
     fn go_live_unpick(&mut self, cx: &mut Context<Self>) {
-        let streaming = self.own_started().is_some();
         if let Some(state) = self.go_live.as_mut() {
-            state.pick_cancel.store(true, Ordering::Release);
-            if matches!(state.step, Step::Chosen(_)) && !streaming {
-                screen::forget_pick();
-            }
-            state.step = Step::Choose;
+            state.cancel_pick();
             state.scroll.set_offset(gpui::point(px(0.), px(0.)));
             if let Some(preview) = state.preview.take() {
                 cx.drop_image(preview, None);
@@ -1250,10 +1271,6 @@ impl Root {
         else {
             return;
         };
-        if let Some(state) = self.go_live.as_mut() {
-            // The pick now belongs to the stream: closing the modal must not let it go.
-            state.step = Step::Choose;
-        }
         let name = source.name.clone();
         self.go_live_start(source, name, cx);
     }
@@ -1601,12 +1618,18 @@ impl Root {
         }
         .save();
         let icon = LISTING.with(|listing| listing.borrow().icons.get(&id).cloned());
+        // Keep the accepted portal stream alive through the modal closing
+        // and every quality change. Failed starts release it with Started.
+        #[cfg(target_os = "linux")]
+        let pick = screen::claim_pick(id);
         self.close_go_live(cx);
         // Change Stream: switches the running stream's capture source in place when connected.
         let focus = self.vv.focus.tile;
         self.stream_restart(
             dc_voice::StreamSource::Screen(settings),
             super::voice_video::Started {
+                #[cfg(target_os = "linux")]
+                _pick: pick,
                 name,
                 info: source,
                 quality: (resolution_used, fps_used),
@@ -3481,6 +3504,12 @@ impl Root {
     #[cfg(feature = "capture")]
     pub(crate) fn script_go_live(&mut self, words: &[&str], cx: &mut Context<Self>) -> String {
         match words {
+            ["shortcut", id, edge @ ("down" | "up")] if crate::inert::on() => {
+                // Feed the hook side of a press into an isolated capture profile.
+                // The harness never registers a system-wide shortcut.
+                self.kb_fire(id, *edge == "down", super::settings::KeybindSource::Hook, cx);
+                format!("hook {id} {edge}")
+            }
             ["connected"] => {
                 if !crate::inert::on() {
                     return "simulated connection requires inert capture".into();
@@ -3868,6 +3897,27 @@ mod tests {
             guild_tier: None,
             stream_quality_bypass: false,
         }
+    }
+
+    #[test]
+    fn a_late_portal_thumbnail_belongs_to_its_generation_and_choice() {
+        let mut picker = State::new(19, account(0));
+        let source = window(1024, 768);
+        let id = source.id;
+        picker.step = Step::Chosen(source);
+        assert!(picker.shows_preview(19, id));
+        assert!(!picker.shows_preview(18, id));
+        assert!(!picker.shows_preview(19, SourceId::Display(7)));
+        let cancel = picker.pick_cancel.clone();
+        picker.cancel_pick();
+        assert!(!picker.shows_preview(19, id));
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(matches!(picker.step, Step::Choose));
+        let another = Arc::new(AtomicBool::new(false));
+        picker.pick_cancel = another.clone();
+        picker.step = Step::Picking { window: true };
+        drop(picker);
+        assert!(another.load(Ordering::Acquire));
     }
 
     #[test]

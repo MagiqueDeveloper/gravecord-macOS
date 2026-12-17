@@ -59,12 +59,13 @@ impl Row {
                 global_name: user["global_name"].as_str().map(str::to_owned),
                 avatar: user["avatar"].as_str().map(str::to_owned),
                 discriminator: user["discriminator"].as_str().unwrap_or("0").to_owned(),
-                tag: crate::ServerTag::from_value(&user["primary_guild"]),
+                tag: crate::ServerTag::from_value(&user["primary_guild"]).map(std::sync::Arc::new),
                 bot: user["bot"].as_bool().unwrap_or(false),
                 system: user["system"].as_bool().unwrap_or(false),
                 nameplate: crate::collectibles::Nameplate::from_value(
                     &user["collectibles"]["nameplate"],
-                ),
+                )
+                .map(std::sync::Arc::new),
                 avatar_decoration: crate::collectibles::AvatarDecoration::from_value(
                     &user["avatar_decoration_data"],
                 )
@@ -501,9 +502,63 @@ impl MemberLists {
         self.lists.values().flat_map(HashMap::values)
     }
 
+    /// Rows which the gateway has already delivered. A channel switch
+    /// may reuse these without a second SYNC, including after a trim.
+    pub(crate) fn populated_members(&self) -> impl Iterator<Item = (Id, Id)> + '_ {
+        self.lists.iter().flat_map(|(&guild, lists)| {
+            lists.values().flat_map(move |list| {
+                list.rows
+                    .populated_values()
+                    .filter_map(move |row| match row {
+                        Row::Member { user, .. } => Some((guild, user.id)),
+                        _ => None,
+                    })
+            })
+        })
+    }
+
     /// Total number of cached `(guild, list_id)` member lists across all guilds.
     pub fn list_count(&self) -> usize {
         self.lists.values().map(HashMap::len).sum()
+    }
+
+    /// The memory trim: drops each list that is not the one `keep` names for its guild and holds no row, and
+    /// forgets which list a guild not in `keep` shows. Returns how many lists were removed.
+    ///
+    /// A list with rows stays: the gateway takes rows back with INVALIDATE when the channels that read the list are
+    /// unsubscribed, and rows dropped here would not come back when one of those channels is subscribed again with
+    /// the ranges the gateway already counts as sent (only the next update's groups would, as headers over blanks).
+    pub fn retain_kept_or_sent(&mut self, keep: &HashMap<Id, String>) -> usize {
+        let mut dropped = 0usize;
+        self.lists.retain(|guild, guild_lists| {
+            let kept = keep.get(guild);
+            let before = guild_lists.len();
+            guild_lists
+                .retain(|list_id, list| kept == Some(list_id) || list.rows.populated_len() > 0);
+            dropped += before - guild_lists.len();
+            if guild_lists.capacity() > guild_lists.len().saturating_mul(4)
+                && guild_lists.capacity() > 16
+            {
+                guild_lists.shrink_to_fit();
+            }
+            !guild_lists.is_empty()
+        });
+        self.shown.retain(|guild, _| keep.contains_key(guild));
+        if self.lists.capacity() > self.lists.len().saturating_mul(4) && self.lists.capacity() > 16
+        {
+            self.lists.shrink_to_fit();
+        }
+        dropped
+    }
+
+    /// The start cache's list of `guild` is replaced by the live one: the cached list `list` goes, the others stay.
+    pub fn remove_list(&mut self, guild: Id, list: &str) {
+        if let Some(guild_lists) = self.lists.get_mut(&guild) {
+            guild_lists.remove(list);
+            if guild_lists.is_empty() {
+                self.lists.remove(&guild);
+            }
+        }
     }
 
     /// Drops every cached member list except the single active list named in `keep` for each retained guild,
@@ -628,6 +683,33 @@ mod tests {
 
     fn member(id: &str, status: &str) -> Value {
         json!({"member": {"nick": null, "user": {"id": id, "username": format!("user{id}"), "discriminator": "0"}, "presence": {"status": status}}})
+    }
+
+    #[test]
+    fn the_sent_rows_are_every_known_row_of_the_whole_list_in_its_order() {
+        let group = |count| Row::Group {
+            id: "online".to_owned(),
+            count,
+        };
+        let mut rows = SparseRows::default();
+        rows.resize_unknown(100_000);
+        rows.set(3, group(1));
+        rows.set(70_000, group(2));
+        rows.set(99_999, group(3));
+        rows.insert(10, group(4));
+        let known = |rows: &SparseRows| -> Vec<Row> {
+            rows.iter()
+                .filter(|row| **row != Row::Unknown)
+                .cloned()
+                .collect()
+        };
+        let sent = |rows: &SparseRows| -> Vec<Row> { rows.populated_values().cloned().collect() };
+        assert_eq!(sent(&rows), known(&rows));
+        assert_eq!(sent(&rows).len(), 4);
+        // A shorter list lets go of the rows past its end.
+        rows.resize_unknown(50_000);
+        assert_eq!(sent(&rows), known(&rows));
+        assert_eq!(sent(&rows).len(), 2);
     }
 
     #[test]

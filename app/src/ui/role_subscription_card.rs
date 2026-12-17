@@ -49,6 +49,7 @@ pub(crate) fn resolve_benefit_ref(
     } else {
         channel_icon::name(&channel_icon::Facts {
             kind: ch.kind,
+            linked_lobby: ch.linked_lobby_application_id.is_some(),
             rules: false,
             nsfw: ch.nsfw,
             private: false,

@@ -242,7 +242,7 @@ impl Root {
             existing.as_ref().map_or("", |t| t.name.as_str()),
             cx,
         );
-        name.update(cx, |editor, _| editor.set_single_line(true));
+        name.update(cx, |editor, _| editor.set_scrolling_single_line());
         let prompt = field(
             dc_intl::tr("e.g., Rewrite this text as if spoken by a pirate"),
             existing.as_ref().map_or("", |t| t.prompt.as_str()),
@@ -253,6 +253,7 @@ impl Root {
             // `.textArea_uI0xjn` keeps `line-height: normal`: 21px for gg sans at 16px.
             style.line_height = 21.;
             editor.set_style(style);
+            editor.set_max_height(px(3. * 21.));
         });
         let events = vec![
             cx.subscribe(&name, |_, editor, _: &EditorEvent, cx| {
@@ -333,6 +334,8 @@ impl Root {
             .child(
                 div()
                     .h(px(height))
+                    .min_w(px(0.))
+                    .overflow_hidden()
                     .px(px(pad_x))
                     .py(px(pad_y))
                     .rounded(px(8.))

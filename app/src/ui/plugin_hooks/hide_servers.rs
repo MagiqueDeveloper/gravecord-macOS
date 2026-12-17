@@ -177,11 +177,7 @@ impl Root {
             .items_center()
             .justify_center()
             .child(icon("eye_slash", 20., "--text-default"));
-        let badged = div()
-            .relative()
-            .w(px(72.))
-            .flex()
-            .justify_center()
+        let badged = crate::ui::rail_folders::tile()
             .child(
                 self.with_tip(
                     "hidden-servers",

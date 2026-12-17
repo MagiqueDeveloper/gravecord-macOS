@@ -2,6 +2,7 @@
 //! language select, and the lurk request a card click sends (`joinGuild` with `lurker: true`, module 778858).
 use super::data::{self, Category, GuildCard, SearchPage, ServersTab};
 use super::{Load, Place, Root, SearchMode, text};
+use crate::ui::guild_join::{LURK_KEY, PendingJoin};
 use crate::ui::motion::Transitions as _;
 use crate::ui::{color, icon};
 use crate::{net::Request, parity::Parity};
@@ -270,9 +271,8 @@ impl Root {
             return;
         }
         self.discover.servers.pending.push(id);
-        let _ = self
-            .requests
-            .send(lurk_request(id, self.stores.session_id.as_deref()));
+        let (key, pending) = lurk_write(id, self.stores.session_id.as_deref());
+        self.send_guild_join(key, pending);
         cx.notify();
     }
 
@@ -301,7 +301,7 @@ impl Root {
         self.open_discover(super::Place::Servers, cx);
     }
 
-    pub(super) fn servers_lurked(&mut self, id: &str, key: &str) {
+    pub(super) fn servers_lurked(&mut self, id: &str, key: &str, cx: &mut Context<Self>) {
         let Ok(id) = id.parse::<u64>() else { return };
         self.discover
             .servers
@@ -310,6 +310,9 @@ impl Root {
         let body = self.fetched.get(key).cloned().unwrap_or_default();
         self.fetched.remove(key);
         if body["ok"] == true {
+            if self.follow_application(&body["body"], Some(id), None, cx) {
+                return;
+            }
             self.discover.awaiting_guild = Some(id);
             self.stores.mark_guild_lurking(id);
             if !self.discover.servers.lurked.contains(&id) {
@@ -317,8 +320,22 @@ impl Root {
             }
             return;
         }
+        self.servers_lurk_failed(id, body["body"]["code"].as_u64());
+    }
+
+    /// The lurk [`Self::servers_join`] would send for `id`.
+    #[cfg(feature = "capture")]
+    pub(in crate::ui) fn servers_lurk_write(&self, id: u64) -> (String, PendingJoin) {
+        lurk_write(id, self.stores.session_id.as_deref())
+    }
+
+    /// A lurk that failed, by its error code (none for a captcha closed unsolved).
+    pub(in crate::ui) fn servers_lurk_failed(&mut self, id: u64, code: Option<u64>) {
+        self.discover
+            .servers
+            .pending
+            .retain(|pending| *pending != id);
         // Module 778858's error handling: paused invites and bans have their own wording.
-        let code = body["body"]["code"].as_u64();
         self.discover.notice = Some(
             match code {
                 Some(180_000) => "Invites to this server are currently paused.",
@@ -1092,15 +1109,25 @@ fn flower(partner: bool) -> impl IntoElement {
         )))
 }
 
-/// `PUT /guilds/{id}/members/@me?lurker=true`, the request `joinGuild` sends for a lurked directory server. The answer
-/// is read under `discover:lurk:{id}`.
+/// `PUT /guilds/{id}/members/@me?lurker=true`, the request `joinGuild` sends for a lurked directory server, kept for its
+/// captcha (`guild_join.rs`). The answer is read under `discover:lurk:{id}`.
+pub(super) fn lurk_write(id: u64, session: Option<&str>) -> (String, PendingJoin) {
+    (
+        format!("{LURK_KEY}{id}"),
+        PendingJoin {
+            method: reqwest::Method::PUT,
+            route: data::lurk_route(id, session),
+            body: serde_json::json!({}),
+            context: None,
+        },
+    )
+}
+
+/// The request of [`lurk_write`].
+#[cfg(test)]
 pub(super) fn lurk_request(id: u64, session: Option<&str>) -> Request {
-    Request::Rest {
-        key: Some(format!("discover:lurk:{id}")),
-        method: reqwest::Method::PUT,
-        route: data::lurk_route(id, session),
-        body: Some(serde_json::json!({})),
-    }
+    let (key, pending) = lurk_write(id, session);
+    crate::ui::guild_join::request(&key, &pending)
 }
 
 /// `DELETE /users/@me/guilds/{id}` with `{lurking: true}`.

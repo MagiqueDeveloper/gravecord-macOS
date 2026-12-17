@@ -494,6 +494,7 @@ impl Root {
         super::image_cache::used_bytes()
             + self.images.encoded_bytes()
             + self.gif_tiles.borrow().decoded_used()
+            + self.inline_videos.borrow().perf_size().bytes
             + self.member_avatars.borrow().tracked_bytes()
             + self.nameplates.borrow().perf_size().bytes
             + {
@@ -511,7 +512,16 @@ impl Root {
         let empty = std::collections::HashSet::new();
         self.trim_memory_with(false, &empty, cx);
         self.release_idle_paused_videos(false, cx);
-        trim_gpui_buffers_if_idle(Instant::now(), self.idle_route(), cx);
+        let now = Instant::now();
+        if !super::memory_release::effective_shown() {
+            self.suspend_hidden_nameplates(now, cx);
+            self.suspend_hidden_gif_loops(now, cx);
+            self.inline_videos.borrow_mut().suspend_if_idle(now);
+        }
+        // A shown call or stream picture is not idle: trimming the frame buffers under it costs its next frames.
+        if !self.video_showing(now) {
+            trim_gpui_buffers_if_idle(now, self.idle_route(), cx);
+        }
         self.update_power_mode(cx);
     }
 
@@ -1067,7 +1077,7 @@ impl Root {
     fn open_channel_set(&self) -> std::collections::HashSet<dc_state::Id> {
         let mut shown = std::collections::HashSet::new();
         shown.extend(self.channel);
-        shown.extend(self.thread_side.as_ref().map(|side| side.thread));
+        shown.extend(self.side_views().map(|side| side.channel));
         shown.extend(super::plugin_hooks::sidebar_chat::shown_channels());
         shown
     }
@@ -1127,7 +1137,7 @@ impl Root {
     }
 
     /// Open channels plus thread starter references and open thread-browser threads whose latest messages are visible.
-    fn pinned_channel_set(&self) -> std::collections::HashSet<dc_state::Id> {
+    pub(super) fn pinned_channel_set(&self) -> std::collections::HashSet<dc_state::Id> {
         let mut shown = self.open_channel_set();
         // A shown channel's "started a thread" cards and the thread browser's cards show their threads' latest
         // message, which is not fetched again while they stay open.

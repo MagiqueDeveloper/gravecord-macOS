@@ -8,6 +8,11 @@
 //! - **HTTP**: `GET /<host>/<path>` (the app's `dc_proto::replay::rewrite`) answers what `https://<host>/<path>` answered
 //!   when recorded, after the time it took then. The i-th request of a URL gets its i-th recorded answer, the last one
 //!   after that; a URL never recorded gets an immediate 404 and a line in the miss log, never a hang.
+//! - **Chatter** (optional `chatter.jsonl` in the folder, for memory and soak runs): a first line `{"loop_ms": N,
+//!   "start_ms": N}`, then `{"at_ms": N, "payload": {...}}` dispatches. From `start_ms` after READY the dispatches are
+//!   sent at their offsets, and the whole list again every `loop_ms` for as long as the connection lives. In every pass
+//!   `{snowflake}` becomes a new id, `{now}` the time as a message timestamp and `{now_ms}` the time in milliseconds,
+//!   so a looped MESSAGE_CREATE is a new message each time.
 //! - **WebSocket** (the gateway, ETF over `zstd-stream` as `dc-gateway` speaks it): HELLO after the recorded connect
 //!   time; on IDENTIFY, READY after the recorded identify-to-READY time (a fixed server time, `--ready-delay-ms` to set
 //!   another), then READY_SUPPLEMENTAL and what the server pushed unasked in the first seconds, at their recorded
@@ -78,6 +83,78 @@ pub struct Recording {
     replies: Vec<Reply>,
     /// The recorded account, so the replayed login looks like its token (`GRAVECORD_REPLAY_ACCOUNT`).
     pub account: Option<String>,
+    chatter: Option<Chatter>,
+}
+
+/// Dispatches sent over and over after the start (`chatter.jsonl`), each as its JSON text and offset in the loop.
+struct Chatter {
+    loop_ms: u64,
+    start_ms: u64,
+    items: Vec<(u64, String)>,
+}
+
+impl Chatter {
+    fn load(path: &Path) -> Option<Self> {
+        let lines = read_lines(path).ok()?;
+        let (head, rest) = lines.split_first()?;
+        let mut items: Vec<(u64, String)> = rest
+            .iter()
+            .filter(|line| line["payload"]["op"] == OP_DISPATCH)
+            .map(|line| {
+                (
+                    line["at_ms"].as_u64().unwrap_or(0),
+                    line["payload"].to_string(),
+                )
+            })
+            .collect();
+        items.sort_by_key(|(at, _)| *at);
+        let last = items.last()?.0;
+        Some(Self {
+            loop_ms: head["loop_ms"].as_u64().unwrap_or(0).max(last + 1),
+            start_ms: head["start_ms"].as_u64().unwrap_or(0),
+            items,
+        })
+    }
+}
+
+/// The Discord epoch, 2015-01-01, in Unix milliseconds.
+const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
+
+/// `ms` (Unix) as a message timestamp, `2026-12-10T19:20:21.123000+00:00`.
+fn timestamp(ms: u64) -> String {
+    let (days, rest) = (ms / 86_400_000, ms % 86_400_000);
+    // Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}000+00:00",
+        rest / 3_600_000,
+        rest / 60_000 % 60,
+        rest / 1000 % 60,
+        rest % 1000
+    )
+}
+
+/// One chatter dispatch for this moment: its placeholders filled, `counter` making every id of the run distinct.
+fn chatter_payload(text: &str, counter: &mut u64) -> Option<Value> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64);
+    let mut text = text.replace("{now_ms}", &now.to_string());
+    text = text.replace("{now}", &timestamp(now));
+    while text.contains("{snowflake}") {
+        *counter += 1;
+        let id = (now.saturating_sub(DISCORD_EPOCH_MS) << 22) | (*counter & 0x3F_FFFF);
+        text = text.replacen("{snowflake}", &id.to_string(), 1);
+    }
+    serde_json::from_str(&text).ok()
 }
 
 fn read_lines(path: &Path) -> Result<Vec<Value>> {
@@ -243,19 +320,23 @@ impl Recording {
             start,
             replies,
             account,
+            chatter: Chatter::load(&dir.join("chatter.jsonl")),
         })
     }
 
     /// What the recording holds, for the run's log.
     pub fn summary(&self) -> String {
         format!(
-            "{} URLs ({} answers), HELLO after {} ms, READY {} ms after IDENTIFY, {} start dispatches, {} op answers",
+            "{} URLs ({} answers), HELLO after {} ms, READY {} ms after IDENTIFY, {} start dispatches, {} op answers, {} chatter dispatches",
             self.http.len(),
             self.http.values().map(Vec::len).sum::<usize>(),
             self.hello_delay_ms,
             self.ready_delay_ms,
             self.start.len(),
-            self.replies.len()
+            self.replies.len(),
+            self.chatter
+                .as_ref()
+                .map_or(0, |chatter| chatter.items.len())
         )
     }
 }
@@ -547,7 +628,29 @@ fn gateway(stream: TcpStream, state: &State) -> Result<()> {
         payload: recording.hello.clone(),
     }];
     state.note("gateway connected");
+    // The chatter: when its first pass starts (set by IDENTIFY), the pass and the item that come next.
+    let mut chatter_from: Option<Instant> = None;
+    let (mut chatter_pass, mut chatter_next, mut chatter_ids) = (0u64, 0usize, 0u64);
     loop {
+        if let (Some(chatter), Some(from)) = (&recording.chatter, chatter_from) {
+            while let Some((offset, text)) = chatter.items.get(chatter_next) {
+                let due = from + Duration::from_millis(chatter_pass * chatter.loop_ms + offset);
+                if due > Instant::now() {
+                    break;
+                }
+                chatter_next += 1;
+                if let Some(mut payload) = chatter_payload(text, &mut chatter_ids) {
+                    seq += 1;
+                    payload["s"] = json!(seq);
+                    let bytes = compress(&mut encoder, &dc_proto::etf::pack(&payload))?;
+                    socket.send(Message::Binary(bytes.into()))?;
+                }
+            }
+            if chatter_next >= chatter.items.len() {
+                chatter_next = 0;
+                chatter_pass += 1;
+            }
+        }
         queue.sort_by_key(|pending| pending.at);
         while queue
             .first()
@@ -620,6 +723,10 @@ fn gateway(stream: TcpStream, state: &State) -> Result<()> {
                     .unwrap_or(recording.ready_delay_ms);
                 // Packed now, written at its moment: the delay is exact whatever packing costs.
                 let ready_at = Instant::now() + Duration::from_millis(delay);
+                if let Some(chatter) = &recording.chatter {
+                    chatter_from = Some(ready_at + Duration::from_millis(chatter.start_ms));
+                    (chatter_pass, chatter_next) = (0, 0);
+                }
                 for (offset, frame) in &recording.start {
                     let mut frame = frame.clone();
                     if frame["t"] == "READY" {
@@ -732,6 +839,58 @@ mod tests {
         let b = json!({"a": {"x": 0, "y": [{"p": 2, "q": 1}]}, "b": 1});
         assert_eq!(canonical(&a), canonical(&b));
         assert_eq!(canonical(&a).to_string(), canonical(&b).to_string());
+    }
+
+    #[test]
+    fn chatter_fills_its_placeholders_anew_on_every_pass() {
+        assert_eq!(timestamp(0), "1970-01-01T00:00:00.000000+00:00");
+        assert_eq!(
+            timestamp(1_796_930_421_123),
+            "2026-12-10T19:20:21.123000+00:00"
+        );
+        let dir = std::env::temp_dir().join(format!("replay-chatter-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let lines = [
+            json!({"loop_ms": 10, "start_ms": 500}),
+            json!({"at_ms": 40, "payload": {"op": 0, "t": "MESSAGE_CREATE", "d": {"id": "{snowflake}", "timestamp": "{now}", "attachments": [{"id": "{snowflake}"}]}}}),
+            json!({"at_ms": 5, "payload": {"op": 0, "t": "PRESENCE_UPDATE", "d": {"processed_at_timestamp": "{now_ms}"}}}),
+            json!({"at_ms": 7, "payload": {"op": 1, "d": null}}),
+        ];
+        let text: Vec<String> = lines.iter().map(Value::to_string).collect();
+        fs::write(
+            dir.join("chatter.jsonl"),
+            text.join(
+                "
+",
+            ),
+        )
+        .unwrap();
+        let chatter = Chatter::load(&dir.join("chatter.jsonl")).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        // Only dispatches, in time order; a loop never ends before its last item.
+        assert_eq!((chatter.loop_ms, chatter.start_ms), (41, 500));
+        assert_eq!(chatter.items.len(), 2);
+        assert_eq!(chatter.items[0].0, 5);
+        let mut counter = 0;
+        let first = chatter_payload(&chatter.items[1].1, &mut counter).unwrap();
+        let second = chatter_payload(&chatter.items[1].1, &mut counter).unwrap();
+        let id = |payload: &Value| payload["d"]["id"].as_str().unwrap().parse::<u64>().unwrap();
+        assert_ne!(id(&first), id(&second));
+        assert_ne!(first["d"]["id"], first["d"]["attachments"][0]["id"]);
+        assert!(
+            first["d"]["timestamp"]
+                .as_str()
+                .unwrap()
+                .ends_with("+00:00")
+        );
+        let presence = chatter_payload(&chatter.items[0].1, &mut counter).unwrap();
+        assert!(
+            presence["d"]["processed_at_timestamp"]
+                .as_str()
+                .unwrap()
+                .parse::<u64>()
+                .is_ok()
+        );
     }
 
     #[test]

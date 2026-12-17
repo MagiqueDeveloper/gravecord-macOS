@@ -131,6 +131,33 @@ impl Root {
             generated.add(1, image.bytes.len());
         }
         rows.push(row("images.generated", generated, Accuracy::Exact));
+        let mut thumbnails = Size::default();
+        for picture in self.clips.engine.ui.pictures.borrow().values().flatten() {
+            thumbnails.add(1, crate::mem_size::render_bytes(picture));
+        }
+        rows.push(row("clips.thumbnails", thumbnails, Accuracy::Exact));
+        let mut embedded = Size::default();
+        for clip in self.clips.engine.clips.values() {
+            embedded.add(1, clip.meta.thumbnail.capacity());
+        }
+        rows.push(row("clips.embedded_thumbnails", embedded, Accuracy::Exact));
+        let (bytes, application, voice) = dc_clips::recorder().held();
+        rows.push(row(
+            "clips.video_in_memory",
+            Size {
+                items: usize::from(bytes != 0),
+                bytes,
+            },
+            Accuracy::Exact,
+        ));
+        rows.push(row(
+            "clips.audio_packets",
+            Size {
+                items: application + voice,
+                bytes: 0,
+            },
+            Accuracy::Count,
+        ));
         rows.push(row(
             "animated.gif_tiles",
             Size {
@@ -240,9 +267,36 @@ impl Root {
             shallow::<dc_state::Message>(messages),
             Accuracy::Shallow,
         ));
+        let details = stores
+            .messages
+            .values()
+            .flatten()
+            .filter_map(|message| message.extra.allocated_fields())
+            .map(std::ptr::from_ref)
+            .collect::<std::collections::HashSet<_>>();
+        rows.push(row(
+            "store.message_fields",
+            shallow::<dc_state::message_kinds::MessageFields>(details.len()),
+            Accuracy::Shallow,
+        ));
         rows.push(row(
             "store.message_previews",
             shallow::<dc_state::Message>(stores.previews.len()),
+            Accuracy::Shallow,
+        ));
+        rows.push(row(
+            "store.members",
+            shallow::<dc_state::members::Member>(stores.members.total_len()),
+            Accuracy::Shallow,
+        ));
+        rows.push(row(
+            "store.member_spare_slots",
+            shallow::<dc_state::members::Member>(
+                stores
+                    .members
+                    .total_capacity()
+                    .saturating_sub(stores.members.total_len()),
+            ),
             Accuracy::Shallow,
         ));
         let members: usize = stores
@@ -265,6 +319,22 @@ impl Root {
                 bytes: 0,
             },
             Accuracy::Count,
+        ));
+        // The flat map counts each person once. A guild's game line is
+        // held in a separate record for every (guild, person) pair.
+        rows.push(row(
+            "store.presence.scoped",
+            Size {
+                items: stores.presence.len(),
+                bytes: 0,
+            },
+            Accuracy::Count,
+        ));
+        let (items, bytes) = stores.presence.saved_activity_usage();
+        rows.push(row(
+            "store.presence.activity_bytes",
+            Size { items, bytes },
+            Accuracy::Exact,
         ));
         rows.push(row(
             "store.relationships",

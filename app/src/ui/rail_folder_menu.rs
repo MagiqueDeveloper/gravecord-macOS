@@ -365,7 +365,7 @@ impl Root {
         };
         let name = cx.new(|cx| {
             let mut editor = Editor::new(editor_style(), cx);
-            editor.set_single_line(true);
+            editor.set_scrolling_single_line();
             editor.set_max_utf16(NAME_MAX);
             editor.set_placeholder_message("Server Folder");
             editor.set_text(current.name.as_deref().unwrap_or(""));
@@ -405,7 +405,7 @@ impl Root {
         );
         let name = cx.new(|cx| {
             let mut editor = Editor::new(editor_style(), cx);
-            editor.set_single_line(true);
+            editor.set_scrolling_single_line();
             editor.set_text(&text);
             editor
         });
@@ -522,7 +522,7 @@ impl Root {
         let initial = open.color.map_or(DEFAULT_COLOUR, |value| value as u32);
         let hex = cx.new(|cx| {
             let mut editor = Editor::new(editor_style(), cx);
-            editor.set_single_line(true);
+            editor.set_scrolling_single_line();
             editor.set_max_utf16(6);
             editor.set_text(&format!("{initial:06x}"));
             editor
@@ -677,7 +677,13 @@ impl Root {
             .pl(px(12.))
             .flex()
             .items_center()
-            .child(div().flex_1().min_w(px(0.)).child(open.name.clone()));
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .child(open.name.clone()),
+            );
         // Not in the pinned client: PinDMs' labels (`plugin_hooks/pin_dms.rs`).
         let editing = pin.is_some_and(|draft| draft.editing.is_some());
         let (title, name_label, color_label, done) = match pin {
@@ -889,7 +895,7 @@ impl Root {
                             .text_color(color("--text-muted"))
                             .child("#"),
                     )
-                    .child(div().flex_1().min_w(px(0.)).child(hex)),
+                    .child(div().flex_1().min_w(px(0.)).overflow_hidden().child(hex)),
             )
             .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
                 if !this.keys.outside_closed_this_press {
