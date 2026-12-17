@@ -308,6 +308,35 @@ fn storage_key(account: Id) -> String {
     format!("desktopTabs:{account}")
 }
 
+fn shifted_digit_index_for(is_macos: bool, shift: bool, key: &str) -> Option<usize> {
+    if shift {
+        return key
+            .parse::<usize>()
+            .ok()
+            .filter(|i| (1..=9).contains(i))
+            .map(|i| i - 1);
+    }
+    if is_macos {
+        return match key {
+            "!" => Some(0),
+            "@" => Some(1),
+            "#" => Some(2),
+            "$" => Some(3),
+            "%" => Some(4),
+            "^" => Some(5),
+            "&" => Some(6),
+            "*" => Some(7),
+            "(" => Some(8),
+            _ => None,
+        };
+    }
+    None
+}
+
+pub(super) fn shifted_digit_index(key: &gpui::Keystroke) -> Option<usize> {
+    shifted_digit_index_for(cfg!(target_os = "macos"), key.modifiers.shift, &key.key)
+}
+
 impl Root {
     #[cfg(feature = "capture")]
     pub(crate) fn desktop_tab_report(&self) -> String {
@@ -572,24 +601,26 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> bool {
         let m = key.modifiers;
-        if !m.control
-            || m.alt
-            || m.platform
-            || (key.key != "tab" && !m.shift)
-            || !self.native_tabs_enabled()
-        {
+        if !self.native_tabs_enabled() || m.alt {
             return false;
         }
-        self.sync_desktop_tabs();
         let target = if key.key == "tab" {
+            if !m.control || m.platform {
+                return false;
+            }
+            self.sync_desktop_tabs();
             self.channel_tabs.step(m.shift)
         } else {
-            key.key
-                .parse::<usize>()
-                .ok()
-                .and_then(|i| i.checked_sub(1))
-                .and_then(|i| self.channel_tabs.tabs.get(i))
-                .map(|tab| tab.id)
+            let primary = (m.control && !m.platform)
+                || (cfg!(target_os = "macos") && m.platform && !m.control);
+            if !primary {
+                return false;
+            }
+            let Some(index) = shifted_digit_index(key) else {
+                return false;
+            };
+            self.sync_desktop_tabs();
+            self.channel_tabs.tabs.get(index).map(|tab| tab.id)
         };
         if let Some(id) = target {
             self.switch_desktop_tab(id, cx);
@@ -1371,5 +1402,30 @@ mod tests {
         assert_eq!(tab_strip_reserved_width(true, 68.), 300.);
         assert_eq!(tab_strip_reserved_width(true, 0.), 232.);
         assert_eq!(tab_strip_reserved_width(false, 0.), 340.);
+    }
+
+    #[test]
+    fn shifted_digits_match_both_explicit_shift_and_macos_folded_symbols() {
+        for (idx, (digit, symbol)) in [
+            ("1", "!"),
+            ("2", "@"),
+            ("3", "#"),
+            ("4", "$"),
+            ("5", "%"),
+            ("6", "^"),
+            ("7", "&"),
+            ("8", "*"),
+            ("9", "("),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(shifted_digit_index_for(false, true, digit), Some(idx));
+            assert_eq!(shifted_digit_index_for(true, true, digit), Some(idx));
+            assert_eq!(shifted_digit_index_for(true, false, symbol), Some(idx));
+            assert_eq!(shifted_digit_index_for(false, false, symbol), None);
+        }
+        assert_eq!(shifted_digit_index_for(true, false, "1"), None);
+        assert_eq!(shifted_digit_index_for(true, true, "0"), None);
     }
 }

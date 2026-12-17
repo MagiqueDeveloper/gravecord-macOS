@@ -1282,10 +1282,14 @@ impl Root {
         let weak = cx.weak_entity();
         self.keys.switch_recovery = Some(cx.intercept_keystrokes(move |event, window, cx| {
             let key = &event.keystroke;
-            if window.window_handle().window_id() != id || !key.modifiers.control
-                || key.modifiers.alt || key.modifiers.platform
-                || !(key.key == "tab" || matches!(key.key.as_bytes(), [b'1'..=b'9']))
-            {
+            let m = key.modifiers;
+            let tab_switch = key.key == "tab" && m.control && !m.platform;
+            let primary = (m.control && !m.platform)
+                || (cfg!(target_os = "macos") && m.platform && !m.control);
+            let digit_switch = primary
+                && (matches!(key.key.as_bytes(), [b'1'..=b'9'])
+                    || super::super::desktop_tabs::shifted_digit_index(key).is_some());
+            if window.window_handle().window_id() != id || m.alt || !(tab_switch || digit_switch) {
                 return;
             }
             let Some(root) = weak.upgrade() else { return };
