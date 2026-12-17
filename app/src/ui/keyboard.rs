@@ -606,7 +606,16 @@ impl Combo {
                 matches!(key, "+" | "=" | "add") || keystroke.key_char.as_deref() == Some("+")
             }
             "minus" => matches!(key, "-" | "subtract"),
-            name => held.shift == self.shift && key == name,
+            name => {
+                (held.shift == self.shift && key == name)
+                    || (cfg!(target_os = "macos")
+                        && self.shift
+                        && !held.shift
+                        && matches!(
+                            (name, key),
+                            ("]", "}") | ("[", "{") | ("/", "?") | ("'", "\"")
+                        ))
+            }
         }
     }
 }
@@ -1044,5 +1053,31 @@ mod tests {
         let hit = lookup(&stroke("ctrl-k")).unwrap();
         assert_eq!(hit.entry.guard, Guard::NoLayers);
         assert!(!hit.entry.in_layers);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_folded_shifted_punctuation_matches_command_shortcuts() {
+        use gpui::Modifiers;
+        let cmd_folded = |key: &str| Keystroke {
+            modifiers: Modifiers {
+                platform: true,
+                ..Modifiers::default()
+            },
+            key: key.to_owned(),
+            key_char: None,
+        };
+        assert_eq!(
+            lookup(&cmd_folded("}")).map(|hit| hit.entry.action),
+            Some(Action::ServerNext)
+        );
+        assert_eq!(
+            lookup(&cmd_folded("{")).map(|hit| hit.entry.action),
+            Some(Action::ServerPrev)
+        );
+        assert_eq!(
+            lookup(&cmd_folded("?")).map(|hit| hit.entry.action),
+            Some(Action::ToggleHotkeys)
+        );
     }
 }

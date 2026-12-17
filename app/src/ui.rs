@@ -9485,7 +9485,10 @@ impl Root {
 
     fn on_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
-        if keystroke.key == "c" && keystroke.modifiers.control {
+        if keystroke.key == "c"
+            && (keystroke.modifiers.control
+                || (cfg!(target_os = "macos") && keystroke.modifiers.platform))
+        {
             let text = self.selected_text();
             if !text.is_empty() {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -20028,7 +20031,9 @@ impl Render for Root {
                     cx.stop_propagation();
                     return;
                 }
-                if keys.modifiers.control && !keys.modifiers.alt && this.zoom_key(&keys.key, cx) {
+                let zoom_mod = keys.modifiers.control
+                    || (cfg!(target_os = "macos") && keys.modifiers.platform);
+                if zoom_mod && !keys.modifiers.alt && this.zoom_key(&keys.key, cx) {
                     cx.stop_propagation();
                     return;
                 }
@@ -20393,10 +20398,13 @@ impl Render for Root {
                     cx.stop_propagation();
                     return;
                 }
-                // `QUICKSWITCHER_SHOW`: Ctrl+K anywhere but under a settings layer, where only the layer's own binds
-                // are registered (module 596339 `S4`: `enableTemp` with Escape and the zoom keys of module 390435).
+                // `QUICKSWITCHER_SHOW`: Ctrl+K (or Cmd+K on macOS) anywhere but under a settings layer, where only
+                // the layer's own binds are registered (module 596339 `S4`: `enableTemp` with Escape and the zoom keys
+                // of module 390435).
+                let quick_mod = keys.modifiers.control
+                    || (cfg!(target_os = "macos") && keys.modifiers.platform);
                 if keys.key == "k"
-                    && keys.modifiers.control
+                    && quick_mod
                     && !keys.modifiers.shift
                     && !keys.modifiers.alt
                     && !this.layers_open()

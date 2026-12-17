@@ -45,7 +45,10 @@ pub(super) fn pressed(
     let modifiers = keystroke.modifiers;
     let none = !modifiers.alt && !modifiers.control && !modifiers.platform && !modifiers.shift;
     let alt = modifiers.alt && !modifiers.control && !modifiers.platform && !modifiers.shift;
-    let ctrl = modifiers.control && !modifiers.alt && !modifiers.platform && !modifiers.shift;
+    let ctrl = ((modifiers.control && !modifiers.platform)
+        || (cfg!(target_os = "macos") && modifiers.platform && !modifiers.control))
+        && !modifiers.alt
+        && !modifiers.shift;
     let shift = modifiers.shift && !modifiers.alt && !modifiers.control && !modifiers.platform;
     let key = keystroke.key.to_lowercase();
     let (action, with_shift) = match key.as_str() {
@@ -315,6 +318,16 @@ mod tests {
         assert_eq!(
             pressed(&stroke("alt-enter"), &theirs, true).map(|p| p.action),
             Some(Action::MarkUnread)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cmd_c_copies_focused_message_on_macos() {
+        let all = all();
+        assert_eq!(
+            pressed(&stroke("cmd-c"), &all, true).map(|p| p.action),
+            Some(Action::CopyText)
         );
     }
 }
