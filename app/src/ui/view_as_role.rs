@@ -460,8 +460,12 @@ impl Root {
             .font_weight(FontWeight(500.))
             .text_color(color("--white"));
         if in_settings {
-            // `settingsWrapper_INrZ8n` (`25742.js` `Z`): fixed top overlay reserving Windows titlebar controls on the right.
-            bar = bar.pr(px(104.));
+            if cfg!(target_os = "macos") {
+                bar = bar.pl(px(self.traffic_light_inset() + 8.));
+            } else {
+                // `settingsWrapper_INrZ8n` (`25742.js` `Z`): fixed top overlay reserving Windows titlebar controls on the right.
+                bar = bar.pr(px(104.));
+            }
         } else {
             bar = bar
                 .relative()

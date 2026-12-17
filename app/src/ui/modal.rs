@@ -813,8 +813,12 @@ impl Root {
             .flex()
             .justify_end()
             .when(mode == SystemBar::Drag, |bar| {
-                bar.occlude()
-                    .window_control_area(gpui::WindowControlArea::Drag)
+                let bar = bar
+                    .occlude()
+                    .window_control_area(gpui::WindowControlArea::Drag);
+                #[cfg(target_os = "macos")]
+                let bar = bar.child(crate::mac_titlebar::fill_target());
+                bar
             })
             .child(super::window_controls());
         // Above every dialog's scrim (including Leaving Discord / CAPTCHA / shop dialogs up to 120),

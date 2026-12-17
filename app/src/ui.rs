@@ -9520,12 +9520,15 @@ impl Root {
         {
             return None;
         }
-        Some(
-            layout
-                .shell
-                .top_gap
-                .unwrap_or_else(|| layout.gap.clamp(8., 48.)),
-        )
+        let gap = layout
+            .shell
+            .top_gap
+            .unwrap_or_else(|| layout.gap.clamp(8., 48.));
+        Some(if self.traffic_light_inset() > 0. {
+            gap.max(32.)
+        } else {
+            gap
+        })
     }
 
     /// Keep popouts 4px below either the 49px chat header or the 32px title bar.
@@ -9613,7 +9616,7 @@ impl Root {
             .inset_0()
             .flex()
             .items_center()
-            .when(left, |title| title.pl(px(gap)))
+            .when(left, |title| title.pl(px(self.traffic_light_inset() + gap)))
             .when(!left, |title| title.justify_center())
             .child(
                 // `title_LnjVAX`: `display: inline-flex; gap: 8px; max-width: 50vw`, the title in a
@@ -21076,15 +21079,17 @@ impl Render for Root {
                         .children(self.discord_dev_banner())
                         .when(!plugin_hooks::collapsible_ui::title_bar_collapsed(), |this| {
                             if let Some(height) = self.chat_title_gap() {
-                                return this.child(
-                                    div()
-                                        .parity("titlebar")
-                                        .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
-                                        .flex_none()
-                                        .w_full()
-                                        .h(px(height))
-                                        .window_control_area(WindowControlArea::Drag),
-                                );
+                                let spacer = div()
+                                    .parity("titlebar")
+                                    .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                                    .relative()
+                                    .flex_none()
+                                    .w_full()
+                                    .h(px(height))
+                                    .window_control_area(WindowControlArea::Drag);
+                                #[cfg(target_os = "macos")]
+                                let spacer = spacer.child(crate::mac_titlebar::fill_target());
+                                return this.child(spacer);
                             }
                             this.child(motion::layers::faded(
                                 self.regions.place(
