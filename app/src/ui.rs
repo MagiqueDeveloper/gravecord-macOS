@@ -2041,6 +2041,7 @@ pub struct Root {
     /// Native desktop navigation, scoped to the current account.
     desktop_tabs_enabled: bool,
     channel_tabs: desktop_tabs::ChannelTabsState,
+    window_fullscreen: bool,
     /// Module 698405 (`LurkerJoinPopout`): join-server CTA popout for lurked guilds.
     lurker_popout: Option<blocked::LurkerPopout>,
     /// Code blocks whose copy button was pressed (`code_copy`).
@@ -2765,6 +2766,7 @@ impl Root {
             hover_popout: Default::default(),
             desktop_tabs_enabled: desktop_tabs::preference(),
             channel_tabs: desktop_tabs::ChannelTabsState::default(),
+            window_fullscreen: false,
             lurker_popout: None,
             copied_code: HashSet::new(),
             bms_requested: HashSet::new(),
@@ -9653,6 +9655,22 @@ impl Root {
                             .child(title),
                     ),
             )
+    }
+}
+
+pub(super) const MACOS_TRAFFIC_LIGHT_INSET: f32 = 68.;
+
+pub(super) fn macos_traffic_light_inset(is_macos: bool, fullscreen: bool) -> f32 {
+    if is_macos && !fullscreen {
+        MACOS_TRAFFIC_LIGHT_INSET
+    } else {
+        0.
+    }
+}
+
+impl Root {
+    pub(super) fn traffic_light_inset(&self) -> f32 {
+        macos_traffic_light_inset(cfg!(target_os = "macos"), self.window_fullscreen)
     }
 
     fn titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -19573,6 +19591,7 @@ impl Render for Root {
             f32::from(window.viewport_size().width),
             f32::from(window.viewport_size().height),
         );
+        self.window_fullscreen = window.is_fullscreen() || window.is_simple_fullscreen();
         regions::sync_look(
             motion::key(&(
                 (
@@ -19583,6 +19602,7 @@ impl Render for Root {
                     window.is_window_active(),
                     window_visible,
                     self.pref_on("high_contrast_mode", false),
+                    self.window_fullscreen,
                 ),
                 (
                     self.pref_on("display_name_styles", true),

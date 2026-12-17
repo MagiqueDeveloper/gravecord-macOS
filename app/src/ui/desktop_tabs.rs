@@ -814,16 +814,39 @@ impl Root {
     }
 }
 
+fn tab_strip_left_inset(traffic_light_inset: f32) -> f32 {
+    traffic_light_inset + 66.
+}
+
+fn tab_strip_reserved_width(is_macos: bool, traffic_light_inset: f32) -> f32 {
+    if is_macos {
+        232. + traffic_light_inset
+    } else {
+        340.
+    }
+}
+
 impl Root {
     pub(super) fn desktop_tab_strip(&self, cx: &mut Context<Self>) -> AnyElement {
         use super::tooltip::{Side, Tip};
         let can_add = self.channel_tabs.tabs.len() < MAX_TABS;
+        let inset = self.traffic_light_inset();
         // Reserve the two sets of title bar controls before sizing the tabs.
-        let compact = self.viewport.0 - 340. < 116. * self.channel_tabs.tabs.len() as f32;
+        let compact = self.viewport.0
+            - tab_strip_reserved_width(cfg!(target_os = "macos"), inset)
+            < 116. * self.channel_tabs.tabs.len() as f32;
         let spacing = if compact { 3. } else { 6. };
         let search = self.with_tip(
             "desktop-tabs-search",
-            Tip::shortcut(dc_intl::tr("Quick Switcher"), "ctrl+k", Side::Bottom),
+            Tip::shortcut(
+                dc_intl::tr("Quick Switcher"),
+                if cfg!(target_os = "macos") {
+                    "cmd+k"
+                } else {
+                    "ctrl+k"
+                },
+                Side::Bottom,
+            ),
             div()
                 .id("desktop-tabs-search-button")
                 .size(px(24.))
@@ -886,7 +909,15 @@ impl Root {
                 } else {
                     self.with_tip(
                         SharedString::from(format!("desktop-tab-close-{id}")),
-                        Tip::shortcut(dc_intl::t("In6PEK"), "ctrl+w", Side::Bottom),
+                        Tip::shortcut(
+                            dc_intl::t("In6PEK"),
+                            if cfg!(target_os = "macos") {
+                                "cmd+w"
+                            } else {
+                                "ctrl+w"
+                            },
+                            Side::Bottom,
+                        ),
                         action,
                         cx,
                     )
@@ -1022,7 +1053,7 @@ impl Root {
         div()
             .flex_1()
             .min_w(px(0.))
-            .pl(px(66.))
+            .pl(px(tab_strip_left_inset(inset)))
             .pr(px(28.))
             .flex()
             .items_center()
@@ -1032,7 +1063,15 @@ impl Root {
             .child(
                 self.with_tip(
                     "desktop-tab-add-tip",
-                    Tip::shortcut(dc_intl::tr("New Tab"), "ctrl+t", Side::Bottom),
+                    Tip::shortcut(
+                        dc_intl::tr("New Tab"),
+                        if cfg!(target_os = "macos") {
+                            "cmd+t"
+                        } else {
+                            "ctrl+t"
+                        },
+                        Side::Bottom,
+                    ),
                     plus,
                     cx,
                 )
@@ -1300,5 +1339,21 @@ mod tests {
     fn connected_duration_does_not_wrap_at_one_hour() {
         assert_eq!(duration_text(31), "0:31");
         assert_eq!(duration_text(3601), "1:00:01");
+    }
+
+    #[test]
+    fn macos_traffic_light_inset_and_tab_strip_clear_history_buttons() {
+        assert_eq!(super::super::macos_traffic_light_inset(true, false), 68.);
+        assert_eq!(super::super::macos_traffic_light_inset(true, true), 0.);
+        assert_eq!(super::super::macos_traffic_light_inset(false, false), 0.);
+
+        for inset in [0., 68.] {
+            let forward_right_edge = inset + 37. + 26.;
+            assert!(tab_strip_left_inset(inset) > forward_right_edge);
+        }
+
+        assert_eq!(tab_strip_reserved_width(true, 68.), 300.);
+        assert_eq!(tab_strip_reserved_width(true, 0.), 232.);
+        assert_eq!(tab_strip_reserved_width(false, 0.), 340.);
     }
 }

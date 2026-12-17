@@ -255,7 +255,7 @@ impl Root {
                         })
                     }),
             );
-        let native_buttons = if cfg!(target_os = "macos") { 68. } else { 0. };
+        let native_buttons = self.traffic_light_inset();
         let left = px(native_buttons + if back { 9. } else { 37. });
         if enabled {
             let tip = Tip::shortcut(
