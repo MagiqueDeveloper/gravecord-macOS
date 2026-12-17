@@ -2204,10 +2204,19 @@ pub(super) fn composer_items(menu: &ComposerMenu) -> Vec<Entry> {
     group(&mut out, spelling);
     let mut clipboard = Vec::new();
     if menu.selection {
-        clipboard.push(Row::new(Act::Cut, dc_intl::tr("Cut")).shortcut("Ctrl+X"));
-        clipboard.push(Row::new(Act::Copy, dc_intl::tr("Copy")).shortcut("Ctrl+C"));
+        clipboard.push(
+            Row::new(Act::Cut, dc_intl::tr("Cut"))
+                .shortcut(if cfg!(target_os = "macos") { "⌘X" } else { "Ctrl+X" }),
+        );
+        clipboard.push(
+            Row::new(Act::Copy, dc_intl::tr("Copy"))
+                .shortcut(if cfg!(target_os = "macos") { "⌘C" } else { "Ctrl+C" }),
+        );
     }
-    clipboard.push(Row::new(Act::Paste, dc_intl::tr("Paste")).shortcut("Ctrl+V"));
+    clipboard.push(
+        Row::new(Act::Paste, dc_intl::tr("Paste"))
+            .shortcut(if cfg!(target_os = "macos") { "⌘V" } else { "Ctrl+V" }),
+    );
     group(&mut out, clipboard);
     tidy(out)
 }
