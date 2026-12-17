@@ -20546,18 +20546,35 @@ impl Render for Root {
                     }
                 }
                 // `NAVIGATE_BACK`/`NAVIGATE_FORWARD`: global combos, so they work from the composer too.
-                let alt_only = keys.modifiers.alt
-                    && !keys.modifiers.control
-                    && !keys.modifiers.shift
-                    && !keys.modifiers.platform;
-                if alt_only && (keys.key == "left" || keys.key == "right") && !this.layers_open() {
-                    if keys.key == "left" {
-                        this.go_back(cx);
-                    } else {
-                        this.go_forward(cx);
+                if cfg!(target_os = "macos") {
+                    let cmd_only = keys.modifiers.platform
+                        && !keys.modifiers.control
+                        && !keys.modifiers.shift
+                        && !keys.modifiers.alt;
+                    if cmd_only && matches!(keys.key.as_str(), "[" | "]") && !this.layers_open() {
+                        if keys.key == "[" {
+                            this.go_back(cx);
+                        } else {
+                            this.go_forward(cx);
+                        }
+                        cx.stop_propagation();
+                        return;
                     }
-                    cx.stop_propagation();
-                    return;
+                } else {
+                    let alt_only = keys.modifiers.alt
+                        && !keys.modifiers.control
+                        && !keys.modifiers.shift
+                        && !keys.modifiers.platform;
+                    if alt_only && (keys.key == "left" || keys.key == "right") && !this.layers_open()
+                    {
+                        if keys.key == "left" {
+                            this.go_back(cx);
+                        } else {
+                            this.go_forward(cx);
+                        }
+                        cx.stop_propagation();
+                        return;
+                    }
                 }
                 // Module 113367's listener only records the time (the overdue notice ends); the key goes on.
                 if event.keystroke.key == "escape" && this.overdue_notice_escape() {

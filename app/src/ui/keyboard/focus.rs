@@ -1380,6 +1380,18 @@ impl Root {
         if self.quick_reply_key(keystroke, facts.layers || facts.modal, window, cx) {
             return true;
         }
+        // On macOS, Option+Left/Right moves the caret by word in text fields (`editor.rs`),
+        // while Cmd+[/] handles Back/Forward history navigation.
+        if cfg!(target_os = "macos")
+            && facts.typing
+            && keystroke.modifiers.alt
+            && !keystroke.modifiers.control
+            && !keystroke.modifiers.shift
+            && !keystroke.modifiers.platform
+            && matches!(keystroke.key.as_str(), "left" | "right")
+        {
+            return false;
+        }
         // Read only for a key that matches a bind.
         let bound = |entry: &super::Entry, combo: &super::Combo| {
             self.kb_layout_binds()

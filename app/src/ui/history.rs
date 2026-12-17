@@ -258,9 +258,16 @@ impl Root {
         let native_buttons = self.traffic_light_inset();
         let left = px(native_buttons + if back { 9. } else { 37. });
         if enabled {
+            let bind = if cfg!(target_os = "macos") {
+                if back { "cmd+[" } else { "cmd+]" }
+            } else if back {
+                "alt+left"
+            } else {
+                "alt+right"
+            };
             let tip = Tip::shortcut(
                 dc_intl::tr(if back { "Go back" } else { "Go forward" }),
-                if back { "alt+left" } else { "alt+right" },
+                bind,
                 Side::Bottom,
             );
             self.with_tip(
