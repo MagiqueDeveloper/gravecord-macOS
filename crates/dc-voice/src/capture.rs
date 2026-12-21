@@ -526,8 +526,11 @@ pub(crate) mod tests {
             output.extend_from_slice(&block);
             now += 10.0;
         }
+        // Near-silent 10 ms blocks (< -32 dBFS, ~1/8 of the 0.212 RMS tone). True silence holes
+        // from the old pacer drop to ~0.000 RMS, whereas Opus PLC concealment across an 89 ms
+        // arrival burst can decay slightly below 0.07 RMS on ARM64 NEON libopus.
         let audible = |block: &[f32]| {
-            (block.iter().map(|s| s * s).sum::<f32>() / block.len() as f32).sqrt() > 0.07
+            (block.iter().map(|s| s * s).sum::<f32>() / block.len() as f32).sqrt() > 0.025
         };
         let blocks: Vec<bool> = output.chunks(OUTPUT_SIZE).map(audible).collect();
         let first = blocks.iter().position(|b| *b).unwrap();

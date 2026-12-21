@@ -7,8 +7,8 @@ use crate::Frame;
 use crate::capture_lab::{Chain, Far, Scene, background, scene};
 use crate::level_lab::{active_db, scaled};
 use crate::process::{
-    DEEP_STAGE_HOPS, DEEP_TUNING, DeepStage, DeepTuning, MODEL_SPEECH_OVERRIDE, QUIET_FALLBACK_OFF,
-    Suppression,
+    DEEP_EVAL_LOCK, DEEP_STAGE_HOPS, DEEP_TUNING, DEEP_WAIT_OFFLINE, DeepStage, DeepTuning,
+    MODEL_SPEECH_OVERRIDE, QUIET_FALLBACK_OFF, Suppression,
 };
 use crate::speech_lab::{FRAME, ready_processor};
 use std::path::{Path, PathBuf};
@@ -589,17 +589,47 @@ struct RunSpec {
     quiet_fallback_off: bool,
 }
 
-fn run_eval(scene: &Scene, spec: RunSpec, per_minute: bool) -> (EvalResult, Vec<f32>, Vec<f32>) {
-    let custom = spec.tuning != DeepTuning::CALL
-        || spec.model_speech_override.is_some()
-        || spec.quiet_fallback_off;
-    if custom {
-        *DEEP_TUNING.lock().unwrap_or_else(|e| e.into_inner()) = Some(spec.tuning);
-        *MODEL_SPEECH_OVERRIDE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = spec.model_speech_override;
-        QUIET_FALLBACK_OFF.store(spec.quiet_fallback_off, Ordering::Relaxed);
+struct DeepEvalGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    custom: bool,
+}
+
+impl DeepEvalGuard {
+    fn enter(spec: RunSpec) -> Self {
+        let lock = DEEP_EVAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        DEEP_WAIT_OFFLINE.store(true, Ordering::Release);
+        let custom = spec.tuning != DeepTuning::CALL
+            || spec.model_speech_override.is_some()
+            || spec.quiet_fallback_off;
+        if custom {
+            *DEEP_TUNING.lock().unwrap_or_else(|e| e.into_inner()) = Some(spec.tuning);
+            *MODEL_SPEECH_OVERRIDE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = spec.model_speech_override;
+            QUIET_FALLBACK_OFF.store(spec.quiet_fallback_off, Ordering::Relaxed);
+        }
+        Self {
+            _lock: lock,
+            custom,
+        }
     }
+}
+
+impl Drop for DeepEvalGuard {
+    fn drop(&mut self) {
+        if self.custom {
+            *DEEP_TUNING.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *MODEL_SPEECH_OVERRIDE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            QUIET_FALLBACK_OFF.store(false, Ordering::Relaxed);
+        }
+        DEEP_WAIT_OFFLINE.store(false, Ordering::Release);
+    }
+}
+
+fn run_eval(scene: &Scene, spec: RunSpec, per_minute: bool) -> (EvalResult, Vec<f32>, Vec<f32>) {
+    let eval_guard = DeepEvalGuard::enter(spec);
 
     let chain = Chain {
         suppression: spec.suppression,
@@ -638,13 +668,7 @@ fn run_eval(scene: &Scene, spec: RunSpec, per_minute: bool) -> (EvalResult, Vec<
         used_model.push(probe.used_model);
     }
 
-    if custom {
-        *DEEP_TUNING.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *MODEL_SPEECH_OVERRIDE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-        QUIET_FALLBACK_OFF.store(false, Ordering::Relaxed);
-    }
+    drop(eval_guard);
 
     let active_clean = active_db(&scene.clean);
     let voiced_thresh = active_clean - 20.0;

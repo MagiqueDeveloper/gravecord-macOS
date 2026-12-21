@@ -567,6 +567,15 @@ impl DeepTuning {
 #[cfg(test)]
 pub(crate) static DEEP_TUNING: std::sync::Mutex<Option<DeepTuning>> = std::sync::Mutex::new(None);
 
+/// Serializes offline DeepFilterNet eval tests that mutate process-wide tuning overrides.
+#[cfg(test)]
+pub(crate) static DEEP_EVAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Extends `DEEP_WAIT` in offline eval tests so CPU contention under parallel `cargo test`
+/// never triggers live-call Standard fallback mid-speech.
+#[cfg(test)]
+pub(crate) static DEEP_WAIT_OFFLINE: AtomicBool = AtomicBool::new(false);
+
 fn deep_tuning() -> DeepTuning {
     #[cfg(test)]
     if let Some(tuning) = *DEEP_TUNING.lock().unwrap_or_else(|e| e.into_inner()) {
@@ -875,7 +884,15 @@ impl Deep {
         self.send
             .try_send(ToDeep::Frame(self.sequence, captured))
             .ok()?;
-        let deadline = Instant::now() + DEEP_WAIT;
+        #[cfg(test)]
+        let wait = if DEEP_WAIT_OFFLINE.load(Ordering::Acquire) {
+            Duration::from_secs(5)
+        } else {
+            DEEP_WAIT
+        };
+        #[cfg(not(test))]
+        let wait = DEEP_WAIT;
+        let deadline = Instant::now() + wait;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match self.receive.recv_timeout(left) {
