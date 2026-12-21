@@ -621,7 +621,13 @@ fn launch_spotify_uri_background(uri: &str) {
             );
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("/usr/bin/open")
+            .args(["-g", uri])
+            .spawn();
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = std::process::Command::new("xdg-open").arg(uri).spawn();
     }
@@ -789,7 +795,22 @@ pub(crate) fn protocol_registered() -> bool {
         })
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+pub(crate) fn protocol_registered() -> bool {
+    use objc2::rc::autoreleasepool;
+    use objc2_app_kit::NSWorkspace;
+    use objc2_foundation::{NSString, NSURL};
+    autoreleasepool(|_| {
+        let Some(url) = NSURL::URLWithString(&NSString::from_str("spotify:")) else {
+            return false;
+        };
+        NSWorkspace::sharedWorkspace()
+            .URLForApplicationToOpenURL(&url)
+            .is_some()
+    })
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub(crate) fn protocol_registered() -> bool {
     false
 }

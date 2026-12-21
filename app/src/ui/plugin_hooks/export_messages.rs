@@ -36,7 +36,9 @@ fn open_exported_file(path: &std::path::Path) {
     }
     #[cfg(windows)]
     let _ = std::process::Command::new("explorer").arg(path).spawn();
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("/usr/bin/open").arg(path).spawn();
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = std::process::Command::new("xdg-open").arg(path).spawn();
 }
 
