@@ -76,6 +76,16 @@ pub fn run(repo: &Path, args: &[&str]) -> Result<()> {
     } else {
         (None, None)
     };
+    let key = package::signing_key(&package::keys_dir()?)?;
+    let key_written = package::ensure_key_source(repo, &key)?;
+    if key_written && !opts.allow_dirty {
+        // The tree now differs from the commit: a release waits for that commit.
+        bail!(
+            "{} was written: commit it, then package again",
+            package::KEY_SOURCE
+        );
+    }
+    let dirty = if key_written { Some(true) } else { dirty };
     let binary = build_executable(
         repo,
         opts.debug,
@@ -84,8 +94,6 @@ pub fn run(repo: &Path, args: &[&str]) -> Result<()> {
         dirty,
     )?;
     let profile = if opts.debug { "debug" } else { "release" };
-    let key = package::signing_key(&package::keys_dir()?)?;
-    package::ensure_key_source(repo, &key)?;
     let dist = if opts.nightly {
         package::dist_dir(repo).join("nightly").join("macos")
     } else {
@@ -319,6 +327,16 @@ fn stage(repo: &Path, bundle: &Path, binary: &Path, version: &str) -> Result<()>
     converted
 }
 
+fn run_command(command: &mut Command) -> Result<()> {
+    let status = command
+        .status()
+        .with_context(|| format!("could not run {command:?}"))?;
+    if !status.success() {
+        bail!("{command:?} exited with {status}");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,14 +412,4 @@ mod tests {
         assert!(archive.is_dir());
         assert!(!backup.exists());
     }
-}
-
-fn run_command(command: &mut Command) -> Result<()> {
-    let status = command
-        .status()
-        .with_context(|| format!("could not run {command:?}"))?;
-    if !status.success() {
-        bail!("{command:?} exited with {status}");
-    }
-    Ok(())
 }
