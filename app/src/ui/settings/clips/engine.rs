@@ -665,7 +665,7 @@ impl Root {
         #[cfg(target_os = "macos")]
         if engine.capture_request.as_ref().is_some_and(|request| {
             !request.still_wanted(
-                enabled && !own_stream && location_set,
+                enabled && decoupled && !own_stream && location_set,
                 game.as_ref(),
                 wanted_quality,
             )
@@ -771,6 +771,13 @@ impl Root {
                 // clipping or no-stream game recording off. Drop it here instead of running until the next tick.
                 this.clips.engine.capture_starting = false;
                 if !this.clips_enabled() || !this.clips_decoupled_enabled() {
+                    #[cfg(target_os = "macos")]
+                    {
+                        this.clips.engine.capture_request = None;
+                        if let Some(Ok(capture)) = result.take() {
+                            stop_game_capture(capture, cx.background_executor());
+                        }
+                    }
                     return;
                 }
                 let mut started_ok = false;

@@ -218,7 +218,15 @@ fn is_window_minimized(window: u64) -> bool {
     unsafe { IsIconic(HWND(window as usize as _)).as_bool() }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn is_window_minimized(window: u64) -> bool {
+    if window == TEST_WINDOW {
+        return false;
+    }
+    !dc_media::screen::window_is_onscreen(window)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn is_window_minimized(_window: u64) -> bool {
     false
 }
@@ -619,6 +627,7 @@ impl GameCapture {
             Source::Window(worker)
                 if worker.captured() > 0
                     && worker.stale_for() >= Duration::from_secs(20)
+                    && !worker.is_source_idle()
                     && !is_window_minimized(self.game.window) =>
             {
                 Some("the game capture stalled on a still frame; restarting".to_owned())

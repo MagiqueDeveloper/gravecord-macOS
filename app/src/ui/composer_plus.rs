@@ -486,7 +486,9 @@ impl Root {
         let can_upload = self
             .channel
             .is_some_and(|channel| self.can_attach_files_for(self.guild, channel));
-        let share_clip = cfg!(windows) && !crate::storage::is_capture_run() && self.clips_listed();
+        let share_clip = cfg!(any(windows, target_os = "macos"))
+            && !crate::storage::is_capture_run()
+            && self.clips_listed();
         // `menu_M3qk4j flexible_M3qk4j` (frame composer-plus: 201.44 for "Schedule Message" and its caret): as wide as
         // the widest row, from 144 to 320; a longer label is cut with an ellipsis (`label_M3qk4j`).
         let rows: Vec<(&str, bool)> = [

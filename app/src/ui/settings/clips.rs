@@ -999,9 +999,9 @@ impl Root {
         self.clips.store.set_decoupled_enabled(enabled);
         self.clips.save();
         self.clips_sync_engine();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         self.clips_sync_capture(cx);
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         let _ = cx;
     }
 
@@ -1019,9 +1019,9 @@ impl Root {
         self.clips.store.set_decoupled_mic_enabled(enabled);
         self.clips.save();
         self.clips_sync_engine();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         self.clips_sync_capture(cx);
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         let _ = cx;
     }
 

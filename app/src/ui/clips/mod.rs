@@ -1051,7 +1051,7 @@ impl Root {
                                                     this.clips
                                                         .set_clips_capture_mode(enabled, auto);
                                                     this.clips_sync_engine();
-                                                    #[cfg(windows)]
+                                                    #[cfg(any(windows, target_os = "macos"))]
                                                     this.clips_sync_capture(cx);
                                                     this.sync_clips_hook();
                                                     if let Some(call) = this.call.as_ref() {
