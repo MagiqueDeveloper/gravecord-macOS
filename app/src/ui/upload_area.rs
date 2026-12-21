@@ -247,6 +247,7 @@ impl Root {
             .relative()
             .w(px(310.))
             .h(px(170.))
+            .flex_none()
             .flex()
             // `.bgScale`: the brand card, 10px past the frame on each side in the capture, radius 10.
             .child(
@@ -263,6 +264,9 @@ impl Root {
                 div()
                     .relative()
                     .flex_1()
+                    // `.inner`: `width: 100%`, so a long destination wraps instead of widening the frame.
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .items_center()
@@ -276,20 +280,21 @@ impl Root {
                     .child(
                         div()
                             .w_full()
+                            .min_w_0()
                             .px(px(8.))
-                            .flex()
-                            .justify_center()
+                            .text_center()
                             .text_size(px(22.))
                             .line_height(px(22.))
                             .font_weight(FontWeight(700.))
-                            .whitespace_nowrap()
-                            .child(text)
-                            .children(destination),
+                            .child(format!("{text}{}", destination.unwrap_or_default())),
                     )
                     .child(
                         div()
                             .mt(px(4.))
-                            .ml(px(4.))
+                            .w_full()
+                            .min_w_0()
+                            .px(px(8.))
+                            .text_center()
                             .flex()
                             .flex_col()
                             .items_center()

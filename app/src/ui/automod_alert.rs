@@ -760,7 +760,7 @@ impl Root {
             .overflow_hidden()
             .bg(color("--background-mod-subtle"));
         match image {
-            Some(image) => face.child(img(image).size(px(size))),
+            Some(image) => face.child(img(image).size(px(size)).rounded_full()),
             None => face
                 .flex()
                 .items_center()
@@ -937,7 +937,7 @@ impl Root {
                         .size(px(40.))
                         .rounded_full()
                         .overflow_hidden()
-                        .children(avatar.map(|avatar| img(avatar).size(px(40.)))),
+                        .children(avatar.map(|avatar| img(avatar).size(px(40.)).rounded_full())),
                 )
             })
             .child(

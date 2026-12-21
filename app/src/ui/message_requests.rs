@@ -811,7 +811,9 @@ impl Root {
             .map(|then| age_label(now_ms, then))
             .unwrap_or_default();
         // `e2`: the error line, the deleted-last-message line or a placeholder, in italics (`messageReplacement_c3PP-T`),
-        // or the message itself (`messageContent_c3PP-T`); all at 16px on 18px lines, `--text-muted`, one line.
+        // or the message itself (`messageContent_c3PP-T`); all at 16px on 18px lines, `--text-muted`, one line. The
+        // message is rendered content (`renderMessageContent` with `formatInline` and `noStyleAndInteraction`, `e5`
+        // of module 793706): a mention reads as the person's name, an emoji as its picture.
         let (hover_text, replacement) = if preview.error {
             ("Error loading message preview.".to_owned(), true)
         } else if !preview.loaded {
@@ -820,11 +822,26 @@ impl Root {
             match preview.message.as_ref() {
                 Some(message) => match placeholder(message) {
                     Some(line) => (line.to_owned(), true),
-                    None => (message.content.replace('\n', " "), false),
+                    None => (String::new(), false),
                 },
                 None => ("The last message was deleted.".to_owned(), true),
             }
         };
+        let rendered = preview
+            .message
+            .as_ref()
+            .filter(|message| {
+                preview.loaded && !preview.error && placeholder(message).is_none()
+            })
+            .map(|message| {
+                self.emoji_line(
+                    &dc_markdown::inline_reply_nowrap(&message.content, false),
+                    (16., 400., 22.),
+                    18.,
+                    super::hsla("--text-muted"),
+                    cx,
+                )
+            });
         let (mutual, has_mutual) = match user.as_ref() {
             Some(user) => self.mr_mutual(user.id),
             None => (div().into_any_element(), false),
@@ -869,7 +886,10 @@ impl Root {
                     .font_weight(FontWeight(400.))
                     .text_color(color("--text-muted"))
                     .when(replacement, |this| this.italic())
-                    .child(hover_text),
+                    .map(|this| match rendered {
+                        Some(line) => this.child(line),
+                        None => this.child(hover_text),
+                    }),
             );
         let buttons = if spam {
             // `tu`: Accept DM as a secondary button, then Report Spam (`to`) while the message is known.
@@ -1085,7 +1105,7 @@ impl Root {
                             .rounded(px(5.))
                             .overflow_hidden()
                             .bg(color("--background-base-lowest"))
-                            .children(image.map(|image| img(image).size(px(16.))))
+                            .children(image.map(|image| img(image).size(px(16.)).rounded(px(5.))))
                     })),
             )
             .child(text(if count == 1 {
@@ -1367,8 +1387,8 @@ mod fixture {
 
     /// `CHANNEL_CREATE` for the `index`-th request (`is_message_request`, `is_spam` and the request time, with the
     /// stranger in `recipients`) and its messages, oldest first: for a request, three a minute apart (one group) and
-    /// a fourth 15 minutes on (a new group); for spam, one.
-    pub fn channel(index: usize, spam: bool, now_ms: u64) -> (Value, Vec<Value>) {
+    /// a fourth 15 minutes on (a new group); for spam, one, naming the account (`me`) as such messages do.
+    pub fn channel(index: usize, spam: bool, now_ms: u64, me: Option<Id>) -> (Value, Vec<Value>) {
         let (display, handle) = NAMES[index % NAMES.len()];
         let user = fake(9_100_000_000_000_000_000, index + usize::from(spam) * 100);
         let base = now_ms - (index as u64 + 1) * 25 * 60_000 - u64::from(spam) * 90_000;
@@ -1381,9 +1401,10 @@ mod fixture {
         let author = json!({"id": user.to_string(), "username": handle, "global_name": display,
             "avatar": null, "discriminator": "0"});
         let said: Vec<(u64, String)> = if spam {
+            let hello = me.map_or_else(String::new, |me| format!("hey <@{me}> "));
             vec![(
                 30_000,
-                "FREE NITRO for the first 100 people, claim it at example.invalid/claim".to_owned(),
+                format!("{hello}FREE NITRO for the first 100 people, claim it at example.invalid/claim"),
             )]
         } else {
             vec![
@@ -1438,7 +1459,8 @@ impl Root {
                 };
                 for (count, is_spam) in [(requests, false), (spam, true)] {
                     for index in 0..count {
-                        let (channel, messages) = fixture::channel(index, is_spam, now_ms);
+                        let me = self.stores.current_user.as_ref().map(|user| user.id);
+                        let (channel, messages) = fixture::channel(index, is_spam, now_ms, me);
                         self.stores.dispatch("CHANNEL_CREATE", &channel);
                         for message in &messages {
                             self.stores.dispatch("MESSAGE_CREATE", message);

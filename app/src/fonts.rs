@@ -28,6 +28,64 @@ const DEFERRED_FACES: [&str; 10] = [
     "f83f3e7b5185847e", // ABC Ginto Discord Nord 700 upright (the Discover hero)
 ];
 
+/// Pixel display font used for Checkpoint 2026 stat counters (`34494.css` `@font-face` `Munro`).
+pub const MUNRO_FONT: &str = "Munro";
+const MUNRO_FACE: &str = "b4099c935ba38494";
+
+static MUNRO_LOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn load_cached_munro_path() -> Option<PathBuf> {
+    let dir = crate::storage::data_dir()?.join("fonts");
+    let path = dir.join(format!("{MUNRO_FACE}.ttf"));
+    let len = cached_file_len(&path)?;
+    note_loaded(1, len);
+    Some(path)
+}
+
+/// Registers the Checkpoint 2026 Munro pixel font from disk cache or fetches it off the UI thread.
+pub fn ensure_munro_loaded(cx: &mut gpui::App) {
+    use std::sync::atomic::Ordering;
+    if MUNRO_LOADED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let text_system = cx.text_system().clone();
+    if let Some(path) = load_cached_munro_path() {
+        let _ = text_system.add_font_files(vec![path]);
+        cx.refresh_windows();
+        return;
+    }
+    if crate::storage::is_capture_run() || std::env::var_os("GRAVECORD_INERT").is_some() {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        let path = cx
+            .background_executor()
+            .spawn(async move {
+                let client = dc_http::Client::new(
+                    dc_proto::secrets::Token::new(""),
+                    dc_proto::identity::Identity::new(),
+                )
+                .ok()?;
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .ok()?;
+                let (path, len) = rt.block_on(face_path(&client, MUNRO_FACE)).ok()?;
+                note_loaded(1, len);
+                Some(path)
+            })
+            .await;
+        if let Some(path) = path
+            && text_system.add_font_files(vec![path]).is_ok()
+        {
+            cx.update(|cx| cx.refresh_windows());
+        } else {
+            MUNRO_LOADED.store(false, Ordering::Release);
+        }
+    })
+    .detach();
+}
+
 /// Faces registered so far and their on-disk bytes (mapped by DirectWrite on Windows).
 static LOADED_FACES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static LOADED_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

@@ -780,6 +780,7 @@ impl Root {
         Some(
             div()
                 .id("forum-demo-backdrop")
+                .occlude()
                 .track_focus(&demo.focus)
                 .absolute()
                 .inset_0()
@@ -794,6 +795,7 @@ impl Root {
                 .child(
                     div()
                         .id("forum-demo-modal")
+                        .occlude()
                         .w(px(modal_w))
                         .h(px(modal_h))
                         .rounded(px(12.))

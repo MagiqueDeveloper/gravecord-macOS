@@ -48,6 +48,30 @@ const SHELL_CLASSES: [&str; 4] = [
     "Shell_SecondaryTrayWnd",
 ];
 
+/// Resolves a window's advertised dimensions when `shared_size` returns `None` for a minimized window
+/// (for example an exclusive-fullscreen `WS_POPUP` game whose `rcNormalPosition` is empty): falls back to the
+/// window's monitor size so [`keep_window`] never hides a minimized fullscreen game.
+pub(crate) fn fallback_minimized_size(
+    shared: Option<(u32, u32)>,
+    minimized: bool,
+    monitor: Option<(u32, u32)>,
+) -> (u32, u32) {
+    if let Some((width, height)) = shared
+        && width > 0
+        && height > 0
+    {
+        return (width, height);
+    }
+    if minimized
+        && let Some((width, height)) = monitor
+        && width > 0
+        && height > 0
+    {
+        return (width, height);
+    }
+    (0, 0)
+}
+
 /// Whether a window belongs in the picker: visible, titled, not cloaked or a tool window, not ours.
 /// Minimized windows (including exclusive-fullscreen games auto-minimized on Alt-Tab) are kept so users can
 /// select them in the Applications tab just like official Discord.
@@ -170,6 +194,18 @@ mod tests {
             ..window(2, "The Outlast Trials")
         };
         assert!(keep_window(&minimized, OWN));
+        // An exclusive-fullscreen game whose normal placement is empty falls back to its monitor's size.
+        let (width, height) = fallback_minimized_size(None, true, Some((1920, 1080)));
+        let fullscreen_minimized = WindowInfo {
+            minimized: true,
+            width,
+            height,
+            ..window(3, "League of Legends (TM) Client")
+        };
+        assert_eq!((width, height), (1920, 1080));
+        assert!(keep_window(&fullscreen_minimized, OWN));
+        // Non-minimized zero-size windows still stay excluded.
+        assert_eq!(fallback_minimized_size(None, false, Some((1920, 1080))), (0, 0));
     }
 
     #[test]

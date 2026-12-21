@@ -529,7 +529,13 @@ impl Root {
             )
             .child({
                 let prompt = popout.prompt;
-                self.status_bubble(self.resolve_custom_status(user.id), prompt, &palette, cx)
+                self.status_bubble(
+                    self.resolve_custom_status(user.id),
+                    prompt,
+                    &palette,
+                    Some((user.id, crate::inline::PROFILE_POPOUT)),
+                    cx,
+                )
             });
         // The button on the banner is on the top layer, above the profile effect, so it is drawn after it.
         let more = div()
@@ -571,7 +577,10 @@ impl Root {
                             .id("self-popout-display-name")
                             .cursor_pointer()
                             .hover(|style| style.underline())
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                            .on_click(cx.listener(move |this, event, window, cx| {
+                                if this.profile_text_selected(event) {
+                                    return;
+                                }
                                 this.profile = None;
                                 this.open_full_profile(user.id, window, cx);
                             }))
@@ -579,15 +588,24 @@ impl Root {
                             .line_height(px(24.))
                             .font_weight(FontWeight(600.))
                             .text_color(strong)
-                            .child(super::name_styles::probed(
-                                super::name_styles::name(
-                                    format!("popout-name-{}", user.id),
-                                    self.guild_display_name(&user),
-                                    self.name_styles(&user, self.guild).as_ref(),
-                                    super::name_styles::Display::Animated,
-                                ),
-                                "profile-name-styled",
-                            )),
+                            .child({
+                                let display_name = self.guild_display_name(&user);
+                                self.profile_selectable(
+                                    (user.id, crate::inline::PROFILE_POPOUT),
+                                    crate::inline::PROFILE_NAME,
+                                    display_name.clone(),
+                                    super::name_styles::probed(
+                                        super::name_styles::name(
+                                            format!("popout-name-{}", user.id),
+                                            display_name,
+                                            self.name_styles(&user, self.guild).as_ref(),
+                                            super::name_styles::Display::Animated,
+                                        ),
+                                        "profile-name-styled",
+                                    ),
+                                    cx,
+                                )
+                            }),
                     )
                     // Not in the pinned client: MoreUserTags (`plugin_hooks/more_user_tags.rs`).
                     .children(self.more_user_tags_profile_tag(&user, self.guild))
@@ -615,11 +633,20 @@ impl Root {
                             .id("self-popout-username")
                             .cursor_pointer()
                             .hover(|style| style.underline())
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                            .on_click(cx.listener(move |this, event, window, cx| {
+                                if this.profile_text_selected(event) {
+                                    return;
+                                }
                                 this.profile = None;
                                 this.open_full_profile(user.id, window, cx);
                             }))
-                            .child(shown);
+                            .child(self.profile_selectable(
+                                (user.id, crate::inline::PROFILE_POPOUT),
+                                crate::inline::PROFILE_USERNAME,
+                                shown.clone(),
+                                shown,
+                                cx,
+                            ));
                         // Module 297413: a concealed name carries "Streamer Mode Enabled".
                         if concealed {
                             self.with_tip(
@@ -645,7 +672,13 @@ impl Root {
                         let target = div()
                             .id(SharedString::from(format!("self-popout-pronouns-{}", user.id)))
                             .mr(px(2.))
-                            .child(pronouns);
+                            .child(self.profile_selectable(
+                                (user.id, crate::inline::PROFILE_POPOUT),
+                                crate::inline::PROFILE_PRONOUNS,
+                                pronouns.clone(),
+                                pronouns,
+                                cx,
+                            ));
                         this.child(
                             div()
                                 .mx(px(1.))
@@ -694,6 +727,7 @@ impl Root {
                         hide_personal_info: self.streamer_hides_personal(),
                         view_full_bio_disabled: false,
                         close_popout: true,
+                        surface: Some(crate::inline::PROFILE_POPOUT),
                     },
                     cx,
                 ))
@@ -714,6 +748,9 @@ impl Root {
                 cx,
             ))
             .children(self.profile_voice_card(user.id, &palette, false, cx))
+            // Module 395377 (`ex` CheckpointUserProfilePopoutCard): only in the own popout (`I=i.id===l.id`),
+            // after the activity cards and before the roles.
+            .children(self.checkpoint_user_profile_popout_card(&palette, cx))
             .children(
                 self.guild
                     .and_then(|guild| self.popout_roles(guild, user.id, cx)),

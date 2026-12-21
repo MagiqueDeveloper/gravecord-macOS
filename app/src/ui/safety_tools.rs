@@ -1014,6 +1014,7 @@ impl Root {
         Some(
             div()
                 .id("safety-tools-backdrop")
+                .occlude()
                 .track_focus(&modal.focus)
                 .absolute()
                 .inset_0()
@@ -1025,6 +1026,7 @@ impl Root {
                 .child(
                     div()
                         .id("safety-tools-modal")
+                        .occlude()
                         .w(px(440.))
                         .max_h(px(660.))
                         .rounded(px(12.))

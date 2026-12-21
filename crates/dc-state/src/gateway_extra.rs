@@ -124,6 +124,9 @@ impl Stores {
         };
         let mut user = prev.clone();
         user.merge_value(data);
+        if user != *prev {
+            self.users_revision += 1;
+        }
         let mine: Id = user.id;
         self.current_user = Some(user.clone());
         self.users.insert(mine, user);

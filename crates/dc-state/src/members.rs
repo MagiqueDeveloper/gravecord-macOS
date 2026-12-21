@@ -32,7 +32,11 @@ impl Member {
     /// A gateway member object (`{user, nick, roles, pending, ...}`); `user` may be given apart, as a message does.
     pub fn from_value(member: &Value, user: Option<&Value>) -> Option<Self> {
         let user = User::from_value(user.unwrap_or(&member["user"]))?;
-        Some(Self {
+        Some(Self::from_value_with_user(member, user))
+    }
+
+    pub(crate) fn from_value_with_user(member: &Value, user: User) -> Self {
+        Self {
             user,
             nick: text(&member["nick"]),
             avatar: text(&member["avatar"]),
@@ -54,7 +58,7 @@ impl Member {
             unusual_dm_activity_until: text(&member["unusual_dm_activity_until"]),
             flags: member["flags"].as_u64().unwrap_or(0),
             premium_since: text(&member["premium_since"]),
-        })
+        }
     }
 
     /// The member as a gateway member object that `from_value` reads back: what the start cache keeps of the open
@@ -156,55 +160,74 @@ impl GuildMembers {
 
     /// Message member objects may omit the avatar; only an explicit null removes it.
     pub fn apply_member(&mut self, guild: Id, value: &Value, user: Option<&Value>) {
-        if let Some(mut member) = Member::from_value(value, user) {
-            if value.get("joined_at").is_none() {
-                member.joined_at = self
-                    .find(guild, member.user.id)
-                    .and_then(|known| known.joined_at.clone());
-            }
-            // An object without a `roles` key says nothing about roles (it is not "no roles"): keep the known ones.
-            if value.get("roles").is_none()
-                && let Some(known) = self.find(guild, member.user.id)
-            {
-                member.roles = known.roles.clone();
-            }
-            if value.get("avatar").is_none() {
-                member.avatar = self
-                    .find(guild, member.user.id)
-                    .and_then(|known| known.avatar.clone());
-            }
-            if value.get("avatar_decoration_data").is_none() {
-                member.avatar_decoration = self
-                    .find(guild, member.user.id)
-                    .and_then(|known| known.avatar_decoration.clone());
-            }
-            if value.get("premium_since").is_none() {
-                member.premium_since = self
-                    .find(guild, member.user.id)
-                    .and_then(|known| known.premium_since.clone());
-            }
-            if value.get("nick").is_none() {
-                member.nick = self
-                    .find(guild, member.user.id)
-                    .and_then(|known| known.nick.clone());
-            }
-            if value.get("display_name_styles").is_none() {
-                member.display_name_styles = self
-                    .find(guild, member.user.id)
-                    .and_then(|known| known.display_name_styles.clone());
-            }
-            if value.get("flags").is_none()
-                && let Some(known) = self.find(guild, member.user.id)
-            {
-                member.flags = known.flags;
-            }
-            if value.get("communication_disabled_until").is_none() {
-                member.timeout_until = self
-                    .find(guild, member.user.id)
-                    .and_then(|known| known.timeout_until.clone());
-            }
+        if let Some(member) = Member::from_value(value, user) {
             let user_value = user.unwrap_or(&value["user"]);
-            if let Some(known) = self.find(guild, member.user.id) {
+            self.merge_and_upsert(guild, value, member, Some(user_value));
+        }
+    }
+
+    /// Applies a guild member whose `user` was hydrated out-of-band (such as `READY` or `READY_SUPPLEMENTAL`
+    /// `merged_members`, which carry `user_id` referencing `READY.users`).
+    pub fn apply_member_with_user(&mut self, guild: Id, value: &Value, user: User) {
+        let member = Member::from_value_with_user(value, user);
+        self.merge_and_upsert(guild, value, member, None);
+    }
+
+    fn merge_and_upsert(
+        &mut self,
+        guild: Id,
+        value: &Value,
+        mut member: Member,
+        user_value: Option<&Value>,
+    ) {
+        if value.get("joined_at").is_none() {
+            member.joined_at = self
+                .find(guild, member.user.id)
+                .and_then(|known| known.joined_at.clone());
+        }
+        // An object without a `roles` key says nothing about roles (it is not "no roles"): keep the known ones.
+        if value.get("roles").is_none()
+            && let Some(known) = self.find(guild, member.user.id)
+        {
+            member.roles = known.roles.clone();
+        }
+        if value.get("avatar").is_none() {
+            member.avatar = self
+                .find(guild, member.user.id)
+                .and_then(|known| known.avatar.clone());
+        }
+        if value.get("avatar_decoration_data").is_none() {
+            member.avatar_decoration = self
+                .find(guild, member.user.id)
+                .and_then(|known| known.avatar_decoration.clone());
+        }
+        if value.get("premium_since").is_none() {
+            member.premium_since = self
+                .find(guild, member.user.id)
+                .and_then(|known| known.premium_since.clone());
+        }
+        if value.get("nick").is_none() {
+            member.nick = self
+                .find(guild, member.user.id)
+                .and_then(|known| known.nick.clone());
+        }
+        if value.get("display_name_styles").is_none() {
+            member.display_name_styles = self
+                .find(guild, member.user.id)
+                .and_then(|known| known.display_name_styles.clone());
+        }
+        if value.get("flags").is_none()
+            && let Some(known) = self.find(guild, member.user.id)
+        {
+            member.flags = known.flags;
+        }
+        if value.get("communication_disabled_until").is_none() {
+            member.timeout_until = self
+                .find(guild, member.user.id)
+                .and_then(|known| known.timeout_until.clone());
+        }
+        if let Some(known) = self.find(guild, member.user.id) {
+            if let Some(user_value) = user_value {
                 if user_value.get("display_name_styles").is_none() {
                     member.user.display_name_styles = known.user.display_name_styles.clone();
                 }
@@ -217,9 +240,19 @@ impl GuildMembers {
                 if user_value.get("primary_guild").is_none() && user_value.get("clan").is_none() {
                     member.user.tag = known.user.tag.clone();
                 }
+            } else {
+                if member.user.display_name_styles.is_none() {
+                    member.user.display_name_styles = known.user.display_name_styles.clone();
+                }
+                if member.user.nameplate.is_none() {
+                    member.user.nameplate = known.user.nameplate.clone();
+                }
+                if member.user.tag.is_none() {
+                    member.user.tag = known.user.tag.clone();
+                }
             }
-            self.upsert(guild, member);
         }
+        self.upsert(guild, member);
     }
 
     /// Adds the member, or replaces the one already known (keeping its place).

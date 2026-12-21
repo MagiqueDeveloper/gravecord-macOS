@@ -1,0 +1,26 @@
+gravecord
+Copyright (C) 2026 LoreanXavier and the gravecord contributors
+https://github.com/LoreanXavier/gravecord
+
+gravecord is free software under the GNU General Public License, version 3 or (at your option) any later version. The
+full text is in LICENSE.
+
+Additional terms under section 7 of the GPLv3
+---------------------------------------------
+
+These terms supplement the license for the parts of gravecord whose copyright LoreanXavier holds. Material from other
+people keeps its own terms (see "Credits and attributions" in README.md).
+
+1. Credit (section 7(b)). Keep this notice and the copyright notices in copies and modified versions of the source. A
+   modified version that shows legal notices in its interface must say there that it is based on gravecord by
+   LoreanXavier, with a link to https://github.com/LoreanXavier/gravecord.
+
+2. Origin (section 7(c)). Do not misrepresent where gravecord comes from. Do not present it, or a modified version of
+   it, as written from scratch by someone else. Mark modified versions in a reasonable way as different from the
+   original. A different name and icon does that.
+
+3. Name and logo (section 7(e)). The license grants no trademark rights in the gravecord name and logo. You may use
+   the name to say truthfully that something is based on, made from or compatible with gravecord, and for packages of
+   an unmodified gravecord.
+
+Nothing here limits the rights the GPL gives you to run, study, change and share the code.

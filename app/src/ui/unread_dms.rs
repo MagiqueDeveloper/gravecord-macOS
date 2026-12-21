@@ -231,6 +231,23 @@ pub(super) fn render_rail_upper_badge(
     bg: &'static str,
     right_px: f32,
 ) -> AnyElement {
+    rail_upper_badge(glyph, bg, "--white", right_px).into_any_element()
+}
+
+/// The badge of a server in an outage (771640 `hP` with `unavailable`): module 791606's exclamation in `--red-400` on
+/// `--white` (`unavailableBadge_rwEpIL`), in place of any other upper badge.
+pub(super) fn render_rail_unavailable_badge(right_px: f32) -> AnyElement {
+    rail_upper_badge("geo_restricted", "--white", "--red-400", right_px)
+        .debug_selector(|| "guild-unavailable-badge".to_owned())
+        .into_any_element()
+}
+
+fn rail_upper_badge(
+    glyph: &'static str,
+    bg: &'static str,
+    tint: &'static str,
+    right_px: f32,
+) -> gpui::Div {
     div()
         .absolute()
         .right(px(if super::horizontal_rail().is_some() {
@@ -253,9 +270,8 @@ pub(super) fn render_rail_upper_badge(
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(super::icon(glyph, 12., "--white")),
+                .child(super::icon(glyph, 12., tint)),
         )
-        .into_any_element()
 }
 
 fn can_in_guild_channel(
@@ -1260,7 +1276,7 @@ impl Root {
                         if super::horizontal_rail().is_some() {
                             row.w(px(40. * pose.height)).h(px(40.))
                         } else {
-                            row.w(px(72.)).h(px(40. * pose.height))
+                            row.w(px(self.rail_width())).h(px(40. * pose.height))
                         }
                     })
                     .opacity(pose.opacity)
@@ -1287,7 +1303,7 @@ impl Root {
                             .left(px(if super::horizontal_rail().is_some() {
                                 22.
                             } else {
-                                38.
+                                self.ui_density().rail_padding() + 22.
                             }))
                             .top(px(-2.))
                             .size(px(20.))

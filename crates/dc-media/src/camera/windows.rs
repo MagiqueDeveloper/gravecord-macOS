@@ -7,7 +7,7 @@
 mod directshow;
 
 use super::format::{self, Mode, PixelFormat, Target, valid_dimensions};
-use super::frame::{self, CaptureFormat, MAX_ROW_PADDING};
+use super::frame::{self, CaptureFormat, FrameSizing, MAX_ROW_PADDING};
 use super::{CameraDevice, DeviceRef};
 use crate::Result;
 use crate::mfrt::Runtime;
@@ -28,12 +28,7 @@ use windows::{
 
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 const UNAVAILABLE: &str = "Camera is busy or unavailable. Check Windows Settings > Privacy & security > Camera and allow desktop apps to access your camera.";
-/// Another app holds the camera: it opened it for itself, or took it over while it was streaming here.
-const BUSY: &str =
-    "The camera is in use by another app. Close that app or turn its camera off, then try again.";
-/// Windows refused the camera to desktop apps (Settings > Privacy & security > Camera).
-const DENIED: &str = "Windows is blocking camera access. Allow desktop apps to use your camera in Windows Settings > Privacy & security > Camera.";
-const TIMEOUT: &str = "Camera stopped delivering frames; check the device and try again";
+use crate::camera::{BUSY, DENIED, TIMEOUT};
 
 type R<T> = std::result::Result<T, &'static str>;
 
@@ -170,19 +165,22 @@ impl IMFSourceReaderCallback_Impl for Callback_Impl {
     }
 }
 
-/// Runs the DirectShow graph on a thread of its own: its filters (OBS's virtual camera among them) expect a
-/// single-threaded apartment, while this thread is in the multithreaded one Media Foundation and the hardware encoder
-/// hold. Frames come back over a channel.
-fn run_directshow(
+/// Bridges a producer running on a scoped thread (DirectShow's STA graph) over a bounded 2-slot channel.
+/// Drops the receiver before joining so a producer blocked in `send()` wakes cleanly on `emit` errors or stop.
+fn run_bridged_graph(
     stop: &AtomicBool,
-    device: Option<DeviceRef<'_>>,
-    target: Target,
-    opened: &mut dyn FnMut(),
-    emit: &mut dyn FnMut(Vec<u8>) -> Result<()>,
+    producer: impl FnOnce(
+        &AtomicBool,
+        &mut dyn FnMut(u32, u32),
+        &mut dyn FnMut(u32, u32, Vec<u8>) -> Result<()>,
+    ) -> Result<()>
+        + Send,
+    opened: &mut dyn FnMut(u32, u32),
+    emit: &mut dyn FnMut(u32, u32, Vec<u8>) -> Result<()>,
 ) -> Result<()> {
     enum Message {
-        Opened,
-        Frame(Vec<u8>),
+        Opened(u32, u32),
+        Frame(u32, u32, Vec<u8>),
         Done(Result<()>),
     }
     let inner_stop = AtomicBool::new(false);
@@ -190,16 +188,14 @@ fn run_directshow(
     thread::scope(|scope| {
         let graph = scope.spawn(|| {
             let (opened_send, frame_send) = (send.clone(), send.clone());
-            let result = directshow::run(
+            let result = producer(
                 &inner_stop,
-                device,
-                target,
-                &mut || {
-                    let _ = opened_send.send(Message::Opened);
+                &mut |width, height| {
+                    let _ = opened_send.send(Message::Opened(width, height));
                 },
-                &mut |frame| {
+                &mut |width, height, frame| {
                     frame_send
-                        .send(Message::Frame(frame))
+                        .send(Message::Frame(width, height, frame))
                         .map_err(|_| crate::Error::failed("camera consumer ended"))
                 },
             );
@@ -210,11 +206,10 @@ fn run_directshow(
                 inner_stop.store(true, Ordering::Release);
             }
             match receive.recv_timeout(Duration::from_millis(50)) {
-                Ok(Message::Opened) => opened(),
-                Ok(Message::Frame(frame)) => {
-                    if let Err(error) = emit(frame) {
+                Ok(Message::Opened(width, height)) => opened(width, height),
+                Ok(Message::Frame(width, height, frame)) => {
+                    if let Err(error) = emit(width, height, frame) {
                         inner_stop.store(true, Ordering::Release);
-                        let _ = graph.join();
                         break Err(error);
                     }
                 }
@@ -224,16 +219,40 @@ fn run_directshow(
             }
         };
         inner_stop.store(true, Ordering::Release);
+        drop(receive);
+        let _ = graph.join();
         result
     })
+}
+
+/// Runs the DirectShow graph on a thread of its own: its filters (OBS's virtual camera among them) expect a
+/// single-threaded apartment, while this thread is in the multithreaded one Media Foundation and the hardware encoder
+/// hold. Frames come back over a channel.
+fn run_directshow(
+    stop: &AtomicBool,
+    device: Option<DeviceRef<'_>>,
+    target: Target,
+    sizing: FrameSizing,
+    opened: &mut dyn FnMut(u32, u32),
+    emit: &mut dyn FnMut(u32, u32, Vec<u8>) -> Result<()>,
+) -> Result<()> {
+    run_bridged_graph(
+        stop,
+        |inner_stop, inner_opened, inner_emit| {
+            directshow::run(inner_stop, device, target, sizing, inner_opened, inner_emit)
+        },
+        opened,
+        emit,
+    )
 }
 
 pub(super) fn run(
     stop: &AtomicBool,
     device: Option<DeviceRef<'_>>,
     target: Target,
-    opened: &mut dyn FnMut(),
-    emit: &mut dyn FnMut(Vec<u8>) -> Result<()>,
+    sizing: FrameSizing,
+    opened: &mut dyn FnMut(u32, u32),
+    emit: &mut dyn FnMut(u32, u32, Vec<u8>) -> Result<()>,
 ) -> Result<()> {
     if stop.load(Ordering::Acquire) {
         return Ok(());
@@ -242,7 +261,7 @@ pub(super) fn run(
     let cameras = camera_sources()?;
     if matches!(device, Some(DeviceRef::DirectShow(_))) || (cameras.is_empty() && device.is_none())
     {
-        return run_directshow(stop, device, target, opened, emit);
+        return run_directshow(stop, device, target, sizing, opened, emit);
     }
     // The camera Media Foundation opens, for DirectShow to try the same one if Media Foundation cannot start it.
     let opening = match device {
@@ -264,9 +283,10 @@ pub(super) fn run(
         cameras,
         device,
         target,
-        &mut || {
+        sizing,
+        &mut |width, height| {
             was_opened = true;
-            opened();
+            opened(width, height);
         },
         emit,
     );
@@ -288,9 +308,10 @@ pub(super) fn run(
             stop,
             Some(dref),
             target,
-            &mut || {
+            sizing,
+            &mut |width, height| {
                 ds_opened = true;
-                opened();
+                opened(width, height);
             },
             emit,
         );
@@ -305,16 +326,34 @@ pub(super) fn run(
     mf_result
 }
 
+fn mf_stream_error(msg: &'static str, started: bool, opened_link: Option<&str>) -> crate::Error {
+    if started {
+        if msg == crate::camera::NOT_FOUND {
+            return crate::Error::DeviceDisconnected("The camera was disconnected".into());
+        }
+        if let Some(expected) = opened_link
+            && let Ok(current) = camera_sources()
+            && !current
+                .iter()
+                .any(|camera| device_link(camera).as_deref() == Some(expected))
+        {
+            return crate::Error::DeviceDisconnected("The camera was disconnected".into());
+        }
+    }
+    crate::Error::from(msg)
+}
+
 fn run_mf(
     stop: &AtomicBool,
     cameras: Vec<IMFActivate>,
     device: Option<DeviceRef<'_>>,
     target: Target,
-    opened: &mut dyn FnMut(),
-    emit: &mut dyn FnMut(Vec<u8>) -> Result<()>,
+    sizing: FrameSizing,
+    opened: &mut dyn FnMut(u32, u32),
+    emit: &mut dyn FnMut(u32, u32, Vec<u8>) -> Result<()>,
 ) -> Result<()> {
     let frame_interval = Duration::from_nanos(1_000_000_000 / u64::from(target.fps.max(1)));
-    let source = selected_camera(cameras, device)?;
+    let (source, opened_link) = selected_camera(cameras, device)?;
     let (send, receive) = mpsc::sync_channel(1);
     let active_format = Arc::new(Mutex::new(CaptureFormat {
         pixel: PixelFormat::Rgb32,
@@ -357,7 +396,7 @@ fn run_mf(
                 debug!(?error, "SetStreamSelection(ALL, false) failed");
                 UNAVAILABLE
             })?;
-        let negotiated = negotiate_mode(&reader, target)?;
+        let negotiated = negotiate_mode(&reader, target, sizing)?;
         // MF_MT_VIDEO_ROTATION of the camera's own mode and of what the reader delivers: how far the driver says its
         // pictures are turned. Logged only; pictures are used as delivered.
         let rotation = |media: windows::core::Result<IMFMediaType>| {
@@ -395,7 +434,7 @@ fn run_mf(
         // trap the thread in a synchronous ReadSample.
         unsafe { reader.ReadSample(VIDEO, 0, None, None, None, None) }.map_err(|error| {
             debug!(?error, "Media Foundation ReadSample failed");
-            reason(error.code())
+            mf_stream_error(reason(error.code()), !first_picture, opened_link.as_deref())
         })?;
         let result = loop {
             if stop.load(Ordering::Acquire) {
@@ -403,12 +442,26 @@ fn run_mf(
             }
             if last_frame.elapsed() >= Duration::from_secs(5) {
                 debug!("Media Foundation camera timed out waiting for frames");
-                return Err(TIMEOUT.into());
+                return Err(mf_stream_error(
+                    TIMEOUT,
+                    !first_picture,
+                    opened_link.as_deref(),
+                ));
             }
             match receive.recv_timeout(Duration::from_millis(50)) {
-                Ok(result) => break result?,
+                Ok(result) => {
+                    break result.map_err(|msg| {
+                        mf_stream_error(msg, !first_picture, opened_link.as_deref())
+                    })?;
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(TIMEOUT.into()),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(mf_stream_error(
+                        TIMEOUT,
+                        !first_picture,
+                        opened_link.as_deref(),
+                    ));
+                }
             }
         };
         if result.changed {
@@ -417,26 +470,29 @@ fn run_mf(
             *active_format.lock().unwrap_or_else(|e| e.into_inner()) = updated;
         }
         if let Some(raw) = result.sample {
-            match frame::convert_to_rgba(
+            match frame::convert_to_rgba_sized(
                 &raw.bytes,
                 raw.first,
                 raw.format,
                 target.width,
                 target.height,
+                sizing,
             ) {
-                Ok(rgba) => {
+                Ok((out_w, out_h, rgba)) => {
                     last_frame = Instant::now();
                     if std::mem::take(&mut first_picture) {
                         debug!(
                             format = ?raw.format,
+                            out_w,
+                            out_h,
                             lock = ?raw.lock,
                             bottom_up = raw.format.stride < 0,
                             "Media Foundation camera first picture"
                         );
-                        opened();
+                        opened(out_w as u32, out_h as u32);
                     }
                     if !stop.load(Ordering::Acquire) {
-                        emit(rgba)?;
+                        emit(out_w as u32, out_h as u32, rgba)?;
                     }
                 }
                 Err(error) if raw.format.pixel == PixelFormat::Mjpeg => {
@@ -533,7 +589,11 @@ unsafe fn try_converted_output(
 }
 
 /// Enumerates native camera modes, orders them for `target`, and negotiates the first working capture format.
-unsafe fn negotiate_mode(reader: &IMFSourceReader, target: Target) -> R<CaptureFormat> {
+unsafe fn negotiate_mode(
+    reader: &IMFSourceReader,
+    target: Target,
+    sizing: FrameSizing,
+) -> R<CaptureFormat> {
     unsafe {
         let mut natives = Vec::new();
         let mut modes = Vec::new();
@@ -614,11 +674,15 @@ unsafe fn negotiate_mode(reader: &IMFSourceReader, target: Target) -> R<CaptureF
                     if let Some(active) = try_converted_output(reader, &decode_targets, None) {
                         return Ok(active);
                     }
-                    if let Some(active) = try_converted_output(
-                        reader,
-                        &[MFVideoFormat_RGB32],
-                        Some((target.width, target.height)),
-                    ) {
+                    let fallback_size = match sizing {
+                        FrameSizing::Letterbox => Some((target.width, target.height)),
+                        FrameSizing::FitNative => {
+                            frame::fit_box(mode.width, mode.height, target.width, target.height)
+                        }
+                    };
+                    if let Some(active) =
+                        try_converted_output(reader, &[MFVideoFormat_RGB32], fallback_size)
+                    {
                         return Ok(active);
                     }
                 }
@@ -794,7 +858,10 @@ fn directshow_only(listed: &[CameraDevice], directshow: Vec<CameraDevice>) -> Ve
         .collect()
 }
 
-fn selected_camera(cameras: Vec<IMFActivate>, selected: Option<DeviceRef<'_>>) -> R<Source> {
+fn selected_camera(
+    cameras: Vec<IMFActivate>,
+    selected: Option<DeviceRef<'_>>,
+) -> R<(Source, Option<String>)> {
     let wanted = match selected {
         Some(DeviceRef::MediaFoundation(link)) => Some(link),
         _ => None,
@@ -806,13 +873,14 @@ fn selected_camera(cameras: Vec<IMFActivate>, selected: Option<DeviceRef<'_>>) -
             debug!(?wanted, "requested Media Foundation camera not found");
             crate::camera::NOT_FOUND
         })?;
+    let link = device_link(selected);
     // SAFETY: activation happens only on an explicit camera-on action; Source shuts down on drop.
     unsafe {
         // Best-effort hint: some camera drivers reject this attribute or starve with a single buffer.
         let _ = selected.SetUINT32(&MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_MAX_BUFFERS, 2);
         selected
             .ActivateObject::<IMFMediaSource>()
-            .map(Source)
+            .map(|source| (Source(source), link))
             .map_err(|error| {
                 debug!(?error, "IMFActivate::ActivateObject failed for camera");
                 reason(error.code())
@@ -1089,5 +1157,35 @@ mod tests {
         );
         assert_eq!(same_camera(None, Some("Nothing"), &directshow), None);
         assert_eq!(same_camera(None, None, &directshow), None);
+    }
+
+    #[test]
+    fn bridged_graph_drops_receiver_before_joining_on_emit_error() {
+        // Producer fills the 2-slot sync_channel and tries to send a third frame while the consumer
+        // rejects the first frame. Joining without dropping `receive` would deadlock here.
+        let stop = AtomicBool::new(false);
+        let (done_tx, done_rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let result = run_bridged_graph(
+                &stop,
+                |_inner_stop, opened, emit| {
+                    opened(4, 4);
+                    for _ in 0..8 {
+                        if emit(4, 4, vec![0u8; 64]).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(())
+                },
+                &mut |_, _| {},
+                &mut |_, _, _| Err(crate::Error::failed("encoder failed")),
+            );
+            let _ = done_tx.send(result);
+        });
+        let result = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("bridged graph must not deadlock when channel is full on emit error");
+        assert!(result.is_err());
+        handle.join().unwrap();
     }
 }

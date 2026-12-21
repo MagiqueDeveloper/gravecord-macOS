@@ -36,6 +36,7 @@ impl Root {
         self.clear_channel_replies();
         self.pending_dms.clear();
         self.keys.pending_live_read = None;
+        self.keys.read_waits_at = None;
         self.recent_dm_cycle = None;
         self.emoji_studio = None;
         self.emoji_originals = Default::default();
@@ -48,13 +49,18 @@ impl Root {
         self.soundboard_stop();
         self.dmc.incoming = false;
         self.dmc.outgoing = false;
-        if let Some(handle) = self
-            .checkpoint_2026
-            .as_ref()
-            .and_then(|state| state.bgm_handle.as_ref())
-        {
-            handle.stop();
+        if let Some(state) = self.checkpoint_2026.as_mut() {
+            state.stop_audio();
         }
+        self.checkpoint_2026 = None;
+        self.checkpoint_fetching = false;
+        self.checkpoint_pending_open = None;
+        self.checkpoint_sidekick_pending = None;
+        self.checkpoint_share_batch = None;
+        self.checkpoint_relaunch_coachmark = false;
+        self.release_checkpoint_apng(cx);
+        crate::sounds::evict_external_cache_prefix("cp26-");
+        crate::storage::remove(super::checkpoint::STORE_KEY);
         super::soundmoji::stop_playing();
         crate::sounds::stop_preview();
         cx.notify();

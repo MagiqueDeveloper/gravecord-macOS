@@ -9,14 +9,22 @@ const WAIT_FOR_PID: &str = "GRAVECORD_RELAUNCH_AFTER";
 /// How long the new copy waits for the old one to exit before it carries on anyway.
 const WAIT_LIMIT: Duration = Duration::from_secs(15);
 
-/// Starts a new copy of this executable with the same arguments, to take over once this process has exited. The
-/// caller quits the app right after. A capture run never relaunches.
+/// The arguments a new copy gets: this one's without the login start's flags, so a restart the user asked for opens
+/// the window in front.
+fn successor_args(args: impl Iterator<Item = OsString>) -> Vec<OsString> {
+    use crate::autostart::{ARG_INACTIVE, ARG_MINIMIZED};
+    args.filter(|arg| arg != ARG_MINIMIZED && arg != ARG_INACTIVE)
+        .collect()
+}
+
+/// Starts a new copy of this executable with `successor_args`, to take over once this process has exited. The caller
+/// quits the app right after. A capture run never relaunches.
 pub fn start_successor() -> std::io::Result<()> {
     if crate::storage::is_capture_run() {
         return Err(std::io::Error::other("a capture run does not relaunch"));
     }
     let exe = std::env::current_exe()?;
-    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let args = successor_args(std::env::args_os().skip(1));
     let mut command = std::process::Command::new(exe);
     command
         .args(args)
@@ -101,6 +109,12 @@ fn wait_for_exit(pid: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_restart_after_a_minimized_start_shows_the_window() {
+        let args = ["--start-inactive", "--start-minimized", "--profile", "a b"].map(OsString::from);
+        assert_eq!(successor_args(args.into_iter()), ["--profile", "a b"]);
+    }
 
     #[test]
     fn the_pid_variable_parses_and_rejects_junk() {

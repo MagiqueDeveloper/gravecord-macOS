@@ -765,7 +765,12 @@ impl Root {
                             .items_center()
                             .justify_center()
                             .when_some(art, |box_, image| {
-                                box_.child(img(image).size_full().object_fit(gpui::ObjectFit::Cover))
+                                box_.child(
+                                    img(image)
+                                        .size_full()
+                                        .rounded_t(px(11.))
+                                        .object_fit(gpui::ObjectFit::Cover),
+                                )
                             })
                             .when(game.cover_url.is_none(), |box_| {
                                 box_.child(text(16., 20., 600., "--text-muted").child(game.name.clone()))

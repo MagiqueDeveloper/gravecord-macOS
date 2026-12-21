@@ -1782,6 +1782,8 @@ pub enum Rule {
     /// `categoryItemDefaultCategory_ufks4w` (module 342379): `background-color .1s ease-in-out`, the unicode category
     /// buttons of the emoji picker's rail.
     PickerCategory,
+    /// `wrapper_4cZzdX` (147119): `background-color .1s ease-in-out`, the application icons of the `/` list's rail.
+    SlashRail,
 }
 
 impl Rule {
@@ -1837,7 +1839,7 @@ impl Rule {
                 css(100., Ease::Ease),
                 css(100., Ease::Ease),
             ),
-            Rule::PickerCategory => (
+            Rule::PickerCategory | Rule::SlashRail => (
                 Props::BACKGROUND_COLOR,
                 css(100., Ease::EaseInOut),
                 css(100., Ease::EaseInOut),

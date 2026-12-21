@@ -333,6 +333,68 @@ impl Root {
         })
     }
 
+    /// The overlay text toast's body when the message has content (`body: e.content.length > 0 ? ei : o` of module
+    /// 847181): the content as markup, inline (`formatInline`), without interaction (`noStyleAndInteraction`) and
+    /// without masked links (no `allowLinks`). Without content the toast keeps [`Self::notification_body`].
+    pub(super) fn notification_toast_markdown(
+        &self,
+        channel: Id,
+        message: &Value,
+    ) -> Option<super::overlay::ToastMarkdown> {
+        let content = message["content"].as_str()?;
+        if content.is_empty() {
+            return None;
+        }
+        let guild = message["guild_id"]
+            .as_str()
+            .and_then(|id| id.parse::<Id>().ok())
+            .or_else(|| {
+                self.stores
+                    .guilds
+                    .iter()
+                    .find(|guild| {
+                        guild.channels.iter().any(|known| known.id == channel)
+                            || guild.threads.iter().any(|thread| thread.id == channel)
+                    })
+                    .map(|guild| guild.id)
+            });
+        let mut text = String::new();
+        let mut spans = Vec::new();
+        for span in dc_markdown::inline_reply_nowrap(content, false) {
+            let start = text.len();
+            let piece = self.notification_span_text(guild, message, &span);
+            text.push_str(&piece);
+            let end = text.len();
+            if end == start {
+                continue;
+            }
+            let style = super::overlay::ToastSpanStyle {
+                bold: span.style.bold,
+                italic: span.style.italic,
+                underline: span.style.underline,
+                strike: span.style.strike,
+                code: span.style.code,
+                spoiler: span.style.spoiler,
+                mention: matches!(
+                    span.kind,
+                    dc_markdown::Kind::User(_)
+                        | dc_markdown::Kind::Role(_)
+                        | dc_markdown::Kind::Channel(_)
+                        | dc_markdown::Kind::Everyone
+                        | dc_markdown::Kind::Game(_)
+                ),
+                link: matches!(
+                    span.kind,
+                    dc_markdown::Kind::Link(_) | dc_markdown::Kind::AttachmentLink(_)
+                ),
+            };
+            if style.any() {
+                spans.push((start..end, style));
+            }
+        }
+        (!text.is_empty()).then_some(super::overlay::ToastMarkdown { text, spans })
+    }
+
     /// A span of a notification's text as the message shows it: a user mention is `@` and the name the server shows
     /// (a nickname first), a role mention `@` and the role, a channel mention `#` and the channel, a custom emoji its
     /// `:name:`. Anything the client does not know stays as written, as in a message.
@@ -533,7 +595,15 @@ impl Root {
         let body = self.notification_body(message);
         // The game overlay's text toast (module 348639 `MESSAGE_CREATE`), when the overlay is up.
         if show_in_game {
-            self.overlay_text_notice(channel, Some(id), &author, title.clone(), body.clone(), cx);
+            let markdown = self.notification_toast_markdown(channel, message);
+            self.overlay_text_notice(
+                (channel, Some(id)),
+                &author,
+                title.clone(),
+                body.clone(),
+                markdown,
+                cx,
+            );
         }
         if !decision.desktop {
             return announced;
@@ -761,10 +831,17 @@ impl Root {
 
     pub(super) fn notification_focus_changed(&mut self, focused: bool, cx: &mut Context<Self>) {
         self.notification_focused = focused;
+        self.window_blurred = !focused;
         if focused {
             self.resume_foreground_updates(cx);
+            // Module 885576 `O` dispatches `IDLE` after `WINDOW_FOCUS`, so the read state store handles the focus
+            // with the account still idle, if it was.
             self.read_current_channel();
-        } else if let Some((channel, _)) = self.unread_from
+        }
+        // `WINDOW_FOCUS` is activity to `IdleStore` (module 885576 `O`), either way.
+        self.note_activity();
+        if !focused
+            && let Some((channel, _)) = self.unread_from
             && Some(channel) == self.channel
             && !self.has_unread_or_mentions(channel)
             && !self
@@ -774,8 +851,9 @@ impl Root {
                 .get(&channel)
                 .is_some_and(|state| state.manual)
         {
-            self.unread_from = None;
-            self.rebuild_rows();
+            // Module 218461 `WINDOW_FOCUS` on blur of a read channel only marks its NEW line stale: it stays, and
+            // moves to the next message that is not read at once (`oldestUnreadMessageIdStale`).
+            self.unread_stale = true;
         }
         cx.notify();
     }
@@ -819,6 +897,23 @@ impl Root {
         self.clear_channel_notifications(channel);
         self.request_images();
         cx.notify();
+    }
+
+    /// Opens a notification's channel and jumps to `message` when known (`BVt.CHANNEL(guild, channel, messageId)`).
+    pub(super) fn open_notification_message(
+        &mut self,
+        channel: Id,
+        message: Option<Id>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(message) = message {
+            self.jump.route = Some((channel, message));
+        }
+        self.open_notification_channel(channel, cx);
+        self.jump.route = None;
+        if let Some(message) = message {
+            self.jump_to_message_id(channel, message, true, None);
+        }
     }
 }
 

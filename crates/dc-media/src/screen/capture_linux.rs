@@ -4,6 +4,7 @@
 //! (software) mode, without its encoders: this crate encodes the frames itself.
 
 use super::SourceId;
+use super::gst_diag::{self, GstInitTracker};
 use super::portal::{self, Portal};
 use super::worker::{ClosePolicy, SourceState, classify_source_state};
 use crate::{Error, Result};
@@ -73,6 +74,8 @@ static PICKS: Mutex<Picks> = Mutex::new(Picks {
     pending: None,
     live: std::sync::Weak::new(),
 });
+
+static GST_INIT: GstInitTracker = GstInitTracker::new();
 
 /// Keep this with the running share, including across quality changes.
 pub struct StreamPick {
@@ -212,17 +215,202 @@ impl Selection {
             let mut readers = live.readers.lock().unwrap_or_else(|e| e.into_inner());
             if !readers.closed {
                 readers.list.push(reader);
+                let count = readers.list.len();
+                drop(readers);
+                tracing::debug!(reused = true, readers = count, "linux screen capture subscribed");
                 return Ok(live.readers.clone());
             }
         }
         // Only a failed pipeline needs a new connection to the approved node.
+        let replaced_closed = stream.is_some();
         *stream = None;
         let readers = Arc::new(Mutex::new(Readers {
             list: vec![reader],
             closed: false,
         }));
         *stream = Some(Stream::open(&self.portal, readers.clone(), cancel)?);
+        tracing::debug!(
+            reused = false,
+            replaced_closed,
+            "linux screen capture subscribed"
+        );
         Ok(readers)
+    }
+}
+
+/// Why copying an `appsink` sample into a tightly packed BGRA [`Frame`] failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopyError {
+    MissingCaps,
+    InvalidCaps,
+    UnexpectedFormat,
+    MissingBuffer,
+    MapFailed,
+    InvalidDimensions,
+    InvalidStride,
+    PlaneDataFailed,
+    PlaneTruncated,
+}
+
+impl CopyError {
+    fn label(self) -> &'static str {
+        match self {
+            Self::MissingCaps => "missing_caps",
+            Self::InvalidCaps => "invalid_caps",
+            Self::UnexpectedFormat => "unexpected_format",
+            Self::MissingBuffer => "missing_buffer",
+            Self::MapFailed => "map_failed",
+            Self::InvalidDimensions => "invalid_dimensions",
+            Self::InvalidStride => "invalid_stride",
+            Self::PlaneDataFailed => "plane_data_failed",
+            Self::PlaneTruncated => "plane_truncated",
+        }
+    }
+}
+
+/// Outcome of polling subscribed readers before pixel conversion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AdmitOutcome {
+    Admitted { readers: usize, admitted: usize },
+    NoConsumer,
+    NotWanted { readers: usize },
+}
+
+impl AdmitOutcome {
+    fn allowed(self) -> bool {
+        matches!(self, Self::Admitted { .. })
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Admitted { .. } => "admitted",
+            Self::NoConsumer => "no_consumer",
+            Self::NotWanted { .. } => "not_wanted",
+        }
+    }
+}
+
+/// Outcome of dispatching a converted `appsink` sample to admitted readers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SendOutcome {
+    Delivered {
+        delivered: usize,
+        width: u32,
+        height: u32,
+    },
+    CopyFailed {
+        reason: CopyError,
+    },
+    NoConsumer {
+        readers: usize,
+    },
+}
+
+/// One-shot diagnostic latches per [`Stream`], emitted outside the reader mutex.
+#[derive(Default)]
+struct StreamTrace {
+    buffer_arrived: AtomicBool,
+    buffer_admitted: AtomicBool,
+    buffer_no_consumer: AtomicBool,
+    buffer_not_wanted: AtomicBool,
+    sample_arrived: AtomicBool,
+    frame_delivered: AtomicBool,
+    copy_failed: AtomicBool,
+    sample_no_consumer: AtomicBool,
+}
+
+impl StreamTrace {
+    fn claim(flag: &AtomicBool) -> bool {
+        !flag.load(Ordering::Relaxed) && !flag.swap(true, Ordering::Relaxed)
+    }
+
+    fn record_buffer(&self, outcome: AdmitOutcome) -> (bool, bool) {
+        let first_buffer = Self::claim(&self.buffer_arrived);
+        let first_outcome = match outcome {
+            AdmitOutcome::Admitted { .. } => Self::claim(&self.buffer_admitted),
+            AdmitOutcome::NoConsumer => Self::claim(&self.buffer_no_consumer),
+            AdmitOutcome::NotWanted { .. } => Self::claim(&self.buffer_not_wanted),
+        };
+        (first_buffer, first_outcome)
+    }
+
+    fn note_buffer(&self, outcome: AdmitOutcome) {
+        let (first_buffer, first_outcome) = self.record_buffer(outcome);
+        if first_buffer {
+            tracing::debug!(
+                outcome = outcome.label(),
+                "linux screen capture first buffer arrived"
+            );
+        }
+        if first_outcome {
+            match outcome {
+                AdmitOutcome::Admitted { readers, admitted } => {
+                    tracing::debug!(readers, admitted, "linux screen capture first buffer admitted");
+                }
+                AdmitOutcome::NoConsumer => {
+                    tracing::debug!("linux screen capture buffer dropped: no consumer");
+                }
+                AdmitOutcome::NotWanted { readers } => {
+                    tracing::debug!(readers, "linux screen capture buffer dropped: not wanted");
+                }
+            }
+        }
+    }
+
+    fn record_sample(&self) -> bool {
+        Self::claim(&self.sample_arrived)
+    }
+
+    fn note_sample(&self, sample: &gst::Sample) {
+        if !self.record_sample() {
+            return;
+        }
+        match sample.caps().and_then(|caps| video::VideoInfo::from_caps(caps).ok()) {
+            Some(info) => tracing::debug!(
+                width = info.width(),
+                height = info.height(),
+                format = ?info.format(),
+                "linux screen capture first sample arrived"
+            ),
+            None => tracing::debug!(
+                caps_present = sample.caps().is_some(),
+                "linux screen capture first sample arrived"
+            ),
+        }
+    }
+
+    fn record_send(&self, outcome: SendOutcome) -> bool {
+        match outcome {
+            SendOutcome::Delivered { .. } => Self::claim(&self.frame_delivered),
+            SendOutcome::CopyFailed { .. } => Self::claim(&self.copy_failed),
+            SendOutcome::NoConsumer { .. } => Self::claim(&self.sample_no_consumer),
+        }
+    }
+
+    fn note_send(&self, outcome: SendOutcome) {
+        if !self.record_send(outcome) {
+            return;
+        }
+        match outcome {
+            SendOutcome::Delivered {
+                delivered,
+                width,
+                height,
+            } => tracing::info!(
+                delivered,
+                width,
+                height,
+                "linux screen capture first frame delivered"
+            ),
+            SendOutcome::CopyFailed { reason } => tracing::warn!(
+                reason = reason.label(),
+                "linux screen capture frame copy failed"
+            ),
+            SendOutcome::NoConsumer { readers } => tracing::debug!(
+                readers,
+                "linux screen capture sample dropped: no consumer"
+            ),
+        }
     }
 }
 
@@ -243,21 +431,59 @@ struct Readers {
 }
 
 impl Readers {
-    fn admit(&mut self) -> bool {
-        let mut any = false;
+    fn admit(&mut self) -> AdmitOutcome {
+        if self.list.is_empty() {
+            return AdmitOutcome::NoConsumer;
+        }
+        let mut admitted = 0usize;
         for reader in &mut self.list {
             reader.admitted = (reader.want)();
-            any |= reader.admitted;
+            admitted += usize::from(reader.admitted);
         }
-        any
+        if admitted > 0 {
+            AdmitOutcome::Admitted {
+                readers: self.list.len(),
+                admitted,
+            }
+        } else {
+            AdmitOutcome::NotWanted {
+                readers: self.list.len(),
+            }
+        }
     }
 
-    fn send(&mut self, mut picture: impl FnMut() -> Option<Frame>) {
+    fn send(
+        &mut self,
+        mut picture: impl FnMut() -> std::result::Result<Frame, CopyError>,
+    ) -> SendOutcome {
+        let mut delivered = 0usize;
+        let mut size = None;
+        let mut copy_error = None;
         for reader in &mut self.list {
-            if std::mem::take(&mut reader.admitted)
-                && let Some(frame) = picture()
-            {
-                (reader.deliver)(frame);
+            if std::mem::take(&mut reader.admitted) {
+                match picture() {
+                    Ok(frame) => {
+                        size.get_or_insert((frame.width, frame.height));
+                        delivered += 1;
+                        (reader.deliver)(frame);
+                    }
+                    Err(reason) => {
+                        copy_error.get_or_insert(reason);
+                    }
+                }
+            }
+        }
+        if let Some((width, height)) = size {
+            SendOutcome::Delivered {
+                delivered,
+                width,
+                height,
+            }
+        } else if let Some(reason) = copy_error {
+            SendOutcome::CopyFailed { reason }
+        } else {
+            SendOutcome::NoConsumer {
+                readers: self.list.len(),
             }
         }
     }
@@ -316,18 +542,66 @@ impl Capture {
         deliver: impl FnMut(Frame) + Send + 'static,
         on_closed: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self> {
-        gst::init().map_err(|_| Error::unavailable(UNAVAILABLE))?;
-        let types = match source {
-            SourceId::Window(_) => portal::WINDOW,
-            SourceId::Display(_) => portal::MONITOR,
+        let (types, kind) = match source {
+            SourceId::Window(_) => (portal::WINDOW, "window"),
+            SourceId::Display(_) => (portal::MONITOR, "display"),
         };
-        let selection = match source {
-            SourceId::Window(number) | SourceId::Display(number) if number >= PICKED => {
-                picked(source).ok_or(Error::unavailable("The chosen window or screen is gone"))?
+        let picked_source = matches!(
+            source,
+            SourceId::Window(number) | SourceId::Display(number) if number >= PICKED
+        );
+        let gst_prior = GST_INIT.begin();
+        tracing::debug!(
+            source = kind,
+            picked = picked_source,
+            gst = gst_prior.label(),
+            "linux screen capture starting"
+        );
+        if gst_diag::should_log_env(gst_prior) {
+            let env = gst_diag::GstEnvSummary::from_process();
+            tracing::debug!(
+                gst_version = %gst::version_string(),
+                appimage = env.appimage,
+                appdir = env.appdir,
+                scanner = env.scanner.label(),
+                plugin_system_path = env.plugin_system_path.label(),
+                plugin_path = env.plugin_path.label(),
+                registry = env.registry.label(),
+                registry_fork = env.registry_fork.label(),
+                registry_update = env.registry_update.label(),
+                "linux screen capture initializing gstreamer"
+            );
+        }
+        let gst_started = Instant::now();
+        match gst::init() {
+            Ok(()) => {
+                GST_INIT.finish(true);
+                let elapsed_ms = gst_started.elapsed().as_millis() as u64;
+                if gst_diag::should_log_ready(gst_prior, elapsed_ms) {
+                    tracing::debug!(
+                        elapsed_ms,
+                        prior = gst_prior.label(),
+                        "linux screen capture gstreamer ready"
+                    );
+                }
             }
-            _ => Selection::new(
+            Err(_) => {
+                GST_INIT.finish(false);
+                let elapsed_ms = gst_started.elapsed().as_millis() as u64;
+                tracing::warn!(
+                    elapsed_ms,
+                    prior = gst_prior.label(),
+                    "linux screen capture gstreamer init failed"
+                );
+                return Err(Error::unavailable(UNAVAILABLE));
+            }
+        }
+        let selection = if picked_source {
+            picked(source).ok_or(Error::unavailable("The chosen window or screen is gone"))?
+        } else {
+            Selection::new(
                 zbus::block_on(Portal::open(types, cursor, cancel)).map_err(portal_error)?,
-            ),
+            )
         };
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -391,6 +665,7 @@ impl Stream {
         readers: Arc<Mutex<Readers>>,
         cancel: &AtomicBool,
     ) -> Result<Self> {
+        tracing::debug!("linux screen capture opening pipewire remote");
         let (remote, node_id, pipewire_serial) = {
             let portal = portal.lock().unwrap_or_else(|e| e.into_inner());
             let remote = zbus::block_on(portal.open_remote(cancel)).map_err(portal_error)?;
@@ -401,10 +676,19 @@ impl Stream {
             .build()
             .map_err(|_| Error::unavailable(UNAVAILABLE))?;
         pipewire.set_property("fd", remote.as_raw_fd());
-        match pipewire_serial.filter(|_| pipewire.find_property("target-object").is_some()) {
-            Some(serial) => pipewire.set_property("target-object", serial.to_string()),
-            None => pipewire.set_property("path", node_id.to_string()),
-        }
+        let uses_serial = match pipewire_serial
+            .filter(|_| pipewire.find_property("target-object").is_some())
+        {
+            Some(serial) => {
+                pipewire.set_property("target-object", serial.to_string());
+                true
+            }
+            None => {
+                pipewire.set_property("path", node_id.to_string());
+                false
+            }
+        };
+        tracing::debug!(uses_serial, "linux screen capture pipewire remote opened");
         pipewire.set_property("do-timestamp", true);
         // A still desktop delivers nothing; one repeat a second keeps the stale check quiet.
         pipewire.set_property("keepalive-time", 1000i32);
@@ -413,9 +697,14 @@ impl Stream {
         pipewire.set_property("min-buffers", 3i32);
         pipewire.set_property("max-buffers", 4i32);
 
+        let trace = Arc::new(StreamTrace::default());
         let gate = readers.clone();
-        let (bin, sink) =
-            frame_bin(move || gate.lock().unwrap_or_else(|e| e.into_inner()).admit())?;
+        let gate_trace = trace.clone();
+        let (bin, sink) = frame_bin(move || {
+            let outcome = gate.lock().unwrap_or_else(|e| e.into_inner()).admit();
+            gate_trace.note_buffer(outcome);
+            outcome.allowed()
+        })?;
         let pipeline = gst::Pipeline::new();
         // pipewiresrc's clock does not advance on some portals, which would hold every live picture after the first.
         pipeline.use_clock(Some(&gst::SystemClock::obtain()));
@@ -430,11 +719,28 @@ impl Stream {
         bus.set_sync_handler({
             let readers = readers.clone();
             move |_, message| {
-                if matches!(
-                    message.view(),
-                    gst::MessageView::Error(_) | gst::MessageView::Eos(_)
-                ) {
-                    readers.lock().unwrap_or_else(|e| e.into_inner()).close();
+                let source = || message.src().map(|source| source.path_string());
+                match message.view() {
+                    gst::MessageView::Error(error) => {
+                        tracing::warn!(
+                            source = ?source(),
+                            debug = ?error.debug(),
+                            "screen capture failed: {}",
+                            error.error()
+                        );
+                        readers.lock().unwrap_or_else(|e| e.into_inner()).close();
+                    }
+                    gst::MessageView::Eos(_) => {
+                        tracing::warn!(source = ?source(), "screen capture ended: the stream closed");
+                        readers.lock().unwrap_or_else(|e| e.into_inner()).close();
+                    }
+                    gst::MessageView::Warning(warning) => tracing::warn!(
+                        source = ?source(),
+                        debug = ?warning.debug(),
+                        "screen capture warning: {}",
+                        warning.error()
+                    ),
+                    _ => {}
                 }
                 gst::BusSyncReply::Drop
             }
@@ -444,22 +750,30 @@ impl Stream {
             .static_pad("sink")
             .ok_or(Error::unavailable(UNAVAILABLE))?;
         let output = readers.clone();
+        let output_trace = trace;
         sink.set_callbacks(
             app::AppSinkCallbacks::builder()
                 .new_sample(move |sink| {
                     let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                    output_trace.note_sample(&sample);
                     let at = Instant::now();
-                    output
+                    let outcome = output
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .send(|| copy(&sample, at));
+                    output_trace.note_send(outcome);
                     Ok(gst::FlowSuccess::Ok)
                 })
                 .build(),
         );
-        pipeline
+        let state_change = pipeline
             .set_state(gst::State::Playing)
             .map_err(|_| Error::unavailable(UNAVAILABLE))?;
+        tracing::info!(
+            uses_serial,
+            ?state_change,
+            "linux screen capture pipeline playing"
+        );
         Ok(Self {
             pipeline,
             readers,
@@ -511,25 +825,39 @@ impl Drop for Stream {
 }
 
 /// The sample's picture, rows packed tight.
-fn copy(sample: &gst::Sample, at: Instant) -> Option<Frame> {
-    let info = video::VideoInfo::from_caps(sample.caps()?).ok()?;
+fn copy(sample: &gst::Sample, at: Instant) -> std::result::Result<Frame, CopyError> {
+    let caps = sample.caps().ok_or(CopyError::MissingCaps)?;
+    let info = video::VideoInfo::from_caps(caps).map_err(|_| CopyError::InvalidCaps)?;
     if info.format() != video::VideoFormat::Bgrx {
-        return None;
+        return Err(CopyError::UnexpectedFormat);
     }
-    let buffer = sample.buffer()?;
-    let frame = video::VideoFrameRef::from_buffer_ref_readable(buffer, &info).ok()?;
+    let buffer = sample.buffer().ok_or(CopyError::MissingBuffer)?;
+    let frame = video::VideoFrameRef::from_buffer_ref_readable(buffer, &info)
+        .map_err(|_| CopyError::MapFailed)?;
     let (width, height) = (info.width(), info.height());
-    let row = width as usize * 4;
-    let stride = usize::try_from(frame.plane_stride()[0]).ok()?;
-    let plane = frame.plane_data(0).ok()?;
-    if width == 0 || height == 0 || stride < row || row * height as usize > MAX_SOURCE_BYTES {
-        return None;
+    let row = (width as usize)
+        .checked_mul(4)
+        .ok_or(CopyError::InvalidDimensions)?;
+    let bytes = row
+        .checked_mul(height as usize)
+        .ok_or(CopyError::InvalidDimensions)?;
+    if width == 0 || height == 0 || bytes > MAX_SOURCE_BYTES {
+        return Err(CopyError::InvalidDimensions);
     }
-    let mut data = Vec::with_capacity(row * height as usize);
+    let stride = usize::try_from(frame.plane_stride()[0]).map_err(|_| CopyError::InvalidStride)?;
+    if stride < row {
+        return Err(CopyError::InvalidStride);
+    }
+    let plane = frame.plane_data(0).map_err(|_| CopyError::PlaneDataFailed)?;
+    let mut data = Vec::with_capacity(bytes);
     for y in 0..height as usize {
-        data.extend_from_slice(plane.get(y * stride..y * stride + row)?);
+        let start = y
+            .checked_mul(stride)
+            .ok_or(CopyError::PlaneTruncated)?;
+        let end = start.checked_add(row).ok_or(CopyError::PlaneTruncated)?;
+        data.extend_from_slice(plane.get(start..end).ok_or(CopyError::PlaneTruncated)?);
     }
-    Some(Frame {
+    Ok(Frame {
         width,
         height,
         data,
@@ -557,7 +885,7 @@ mod tests {
             }
         };
         let picture = || {
-            Some(Frame {
+            Ok(Frame {
                 width: 1,
                 height: 1,
                 data: vec![0, 1, 2, 0],
@@ -566,31 +894,178 @@ mod tests {
             })
         };
         let mut clients = Readers::default();
-        assert!(!clients.admit());
+        assert_eq!(clients.admit(), AdmitOutcome::NoConsumer);
         clients.list.push(reader(1, true));
-        assert!(clients.admit());
+        assert_eq!(
+            clients.admit(),
+            AdmitOutcome::Admitted {
+                readers: 1,
+                admitted: 1,
+            }
+        );
         clients.list.push(reader(2, true));
-        clients.send(picture);
+        assert_eq!(
+            clients.send(picture),
+            SendOutcome::Delivered {
+                delivered: 1,
+                width: 1,
+                height: 1,
+            }
+        );
         assert_eq!(recv.try_recv().unwrap(), (1, "frame"));
         assert!(recv.try_recv().is_err());
         clients.list.push(reader(3, false));
-        assert!(clients.admit());
-        clients.send(picture);
+        assert_eq!(
+            clients.admit(),
+            AdmitOutcome::Admitted {
+                readers: 3,
+                admitted: 2,
+            }
+        );
+        assert_eq!(
+            clients.send(picture),
+            SendOutcome::Delivered {
+                delivered: 2,
+                width: 1,
+                height: 1,
+            }
+        );
         assert_eq!(
             recv.try_iter().collect::<Vec<_>>(),
             [(1, "frame"), (2, "frame")]
         );
-        assert!(clients.admit());
+        assert_eq!(
+            clients.admit(),
+            AdmitOutcome::Admitted {
+                readers: 3,
+                admitted: 2,
+            }
+        );
         clients.remove(1);
-        clients.send(picture);
-        clients.send(picture);
+        assert_eq!(
+            clients.send(picture),
+            SendOutcome::Delivered {
+                delivered: 1,
+                width: 1,
+                height: 1,
+            }
+        );
+        assert_eq!(clients.send(picture), SendOutcome::NoConsumer { readers: 2 });
         assert_eq!(recv.try_iter().collect::<Vec<_>>(), [(2, "frame")]);
+        assert_eq!(
+            clients.admit(),
+            AdmitOutcome::Admitted {
+                readers: 2,
+                admitted: 1,
+            }
+        );
+        assert_eq!(
+            clients.send(|| Err(CopyError::MapFailed)),
+            SendOutcome::CopyFailed {
+                reason: CopyError::MapFailed,
+            }
+        );
         clients.remove(2);
-        assert!(!clients.admit());
+        assert_eq!(clients.admit(), AdmitOutcome::NotWanted { readers: 1 });
         clients.close();
         clients.close();
         assert!(clients.closed);
         assert_eq!(recv.try_iter().collect::<Vec<_>>(), [(3, "closed")]);
+    }
+
+    #[test]
+    fn stream_trace_distinguishes_one_shot_buffer_sample_copy_and_delivery_states() {
+        let trace = StreamTrace::default();
+        assert_eq!(trace.record_buffer(AdmitOutcome::NoConsumer), (true, true));
+        assert_eq!(trace.record_buffer(AdmitOutcome::NoConsumer), (false, false));
+        assert_eq!(
+            trace.record_buffer(AdmitOutcome::NotWanted { readers: 1 }),
+            (false, true)
+        );
+        assert_eq!(
+            trace.record_buffer(AdmitOutcome::NotWanted { readers: 1 }),
+            (false, false)
+        );
+        assert_eq!(
+            trace.record_buffer(AdmitOutcome::Admitted {
+                readers: 1,
+                admitted: 1,
+            }),
+            (false, true)
+        );
+        assert_eq!(
+            trace.record_buffer(AdmitOutcome::Admitted {
+                readers: 1,
+                admitted: 1,
+            }),
+            (false, false)
+        );
+
+        assert!(trace.record_sample());
+        assert!(!trace.record_sample());
+
+        assert!(trace.record_send(SendOutcome::NoConsumer { readers: 0 }));
+        assert!(!trace.record_send(SendOutcome::NoConsumer { readers: 0 }));
+        assert!(trace.record_send(SendOutcome::CopyFailed {
+            reason: CopyError::UnexpectedFormat,
+        }));
+        assert!(!trace.record_send(SendOutcome::CopyFailed {
+            reason: CopyError::MapFailed,
+        }));
+        assert!(trace.record_send(SendOutcome::Delivered {
+            delivered: 1,
+            width: 1920,
+            height: 1080,
+        }));
+        assert!(!trace.record_send(SendOutcome::Delivered {
+            delivered: 1,
+            width: 1920,
+            height: 1080,
+        }));
+    }
+
+    #[test]
+    fn copy_reports_specific_errors_for_invalid_samples() {
+        gst::init().unwrap();
+        let now = Instant::now();
+
+        let no_caps = gst::Sample::builder().build();
+        assert_eq!(copy(&no_caps, now).err(), Some(CopyError::MissingCaps));
+
+        let rgb_caps = gst::Caps::builder("video/x-raw")
+            .field("format", "RGBx")
+            .field("width", 2i32)
+            .field("height", 2i32)
+            .build();
+        let wrong_format = gst::Sample::builder().caps(&rgb_caps).build();
+        assert_eq!(
+            copy(&wrong_format, now).err(),
+            Some(CopyError::UnexpectedFormat)
+        );
+
+        let bgrx_caps = gst::Caps::builder("video/x-raw")
+            .field("format", "BGRx")
+            .field("width", 2i32)
+            .field("height", 2i32)
+            .build();
+        let no_buffer = gst::Sample::builder().caps(&bgrx_caps).build();
+        assert_eq!(copy(&no_buffer, now).err(), Some(CopyError::MissingBuffer));
+
+        let short_buffer = gst::Buffer::from_slice(vec![0u8; 4]);
+        let truncated = gst::Sample::builder()
+            .caps(&bgrx_caps)
+            .buffer(&short_buffer)
+            .build();
+        assert_eq!(copy(&truncated, now).err(), Some(CopyError::MapFailed));
+
+        let valid_buffer = gst::Buffer::from_slice([10u8, 20, 30, 255].repeat(4));
+        let valid = gst::Sample::builder()
+            .caps(&bgrx_caps)
+            .buffer(&valid_buffer)
+            .build();
+        let frame = copy(&valid, now).unwrap();
+        assert_eq!((frame.width, frame.height), (2, 2));
+        assert_eq!(&frame.data[..4], &[10, 20, 30, 255]);
     }
 
     #[test]

@@ -14,21 +14,24 @@ use std::collections::HashMap;
 const EMOJI_SIZE: f32 = 22.;
 
 thread_local! {
-    /// The text each field's raw-mention pass last looked at (the composer's, then the edit box's), so an unchanged
-    /// text is not resolved again each frame.
-    static SCANNED: std::cell::RefCell<[String; 2]> = const {
-        std::cell::RefCell::new([String::new(), String::new()])
+    /// The text each field's raw-mention pass last looked at (the composer's, the chat edit box's, then the Inbox
+    /// scheduled edit box's), so an unchanged text is not resolved again each frame.
+    static SCANNED: std::cell::RefCell<[String; 3]> = const {
+        std::cell::RefCell::new([String::new(), String::new(), String::new()])
     };
 }
 
 impl Root {
-    /// Each frame: raw mentions become tokens, and the voids of the composer's text (and the edit box's, the same
+    /// Each frame: raw mentions become tokens, and the voids of the composer's text (and the edit boxes', the same
     /// Slate editor in the official client) get their looks.
     pub(super) fn composer_voids_frame(&mut self, cx: &mut Context<Self>) {
         let composer = self.composer.clone();
         self.editor_voids(&composer, 0, cx);
         if let Some((_, editor)) = self.editing.clone() {
             self.editor_voids(&editor, 1, cx);
+        }
+        if let Some(editor) = self.schedule.edit.as_ref().map(|edit| edit.field.clone()) {
+            self.editor_voids(&editor, 2, cx);
         }
     }
 

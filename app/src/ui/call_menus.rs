@@ -217,10 +217,10 @@ impl Line {
         self
     }
 
-    /// `labelContainer_M3qk4j`: 32px of min height with 8px of padding; the captured rows are 34, 36 with an icon or a
-    /// control, 52 with a second line (`context_menu::Row::height`).
+    /// `labelContainer_M3qk4j`: 32px of min height with 8px of padding (4px vertically at Compact); the captured
+    /// rows are 34, 36 with an icon or a control, 52 with a second line (`context_menu::Row::height`).
     fn height(&self) -> f32 {
-        if self.sub.is_some() {
+        let base = if self.sub.is_some() {
             52.
         } else if self.icon.is_some()
             || self.check.is_some()
@@ -230,7 +230,8 @@ impl Line {
             36.
         } else {
             34.
-        }
+        };
+        super::current_density().menu_item_height(base)
     }
 }
 
@@ -745,6 +746,8 @@ pub(super) struct StreamFacts {
     pub resolution: u32,
     pub fps: u32,
     pub allowed: Vec<(u32, u32)>,
+    /// True when our own stream is a capture device (which does not offer `Resolution::Source`).
+    pub is_device: bool,
     /// A desktop source with sound (`soundshare`), and whether its sound is shared.
     pub share_audio: Option<bool>,
     pub own_hidden: bool,
@@ -1067,6 +1070,9 @@ fn quality_items(facts: &StreamFacts) -> Vec<Item> {
         })
         .unwrap_or_else(|| vec![480, 720, 1080, 1440, 0]);
     for resolution in resolutions {
+        if facts.is_device && resolution == 0 {
+            continue;
+        }
         let label = if resolution == 0 {
             dc_intl::tr("Source").to_owned()
         } else {
@@ -1353,6 +1359,10 @@ impl Root {
         let volume = (super::audio_menu::volume_to_slider(super::stream_volume::percent(owner))
             / super::plugin_hooks::user_volume_max() as f32)
             .clamp(0., 1.);
+        let is_device = own
+            && self
+                .own_started()
+                .is_some_and(|started| started.is_device());
         StreamFacts {
             owner,
             own,
@@ -1367,6 +1377,7 @@ impl Root {
             resolution: resolution_height(resolution),
             fps,
             allowed,
+            is_device,
             share_audio: own.then_some(prefs.sound),
             own_hidden: own_stream_hidden(channel),
             pause_preview: super::voice_video::pause_own_preview_unfocused(),
@@ -1870,7 +1881,8 @@ impl Root {
         .flex_none()
         .child(self.anchor_probe(probe))
         .min_h(px(line.height()))
-        .p(px(8.))
+        .px(px(8.))
+        .py(px(self.ui_density().menu_item_padding_y()))
         .rounded(px(2.))
         .flex()
         .items_center()
@@ -2631,6 +2643,20 @@ mod tests {
             format!(
                 "Stop Streaming; Change Stream; Stream Quality > {{#Frame Rate; 15 FPS ( ); 30 FPS (o); \
                  60 FPS ( ); #Resolution; 480p ( ); 720p (o); 1080p ( ); 1440p ( ); Source ( )}}; \
+                 Share Stream Audio [x];{settings} | ~Pop Out Stream; | More Options > {{Show My Screen Share [x]; \
+                 Pause Preview When Discord Isn\u{2019}t Focused [x]; View Stream Privacy Code; Report Problem}}"
+            )
+        );
+
+        let device_facts = StreamFacts {
+            is_device: true,
+            ..facts
+        };
+        assert_eq!(
+            describe(&stream_tile_items(&device_facts)),
+            format!(
+                "Stop Streaming; Change Stream; Stream Quality > {{#Frame Rate; 15 FPS ( ); 30 FPS (o); \
+                 60 FPS ( ); #Resolution; 480p ( ); 720p (o); 1080p ( ); 1440p ( )}}; \
                  Share Stream Audio [x];{settings} | ~Pop Out Stream; | More Options > {{Show My Screen Share [x]; \
                  Pause Preview When Discord Isn\u{2019}t Focused [x]; View Stream Privacy Code; Report Problem}}"
             )

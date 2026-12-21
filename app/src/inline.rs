@@ -165,10 +165,46 @@ pub const SEARCH_BLOCK_OFFSET: u32 = 0x2000_0000;
 pub const FILE_PREVIEW_BLOCK_OFFSET: u32 = 0x3000_0000;
 /// The lines of a text attachment in the whole-file dialog: `(attachment id, FILE_VIEWER_BLOCK_OFFSET + line)`.
 pub const FILE_VIEWER_BLOCK_OFFSET: u32 = 0x3800_0000;
+/// The command text in the executed-command popout: `(message id, COMMAND_POPOUT_BLOCK_OFFSET)`.
+pub const COMMAND_POPOUT_BLOCK_OFFSET: u32 = 0x4000_0000;
 /// The surface of [`FILE_PREVIEW_BLOCK_OFFSET`] lines.
 pub const FILE_PREVIEW_SCOPE: u8 = 3;
 /// The surface of [`FILE_VIEWER_BLOCK_OFFSET`] lines.
 pub const FILE_VIEWER_SCOPE: u8 = 4;
+/// The surface of [`COMMAND_POPOUT_BLOCK_OFFSET`].
+pub const COMMAND_POPOUT_SCOPE: u8 = 5;
+/// The text of a profile: `(user id, PROFILE_BLOCK_OFFSET + surface * PROFILE_SURFACE_STRIDE + field)`, one document
+/// per person and surface, its fields in reading order.
+pub const PROFILE_BLOCK_OFFSET: u32 = 0x4800_0000;
+pub const PROFILE_SURFACE_STRIDE: u32 = 0x1000;
+/// The surface of [`PROFILE_BLOCK_OFFSET`].
+pub const PROFILE_SCOPE: u8 = 6;
+/// The profile surfaces: the full profile, the popout, the DM side panel, the bot profile and the profile editor.
+pub const PROFILE_MODAL: u32 = 0;
+pub const PROFILE_POPOUT: u32 = 1;
+pub const PROFILE_DM: u32 = 2;
+pub const PROFILE_BOT: u32 = 3;
+pub const PROFILE_EDITOR: u32 = 4;
+/// The selectable parts of a profile, in reading order: the custom status (in the header, before the names; its
+/// lines under an emoji are the next field), the display name, the username, the pronouns, the bio's blocks from
+/// [`PROFILE_BIO`] and the connections' account names from [`PROFILE_CONNECTION`].
+pub const PROFILE_STATUS: u32 = 0;
+pub const PROFILE_NAME: u32 = 2;
+pub const PROFILE_USERNAME: u32 = 3;
+pub const PROFILE_PRONOUNS: u32 = 4;
+pub const PROFILE_BIO: u32 = 16;
+pub const PROFILE_CONNECTION: u32 = 512;
+
+/// The block of `field` of `user`'s profile on `surface`.
+pub fn profile_block(user: u64, surface: u32, field: u32) -> (u64, u32) {
+    (user, PROFILE_BLOCK_OFFSET + surface * PROFILE_SURFACE_STRIDE + field)
+}
+
+/// The person and the surface of a profile block.
+pub fn profile_surface((user, block): (u64, u32)) -> Option<(u64, u32)> {
+    (block_scope(block) == PROFILE_SCOPE)
+        .then(|| (user, (block - PROFILE_BLOCK_OFFSET) / PROFILE_SURFACE_STRIDE))
+}
 const CARD_BLOCK_SHIFT: u32 = 14;
 const MAX_SCOPED_CARD: usize = 16_383;
 
@@ -179,7 +215,7 @@ pub fn scoped_block_offset(scope_base: u32, card_index: usize) -> u32 {
 }
 
 /// Identifies the selection surface a block key belongs to: `0` main timeline, `1` pins popout, `2` search pane,
-/// `3` a text attachment's preview card, `4` the whole-file dialog.
+/// `3` a text attachment's preview card, `4` the whole-file dialog, `5` the command popout, `6` a profile.
 pub fn block_scope(block: u32) -> u8 {
     if (PINNED_BLOCK_OFFSET..SEARCH_BLOCK_OFFSET).contains(&block) {
         1
@@ -187,24 +223,37 @@ pub fn block_scope(block: u32) -> u8 {
         2
     } else if (FILE_PREVIEW_BLOCK_OFFSET..FILE_VIEWER_BLOCK_OFFSET).contains(&block) {
         FILE_PREVIEW_SCOPE
-    } else if (FILE_VIEWER_BLOCK_OFFSET..COMPACT_TIMESTAMP_BLOCK).contains(&block) {
+    } else if (FILE_VIEWER_BLOCK_OFFSET..COMMAND_POPOUT_BLOCK_OFFSET).contains(&block) {
         FILE_VIEWER_SCOPE
+    } else if (COMMAND_POPOUT_BLOCK_OFFSET..PROFILE_BLOCK_OFFSET).contains(&block) {
+        COMMAND_POPOUT_SCOPE
+    } else if (PROFILE_BLOCK_OFFSET..COMPACT_TIMESTAMP_BLOCK).contains(&block) {
+        PROFILE_SCOPE
     } else {
         0
     }
 }
 
-/// A text file's lines are one document each: a drag stays in the file it started in.
+/// A text file's lines are one document each: a drag stays in the file it started in. So does a profile's text, on
+/// the surface it started on.
 fn same_document(anchor: (u64, u32), key: (u64, u32)) -> bool {
     let scope = block_scope(anchor.1);
     block_scope(key.1) == scope
-        && (!matches!(scope, FILE_PREVIEW_SCOPE | FILE_VIEWER_SCOPE) || anchor.0 == key.0)
+        && (!matches!(
+            scope,
+            FILE_PREVIEW_SCOPE | FILE_VIEWER_SCOPE | COMMAND_POPOUT_SCOPE | PROFILE_SCOPE
+        ) || anchor.0 == key.0)
+        && profile_surface(anchor) == profile_surface(key)
 }
 
 fn document_key((message, block): (u64, u32)) -> (u8, u64, u64) {
     let scope = block_scope(block);
-    // Every text file numbers its lines from the same base, so a file's lines sort together, file by file.
-    if matches!(scope, FILE_PREVIEW_SCOPE | FILE_VIEWER_SCOPE) {
+    // Every text file numbers its lines from the same base, so a file's lines sort together, file by file; a
+    // profile's fields likewise, person by person.
+    if matches!(
+        scope,
+        FILE_PREVIEW_SCOPE | FILE_VIEWER_SCOPE | COMMAND_POPOUT_SCOPE | PROFILE_SCOPE
+    ) {
         return (scope, message, u64::from(block));
     }
     if scope != 0 {
@@ -310,8 +359,29 @@ impl Selection {
     pub fn begin_frame(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
         let epoch = self.epoch;
-        self.blocks
-            .retain(|_, block| block.epoch.saturating_add(1) >= epoch);
+        // A profile's text stays while the profile is shown ([`Self::retain_profiles`]): the DM side panel is a
+        // cached view that draws again only when it changes.
+        self.blocks.retain(|key, block| {
+            block_scope(key.1) == PROFILE_SCOPE || block.epoch.saturating_add(1) >= epoch
+        });
+    }
+
+    /// Keeps the text of the profiles `shown` says are open and drops the rest. Of a shown profile only the fields of
+    /// its last draw stay (a bio cut to fewer blocks leaves none behind).
+    pub fn retain_profiles(&mut self, shown: impl Fn(u64, u32) -> bool) {
+        let mut drawn: BTreeMap<(u64, u32), u64> = BTreeMap::new();
+        for (key, block) in &self.blocks {
+            if let Some(profile) = profile_surface(*key) {
+                let last = drawn.entry(profile).or_insert(block.epoch);
+                *last = (*last).max(block.epoch);
+            }
+        }
+        self.blocks.retain(|key, block| match profile_surface(*key) {
+            Some(profile) => {
+                shown(profile.0, profile.1) && drawn.get(&profile) == Some(&block.epoch)
+            }
+            None => true,
+        });
     }
 
     fn register_block(
@@ -718,6 +788,25 @@ impl Selection {
         (from < to).then_some((from, to.min(length)))
     }
 
+    /// The text each line of a drawn block shows, pictures left out.
+    #[cfg(all(test, feature = "capture"))]
+    pub fn drawn_lines(&self, key: (u64, u32)) -> Option<Vec<String>> {
+        let laid = self.blocks.get(&key)?.laid.as_ref()?.borrow();
+        let mut lines = vec![String::new(); laid.lines];
+        for fragment in &laid.fragments {
+            if let Some(line) = lines.get_mut(fragment.line) {
+                line.push_str(&fragment.shaped.text);
+            }
+        }
+        Some(lines)
+    }
+
+    /// Where a block was last drawn.
+    #[cfg(all(test, feature = "capture"))]
+    pub fn drawn_bounds(&self, key: (u64, u32)) -> Option<Bounds<Pixels>> {
+        self.blocks.get(&key).map(|block| block.bounds)
+    }
+
     /// Extracts selected text directly from registered `blocks` (used for pins, search results, embeds, and forwarded blocks).
     pub fn selected_blocks_text(&self) -> String {
         let Some((start, end)) = self.range() else {
@@ -997,24 +1086,56 @@ pub struct Laid {
 
 /// `-webkit-line-clamp`: the lines past `lines` are left out and the last kept line ends in an ellipsis, cut further
 /// until the ellipsis fits. An emoji or a boxed piece at the end of that line goes, since the ellipsis follows text.
+/// `more` says text follows this block (a later block of a [`ClampGroup`]), so a block that ends on the last line
+/// still gets the ellipsis; `blank` is the piece an empty last line draws its ellipsis in.
 fn clamp_lines(
     laid: &mut Laid,
     lines: usize,
     pieces: &[Piece],
     max_width: Option<Pixels>,
+    (more, blank): (bool, Option<usize>),
     window: &Window,
 ) {
-    if lines == 0 || laid.lines <= lines {
+    if lines == 0 || laid.lines < lines || (laid.lines == lines && !more) {
         return;
     }
     laid.cut = true;
     laid.fragments.retain(|fragment| fragment.line < lines);
     laid.lines = lines;
     let limit = max_width.unwrap_or(laid.width);
+    let empty = !laid
+        .fragments
+        .iter()
+        .any(|fragment| fragment.line == lines - 1);
+    if let Some(piece) = blank.filter(|_| empty) {
+        let shaped = shape(&pieces[piece], "\u{2026}", window);
+        laid.fragments.push(Fragment {
+            width: shaped.width,
+            shaped,
+            x: px(0.),
+            text_offset: px(0.),
+            line: lines - 1,
+            piece,
+            start: pieces.iter().map(|piece| piece.text.len()).sum(),
+            join_reversed: false,
+            atom: 0,
+        });
+    } else {
+        cut_last_line(laid, lines - 1, pieces, limit, window);
+    }
+    laid.width = laid
+        .fragments
+        .iter()
+        .map(|fragment| fragment.x + fragment.width)
+        .fold(px(0.), Pixels::max);
+}
+
+/// Ends `line` in an ellipsis after its last text, cut further until the ellipsis fits in `limit`.
+fn cut_last_line(laid: &mut Laid, line: usize, pieces: &[Piece], limit: Pixels, window: &Window) {
     while let Some(last) = laid
         .fragments
         .iter()
-        .rposition(|fragment| fragment.line == lines - 1)
+        .rposition(|fragment| fragment.line == line)
     {
         let fragment = &laid.fragments[last];
         let piece = &pieces[fragment.piece];
@@ -1035,11 +1156,6 @@ fn clamp_lines(
         fragment.shaped = shaped;
         break;
     }
-    laid.width = laid
-        .fragments
-        .iter()
-        .map(|fragment| fragment.x + fragment.width)
-        .fold(px(0.), Pixels::max);
 }
 
 /// Splits after each run of whitespace, so a fragment is a word with its trailing spaces.
@@ -1109,13 +1225,11 @@ pub(crate) fn one_line(text: &str) -> SharedString {
 }
 
 fn shape(piece: &Piece, text: &str, window: &Window) -> ShapedLine {
-    let run = run_for(piece, text.len());
-    window.text_system().shape_line(
-        SharedString::from(text.to_owned()),
-        piece.size,
-        &[run],
-        None,
-    )
+    // A channel mention's name, or an emoji whose picture is not drawn, takes the colour emoji font as text does.
+    let runs = crate::emoji_font::split_run(text, run_for(piece, text.len()));
+    window
+        .text_system()
+        .shape_line(SharedString::from(text.to_owned()), piece.size, &runs, None)
 }
 
 fn place(
@@ -1672,6 +1786,62 @@ type PieceHover = Rc<dyn Fn(Option<(usize, Bounds<Pixels>)>, &mut Window, &mut A
 /// What `PieceHover` was last told: the piece and the fragment of it, or that the pointer is on none.
 type Reported = Option<(usize, usize)>;
 
+/// `-webkit-line-clamp` over a column of blocks (the `.truncate_414Hsw` box of an event description): the blocks
+/// share one budget of lines in order, a block past it takes no room, and the last line kept ends in an ellipsis when
+/// more text follows it, even an empty line.
+pub struct ClampGroup {
+    lines: usize,
+    /// Each block's pieces and how far in from the group's left edge it starts (a list item's indent).
+    blocks: RefCell<Vec<(Rc<Vec<Piece>>, Pixels)>>,
+}
+
+impl ClampGroup {
+    pub fn new(lines: usize) -> Rc<Self> {
+        Rc::new(Self {
+            lines,
+            blocks: RefCell::default(),
+        })
+    }
+}
+
+/// A block of a [`ClampGroup`]: the lines of the blocks before it, laid out at their own widths, come out of the
+/// budget first. A block past the budget is left empty.
+fn clamp_in_group(
+    laid: &mut Laid,
+    (group, index, inset): &(Rc<ClampGroup>, usize, Pixels),
+    pieces: &[Piece],
+    wrap_at: Option<Pixels>,
+    direction: Direction,
+    window: &Window,
+) {
+    let blocks = group.blocks.borrow();
+    let mut before = 0;
+    for (other, other_inset) in blocks.iter().take(*index) {
+        if before >= group.lines {
+            break;
+        }
+        let width = wrap_at.map(|width| (width + *inset - *other_inset).max(px(1.)));
+        before += lay_out(other, width, false, px(0.), direction, window).lines;
+    }
+    let left = group.lines.saturating_sub(before);
+    if left == 0 {
+        laid.fragments.clear();
+        laid.lines = 0;
+        laid.width = px(0.);
+        laid.cut = true;
+        return;
+    }
+    let more = index + 1 < blocks.len();
+    clamp_lines(
+        laid,
+        left,
+        pieces,
+        wrap_at,
+        (more, pieces.len().checked_sub(1)),
+        window,
+    );
+}
+
 pub struct Inline {
     pieces: Rc<Vec<Piece>>,
     line_height: Pixels,
@@ -1683,6 +1853,8 @@ pub struct Inline {
     nowrap: bool,
     /// `-webkit-line-clamp`, and where to say whether lines were left out.
     clamp: Option<(usize, Rc<std::cell::Cell<bool>>)>,
+    /// The [`ClampGroup`] this block is in, its place there and its inset.
+    group: Option<(Rc<ClampGroup>, usize, Pixels)>,
     on_piece_click: Option<PieceClick>,
     on_piece_click_at: Option<PieceClickAt>,
     on_piece_hover: Option<PieceHover>,
@@ -1781,6 +1953,7 @@ pub fn inline(pieces: Vec<Piece>, line_height: Pixels) -> Inline {
         truncate: false,
         nowrap: false,
         clamp: None,
+        group: None,
         on_piece_click: None,
         on_piece_click_at: None,
         on_piece_hover: None,
@@ -1864,6 +2037,18 @@ impl Inline {
         self
     }
 
+    /// Makes this the next block of `group`, starting `inset` in from the group's left edge. `blank` is the style an
+    /// ellipsis on an empty last line takes; it is kept as a last piece without text.
+    pub fn clamp_group(mut self, group: &Rc<ClampGroup>, inset: Pixels, mut blank: Piece) -> Self {
+        blank.text.clear();
+        Rc::make_mut(&mut self.pieces).push(blank);
+        let mut blocks = group.blocks.borrow_mut();
+        self.group = Some((group.clone(), blocks.len(), inset));
+        blocks.push((self.pieces.clone(), inset));
+        drop(blocks);
+        self
+    }
+
     /// Reports a middle click (press and release on the same piece) on one of the pieces `links` marks: MaskedLink's
     /// `onAuxClick: e => { 1 === e.button && x(e) }` (module 9578), the same handler as a left click.
     pub fn on_link_aux_click(
@@ -1899,6 +2084,12 @@ impl Inline {
             highlight,
         });
         self.fill_width = true;
+        self
+    }
+
+    /// Shrinks the laid-out width to the measured text instead of filling the available width.
+    pub fn shrink_width(mut self) -> Self {
+        self.fill_width = false;
         self
     }
 
@@ -2190,6 +2381,33 @@ impl Inline {
             });
         }
         let Some(selectable) = self.selectable.clone() else {
+            // Text that cannot be selected (a bio, a description) still shows the hand over its links.
+            if self.on_piece_click.is_some() || self.on_piece_click_at.is_some() {
+                let laid = self.laid.clone();
+                let pieces = self.pieces.clone();
+                let line_height = self.line_height;
+                let on_link = move |position: Point<Pixels>| {
+                    laid.borrow()
+                        .piece_at(position - bounds.origin, line_height)
+                        .and_then(|piece| pieces.get(piece))
+                        .is_some_and(|piece| piece.hover.is_some() || piece.hover_underline)
+                };
+                let initial = hitbox.is_hovered(window) && on_link(window.mouse_position());
+                if initial {
+                    window.set_cursor_style(CursorStyle::PointingHand, hitbox);
+                }
+                let last = Cell::new(initial);
+                let cursor_hitbox = hitbox.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
+                    if phase != DispatchPhase::Bubble {
+                        return;
+                    }
+                    let over = cursor_hitbox.is_hovered(window) && on_link(event.position);
+                    if last.replace(over) != over {
+                        window.refresh();
+                    }
+                });
+            }
             return;
         };
         let line_height = self.line_height;
@@ -2298,6 +2516,7 @@ impl Element for Inline {
         let truncate = self.truncate;
         let nowrap = self.nowrap;
         let clamp = self.clamp.clone();
+        let group = self.group.clone();
         let indent = self.first_line_indent.clone();
         let direction = self.direction;
         let id =
@@ -2311,8 +2530,10 @@ impl Element for Inline {
                     .as_ref()
                     .map_or(px(0.), |indent| indent(window).max(px(0.)));
                 let mut result = lay_out(&pieces, wrap_at, truncate, indent, direction, window);
-                if let Some((lines, cut)) = &clamp {
-                    clamp_lines(&mut result, *lines, &pieces, wrap_at, window);
+                if let Some(group) = &group {
+                    clamp_in_group(&mut result, group, &pieces, wrap_at, direction, window);
+                } else if let Some((lines, cut)) = &clamp {
+                    clamp_lines(&mut result, *lines, &pieces, wrap_at, (false, None), window);
                     cut.set(result.cut);
                 }
                 order_lines(&mut result, &pieces, wrap_at, direction);
@@ -2608,12 +2829,16 @@ impl Element for Inline {
                 } else {
                     0.
                 };
-                let runs = crate::ui::role_gradient::runs_for(
+                // The emoji keep the font `shape` measured them in.
+                let runs = crate::emoji_font::split_runs(
                     text,
-                    &fragment.shaped,
-                    &run_for(piece, 0),
-                    colors,
-                    offset,
+                    crate::ui::role_gradient::runs_for(
+                        text,
+                        &fragment.shaped,
+                        &run_for(piece, 0),
+                        colors,
+                        offset,
+                    ),
                 );
                 Some(window.text_system().shape_line(
                     SharedString::from(text.to_owned()),
@@ -3995,6 +4220,115 @@ mod tests {
                 key: pin1_key,
                 offset: "pin two".len(),
             })
+        );
+    }
+
+    #[test]
+    fn a_profile_is_a_document_per_person_and_surface() {
+        use super::{
+            COMMAND_POPOUT_BLOCK_OFFSET, COMMAND_POPOUT_SCOPE, PROFILE_BIO, PROFILE_DM,
+            PROFILE_EDITOR, PROFILE_MODAL, PROFILE_NAME, PROFILE_POPOUT, PROFILE_SCOPE,
+            PROFILE_USERNAME, block_scope, profile_block, profile_surface, same_document,
+        };
+        assert_eq!(block_scope(COMMAND_POPOUT_BLOCK_OFFSET), COMMAND_POPOUT_SCOPE);
+        let name = profile_block(1, PROFILE_MODAL, PROFILE_NAME);
+        assert_eq!(block_scope(name.1), PROFILE_SCOPE);
+        assert_eq!(
+            block_scope(profile_block(1, PROFILE_DM, PROFILE_BIO + 40).1),
+            PROFILE_SCOPE
+        );
+        let editor_username = profile_block(1, PROFILE_EDITOR, PROFILE_USERNAME);
+        assert_eq!(block_scope(editor_username.1), PROFILE_SCOPE);
+        assert_eq!(profile_surface(editor_username), Some((1, PROFILE_EDITOR)));
+        assert_eq!(profile_surface(name), Some((1, PROFILE_MODAL)));
+        assert_eq!(profile_surface((1, COMMAND_POPOUT_BLOCK_OFFSET)), None);
+        assert!(same_document(name, profile_block(1, PROFILE_MODAL, PROFILE_BIO)));
+        // Another person, the same person on another surface, and the chat are other documents.
+        assert!(!same_document(name, profile_block(2, PROFILE_MODAL, PROFILE_BIO)));
+        assert!(!same_document(name, profile_block(1, PROFILE_POPOUT, PROFILE_BIO)));
+        assert!(!same_document(name, editor_username));
+        assert!(!same_document(name, (1, 0)));
+    }
+
+    #[test]
+    fn a_shown_profile_keeps_its_text_until_it_closes() {
+        use super::{PROFILE_BIO, PROFILE_DM, PROFILE_MODAL, PROFILE_NAME, profile_block};
+        use gpui::{Bounds, point, size};
+        use std::rc::Rc;
+
+        let mut sel = Selection::default();
+        let at = Bounds::new(point(px(0.), px(0.)), size(px(100.), px(18.)));
+        let text = || Rc::new("text".to_owned());
+        let dm_name = profile_block(7, PROFILE_DM, PROFILE_NAME);
+        let dm_bio = profile_block(7, PROFILE_DM, PROFILE_BIO);
+        let dm_second = profile_block(7, PROFILE_DM, PROFILE_BIO + 1);
+        let modal_name = profile_block(7, PROFILE_MODAL, PROFILE_NAME);
+        sel.begin_frame();
+        for key in [dm_name, dm_bio, dm_second, modal_name, (7, 0)] {
+            sel.register_block(key, at, px(18.), None, text());
+        }
+        // The DM panel is a cached view: frames go by without it drawing, and its text stays while it is shown.
+        for _ in 0..5 {
+            sel.begin_frame();
+            sel.retain_profiles(|_, _| true);
+        }
+        assert!(sel.blocks.contains_key(&dm_name) && sel.blocks.contains_key(&dm_second));
+        assert!(!sel.blocks.contains_key(&(7, 0)));
+        // It draws again with one bio block: the second one goes.
+        sel.register_block(dm_name, at, px(18.), None, text());
+        sel.register_block(dm_bio, at, px(18.), None, text());
+        sel.begin_frame();
+        sel.retain_profiles(|_, _| true);
+        assert!(sel.blocks.contains_key(&dm_bio));
+        assert!(!sel.blocks.contains_key(&dm_second));
+        // The full profile closes; the DM panel stays.
+        sel.retain_profiles(|_, surface| surface != PROFILE_MODAL);
+        assert!(!sel.blocks.contains_key(&modal_name));
+        assert!(sel.blocks.contains_key(&dm_name));
+    }
+
+    #[test]
+    fn a_profile_selection_copies_its_fields_in_reading_order() {
+        use super::{
+            PROFILE_BIO, PROFILE_MODAL, PROFILE_NAME, PROFILE_POPOUT, PROFILE_USERNAME,
+            profile_block,
+        };
+        use gpui::{Bounds, point, size};
+        use std::rc::Rc;
+
+        let mut sel = Selection::default();
+        sel.begin_frame();
+        let at = |y: f32| Bounds::new(point(px(20.), px(y)), size(px(200.), px(18.)));
+        let name = profile_block(7, PROFILE_MODAL, PROFILE_NAME);
+        let username = profile_block(7, PROFILE_MODAL, PROFILE_USERNAME);
+        let first = profile_block(7, PROFILE_MODAL, PROFILE_BIO);
+        let second = profile_block(7, PROFILE_MODAL, PROFILE_BIO + 1);
+        // The same person's popout under the modal, and the chat behind both.
+        let popout = profile_block(7, PROFILE_POPOUT, PROFILE_BIO);
+        for (key, y, text) in [
+            (name, 0., "Name"),
+            (username, 24., "username"),
+            (first, 60., "line one"),
+            (second, 78., "line two"),
+            (popout, 70., "popout bio"),
+            ((7, 0), 300., "a message"),
+        ] {
+            sel.register_block(key, at(y), px(18.), None, Rc::new(text.to_owned()));
+        }
+        sel.begin(Position { key: name, offset: 0 });
+        // A drag down past everything ends at the modal's last block.
+        assert!(sel.drag_to_point(point(px(100.), px(400.))));
+        assert_eq!(
+            sel.head,
+            Some(Position {
+                key: second,
+                offset: "line two".len(),
+            })
+        );
+        sel.end();
+        assert_eq!(
+            sel.selected_blocks_text(),
+            "Name\nusername\nline one\nline two"
         );
     }
 

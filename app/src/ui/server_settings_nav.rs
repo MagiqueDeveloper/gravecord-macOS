@@ -344,7 +344,7 @@ impl Root {
                 NavEntry::Item(target) => self
                     .server_settings_nav_item(guild, target, page, &facts, cx)
                     .into_any_element(),
-                NavEntry::Delete => Self::server_settings_nav_row("server-settings-delete")
+                NavEntry::Delete => self.server_settings_nav_row("server-settings-delete")
                     .text_color(color("--text-feedback-critical"))
                     .hover(|style| style.bg(color("--background-feedback-mod-critical")))
                     .active(|style| {
@@ -380,8 +380,9 @@ impl Root {
             .child(side)
     }
 
-    /// `.side_6zZYhF .item_6zZYhF`: 6px 10px, 4px corners, 2px below, `body-md/medium` at a 20px line.
-    fn server_settings_nav_row(id: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
+    /// `.side_6zZYhF .item_6zZYhF` (stylesheet 790853): 6px 10px, 4px corners, 2px below, `body-md/medium` at a
+    /// 16 / 20 / 24px line.
+    fn server_settings_nav_row(&self, id: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
         div()
             .id(id.into())
             .flex_none()
@@ -396,7 +397,7 @@ impl Root {
             .overflow_hidden()
             .whitespace_nowrap()
             .text_size(px(16.))
-            .line_height(px(20.))
+            .line_height(px(self.ui_density().side_tab_line_height()))
             .font_weight(FontWeight(500.))
     }
 
@@ -422,7 +423,7 @@ impl Root {
         let decoration = (target == Page::Onboarding)
             .then(|| self.onboarding_decoration(guild))
             .flatten();
-        Self::server_settings_nav_row(SharedString::from(format!("server-settings-{target:?}")))
+        self.server_settings_nav_row(SharedString::from(format!("server-settings-{target:?}")))
             .text_color(color(if selected {
                 "--text-strong"
             } else {

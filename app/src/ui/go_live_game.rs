@@ -82,6 +82,7 @@ pub(super) struct GameShare {
     pub application_id: Option<String>,
     pub choose_channel: bool,
     pub source: Option<Source>,
+    pub director: Option<dc_state::running_games::StreamDirector>,
     pub preview: Option<Arc<RenderImage>>,
     pub pending_channel: Option<(Id, Id)>,
     join_attempt: u64,
@@ -90,19 +91,87 @@ pub(super) struct GameShare {
     _events: Subscription,
 }
 
+/// Resolves which running game process and window handle a quick game share (`open_game_share` / keybind)
+/// should target, preferring the real game over a launcher in the same process tree or application group
+/// (`StreamDirector`, module 596339).
+#[cfg(any(test, not(feature = "capture")))]
+pub(super) fn resolve_game_share_target(
+    running: &[dc_state::running_games::Game],
+    requested_pid: u32,
+    mut resolve_window: impl FnMut(u32) -> Option<u64>,
+) -> Option<(u32, u64, String, Option<dc_state::running_games::StreamDirector>)> {
+    use dc_state::running_games::{StreamApp, StreamDirector, should_follow_game};
+    let apps: Vec<StreamApp> = running
+        .iter()
+        .filter_map(|game| {
+            let pid = game.pid?;
+            StreamApp::from_game(game, resolve_window(pid))
+        })
+        .collect();
+    if let Some((director, target)) = StreamDirector::begin(&apps, requested_pid)
+        && let Some(window) = target.window_handle
+    {
+        let follow = should_follow_game(target.application_id.as_deref()).then_some(director);
+        return Some((target.pid, window, target.name, follow));
+    }
+    let fallback_window = apps
+        .iter()
+        .find(|app| app.pid == requested_pid)
+        .and_then(|app| app.window_handle)
+        .or_else(|| resolve_window(requested_pid))?;
+    let fallback_name = running
+        .iter()
+        .find(|game| game.pid == Some(requested_pid))
+        .and_then(|game| game.name.clone())
+        .unwrap_or_default();
+    Some((requested_pid, fallback_window, fallback_name, None))
+}
+
 #[cfg(not(feature = "capture"))]
-fn game_source(pid: u32, name: String) -> Option<(Source, Option<dc_media::Picture>)> {
-    let window = dc_detect::main_window(pid)?;
+fn game_source(
+    running: &[dc_state::running_games::Game],
+    pid: u32,
+    name: String,
+) -> Option<(
+    Source,
+    Option<dc_media::Picture>,
+    Option<dc_state::running_games::StreamDirector>,
+)> {
+    let (_target_pid, window, target_name, director) =
+        resolve_game_share_target(running, pid, dc_detect::main_window)?;
+    let display_name = if target_name.is_empty() {
+        name
+    } else {
+        target_name
+    };
     let source = dc_media::screen::sources()
-        .ok()?
-        .into_iter()
-        .find(|source| source.id == SourceId::Window(window))?;
+        .ok()
+        .and_then(|list| {
+            list.into_iter()
+                .find(|source| source.id == SourceId::Window(window))
+        })
+        .or_else(|| dc_media::screen::window_source_fallback(window, &display_name))?;
     let preview = dc_media::screen::thumbnail(&source.id, 960, 540).ok();
-    Some((Source { name, ..source }, preview))
+    Some((
+        Source {
+            name: display_name,
+            ..source
+        },
+        preview,
+        director,
+    ))
 }
 
 #[cfg(feature = "capture")]
-fn game_source(_pid: u32, name: String) -> Option<(Source, Option<dc_media::Picture>)> {
+fn game_source(
+    _running: &[dc_state::running_games::Game],
+    _pid: u32,
+    name: String,
+) -> Option<(
+    Source,
+    Option<dc_media::Picture>,
+    Option<dc_state::running_games::StreamDirector>,
+)> {
     let (width, height) = (960, 540);
     let mut bytes = Vec::with_capacity((width * height * 4) as usize);
     for _ in 0..height {
@@ -124,6 +193,7 @@ fn game_source(_pid: u32, name: String) -> Option<(Source, Option<dc_media::Pict
             icon: None,
         },
         dc_media::Picture::rgba(width, height, bytes),
+        None,
     ))
 }
 
@@ -243,11 +313,13 @@ impl Root {
         let generation = self.go_live_generation;
         let mut state = go_live::State::new(generation, self.stream_account());
         let name = game.name.unwrap_or_else(|| dc_intl::tr("Unknown").into());
+        let running = self.detect.store.running_games().to_vec();
         state.game = Some(GameShare {
             name: name.clone(),
             application_id: game.id,
             choose_channel,
             source: None,
+            director: None,
             preview: None,
             pending_channel: None,
             join_attempt: 0,
@@ -259,7 +331,7 @@ impl Root {
         cx.spawn(async move |root, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { game_source(pid, name) })
+                .spawn(async move { game_source(&running, pid, name) })
                 .await;
             let _ = root.update(cx, |root, cx| {
                 if root
@@ -273,7 +345,7 @@ impl Root {
                     let current = root
                         .current_share_game()
                         .filter(|_| root.game_stream_allowed() && !root.own_stream_active());
-                    match expected.resolve(current.as_ref(), result.as_ref().map(|(src, _)| src.id))
+                    match expected.resolve(current.as_ref(), result.as_ref().map(|(src, _, _)| src.id))
                     {
                         GameShortcut::Start => {}
                         GameShortcut::Cancel => {
@@ -291,9 +363,10 @@ impl Root {
                     return;
                 };
                 state.fetching = false;
-                if let Some((source, preview)) = result {
+                if let Some((source, preview, director)) = result {
                     let game = state.game.as_mut().unwrap();
                     game.source = Some(source);
+                    game.director = director;
                     if let Some(expected) = &hotkey_game {
                         game.pending_channel = Some((expected.guild, expected.channel));
                     } else {
@@ -473,11 +546,13 @@ impl Root {
             #[cfg(target_os = "linux")]
             _pick: None,
             name: game.name.clone(),
-            info: source,
+            source: super::voice_video::StartedSource::from_screen(&source),
             quality: (resolution_used, fps_used),
             icon: picture,
         };
+        let director = game.director.clone();
         self.close_go_live(cx);
+        self.video.stream_director = director;
         self.stream_restart(
             dc_voice::StreamSource::Screen(settings),
             started,
@@ -605,7 +680,7 @@ impl Root {
                         .items_center()
                         .justify_center()
                         .when_some(picture.clone(), |element, picture| {
-                            element.child(img(picture).size_full())
+                            element.child(img(picture).size_full().rounded(px(12.)))
                         })
                         .when(picture.is_none(), |element| element.child(guild.acronym()));
                     let row = div()
@@ -783,5 +858,40 @@ mod tests {
                 GameShortcut::Cancel
             );
         }
+    }
+
+    #[test]
+    fn quick_game_share_prefers_real_game_window_over_launcher() {
+        let launcher = Game {
+            id: Some(dc_state::running_games::LEAGUE_OF_LEGENDS_APP_ID.to_owned()),
+            name: Some("League of Legends".to_owned()),
+            exe_path: "c:/riot games/league of legends/leagueclientux.exe".to_owned(),
+            pid: Some(7892),
+            pid_path: vec![500, 7892],
+            is_launcher: true,
+            ..Game::default()
+        };
+        let match_game = Game {
+            id: Some(dc_state::running_games::LEAGUE_OF_LEGENDS_APP_ID.to_owned()),
+            name: Some("League of Legends".to_owned()),
+            exe_path: "c:/riot games/league of legends/game/league of legends.exe".to_owned(),
+            pid: Some(6328),
+            pid_path: vec![500, 6328],
+            is_launcher: false,
+            ..Game::default()
+        };
+        let windows = |pid| match pid {
+            7892 => Some(0x30392),
+            6328 => Some(0x220578),
+            _ => None,
+        };
+        // Even if requested with the launcher's PID, resolves to the running match window and arms following.
+        let (pid, hwnd, name, director) =
+            super::resolve_game_share_target(&[launcher, match_game], 7892, windows)
+                .expect("should resolve match window");
+        assert_eq!(pid, 6328);
+        assert_eq!(hwnd, 0x220578);
+        assert_eq!(name, "League of Legends");
+        assert_eq!(director.expect("should arm director").current().pid, 6328);
     }
 }

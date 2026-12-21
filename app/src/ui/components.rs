@@ -14,7 +14,7 @@
 
 use super::keyboard::{Layer, focusable, outside};
 use super::motion::{self, Transitions as _};
-use super::{Root, color, icon};
+use super::{Root, color, hsla, icon};
 use crate::editor::Editor;
 use dc_state::components::{
     self as model, ButtonStyle, Component, ComponentEmoji, EntityKind, GalleryItem, Media, Select,
@@ -79,10 +79,10 @@ pub(super) struct Entity_ {
     pub avatar: Option<(String, String)>,
 }
 
-pub(super) fn wanted(message: &Message) -> Vec<(String, String)> {
+pub(super) fn wanted(message: &Message, checkpoint_cards_enabled: bool) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for component in &message.extra.components {
-        collect_wanted(message.id, component, &mut out);
+        collect_wanted_in(message.id, component, false, checkpoint_cards_enabled, &mut out);
     }
     out
 }
@@ -126,15 +126,6 @@ pub(super) fn media_key(message: Id, component: &str, index: usize) -> String {
     format!("comp:{message}:{component}:{index}")
 }
 
-fn media_url(media: &Media, width: f64, height: f64) -> String {
-    super::media_image::image_url(
-        media.source(),
-        false,
-        width.round().max(1.) as u32,
-        height.round().max(1.) as u32,
-    )
-}
-
 fn emoji_wanted(emoji: &ComponentEmoji, out: &mut Vec<(String, String)>) {
     if let Some(id) = emoji.id {
         out.push((
@@ -151,11 +142,22 @@ fn emoji_wanted(emoji: &ComponentEmoji, out: &mut Vec<(String, String)>) {
     }
 }
 
-fn collect_wanted(message: Id, component: &Component, out: &mut Vec<(String, String)>) {
+fn collect_wanted_in(
+    message: Id,
+    component: &Component,
+    inside_container: bool,
+    checkpoint_cards_enabled: bool,
+    out: &mut Vec<(String, String)>,
+) {
     match component {
-        Component::ActionRow { components, .. } | Component::Container { components, .. } => {
+        Component::ActionRow { components, .. } => {
             for inner in components {
-                collect_wanted(message, inner, out);
+                collect_wanted_in(message, inner, inside_container, checkpoint_cards_enabled, out);
+            }
+        }
+        Component::Container { components, .. } => {
+            for inner in components {
+                collect_wanted_in(message, inner, true, checkpoint_cards_enabled, out);
             }
         }
         Component::Section {
@@ -164,9 +166,9 @@ fn collect_wanted(message: Id, component: &Component, out: &mut Vec<(String, Str
             ..
         } => {
             for inner in components {
-                collect_wanted(message, inner, out);
+                collect_wanted_in(message, inner, inside_container, checkpoint_cards_enabled, out);
             }
-            collect_wanted(message, accessory, out);
+            collect_wanted_in(message, accessory, inside_container, checkpoint_cards_enabled, out);
         }
         Component::Button {
             emoji: Some(emoji), ..
@@ -191,20 +193,24 @@ fn collect_wanted(message: Id, component: &Component, out: &mut Vec<(String, Str
         Component::Thumbnail { id, media, .. } => {
             out.push((
                 media_key(message, id, 0),
-                media_url(media, THUMBNAIL * 2., THUMBNAIL * 2.),
+                super::media_image::scaled_image_url(
+                    media.source(),
+                    false,
+                    THUMBNAIL as u32,
+                    THUMBNAIL as u32,
+                ),
             ));
         }
         Component::MediaGallery { id, items } => {
             for (index, item) in items.iter().enumerate() {
-                let (width, height) = tile_size(items.len(), index, &item.media);
                 out.push((
                     media_key(message, id, index),
-                    media_url(&item.media, width * 2., height * 2.),
+                    gallery_media_url(items.len(), index, &item.media, inside_container),
                 ));
             }
         }
         Component::CheckpointCard { data, .. } => {
-            out.extend(Root::checkpoint_card_wanted_images(data));
+            out.extend(Root::checkpoint_card_wanted_images(data, checkpoint_cards_enabled));
         }
         _ => {}
     }
@@ -212,12 +218,133 @@ fn collect_wanted(message: Id, component: &Component, out: &mut Vec<(String, Str
 
 /// Thumbnail: 85 by 85 (`custom-...` of module 232430's `nj`).
 const THUMBNAIL: f64 = 85.;
-/// The widest a V2 message gets: `min(600px, 100%)` (`container_uEFz2z` with the V2 modifier).
+/// The widest a V2 message gets: `min(600px, 100%)` (`container_uEFz2z` with the V2 modifier, `243794.css`).
 const V2_WIDTH: f32 = 600.;
+/// `container_rc97-L` (`243794.css`): 16px padding + 1px border on both horizontal edges.
+const V2_CONTAINER_INSET: f32 = 34.;
+/// Loose V2 component max width (`v2-bare-p0`).
+const V2_LOOSE_MAX: f32 = 516.;
+/// `394839` `I` default `maxHeight` and `267387.css` `.oneByOneGrid_idVBIj { max-height: 350px }`.
+const SINGLE_GALLERY_MAX_HEIGHT: f32 = 350.;
+/// `267387.css` `.oneByOneGridMosaic_idVBIj { max-height: 280px; width: 100% }`.
+const MOSAIC_FULL_ROW_MAX_HEIGHT: f32 = 280.;
 
-/// The size a gallery picture is requested at: the largest tile of the dump (326 of 494), square.
-fn tile_size(_count: usize, _index: usize, _media: &Media) -> (f64, f64) {
-    (330., 330.)
+/// Maximum horizontal width available to a `MediaGallery` inside or outside a `Container`.
+fn gallery_max_width(inside_container: bool, available_content_width: f32) -> f32 {
+    if inside_container {
+        (V2_WIDTH.min(available_content_width) - V2_CONTAINER_INSET).max(1.)
+    } else {
+        V2_LOOSE_MAX.min(available_content_width).max(1.)
+    }
+}
+
+fn encoded_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()
+        .filter(|&(w, h)| w > 0 && h > 0)
+}
+
+/// Single-item gallery size (`394839` `g` with `isSingleImage: true`, `251843` `Uj`, `267387.css`
+/// `.oneByOneGrid_idVBIj`): fits proportionally into `max_width` x 350 without upscaling.
+fn single_gallery_size(
+    media_width: u32,
+    media_height: u32,
+    decoded: Option<(u32, u32)>,
+    max_width: f32,
+) -> (f32, f32) {
+    let dims = if media_width > 0 && media_height > 0 {
+        Some((media_width, media_height))
+    } else {
+        decoded.filter(|&(w, h)| w > 0 && h > 0)
+    };
+    let Some((w, h)) = dims else {
+        let side = 256f32.min(max_width).max(1.);
+        return (side, side);
+    };
+    let (fit_w, fit_h) = dc_state::fit_rounded(
+        f64::from(w),
+        f64::from(h),
+        f64::from(max_width),
+        f64::from(SINGLE_GALLERY_MAX_HEIGHT),
+        0.,
+        0.,
+    );
+    ((fit_w as f32).max(1.), (fit_h as f32).max(1.))
+}
+
+/// Full-width leading tile of a 5+ gallery with `count % 3 == 1` (`394839` `g` with `isSingleImage: false`,
+/// `267387.css` `.oneByOneGridMosaic_idVBIj { max-height: 280px; width: 100% }`).
+fn mosaic_full_row_size(
+    media_width: u32,
+    media_height: u32,
+    decoded: Option<(u32, u32)>,
+    width: f32,
+) -> (f32, f32) {
+    let dims = if media_width > 0 && media_height > 0 {
+        Some((media_width, media_height))
+    } else {
+        decoded.filter(|&(w, h)| w > 0 && h > 0)
+    };
+    let height = dims.map_or(MOSAIC_FULL_ROW_MAX_HEIGHT, |(w, h)| {
+        (width * h as f32 / w as f32)
+            .round()
+            .clamp(1., MOSAIC_FULL_ROW_MAX_HEIGHT)
+    });
+    (width, height)
+}
+
+/// Cell dimensions for one tile of a multi-item gallery (`count >= 2`, `394839`).
+fn mosaic_tile_size(count: usize, index: usize, media: &Media, width: f32) -> (f32, f32) {
+    let half = ((width - 4.) / 2.).round();
+    match count {
+        2 => (half, half),
+        3 => {
+            let large = 2. * (width - 4.) / 3.;
+            if index == 0 {
+                (large, large)
+            } else {
+                (width - 4. - large, (large - 4.) / 2.)
+            }
+        }
+        4 => (half, 173.),
+        _ => match count % 3 {
+            1 if index == 0 => mosaic_full_row_size(media.width, media.height, None, width),
+            2 if index < 2 => (half, half),
+            _ => {
+                let third = ((width - 8.) / 3.).round();
+                (third, third)
+            }
+        },
+    }
+}
+
+/// Fetch URL for a gallery item (`394839` + `619517` + `776231` `AE`): single images request their proportional
+/// fitted size (or the source verbatim when dimensions are missing) so Discord's media proxy never crops them to a
+/// square; multi-item mosaic tiles request their cell proportions.
+fn gallery_media_url(count: usize, index: usize, media: &Media, inside_container: bool) -> String {
+    let max_width = gallery_max_width(inside_container, V2_WIDTH);
+    if count == 1 {
+        if media.width == 0 || media.height == 0 {
+            return media.source().to_owned();
+        }
+        let (w, h) = single_gallery_size(media.width, media.height, None, max_width);
+        return super::media_image::scaled_image_url(
+            media.source(),
+            false,
+            w.round().max(1.) as u32,
+            h.round().max(1.) as u32,
+        );
+    }
+    let (w, h) = mosaic_tile_size(count, index, media, max_width);
+    super::media_image::scaled_image_url(
+        media.source(),
+        false,
+        w.round().max(1.) as u32,
+        h.round().max(1.) as u32,
+    )
 }
 
 /// The three dots of a pending interaction (`594808`): 7px circles 1.75 apart whose radius runs 0.8 to 1 of 3.5 and
@@ -342,6 +469,7 @@ impl Root {
             return None;
         }
         let v2 = message.flags & model::FLAG_IS_COMPONENTS_V2 != 0;
+        let v2_max = V2_WIDTH.min(self.effective_content_width());
         let parts: Vec<AnyElement> = components
             .iter()
             .map(|component| {
@@ -351,7 +479,7 @@ impl Root {
                     div()
                         .flex()
                         .flex_col()
-                        .max_w(px(516.))
+                        .max_w(px(V2_LOOSE_MAX.min(v2_max)))
                         .child(part)
                         .into_any_element()
                 } else {
@@ -359,16 +487,20 @@ impl Root {
                 }
             })
             .collect();
-        Some(
-            div()
-                .flex()
-                .flex_col()
-                .w_full()
-                .gap(px(if v2 { 8. } else { 6. }))
-                .when(v2, |this| this.max_w(px(V2_WIDTH)))
-                .children(parts)
-                .into_any_element(),
-        )
+        // `243794.css` `.container_uEFz2z.isComponentsV2_uEFz2z`: `width: fit-content; max-width: min(600px, 100%);
+        // align-items: stretch; row-gap: 8px;`. Classic `.container_uEFz2z` is `width: 100%; row-gap: 6px;`.
+        let list = div()
+            .flex()
+            .flex_col()
+            .when(!v2, |this| this.w_full())
+            .when(v2, |this| this.flex_none().max_w(px(v2_max)))
+            .gap(px(if v2 { 8. } else { 6. }))
+            .children(parts);
+        Some(if v2 {
+            div().flex().child(list).into_any_element()
+        } else {
+            list.into_any_element()
+        })
     }
 
     /// How a component of this message draws: the pressed one loads, every other control waits.
@@ -463,11 +595,17 @@ impl Root {
                 // These belong to a modal; in a message the official renderer shows its placeholder.
                 self.unsupported()
             }
-            Component::CheckpointCard { data, .. } => {
-                if self.checkpoint_cards_enabled() || data["version"].as_u64() == Some(1) {
-                    self.render_checkpoint_card_component(data, cx)
-                } else {
+            Component::CheckpointCard { id, data } => {
+                // Module 713235 (`tm`): V2025 (`version == 0`) always renders; V2026 (`version == 1`) is strictly
+                // gated by `2026-09-build-a-bear-cards` (`142617.Hd`); any other version falls back to unsupported.
+                let version = data["version"].as_u64();
+                if !super::checkpoint::card_version_allowed(version, self.checkpoint_cards_enabled())
+                {
                     self.unsupported()
+                } else if version == Some(0) {
+                    self.render_checkpoint_card_v2025(data, cx)
+                } else {
+                    self.render_checkpoint_card_component(message.id, id, data, cx)
                 }
             }
             Component::Section {
@@ -533,7 +671,7 @@ impl Root {
                     message,
                     id,
                     (0, Some(&media.url)),
-                    (THUMBNAIL as f32, THUMBNAIL as f32),
+                    (THUMBNAIL as f32, THUMBNAIL as f32, true),
                     [8.; 4],
                     description.as_deref(),
                     is_video_media(media),
@@ -695,18 +833,27 @@ impl Root {
         } else {
             (16., 22., 22.)
         };
-        let paragraph = |text: &str| {
+        let paragraph = |text: &str, block_key: (u64, u32)| {
             div()
                 .min_h(px(box_height))
-                .child(self.embed_text_sized(text, key, size, line))
+                .child(self.embed_text_sized(text, block_key, size, line))
                 .into_any_element()
         };
         let mut parts: Vec<AnyElement> = Vec::new();
         let mut rest = String::new();
+        // Each heading and each block of a paragraph gets its own key in the display's range; a paragraph has at
+        // most one block a line.
+        let mut next_key = key.1;
+        let mut take_keys = |count: usize| {
+            let block_key = (key.0, next_key);
+            next_key += count.max(1) as u32;
+            block_key
+        };
         let mut lines = content.lines().peekable();
         while let Some(text_line) = lines.next() {
             // The markup CSS (`.markup h1/h2/h3`): 24/33, 20/27.5, 16/22 bold, 16 above (none on the first
-            // block of a text display) and 8 below.
+            // block of a text display) and 8 below. A text display is parsed as a message (`nW` of module 232430), so
+            // a heading holds emoji, mentions and emphasis too.
             let heading = [("### ", 16., 22.), ("## ", 20., 27.5), ("# ", 24., 33.)]
                 .into_iter()
                 .find_map(|(prefix, size, line_height)| {
@@ -717,18 +864,32 @@ impl Root {
             if let Some((heading, size, line_height)) = heading {
                 let first = parts.is_empty() && rest.is_empty();
                 if !rest.is_empty() {
-                    parts.push(paragraph(&std::mem::take(&mut rest)));
+                    let block_key = take_keys(rest.lines().count());
+                    parts.push(paragraph(&std::mem::take(&mut rest), block_key));
                 }
+                let heading_spans = dc_markdown::inline(heading);
+                let plain_short = heading_spans
+                    .iter()
+                    .all(|span| span.kind == dc_markdown::Kind::Text)
+                    && heading.len() < 36;
+                let heading_key = take_keys(1);
+                let strong = self
+                    .official_text
+                    .get()
+                    .map_or_else(|| hsla("--text-strong"), gpui::Hsla::from);
                 parts.push(
                     div()
-                        .text_size(px(size))
-                        .line_height(px(line_height))
-                        .font_weight(FontWeight(700.))
-                        .text_color(color("--text-strong"))
-                        .when(heading.len() < 36, |this| this.h(px(line_height)))
+                        .when(plain_short, |this| this.h(px(line_height)))
                         .when(!first, |this| this.mt(px(16.)))
                         .when(lines.peek().is_some(), |this| this.mb(px(8.)))
-                        .child(heading.to_owned())
+                        .child(self.embed_inline_block(
+                            &heading_spans,
+                            strong,
+                            size,
+                            700.,
+                            line_height,
+                            heading_key,
+                        ))
                         .into_any_element(),
                 );
             } else {
@@ -739,7 +900,8 @@ impl Root {
             }
         }
         if !rest.is_empty() {
-            parts.push(paragraph(&rest));
+            let block_key = take_keys(rest.lines().count());
+            parts.push(paragraph(&rest, block_key));
         }
         div().flex().flex_col().children(parts).into_any_element()
     }
@@ -750,7 +912,7 @@ impl Root {
         message: &Message,
         id: &str,
         (index, url): (usize, Option<&str>),
-        (width, height): (f32, f32),
+        (width, height, cover): (f32, f32, bool),
         corners: [f32; 4],
         description: Option<&str>,
         video: bool,
@@ -856,7 +1018,11 @@ impl Root {
                         .rounded_tr(tr)
                         .rounded_br(br)
                         .rounded_bl(bl)
-                        .object_fit(gpui::ObjectFit::Cover),
+                        .object_fit(if cover {
+                            gpui::ObjectFit::Cover
+                        } else {
+                            gpui::ObjectFit::Contain
+                        }),
                 )
             })
             .when(video && !obscured, |this| {
@@ -895,46 +1061,60 @@ impl Root {
         inside_container: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let width: f32 = if inside_container { 494. } else { 516. };
+        let width = gallery_max_width(inside_container, self.effective_content_width());
         let count = items.len();
-        // One grid row: (index, width, height) per tile.
-        let mut rows: Vec<Vec<(usize, f32, f32)>> = Vec::new();
+        // One grid row: (index, width, height, cover) per tile.
+        let mut rows: Vec<Vec<(usize, f32, f32, bool)>> = Vec::new();
         let half = ((width - 4.) / 2.).round();
         let mut next = 0;
+        let decoded_dims = |index: usize| {
+            let media = &items[index].media;
+            (media.width == 0 || media.height == 0)
+                .then(|| {
+                    let key = media_key(message.id, id, index);
+                    self.images
+                        .get(&key)
+                        .and_then(|image| encoded_image_dimensions(image.bytes()))
+                })
+                .flatten()
+        };
         let single = |index: usize| {
             let media = &items[index].media;
-            let (w, h) = if media.width > 0 && media.height > 0 {
-                (media.width as f32, media.height as f32)
-            } else {
-                (256., 256.)
-            };
-            let scale = (width / w).min(350. / h).min(1.);
-            (index, w * scale, h * scale)
+            let (w, h) = single_gallery_size(media.width, media.height, decoded_dims(index), width);
+            (index, w, h, false)
         };
         match count {
             0 => {}
             1 => rows.push(vec![single(0)]),
-            2 => rows.push(vec![(0, half, half), (1, half, half)]),
+            2 => rows.push(vec![(0, half, half, true), (1, half, half, true)]),
             3 => {}
             4 => {
-                rows.push(vec![(0, half, 173.), (1, half, 173.)]);
-                rows.push(vec![(2, half, 173.), (3, half, 173.)]);
+                rows.push(vec![(0, half, 173., true), (1, half, 173., true)]);
+                rows.push(vec![(2, half, 173., true), (3, half, 173., true)]);
             }
             _ => {
                 match count % 3 {
                     1 => {
-                        rows.push(vec![single(0)]);
+                        let media = &items[0].media;
+                        let (w, h) =
+                            mosaic_full_row_size(media.width, media.height, decoded_dims(0), width);
+                        rows.push(vec![(0, w, h, true)]);
                         next = 1;
                     }
                     2 => {
-                        rows.push(vec![(0, half, half), (1, half, half)]);
+                        rows.push(vec![(0, half, half, true), (1, half, half, true)]);
                         next = 2;
                     }
                     _ => {}
                 }
                 let third = ((width - 8.) / 3.).round();
                 for chunk in (next..count).collect::<Vec<_>>().chunks(3) {
-                    rows.push(chunk.iter().map(|&index| (index, third, third)).collect());
+                    rows.push(
+                        chunk
+                            .iter()
+                            .map(|&index| (index, third, third, true))
+                            .collect(),
+                    );
                 }
             }
         }
@@ -960,7 +1140,7 @@ impl Root {
                     message,
                     id,
                     items,
-                    (0, large, large),
+                    (0, large, large, true),
                     [8., 2., 2., 8.],
                     cx,
                 ))
@@ -973,7 +1153,7 @@ impl Root {
                             message,
                             id,
                             items,
-                            (1, width - 4. - large, small),
+                            (1, width - 4. - large, small, true),
                             [2., 8., 2., 2.],
                             cx,
                         ))
@@ -981,7 +1161,7 @@ impl Root {
                             message,
                             id,
                             items,
-                            (2, width - 4. - large, small),
+                            (2, width - 4. - large, small, true),
                             [2., 2., 8., 2.],
                             cx,
                         )),
@@ -996,19 +1176,29 @@ impl Root {
                     div()
                         .flex()
                         .gap(px(4.))
-                        .children(cells.iter().enumerate().map(|(col, &(index, w, h))| {
+                        .children(cells.iter().enumerate().map(|(col, &(index, w, h, cover))| {
                             let corners = if cells.len() == 1 && total == 1 {
                                 [8.; 4]
                             } else {
                                 corner(row, col, cells.len(), total)
                             };
-                            self.gallery_tile(message, id, items, (index, w, h), corners, cx)
+                            self.gallery_tile(
+                                message,
+                                id,
+                                items,
+                                (index, w, h, cover),
+                                corners,
+                                cx,
+                            )
                         }))
                 }))
         };
         // Dump: a single picture's wrapper is 259 high around its 256 square (3 below it); the other layouts have none.
+        // `.oneByOneGrid_idVBIj` (`267387.css`) is `width: fit-content`, not `width: 100%`.
         div()
-            .w_full()
+            .flex()
+            .flex_col()
+            .when(count != 1, |this| this.w_full())
             .child(body)
             .when(count == 1, |this| this.pb(px(3.)))
             .into_any_element()
@@ -1021,7 +1211,7 @@ impl Root {
         message: &Message,
         id: &str,
         items: &[GalleryItem],
-        (index, w, h): (usize, f32, f32),
+        (index, w, h, cover): (usize, f32, f32, bool),
         corners: [f32; 4],
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1033,7 +1223,7 @@ impl Root {
             message,
             id,
             (index, Some(&item.media.url)),
-            (w, h),
+            (w, h, cover),
             corners,
             item.description.as_deref(),
             video,
@@ -1624,7 +1814,7 @@ impl Root {
                                     .size(px(24.))
                                     .rounded_full()
                                     .overflow_hidden()
-                                    .child(img(image).size(px(24.))),
+                                    .child(img(image).size(px(24.)).rounded_full()),
                             )
                         },
                     )
@@ -1884,8 +2074,27 @@ fn option_label(select: &Select, value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{humanize_filesize, spoiler_hidden, spoiler_key};
+    use super::{
+        gallery_max_width, gallery_media_url, humanize_filesize, media_key, mosaic_tile_size,
+        single_gallery_size, spoiler_hidden, spoiler_key, wanted,
+    };
+    use dc_state::Message;
+    use dc_state::components::Media;
+    use serde_json::json;
     use std::collections::HashSet;
+
+    fn proxy_media(width: u32, height: u32) -> Media {
+        Media {
+            url: "https://cdn.example.invalid/banner.jpg".to_owned(),
+            proxy_url: Some(
+                "https://images-ext-1.discordapp.net/external/abc/https/cdn.example.invalid/banner.jpg"
+                    .to_owned(),
+            ),
+            width,
+            height,
+            content_type: Some("image/jpeg".to_owned()),
+        }
+    }
 
     #[test]
     fn a_spoiler_stays_covered_until_its_own_item_is_clicked() {
@@ -1916,5 +2125,439 @@ mod tests {
         assert_eq!(humanize_filesize(1023), "1,023 bytes");
         assert_eq!(humanize_filesize(1024), "1.00 KB");
         assert_eq!(humanize_filesize(1_572_864), "1.50 MB");
+    }
+
+    #[test]
+    fn single_gallery_sizes_wide_tall_small_and_missing_dimensions() {
+        let inside_wide = gallery_max_width(true, 900.);
+        assert_eq!(inside_wide, 566.);
+        assert_eq!(gallery_max_width(true, 528.), 494.);
+        assert_eq!(gallery_max_width(false, 900.), 516.);
+
+        // Wide image scales down to container max width while preserving aspect ratio.
+        assert_eq!(single_gallery_size(1200, 600, None, inside_wide), (566., 283.));
+        // Tall image scales down to the 350px height cap while preserving aspect ratio.
+        assert_eq!(single_gallery_size(600, 1200, None, inside_wide), (175., 350.));
+        // Small images keep their natural pixel size and are never enlarged.
+        assert_eq!(single_gallery_size(440, 205, None, inside_wide), (440., 205.));
+        assert_eq!(single_gallery_size(100, 60, None, inside_wide), (100., 60.));
+        // Narrow viewport shrinks the 440x205 card image proportionally.
+        let narrow = gallery_max_width(true, 400.);
+        assert_eq!(narrow, 366.);
+        assert_eq!(single_gallery_size(440, 205, None, narrow), (366., 171.));
+        // Missing payload dimensions fall back to decoded image headers, then to a 256px square cap.
+        assert_eq!(single_gallery_size(0, 0, Some((440, 205)), inside_wide), (440., 205.));
+        assert_eq!(single_gallery_size(0, 0, None, inside_wide), (256., 256.));
+        assert_eq!(single_gallery_size(0, 0, None, 200.), (200., 200.));
+    }
+
+    #[test]
+    fn gallery_wanted_urls_preserve_single_aspect_and_crop_mosaic_tiles() {
+        let small = proxy_media(440, 205);
+        let url = gallery_media_url(1, 0, &small, true);
+        assert!(url.contains("width=440"), "got {url}");
+        assert!(url.contains("height=205"), "got {url}");
+        assert!(!url.contains("660"), "single image must not request 660x660: {url}");
+
+        let wide = proxy_media(1200, 600);
+        let wide_url = gallery_media_url(1, 0, &wide, true);
+        assert!(wide_url.contains("width=566"), "got {wide_url}");
+        assert!(wide_url.contains("height=283"), "got {wide_url}");
+
+        let tall = proxy_media(600, 1200);
+        let tall_url = gallery_media_url(1, 0, &tall, true);
+        assert!(tall_url.contains("width=175"), "got {tall_url}");
+        assert!(tall_url.contains("height=350"), "got {tall_url}");
+
+        // Missing dimensions omit width/height so Discord's media proxy does not crop to a square.
+        let missing = proxy_media(0, 0);
+        let missing_url = gallery_media_url(1, 0, &missing, true);
+        assert!(!missing_url.contains("width="), "got {missing_url}");
+        assert!(!missing_url.contains("height="), "got {missing_url}");
+
+        // Multi-item mosaic tiles use their cell proportions.
+        assert_eq!(mosaic_tile_size(2, 0, &wide, 566.), (281., 281.));
+        assert_eq!(mosaic_tile_size(4, 1, &wide, 566.), (281., 173.));
+        let lead = mosaic_tile_size(7, 0, &wide, 566.);
+        assert_eq!(lead.0, 566.);
+        assert!(lead.1 <= 280.);
+
+        // Container with Section + Thumbnail + single MediaGallery requests exact proportional gallery dims.
+        let message = Message::from_value(&json!({
+            "id": "9001",
+            "channel_id": "10",
+            "content": "",
+            "timestamp": "2026-12-18T00:00:00+00:00",
+            "type": 0,
+            "flags": 32768,
+            "author": {"id": "7", "username": "dealbot", "bot": true},
+            "components": [{
+                "type": 17,
+                "components": [
+                    {
+                        "type": 9,
+                        "components": [{
+                            "type": 10,
+                            "content": "### Promo Sample\n[Otwórz w przeglądarce ↗](https://example.invalid/web)"
+                        }],
+                        "accessory": {
+                            "type": 11,
+                            "media": {
+                                "url": "https://cdn.example.invalid/icon.png",
+                                "proxy_url": "https://images-ext-1.discordapp.net/external/t/https/cdn.example.invalid/icon.png",
+                                "width": 256,
+                                "height": 256
+                            }
+                        }
+                    },
+                    {
+                        "type": 12,
+                        "items": [{
+                            "media": {
+                                "url": "https://cdn.example.invalid/banner.jpg",
+                                "proxy_url": "https://images-ext-1.discordapp.net/external/b/https/cdn.example.invalid/banner.jpg",
+                                "width": 440,
+                                "height": 205
+                            }
+                        }]
+                    }
+                ]
+            }]
+        }))
+        .unwrap();
+        let requested = wanted(&message, false);
+        let thumb = requested
+            .iter()
+            .find(|(key, _)| key == &media_key(9001, "0,0,1", 0))
+            .map(|(_, url)| url.as_str())
+            .expect("thumbnail wanted");
+        assert!(thumb.contains("width=85") && thumb.contains("height=85"), "{thumb}");
+        let gallery = requested
+            .iter()
+            .find(|(key, _)| key == &media_key(9001, "0,1", 0))
+            .map(|(_, url)| url.as_str())
+            .expect("gallery wanted");
+        assert!(gallery.contains("width=440") && gallery.contains("height=205"), "{gallery}");
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod capture_tests {
+    use super::media_key;
+    use crate::net::request_channel;
+    use crate::ui::Root;
+    use crate::ui::lightbox::source_key;
+    use gpui::{Image, ImageFormat, TestAppContext, VisualTestContext, px, size};
+    use image::{DynamicImage, Rgba, RgbaImage};
+    use serde_json::json;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    fn run_on_big_stack(test: fn(&mut TestAppContext)) {
+        std::thread::Builder::new()
+            .stack_size(128 << 20)
+            .spawn(move || {
+                let mut app = TestAppContext::single();
+                test(&mut app);
+                app.run_until_parked();
+                app.update(|cx| cx.quit());
+                app.run_until_parked();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn striped_png(width: u32, height: u32) -> Vec<u8> {
+        let pixels = RgbaImage::from_fn(width, height, |x, y| {
+            if x < 24 {
+                Rgba([220, 40, 40, 255])
+            } else if x + 24 >= width {
+                Rgba([40, 200, 70, 255])
+            } else if y < 20 {
+                Rgba([40, 110, 220, 255])
+            } else if y + 20 >= height {
+                Rgba([230, 190, 40, 255])
+            } else {
+                Rgba([45, 55, 72, 255])
+            }
+        });
+        let mut out = Vec::new();
+        DynamicImage::ImageRgba8(pixels)
+            .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn v2_single_gallery_and_rich_embed_fit_without_crop_and_keep_text_arrow() {
+        run_on_big_stack(|cx| {
+            crate::ui::motion::reset_for_tests();
+            crate::ui::motion::set_window_active(true);
+            crate::ui::motion::freeze(Some(1000.));
+            crate::ui::motion::begin_frame(true);
+
+            let (requests, _rx) = request_channel();
+            let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+            let window = cx.open_window(size(px(1280.), px(1200.)), |_, cx| {
+                Root::new(requests, updates, cx)
+            });
+            let root = window.entity(cx).unwrap();
+            let mut vcx = VisualTestContext::from_window(window.into(), cx);
+            let cx = &mut vcx;
+
+            let v2_msg = json!({
+                "id": "1440000000000000001",
+                "channel_id": "50001",
+                "content": "",
+                "timestamp": "2026-12-18T00:00:00+00:00",
+                "type": 0,
+                "flags": 32768,
+                "author": {"id": "700", "username": "DealNotifier", "bot": true},
+                "components": [{
+                    "type": 17,
+                    "components": [
+                        {
+                            "type": 9,
+                            "components": [{
+                                "type": 10,
+                                "content": "### Promo Sample\n~~$19.99~~ **Gratis**\n\n[Web ↗](https://example.invalid/web) • [App ↗](https://example.invalid/app)"
+                            }],
+                            "accessory": {
+                                "type": 11,
+                                "media": {
+                                    "url": "https://cdn.example.invalid/store.png",
+                                    "proxy_url": "https://images-ext-1.discordapp.net/external/s/https/cdn.example.invalid/store.png",
+                                    "width": 85,
+                                    "height": 85
+                                }
+                            }
+                        },
+                        {
+                            "type": 12,
+                            "items": [{
+                                "media": {
+                                    "url": "https://cdn.example.invalid/banner.png",
+                                    "proxy_url": "https://images-ext-1.discordapp.net/external/b/https/cdn.example.invalid/banner.png",
+                                    "width": 440,
+                                    "height": 205
+                                }
+                            }]
+                        },
+                        {
+                            "type": 10,
+                            "content": "-# Promo footer sample"
+                        }
+                    ]
+                }]
+            });
+
+            let missing_dims_msg = json!({
+                "id": "1440000000000000002",
+                "channel_id": "50001",
+                "content": "",
+                "timestamp": "2026-12-18T00:01:00+00:00",
+                "type": 0,
+                "flags": 32768,
+                "author": {"id": "700", "username": "DealNotifier", "bot": true},
+                "components": [{
+                    "type": 17,
+                    "components": [{
+                        "type": 12,
+                        "items": [{
+                            "media": {
+                                "url": "https://cdn.example.invalid/missing.png",
+                                "proxy_url": "https://images-ext-1.discordapp.net/external/m/https/cdn.example.invalid/missing.png"
+                            }
+                        }]
+                    }]
+                }]
+            });
+
+            let rich_embed_msg = json!({
+                "id": "1440000000000000003",
+                "channel_id": "50001",
+                "content": "",
+                "timestamp": "2026-12-18T00:02:00+00:00",
+                "type": 0,
+                "flags": 0,
+                "author": {"id": "700", "username": "DealNotifier", "bot": true},
+                "embeds": [{
+                    "type": "rich",
+                    "title": "Rich Promo Sample",
+                    "description": "[Otwórz w przeglądarce ↗](https://example.invalid/web)",
+                    "thumbnail": {
+                        "url": "https://cdn.example.invalid/thumb.png",
+                        "proxy_url": "https://images-ext-1.discordapp.net/external/th/https/cdn.example.invalid/thumb.png",
+                        "width": 80,
+                        "height": 80
+                    },
+                    "image": {
+                        "url": "https://cdn.example.invalid/rich.png",
+                        "proxy_url": "https://images-ext-1.discordapp.net/external/ri/https/cdn.example.invalid/rich.png",
+                        "width": 440,
+                        "height": 205
+                    }
+                }]
+            });
+
+            let banner = Arc::new(Image::from_bytes(ImageFormat::Png, striped_png(440, 205)));
+            let thumb85 = Arc::new(Image::from_bytes(ImageFormat::Png, striped_png(85, 85)));
+            let thumb80 = Arc::new(Image::from_bytes(ImageFormat::Png, striped_png(80, 80)));
+
+            let v2_thumb_key = media_key(1_440_000_000_000_000_001, "0,0,1", 0);
+            let v2_banner_key = media_key(1_440_000_000_000_000_001, "0,1", 0);
+            let missing_banner_key = media_key(1_440_000_000_000_000_002, "0,0", 0);
+            let rich_thumb_key = "embed:1440000000000000003:0:thumbnail".to_owned();
+            let rich_banner_key = "embed:1440000000000000003:0:image".to_owned();
+
+            root.update(cx, |root, cx| {
+                root.stores.dispatch(
+                    "READY",
+                    &json!({
+                        "user": {"id": "1", "username": "viewer"},
+                        "guilds": [{
+                            "id": "40001",
+                            "properties": {"id": "40001", "name": "PromoGuild"},
+                            "roles": [{"id": "40001", "name": "@everyone", "permissions": "1024", "position": 0}],
+                            "channels": [{
+                                "id": "50001",
+                                "type": 0,
+                                "name": "deals",
+                                "position": 0,
+                                "last_message_id": "1440000000000000003"
+                            }]
+                        }],
+                        "private_channels": []
+                    }),
+                );
+                root.guild = Some(40001);
+                root.channel = Some(50001);
+                root.stores.load_messages(
+                    50001,
+                    &json!([rich_embed_msg.clone(), missing_dims_msg.clone(), v2_msg.clone()]),
+                );
+                root.rebuild_rows();
+                root.images.insert(v2_thumb_key.clone(), thumb85);
+                root.images.insert(v2_banner_key.clone(), banner.clone());
+                root.images.insert(missing_banner_key.clone(), banner.clone());
+                root.images.insert(rich_thumb_key.clone(), thumb80);
+                root.images.insert(rich_banner_key.clone(), banner);
+                // Bare U+2197 in masked links must never enqueue an emoji asset.
+                let parsed_v2 = dc_state::Message::from_value(&v2_msg).unwrap();
+                let parsed_rich = dc_state::Message::from_value(&rich_embed_msg).unwrap();
+                for msg in [&parsed_v2, &parsed_rich] {
+                    let wanted = crate::ui::media_image::wanted(msg, false, false, false);
+                    assert!(
+                        !wanted.iter().any(|(key, _)| key.starts_with("emoji:")),
+                        "bare text arrow must not request emoji assets: {wanted:?}"
+                    );
+                }
+                cx.notify();
+            });
+
+            // Two passes so the timeline computes `content_width` on frame 1 and lays out the cards on frame 2.
+            cx.run_until_parked();
+            root.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+
+            root.read_with(cx, |root, _| {
+                let anchors = root.tip_anchors.borrow();
+                let v2_thumb = anchors
+                    .get(source_key(&v2_thumb_key).as_str())
+                    .copied()
+                    .expect("V2 thumbnail bounds");
+                let v2_banner = anchors
+                    .get(source_key(&v2_banner_key).as_str())
+                    .copied()
+                    .expect("V2 single gallery banner bounds");
+                let missing_banner = anchors
+                    .get(source_key(&missing_banner_key).as_str())
+                    .copied()
+                    .expect("missing-dimensions single gallery banner bounds");
+                let rich_thumb = anchors
+                    .get(source_key(&rich_thumb_key).as_str())
+                    .copied()
+                    .expect("rich embed thumbnail bounds");
+                let rich_banner = anchors
+                    .get(source_key(&rich_banner_key).as_str())
+                    .copied()
+                    .expect("rich embed image bounds");
+
+                assert!((f32::from(v2_thumb.size.width) - 85.).abs() < 0.5, "{v2_thumb:?}");
+                assert!((f32::from(v2_thumb.size.height) - 85.).abs() < 0.5, "{v2_thumb:?}");
+                assert!((f32::from(v2_banner.size.width) - 440.).abs() < 0.5, "{v2_banner:?}");
+                assert!((f32::from(v2_banner.size.height) - 205.).abs() < 0.5, "{v2_banner:?}");
+                assert!(
+                    (f32::from(missing_banner.size.width) - 440.).abs() < 0.5,
+                    "{missing_banner:?}"
+                );
+                assert!(
+                    (f32::from(missing_banner.size.height) - 205.).abs() < 0.5,
+                    "{missing_banner:?}"
+                );
+                // The V2 container hugs its content (`fit-content`, `243794.css`) instead of stretching to 600px.
+                let inner_span = f32::from(v2_thumb.right() - v2_banner.left());
+                assert!(
+                    (inner_span - 440.).abs() < 1.,
+                    "V2 container should fit 440px content instead of stretching to 566px: inner_span={inner_span}, thumb={v2_thumb:?}, banner={v2_banner:?}"
+                );
+                assert!((f32::from(rich_thumb.size.width) - 80.).abs() < 0.5, "{rich_thumb:?}");
+                assert!((f32::from(rich_thumb.size.height) - 80.).abs() < 0.5, "{rich_thumb:?}");
+                // Rich embed card is 432px wide (`embed_layout::fixed_width`), minus 5px borders and 28px padding
+                // = 399px inner width, so 400x186 shrinks proportionally to 399x185.5.
+                assert!((f32::from(rich_banner.size.width) - 399.).abs() < 1., "{rich_banner:?}");
+                assert!(
+                    (f32::from(rich_banner.size.height) - 185.5).abs() < 1.,
+                    "{rich_banner:?}"
+                );
+            });
+        });
+    }
+
+    /// A text display heading with an application's emoji, which no server of the viewer knows, draws it from the
+    /// CDN; a standard `:bee:` in its body is the bee picture, not the shortcode.
+    #[test]
+    fn a_text_display_heading_draws_an_application_emoji_and_its_body_a_shortcode() {
+        run_on_big_stack(|cx| {
+            let (requests, _rx) = request_channel();
+            let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+            let window = cx.open_window(size(px(800.), px(600.)), |_, cx| {
+                Root::new(requests, updates, cx)
+            });
+            let root = window.entity(cx).unwrap();
+            let mut vcx = VisualTestContext::from_window(window.into(), cx);
+            let cx = &mut vcx;
+            let message = dc_state::Message::from_value(&json!({
+                "id": "1440000000000000009",
+                "channel_id": "50001",
+                "type": 0,
+                "content": "",
+                "timestamp": "2026-12-18T00:00:00+00:00",
+                "flags": 32768,
+                "author": {"id": "700", "username": "Lumii", "bot": true},
+            }))
+            .unwrap();
+            root.update(cx, |root, _| {
+                let _ = root.text_display(
+                    &message,
+                    "0,0",
+                    "## <:wale_question:1578730367077326978> Tebak-Tebakan\nBody :bee:",
+                    true,
+                );
+                let wants = root.images.take_wants();
+                assert!(
+                    wants.iter().any(|(key, url)| key == "custom:1578730367077326978"
+                        && url
+                            == "https://cdn.discordapp.com/emojis/1578730367077326978.webp?size=96&quality=lossless"),
+                    "{wants:?}"
+                );
+                let bee = dc_tokens::emoji_by_name("bee").unwrap().surrogates;
+                assert!(
+                    wants.iter().any(|(key, _)| *key == format!("emoji:{bee}")),
+                    "{wants:?}"
+                );
+            });
+        });
     }
 }

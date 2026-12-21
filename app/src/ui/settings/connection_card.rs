@@ -873,7 +873,9 @@ impl Root {
                                 .text_size(px(14.))
                                 .text_color(color("--text-strong"))
                                 .map(|this| match icon {
-                                    Some(picture) => this.child(img(picture).size(px(30.))),
+                                    Some(picture) => {
+                                        this.child(img(picture).size(px(30.)).rounded_full())
+                                    }
                                     None => this.child(acronym),
                                 }),
                         )

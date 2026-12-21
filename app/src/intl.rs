@@ -375,6 +375,7 @@ mod guard {
         "ui/menu.rs",
         "ui/guild_menu.rs",
         "ui/rail_folder_menu.rs",
+        "ui/rail_mentions.rs",
         "ui/guild_navigation.rs",
         "ui/channel_icon.rs",
         "ui/friends.rs",

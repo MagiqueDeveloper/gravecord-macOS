@@ -798,6 +798,7 @@ impl Root {
                                                                             Some(image) => {
                                                                                 img(image)
                                                                                     .size_full()
+                                                                                    .rounded_full()
                                                                                     .into_any_element()
                                                                             }
                                                                             None => text(

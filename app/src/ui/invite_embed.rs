@@ -797,7 +797,7 @@ impl Root {
                 "FETCH_GUILD_EVENT",
                 &serde_json::json!({ "guildScheduledEvent": event }),
             );
-            // The card's interested count (module 826383).
+            // The card's interested count (module 826383); its cover is asked for where it is drawn.
             if let Some(guild) = guild
                 && self.coded_link_ask(format!("coded-event-counts:{event_id}"))
             {
@@ -1320,6 +1320,7 @@ impl Root {
         &self,
         code: &str,
         message: &Message,
+        text_key: (Id, u32),
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let body = self.fetched.get(&format!("invite:{code}"))?;
@@ -1358,7 +1359,7 @@ impl Root {
                 .get_guild_scheduled_event(event)
         }) {
             let invite = (code.to_owned(), message.channel_id, message.id);
-            return Some(self.scheduled_event_card(event, Some(invite), Some(body), cx));
+            return Some(self.scheduled_event_card(event, Some(invite), Some(body), text_key, cx));
         }
         // Module 679636 `cr`: a guild invite to a voice channel the account can see is drawn as the channel (`dX`).
         if let Some((guild, channel)) = self.voice_invite_channel(body) {

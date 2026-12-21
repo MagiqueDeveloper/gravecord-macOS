@@ -127,21 +127,42 @@ impl Root {
         let Some(channel) = self.channel else {
             return;
         };
-        if self
-            .keys
-            .pending_live_read
-            .is_some_and(|(_, open)| open == channel)
-            && !self.is_at_bottom()
+        // `shouldAutomaticallyAck` (module 218461 `eP`) is false while idle; the read waits for activity, the next
+        // trigger and the bottom (`finish_pending_live_read`).
+        if self.idle_for_reads() {
+            // Module 218461 sets the line when the page loads (`rebuildChannelState`); idle only stops the ack.
+            if self.hold_unread_until_bottom(channel) {
+                self.remember_unread_start(channel);
+                self.read_waits_for_a_trigger(channel);
+            }
+            return;
+        }
+        // "Fullscreen video": a call view whose chat is closed does not read that chat. The line is set all the same
+        // (module 218461 `rebuildChannelState`).
+        if self.chat_hidden_by_call() {
+            if self.hold_unread_until_bottom(channel) {
+                self.remember_unread_start(channel);
+            }
+            return;
+        }
+        if !self.read_wherever_shown(channel)
+            && (self.jump_pending_for(channel)
+                || (self
+                    .keys
+                    .pending_live_read
+                    .is_some_and(|(_, open)| open == channel)
+                    && !self.is_at_bottom()))
         {
+            self.hold_unread_until_bottom(channel);
             return;
         }
         self.keys.pending_live_read = None;
+        self.keys.read_waits_at = None;
         self.clear_channel_notifications(channel);
         self.view_new_channel(channel);
         // `shouldAutomaticallyAck` (module 218461 `eM`): a forum post this account never opened is acked when shown,
         // read or not, so it stops counting as new.
-        let unopened_post = self.stores.is_forum_post(channel)
-            && !self.stores.read_states.has_opened(channel);
+        let unopened_post = self.unopened_forum_post(channel);
         // A window that stops short of the newest message is not the end of the channel: nothing is read there.
         if self.window_detached() || !(self.has_unread_or_mentions(channel) || unopened_post) {
             return;
@@ -155,15 +176,84 @@ impl Root {
         self.send_channel_ack(channel, latest);
     }
 
-    fn remember_unread_start(&mut self, channel: Id) {
+    /// Module 218461 `eP`: a forum post this account never opened (`i && !e._persisted`, "unpersisted forum post"),
+    /// which is acked even with nothing unread.
+    pub(super) fn unopened_forum_post(&self, channel: Id) -> bool {
+        self.stores.is_forum_post(channel) && !self.stores.read_states.has_opened(channel)
+    }
+
+    /// Module 218461 `eP` acks wherever the view is a forum post never opened, or one the account has not joined
+    /// (`!(i && !e._isJoinedThread) && !isAtBottom`): the bottom test is skipped for it.
+    pub(super) fn read_wherever_shown(&self, channel: Id) -> bool {
+        self.stores.is_forum_post(channel)
+            && (!self.stores.read_states.has_opened(channel)
+                || !self.stores.thread_members.has_joined(channel))
+    }
+
+    /// Whether the open channel's view counts as at its bottom for a read: it is, or the channel is read wherever
+    /// it is shown, as long as the window reaches the newest message.
+    pub(super) fn at_bottom_for_reads(&self, channel: Id) -> bool {
+        self.is_at_bottom() || (!self.window_detached() && self.read_wherever_shown(channel))
+    }
+
+    /// Module 218461 `eP`, "Fullscreen video": the open voice or Stage channel shows its call with the chat closed
+    /// (`getChatOpen`), so its chat is not read.
+    pub(super) fn chat_hidden_by_call(&self) -> bool {
+        (self.voice_view_open() || self.stage_view_open()) && !self.voice_chat_docked()
+    }
+
+    /// Module 218461 `eq` on `VOICE_CHANNEL_SELECT`: joining a voice channel reads its chat and takes its NEW line
+    /// away, unless something there mentions the account.
+    pub(super) fn voice_channel_selected(&mut self, channel: Id) {
+        if self.stores.read_states.mentions(channel) != 0 {
+            return;
+        }
+        if self.channel == Some(channel) {
+            self.unread_from = None;
+            self.unread_stale = false;
+        }
+        if self.stores.is_unread(channel) {
+            let latest = self.ack_target_id(channel);
+            self.send_channel_ack(channel, latest);
+        }
+    }
+
+    /// A read refused while idle waits for the next trigger as well as for activity: module 218461 has no `IDLE`
+    /// handler, so the end of idle reads nothing until the list moves (`UPDATE_CHANNEL_DIMENSIONS`), a message
+    /// arrives or the window focus changes.
+    pub(super) fn read_waits_for_a_trigger(&mut self, channel: Id) {
+        self.keys.read_waits_at = Some((channel, self.scroll_anchor()));
+    }
+
+    /// Module 218461 `oldestUnreadMessageId`: the NEW line goes before the first unread message when there is none
+    /// yet, or when the one there went stale with the window's blur (`oldestUnreadMessageIdStale`).
+    pub(super) fn remember_unread_start(&mut self, channel: Id) {
         if self.stores.is_unread(channel)
-            && self.unread_from.is_none_or(|(open, _)| open != channel)
+            && (self.unread_stale || self.unread_from.is_none_or(|(open, _)| open != channel))
         {
             let joined = self
                 .current_guild()
                 .map_or(0, dc_state::Guild::joined_snowflake);
             self.unread_from = Some((channel, self.stores.read_states.acked(channel, joined)));
+            self.unread_stale = false;
         }
+    }
+
+    /// Leaves the open channel unread for now and lets `finish_pending_live_read` read it once the view may.
+    pub(super) fn hold_unread_until_bottom(&mut self, channel: Id) -> bool {
+        if self.has_unread_or_mentions(channel)
+            && let Some(user) = self.stores.current_user.as_ref()
+            && !self
+                .stores
+                .read_states
+                .states
+                .get(&channel)
+                .is_some_and(|state| state.manual)
+        {
+            self.keys.pending_live_read = Some((user.id, channel));
+            return true;
+        }
+        false
     }
 
     /// A loaded last page can still be scrolled up. Keep its unread marker
@@ -176,25 +266,25 @@ impl Root {
         if self.window_detached() {
             return;
         }
-        let at_bottom = self.is_at_bottom();
-        if !self.notification_focused || !at_bottom {
-            if self.has_unread_or_mentions(channel)
-                && let Some(user) = self.stores.current_user.as_ref()
-                && !self
-                    .stores
-                    .read_states
-                    .states
-                    .get(&channel)
-                    .is_some_and(|state| state.manual)
+        let at_bottom = self.at_bottom_for_reads(channel);
+        let idle = self.idle_for_reads();
+        let hidden = self.chat_hidden_by_call();
+        if !self.notification_focused || !at_bottom || idle || hidden {
+            // Module 218461 `MESSAGE_CREATE` not read at once: the NEW line goes before the message when there is
+            // none or the one there is stale. An unfocused flag left by a foreground sample of a window that never
+            // lost focus (`sample_message_focus`) is not a blur, and adds no line.
+            if self.hold_unread_until_bottom(channel)
+                && (!at_bottom || idle || hidden || self.window_blurred)
             {
-                self.keys.pending_live_read = Some((user.id, channel));
-                if !at_bottom {
-                    self.remember_unread_start(channel);
+                self.remember_unread_start(channel);
+                if idle {
+                    self.read_waits_for_a_trigger(channel);
                 }
             }
             return;
         }
         self.keys.pending_live_read = None;
+        self.keys.read_waits_at = None;
         self.clear_channel_notifications(channel);
         self.view_new_channel(channel);
         if !self.has_unread_or_mentions(channel) {
@@ -220,14 +310,22 @@ impl Root {
             .keys
             .pending_live_read
             .filter(|(_, open)| *open != channel);
+        // Module 439147 counts the loaded messages after the ack that ping the account, or every one in an unmuted
+        // private channel, and sends that as the mention count.
+        let mention_count =
+            dc_state::unread::mark_unread_mentions(&self.stores, channel, before, chrono::Utc::now());
         self.stores.read_states.ack_local(channel, before, true);
+        if let Some(state) = self.stores.read_states.states.get_mut(&channel) {
+            state.mention_count = mention_count;
+        }
         self.data_revision += 1;
         self.unread_from = Some((channel, before));
+        self.unread_stale = false;
         let _ = self.requests.send(Request::Ack {
             channel,
             message: before,
             manual: true,
-            mention_count: 0,
+            mention_count,
             last_viewed: 0,
         });
         let anchor = self.scroll_anchor();
@@ -248,7 +346,11 @@ impl Root {
         if let Some(state) = self.stores.read_states.states.get_mut(&channel) {
             state.manual = false;
         }
-        self.unread_from = None;
+        // Module 383055's Mark As Read acks with `CHANNEL_ACK` in the `QCW` context, which is not local: the bar
+        // goes and the NEW line stays where the unread messages started. Escape clears it (`clear_new_line`).
+        if !was_manual {
+            self.remember_unread_start(channel);
+        }
         if was_manual || self.has_unread_or_mentions(channel) {
             let latest = self.ack_target_id(channel);
             self.send_channel_ack(channel, latest);
@@ -259,64 +361,156 @@ impl Root {
         cx.notify();
     }
 
+    /// `CHANNEL_LOCAL_ACK` (module 334738 `fb`, which Escape's last stage sends whether or not anything is unread):
+    /// the open channel's NEW line goes.
+    pub(super) fn clear_new_line(&mut self) {
+        if self.divider_after().is_none() {
+            return;
+        }
+        self.unread_from = None;
+        self.unread_stale = false;
+        let anchor = self.scroll_anchor();
+        self.rebuild_rows();
+        self.restore_scroll_anchor(anchor);
+    }
+
+    /// Module 218461 `MESSAGE_CREATE` of the account's own message, the optimistic one of a send without files
+    /// included: a local ack, which takes `channel`'s NEW line away and ends a wait for the bottom. Returns whether
+    /// the line went.
+    pub(super) fn own_message_sent(&mut self, channel: Id) -> bool {
+        if self
+            .keys
+            .pending_live_read
+            .is_some_and(|(_, open)| open == channel)
+        {
+            self.keys.pending_live_read = None;
+            self.keys.read_waits_at = None;
+        }
+        if self.unread_from.is_some_and(|(open, _)| open == channel) {
+            self.unread_from = None;
+            self.unread_stale = false;
+            return true;
+        }
+        false
+    }
+
+    /// Module 218461 `rebuildChannelState` (on `MESSAGE_DELETE`, `MESSAGE_DELETE_BULK` and a loaded page that holds
+    /// the newest message): it starts by dropping `oldestUnreadMessageId` and sets it again only while the channel is
+    /// unread, so a read channel's lingering NEW line goes. Returns whether it went.
+    pub(super) fn drop_read_line(&mut self, channel: Id) -> bool {
+        if self.divider_after().is_none()
+            || self.channel != Some(channel)
+            || self.stores.is_unread(channel)
+            || self
+                .stores
+                .read_states
+                .states
+                .get(&channel)
+                .is_some_and(|state| state.manual)
+        {
+            return false;
+        }
+        self.unread_from = None;
+        self.unread_stale = false;
+        true
+    }
+
+    /// Module 218461 `MESSAGE_ACK` (`eZ`) for the open channel from another session: a manual ack puts the NEW line
+    /// after it (`rebuildChannelState`), any other one takes it away (a local `ack`). `acked_before` is the channel's
+    /// ack before the event; the echo of this session's own ack leaves it as it was and changes nothing.
+    pub(super) fn open_channel_acked(&mut self, channel: Id, acked_before: Option<Id>) {
+        if self.channel != Some(channel) {
+            return;
+        }
+        let Some(state) = self.stores.read_states.states.get(&channel).copied() else {
+            return;
+        };
+        if acked_before == Some(state.acked) {
+            return;
+        }
+        self.unread_from = state.manual.then_some((channel, state.acked));
+        self.unread_stale = false;
+    }
+
     /// The ack the NEW divider follows in the open channel.
     pub(super) fn divider_after(&self) -> Option<Id> {
         let (channel, acked) = self.unread_from?;
         (Some(channel) == self.channel).then_some(acked)
     }
 
-    /// `---new-messages-bar`: a 1px line in `--background-feedback-notification`, 16px in from the left and 14px
-    /// from the right, 8px into the gap above the group, with the NEW pill at its end.
-    pub(super) fn new_divider(&self) -> AnyElement {
-        let red = color("--background-feedback-notification");
+    /// `---new-messages-bar`: a 1px line in `--background-feedback-notification`, 16px in from the left and 30px
+    /// from the right (`margin-inline: 1rem .875rem` inside the scroller's content, which leaves out its 16px
+    /// scrollbar), with the NEW pill at its end. Before a group it takes no room and sits 8px into the gap above the
+    /// group (`.beforeGroup_SY_P2T`); inside a group it is a row of its own with the group spacing's margins.
+    pub(super) fn new_divider(&self, mid_group: bool) -> AnyElement {
+        let red = self.new_line_color();
         let width = super::theme_layout()
             .and_then(|layout| layout.shell.divider_thickness)
             .unwrap_or(1.);
         // Keep the centre of the 13px NEW pill at the original row position.
         let center = (width - 1.) * 0.5;
+        let (height, top) = if mid_group {
+            let spacing = self.message_group_spacing();
+            (
+                mid_group_divider_height(spacing),
+                mid_group_divider_margins(spacing).0,
+            )
+        } else {
+            (0., before_group_divider_top(self.message_group_spacing()))
+        };
         div()
             .relative()
-            .h(px(0.))
+            .h(px(height))
             .child(
                 div()
                     .absolute()
-                    .top(px(8. - center))
+                    .top(px(top - center))
                     .left(px(16.))
-                    .right(px(14.))
+                    .right(px(30.))
                     .h(px(width))
                     .when(width > 1., |line| line.rounded(px(width)))
                     .bg(red)
-                    .child(
-                        div()
-                            .absolute()
-                            .right(px(0.))
-                            .top(px(-6. + center))
-                            .h(px(13.))
-                            .flex()
-                            .child(
-                                svg()
-                                    .path("icons/new_pill_cap.svg")
-                                    .w(px(8.))
-                                    .h(px(13.))
-                                    .flex_none()
-                                    .text_color(red),
-                            )
-                            .child(
-                                div()
-                                    .h(px(13.))
-                                    .pl(px(1.))
-                                    .pr(px(4.))
-                                    .rounded_r(px(4.))
-                                    .bg(red)
-                                    .text_size(px(10.))
-                                    .line_height(px(13.))
-                                    .font_weight(FontWeight(700.))
-                                    .text_color(color("--white"))
-                                    .child(dc_intl::tr("NEW")),
-                            ),
-                    ),
+                    .child(Self::new_pill(center, red)),
             )
             .into_any_element()
+    }
+
+    /// `--divider-color` of an unread divider (`.divider_4TfzT5`): `--background-feedback-notification`, or `--red-430`
+    /// under `.low-saturation` (saturation at most 40%).
+    pub(super) fn new_line_color(&self) -> gpui::Rgba {
+        color(new_line_token(self.saturation_factor()))
+    }
+
+    /// `.endCap_4TfzT5` with its `unreadPillCap`: the NEW pill at the end of a divider line, 13px tall and centred
+    /// on the line.
+    pub(super) fn new_pill(center: f32, red: gpui::Rgba) -> gpui::Div {
+        div()
+            .absolute()
+            .right(px(0.))
+            .top(px(-6. + center))
+            .h(px(13.))
+            .flex()
+            .child(
+                svg()
+                    .path("icons/new_pill_cap.svg")
+                    .w(px(8.))
+                    .h(px(13.))
+                    .flex_none()
+                    .text_color(red),
+            )
+            .child(
+                div()
+                    .h(px(13.))
+                    .pl(px(1.))
+                    .pr(px(4.))
+                    .rounded_r(px(4.))
+                    .bg(red)
+                    .text_size(px(10.))
+                    .line_height(px(13.))
+                    .font_weight(FontWeight(700.))
+                    .text_color(color("--white"))
+                    .child(dc_intl::tr("NEW")),
+            )
     }
 
     /// The blue bar over the messages (`NewMessagesBar`, module 383055, built in module 891522 when
@@ -330,7 +524,7 @@ impl Root {
         };
         let current = self.new_messages_bar_content(channel);
         let frame = super::motion::new_messages::frame(channel, current)?;
-        let first_id = frame.bar.first_id;
+        let ack = frame.bar.ack;
         let label = frame.bar.label;
         Some(
             div()
@@ -345,6 +539,9 @@ impl Root {
                 .overflow_hidden()
                 .child(
                     div()
+                        // Floats over the message list: stop clicks reaching messages while keeping wheel scroll.
+                        .debug_selector(|| "new-messages-bar".to_owned())
+                        .block_mouse_except_scroll()
                         .relative()
                         .top(px(frame.top_px))
                         .w_full()
@@ -363,8 +560,7 @@ impl Root {
                                 .id("new-messages-jump")
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    // `jumpToMessage` to the first unread message.
-                                    this.scroll_to_message(first_id);
+                                    this.jump_past_ack(ack);
                                     cx.notify();
                                 }))
                                 .flex_1()
@@ -385,10 +581,11 @@ impl Root {
                         .child(
                             div()
                                 .id("mark-as-read")
+                                .debug_selector(|| "mark-as-read".to_owned())
                                 .h(px(26.))
                                 .px(px(8.))
                                 .py(px(4.))
-                                .rounded(px(8.))
+                                .rounded(px(super::theme_radii().sm_or(8.)))
                                 .cursor_pointer()
                                 .hover(|style| {
                                     style.bg(color("--control-secondary-background-hover"))
@@ -406,6 +603,9 @@ impl Root {
                                         .path("icons/mark_as_read.svg")
                                         .size(px(16.))
                                         .ml(px(8.))
+                                        // `.barButtonIcon_j9Vvzj{position: relative; top: -1px}`.
+                                        .relative()
+                                        .top(px(-1.))
                                         .text_color(color("--white")),
                                 ),
                         ),
@@ -426,14 +626,24 @@ impl Root {
         if !manual && !self.stores.is_unread(channel) {
             return None;
         }
-        let acked = match self.divider_after() {
-            Some(acked) if !manual => acked,
-            _ => self.stores.read_states.states.get(&channel)?.acked,
-        };
+        // Module 891522: the count is `getUnreadCount`, the messages after the current ack, and the time is
+        // `getOldestUnreadTimestamp`, the message the NEW line stands before, which an ack leaves in place.
+        // `ackMessageId`, guessed from the join date for a channel never read, as the line's is.
+        let joined = self
+            .stores
+            .guild_of_channel(channel)
+            .map_or(0, dc_state::Guild::joined_snowflake);
+        let acked = self.stores.read_states.acked(channel, joined);
         let list = self.stores.messages.get(&channel)?;
         let ids: Vec<Id> = list.iter().map(|message| message.id).collect();
-        let summary = unread_summary(&ids, acked)?;
-        let first = list.iter().find(|message| message.id == summary.first)?;
+        let has_present = !self
+            .stores
+            .windows
+            .get(&channel)
+            .is_some_and(|window| window.has_more_after);
+        let summary = unread_summary(&ids, acked, has_present)?;
+        let since = self.divider_after().unwrap_or(acked).min(acked);
+        let first = list.iter().find(|message| message.id > since)?;
         let local = first.local_time();
         // Module 5377 `ro`: at most a day apart and the same day of the month.
         let now = chrono::Local::now();
@@ -448,6 +658,7 @@ impl Root {
         Some(super::motion::new_messages::Bar {
             label,
             first_id: summary.first,
+            ack: acked,
         })
     }
 }
@@ -483,16 +694,23 @@ impl Root {
     /// condition; its `.barBase` `transition: opacity .15s` has nothing to run from, so it appears and goes at once.
     pub(super) fn jump_to_present_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let channel = self.channel?;
+        // Module 891522 tests `o.error` first: the error bar takes the place of this one.
+        if self.shows_messages_error_bar(channel) {
+            return None;
+        }
         let state = self.stores.window(channel);
         let forced = DETACHED.with(|set| set.borrow().contains(&channel));
+        // Module 891522 `o.loadingMore && o.jumpedToPresent`: while the newest page loads the bar stays, with the
+        // pulsing ellipsis in place of its button (module 383055 `tT` without `onClick`).
+        let loading = state.has_more_after && state.loading_more && state.jumped_to_present;
         // `hasMoreAfter && ready`, or BetterBackreading's early Jump To Present while scrolled >= 5 messages up.
-        let detached = forced || (state.has_more_after && state.ready);
+        let detached = forced || (state.has_more_after && state.ready) || loading;
         let sooner = !detached && self.better_backreading_show_jump_sooner(channel);
         if !has_more_after(detached, self.list.is_scrolled_to_end() == Some(false)) && !sooner {
             return None;
         }
         // A jump from a reply keeps the message the reply was on: the bar offers it (`ks.REPLY`, module 383055).
-        let reply = state.jump_return_target_id;
+        let reply = state.jump_return_target_id.filter(|_| !loading);
         let (label, button) = match reply {
             Some(_) => (
                 dc_intl::tr("You Are Viewing a Reply."),
@@ -503,10 +721,26 @@ impl Root {
                 dc_intl::tr("Jump To Present"),
             ),
         };
+        let action = if loading {
+            div()
+                .flex_none()
+                .pr(px(12.))
+                .child(pulsing_ellipsis(
+                    "jump-to-present-spinner",
+                    color("--white"),
+                ))
+        } else {
+            div().flex_none().child(super::sticker_popout::small_button(
+                "jump-to-present",
+                button,
+                true,
+            ))
+        };
         Some(
             div()
                 .absolute()
-                .bottom(px(28.))
+                // `.jumpToPresentBar_j9Vvzj{bottom: 28px}` with `.bottomBar_j9Vvzj`'s 8px bottom margin.
+                .bottom(px(36.))
                 .left(px(0.))
                 .right(px(0.))
                 .flex()
@@ -522,19 +756,14 @@ impl Root {
                         .flex()
                         .items_center()
                         .gap(px(12.))
-                        .rounded(px(16.))
+                        .rounded(px(super::theme_radii().lg_or(16.)))
                         .border_1()
                         .border_color(color("--border-normal"))
                         .bg(color("--background-surface-highest"))
-                        .shadow(vec![gpui::BoxShadow {
-                            color: gpui::hsla(0., 0., 0., 0.16),
-                            offset: gpui::point(px(0.), px(4.)),
-                            blur_radius: px(8.),
-                            spread_radius: px(0.),
-                            inset: false,
-                        }])
+                        .shadow(vec![super::shadow_medium()])
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| match reply {
+                            _ if loading => {}
                             Some(message) => {
                                 if let Some(channel) = this.channel {
                                     this.jump_to_message_id(channel, message, true, None);
@@ -557,14 +786,137 @@ impl Root {
                                 .text_color(color("--text-default"))
                                 .child(label),
                         )
-                        .child(div().flex_none().child(super::sticker_popout::small_button(
-                            "jump-to-present",
-                            button,
-                            true,
-                        ))),
+                        .child(action),
                 )
                 .into_any_element(),
         )
+    }
+
+    /// Whether the open channel's list shows `messagesErrorBar_j9Vvzj`: a page failed while messages are loaded.
+    /// With nothing loaded the centred load error (`messages_load_error`) shows instead.
+    fn shows_messages_error_bar(&self, channel: Id) -> bool {
+        shows_error_bar(
+            self.stores
+                .windows
+                .get(&channel)
+                .is_some_and(|window| window.error),
+            self.stores
+                .messages
+                .get(&channel)
+                .is_some_and(|list| !list.is_empty()),
+        )
+    }
+
+    /// `messagesErrorBar_j9Vvzj` (`Ez` in module 383055, rendered by module 891522 whenever `o.error`): "Messages
+    /// Failed To Load" with a "Try Again" button, or the pulsing ellipsis while the reload runs (`loading:
+    /// o.loadingMore`). A `.bottomBar` the error class does not move: `bottom: calc(56px + 28px)` and an 8px bottom
+    /// margin above the list's bottom, 4px by 8px padding, critical notice colours.
+    pub(super) fn messages_error_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let channel = self.channel?;
+        if !self.shows_messages_error_bar(channel) {
+            return None;
+        }
+        let loading = self
+            .stores
+            .windows
+            .get(&channel)
+            .is_some_and(|window| window.loading_more);
+        let action = if loading {
+            div()
+                .flex_none()
+                .pr(px(12.))
+                .child(pulsing_ellipsis(
+                    "messages-error-bar-spinner",
+                    color("--notice-text-critical"),
+                ))
+                .into_any_element()
+        } else {
+            div()
+                .flex_none()
+                .px(px(8.))
+                .py(px(4.))
+                .rounded(px(super::theme_radii().sm_or(8.)))
+                .bg(color("--control-secondary-background-default"))
+                .hover(|style| style.bg(color("--control-secondary-background-hover")))
+                .text_size(px(14.))
+                .line_height(px(18.))
+                .font_weight(FontWeight(600.))
+                .child(dc_intl::t("TdQXA8"))
+                .into_any_element()
+        };
+        Some(
+            div()
+                .absolute()
+                .bottom(px(ERROR_BAR_BOTTOM))
+                .left(px(0.))
+                .right(px(0.))
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .id("messages-error-bar")
+                        .debug_selector(|| "messages-error-bar".to_owned())
+                        .occlude()
+                        .min_h(px(44.))
+                        .min_w(px(284.))
+                        .py(px(4.))
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(super::theme_radii().lg_or(16.)))
+                        .border_1()
+                        .border_color(color("--border-feedback-critical"))
+                        .bg(color("--notice-background-critical"))
+                        .text_color(color("--notice-text-critical"))
+                        .shadow(vec![super::shadow_medium()])
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.reload_failed_window(channel, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .pl(px(4.))
+                                .pr(px(12.))
+                                .text_size(px(14.))
+                                .line_height(px(18.))
+                                .font_weight(FontWeight(500.))
+                                .truncate()
+                                .child(dc_intl::t("1zUvlw")),
+                        )
+                        .child(action),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// The error bar's click: `fetchMessages({channelId, limit: lX.h("renderStream.reload"), truncate: true})`. A
+    /// window cut off from the newest message reloads through `jumpToPresent`, as a plain first page is not taken
+    /// while `hasMoreAfter` (`should_ignore_initial_load`).
+    pub(super) fn reload_failed_window(&mut self, channel: Id, cx: &mut Context<Self>) {
+        if self.channel != Some(channel) {
+            return;
+        }
+        let detached = self
+            .stores
+            .windows
+            .get(&channel)
+            .is_some_and(|window| window.has_more_after);
+        if detached {
+            self.jump_to_present(cx);
+        } else {
+            let limit = message_window::page_size(self.viewport.1, false, 16.);
+            self.fetch_window_spec(message_window::FetchSpec {
+                channel,
+                limit,
+                truncate: true,
+                started_ms: now_ms(),
+                ..message_window::FetchSpec::default()
+            });
+        }
+        super::regions::wake_kinds(cx, &[super::regions::Kind::Messages]);
+        cx.notify();
     }
 
     /// `jumpToPresent(channelId, lX.h("renderStream.jumpToPresent"))`: drops the window and loads the newest page,
@@ -578,13 +930,96 @@ impl Root {
     }
 }
 
+/// `.group-spacing-N .divider_SY_P2T`: the top and bottom margins of a divider inside a group, by group spacing.
+pub(super) fn mid_group_divider_margins(spacing: f32) -> (f32, f32) {
+    if spacing < 4. {
+        (0., -1.)
+    } else if spacing < 8. {
+        (-1., 0.)
+    } else if spacing < 16. {
+        (2., 2.)
+    } else {
+        (4., 4.)
+    }
+}
+
+/// `.group-spacing-N .divider_SY_P2T.beforeGroup_SY_P2T{top}`: how far into the gap above a group the line sits, half
+/// the group spacing (`.75rem` at 24px down to `.125rem` at 4px; spacing 0 has no rule, so 0).
+pub(super) fn before_group_divider_top(spacing: f32) -> f32 {
+    (spacing / 2.).max(0.)
+}
+
+/// The room a divider inside a group takes: its margins and the 1px line.
+pub(super) fn mid_group_divider_height(spacing: f32) -> f32 {
+    let (top, bottom) = mid_group_divider_margins(spacing);
+    (top + 1. + bottom).max(0.)
+}
+
 /// How far `--elevation-low` reaches under its box.
 const ELEVATION_LOW_REACH: f32 = 2.;
 
+/// `.bottomBar_j9Vvzj{bottom: calc(var(--custom-channel-textarea-text-area-height) + 28px); margin-block: 0 8px}`
+/// with the text area height of `:root` (56px, stylesheet 419070), which `.messagesErrorBar_j9Vvzj` keeps.
+const ERROR_BAR_BOTTOM: f32 = 56. + 28. + 8.;
+
+/// Module 891522 `if(o.error) i = <Ez .../>`: the error bar shows whenever the window's last load failed, here only
+/// with messages loaded, as an empty list shows the centred load error.
+pub(super) fn shows_error_bar(error: bool, loaded: bool) -> bool {
+    error && loaded
+}
+
+/// `Spinner` of type `PULSING_ELLIPSIS` (css 193433): a 28px box centring three 6px dots 2px apart, resting at
+/// opacity .3 and pulsing opacity 1, .3, 1 with scale 1, .8, 1 in 1.4s ease-in-out, the dots .2s apart, in `tint`
+/// (`.spinnerItem_j9Vvzj`).
+pub(super) fn pulsing_ellipsis(key: &'static str, tint: gpui::Rgba) -> gpui::Div {
+    use gpui::{Animation, AnimationExt as _};
+    let dot = |index: usize| {
+        div()
+            .size(px(6.))
+            .mr(px(2.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(div().rounded(px(3.)).bg(tint).size(px(6.)).with_animation(
+                gpui::SharedString::from(format!("{key}-dot-{index}")),
+                Animation::new(std::time::Duration::from_millis(1400)).repeat(),
+                move |element, delta| {
+                    let wave = super::nitro_purchase::pulse_wave(delta - 0.2 / 1.4 * index as f32);
+                    element
+                        .size(px(6. * (1. - 0.2 * wave)))
+                        .opacity(1. - 0.7 * wave)
+                },
+            ))
+    };
+    div()
+        .w(px(28.))
+        .flex()
+        .justify_center()
+        .child(dot(0))
+        .child(dot(1))
+        .child(dot(2))
+}
+
+/// The token of an unread divider's `--divider-color` at a saturation factor (`.low-saturation` at 40% or less).
+fn new_line_token(saturation: f32) -> &'static str {
+    if saturation <= 0.4 {
+        "--red-430"
+    } else {
+        "--background-feedback-notification"
+    }
+}
+
 /// `.newMessagesBar_j9Vvzj { box-shadow: var(--elevation-low) }` (stylesheet 996969), computed in the capture
 /// channel/unread as `rgba(0,0,0,.2) 0 1px 0 0, rgba(0,0,0,.04) 0 1.5px 0 0, rgba(0,0,0,.04) 0 2px 0 0`.
-fn elevation_low() -> Vec<gpui::BoxShadow> {
-    [(0.2, 1.), (0.04, 1.5), (0.04, ELEVATION_LOW_REACH)]
+pub(super) fn elevation_low() -> Vec<gpui::BoxShadow> {
+    elevation_low_in(super::theme() == super::Theme::Light)
+}
+
+/// `--elevation-low` of a theme: its first layer is `--opacity-black-20` on dark themes and `--opacity-black-12`
+/// (31/255) under `.theme-light`.
+fn elevation_low_in(light: bool) -> Vec<gpui::BoxShadow> {
+    let first = if light { 31. / 255. } else { 0.2 };
+    [(first, 1.), (0.04, 1.5), (0.04, ELEVATION_LOW_REACH)]
         .into_iter()
         .map(|(alpha, y)| gpui::BoxShadow {
             color: gpui::Rgba {
@@ -609,13 +1044,15 @@ pub(super) struct UnreadSummary {
     pub first: Id,
 }
 
-/// The loaded message ids (oldest first) after `acked`, or `None` when there is none (`unreadCount` is 0).
-pub(super) fn unread_summary(ids: &[Id], acked: Id) -> Option<UnreadSummary> {
+/// The loaded message ids (oldest first) after `acked`, or `None` when there is none (`unreadCount` is 0). Module
+/// 218461 `rebuildChannelState`: the count is an estimate when the window lacks the newest message
+/// (`!hasPresent()`), or when every loaded message is unread.
+pub(super) fn unread_summary(ids: &[Id], acked: Id, has_present: bool) -> Option<UnreadSummary> {
     let unread: Vec<Id> = ids.iter().copied().filter(|id| *id > acked).collect();
     let first = *unread.first()?;
     Some(UnreadSummary {
         count: unread.len(),
-        estimated: unread.len() == ids.len(),
+        estimated: !has_present || unread.len() == ids.len(),
         first,
     })
 }
@@ -651,13 +1088,45 @@ pub(super) fn bar_text(count: usize, estimated: bool, time: &str, date: Option<S
     text.replace('\n', " ")
 }
 
+#[cfg(all(test, feature = "capture"))]
+#[path = "unread/window_tests.rs"]
+mod window_tests;
+
+#[cfg(all(test, feature = "capture"))]
+#[path = "unread/parity_tests.rs"]
+mod parity_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn the_light_theme_bar_has_the_lighter_first_shadow_layer() {
+        let alphas: Vec<f32> = elevation_low_in(true)
+            .iter()
+            .map(|layer| layer.color.a)
+            .collect();
+        assert_eq!(alphas, vec![31. / 255., 0.04, 0.04]);
+    }
+
+    #[test]
+    fn low_saturation_draws_the_unread_line_in_red_430() {
+        assert_eq!(new_line_token(0.4), "--red-430");
+        assert_eq!(new_line_token(1.), "--background-feedback-notification");
+    }
+
+    #[test]
+    fn a_divider_inside_a_group_takes_the_group_spacing_margins() {
+        assert_eq!(mid_group_divider_margins(16.), (4., 4.));
+        assert_eq!(mid_group_divider_height(16.), 9.);
+        assert_eq!(mid_group_divider_height(8.), 5.);
+        assert_eq!(mid_group_divider_height(4.), 0.);
+        assert_eq!(mid_group_divider_height(0.), 0.);
+    }
+
+    #[test]
     fn the_bar_has_the_low_elevation_shadow() {
-        let shadow = elevation_low();
+        let shadow = elevation_low_in(false);
         let layers: Vec<(f32, f32)> = shadow
             .iter()
             .map(|layer| (layer.color.a, f32::from(layer.offset.y)))
@@ -686,8 +1155,8 @@ mod tests {
 
     #[test]
     fn counts_the_loaded_messages_after_the_ack() {
-        assert_eq!(unread_summary(&[1, 2, 3], 3), None);
-        let summary = unread_summary(&[1, 2, 3, 4], 2).unwrap();
+        assert_eq!(unread_summary(&[1, 2, 3], 3, true), None);
+        let summary = unread_summary(&[1, 2, 3, 4], 2, true).unwrap();
         assert_eq!(
             (summary.count, summary.estimated, summary.first),
             (2, false, 3)
@@ -696,8 +1165,20 @@ mod tests {
 
     #[test]
     fn all_loaded_messages_unread_is_an_estimate() {
-        let summary = unread_summary(&[5, 6], 1).unwrap();
+        let summary = unread_summary(&[5, 6], 1, true).unwrap();
         assert!(summary.estimated);
+    }
+
+    #[test]
+    fn a_window_without_the_newest_message_counts_an_estimate() {
+        let summary = unread_summary(&[1, 2, 3, 4], 2, false).unwrap();
+        assert_eq!((summary.count, summary.estimated), (2, true));
+    }
+
+    #[test]
+    fn the_line_before_a_group_sits_half_the_group_spacing_into_the_gap() {
+        let tops = [0., 4., 8., 16., 24.].map(before_group_divider_top);
+        assert_eq!(tops, [0., 2., 4., 8., 12.]);
     }
 
     #[test]

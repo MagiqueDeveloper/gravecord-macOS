@@ -321,6 +321,12 @@ fn should_continue_occlusion_poll(
     poll_gen == current_gen && shown && unfocused
 }
 
+/// Whether the main window is shown: neither minimised nor hidden to the tray (covered by other windows counts as
+/// shown).
+pub(crate) fn window_shown() -> bool {
+    SHOWN.get()
+}
+
 /// Whether the main window is shown and not completely occluded behind another process's opaque window.
 pub(crate) fn effective_shown() -> bool {
     effective_shown_for(SHOWN.get(), OCCLUDED.get())
@@ -511,14 +517,14 @@ fn apply_occlusion_transition(root: &Entity<Root>, occluded: bool, cx: &mut App)
     sync_main_window_occluded(occluded, cx);
     root.update(cx, |root, cx| {
         root.update_power_mode(cx);
+        root.sync_gravecord_memory_timer(super::motion::window_visible(), cx);
         if !occluded && SHOWN.get() {
             cx.notify();
         }
     });
 }
 
-/// Capture runs only: the id of the main window `watch_window` registered.
-#[cfg(feature = "capture")]
+/// The id of the main window `watch_window` registered (0 before it is registered).
 pub(crate) fn main_window_id() -> u64 {
     MAIN_WINDOW_ID.get()
 }
@@ -596,6 +602,10 @@ pub(crate) fn on_window_unfocused(weak: WeakEntity<Root>, window: &Window, cx: &
                             if let Some(root) = weak.upgrade() {
                                 root.update(cx, |root, cx| {
                                     root.update_power_mode(cx);
+                                    root.sync_gravecord_memory_timer(
+                                        super::motion::window_visible(),
+                                        cx,
+                                    );
                                     if SHOWN.get() {
                                         cx.notify();
                                     }
@@ -747,6 +757,8 @@ pub(crate) fn watch_window(root: &Entity<Root>, window: &mut Window) {
             };
             root.update(cx, |root, cx| {
                 root.update_power_mode(cx);
+                root.sync_gravecord_memory_timer(super::motion::window_visible(), cx);
+                root.checkpoint_window_shown(visible);
                 if should_notify_on_visibility(was_shown, visibility) || became_unoccluded {
                     cx.notify();
                 }
@@ -806,7 +818,51 @@ pub(crate) fn watch_pressure(
     .detach();
 }
 
+/// How long after a memory-pressure release, with no other release since, Checkpoint's loops and backdrop are
+/// asked for again while the window shows.
+pub(super) const CHECKPOINT_PRESSURE_RESTORE_COOLDOWN: Duration = Duration::from_secs(5);
+
+/// Whether the restore a release armed runs once its cooldown is over: after a `Critical` release only when the
+/// latest reading is back to normal.
+pub(super) fn checkpoint_pressure_restore_due(
+    critical: bool,
+    level: crate::memory_pressure::Level,
+) -> bool {
+    !critical || level == crate::memory_pressure::Level::Normal
+}
+
 impl Root {
+    /// Asks for Checkpoint's loops and backdrop again [`CHECKPOINT_PRESSURE_RESTORE_COOLDOWN`] after the latest
+    /// pressure release, unless another release came since. After a `Critical` release it waits a cooldown more for
+    /// as long as the pressure lasts.
+    fn arm_checkpoint_pressure_restore(&mut self, cx: &mut Context<Self>) {
+        self.checkpoint_pressure_restore_gen = self.checkpoint_pressure_restore_gen.wrapping_add(1);
+        let generation = self.checkpoint_pressure_restore_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(CHECKPOINT_PRESSURE_RESTORE_COOLDOWN)
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                if root.checkpoint_pressure_restore_gen != generation {
+                    return;
+                }
+                if root.checkpoint_2026.is_none() || !super::motion::window_visible() {
+                    root.checkpoint_pressure_critical = false;
+                    return;
+                }
+                let level = crate::memory_pressure::current();
+                if !checkpoint_pressure_restore_due(root.checkpoint_pressure_critical, level) {
+                    root.arm_checkpoint_pressure_restore(cx);
+                    return;
+                }
+                root.checkpoint_pressure_critical = false;
+                root.request_checkpoint_assets(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Releases what `reason` releases, then gives the heaps' free pages back.
     pub(crate) fn release_memory(&mut self, reason: Reason, cx: &mut Context<Self>) {
         if !enabled() {
@@ -848,7 +904,10 @@ impl Root {
                     }
                 }
                 (Stage::KeptAnimationLoops, NotDrawn) => self.release_not_drawn_kept_loops(cx),
-                (Stage::KeptAnimationLoops, All) => self.release_kept_loops(cx),
+                (Stage::KeptAnimationLoops, All) => {
+                    self.release_kept_loops(cx);
+                    self.release_checkpoint_apng(cx);
+                }
                 (Stage::AnimationFiles, _) => {
                     super::lottie_icon::release_unused(cx);
                     if releases_prepared_lottie(reason) {
@@ -921,6 +980,13 @@ impl Root {
             self.release_idle_paused_videos(true, cx);
             dc_media::trim_scratch();
         }
+        if self.checkpoint_2026.is_some()
+            && matches!(reason, Moderate | Critical)
+            && super::motion::window_visible()
+        {
+            self.checkpoint_pressure_critical |= reason == Critical;
+            self.arm_checkpoint_pressure_restore(cx);
+        }
         let redraw = redraws(reason);
         let trim_now = trims_gpui_immediately(reason);
         let detach_now = reason == HiddenAgain;
@@ -974,7 +1040,7 @@ impl Root {
             always_animate_shown,
             self.call.is_some(),
             self.video_hub.borrow().media_playing(shown),
-            dc_voice::voice_player::engine().status().playing,
+            crate::sounds::voice_player().status().playing,
             super::plugin_hooks::picture_in_picture::is_playing(),
             dc_clips::recorder().has_source(),
         );

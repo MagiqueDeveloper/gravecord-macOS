@@ -28,6 +28,27 @@ const ASSET_ROOT: &str = "https://discord.com/assets/";
 /// The volume `useSound` plays event sounds at.
 pub const EVENT_VOLUME: f32 = 0.4;
 
+/// Tests, capture runs and inert runs never reach a speaker. A shipped build is none of the three.
+pub(crate) fn silenced() -> bool {
+    cfg!(test) || storage::is_capture_run() || std::env::var_os("GRAVECORD_INERT").is_some()
+}
+
+/// The voice message player. It reads its silent switch once, on first use, so every caller takes it from here: a
+/// test or capture run gets the silent one whichever caller comes first.
+pub(crate) fn voice_player() -> &'static dc_voice::voice_player::Engine {
+    if silenced() {
+        dc_voice::voice_player::set_silent(true);
+    }
+    dc_voice::voice_player::engine()
+}
+
+/// Plays an already decoded sound unless the run is [`silenced`]: the soundboard, soundmoji and sound previews.
+pub(crate) fn play_raw(decoded: Arc<Decoded>, factor: f32, output: Output, handle: &Handle) {
+    if !silenced() {
+        dc_voice::sound::play(decoded, factor, output, handle);
+    }
+}
+
 /// `Soundpack` (module 235079).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pack {
@@ -407,6 +428,37 @@ fn external_cache() -> &'static Mutex<HashMap<String, Arc<Decoded>>> {
     EXT_CACHE.get_or_init(Mutex::default)
 }
 
+/// Eviction generation of the external cache, and the generation at which each prefix was last evicted.
+/// Both change only while the cache lock is held.
+static EVICT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn evicted_prefixes() -> &'static Mutex<HashMap<String, u64>> {
+    static EVICTED: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    EVICTED.get_or_init(Mutex::default)
+}
+
+fn eviction_generation() -> u64 {
+    EVICT_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Caches a decoded track unless its name was evicted after `since` (a loader that started before an eviction
+/// must not put its result back), returning whether it was kept.
+fn cache_unless_evicted(name: &str, decoded: &Arc<Decoded>, since: u64) -> bool {
+    let Ok(mut files) = external_cache().lock() else {
+        return false;
+    };
+    let evicted_since = evicted_prefixes().lock().is_ok_and(|evicted| {
+        evicted
+            .iter()
+            .any(|(prefix, generation)| *generation > since && name.starts_with(prefix.as_str()))
+    });
+    if evicted_since {
+        return false;
+    }
+    files.insert(name.to_owned(), decoded.clone());
+    true
+}
+
 fn external_disk_path(cache_name: &str) -> Option<std::path::PathBuf> {
     if cache_name.is_empty()
         || !cache_name
@@ -440,10 +492,7 @@ fn start_decoded_playback(
 
 pub(crate) fn play_decoded(decoded: Arc<Decoded>, volume: f32) -> Handle {
     let handle = Handle::new();
-    if streamer_sounds_disabled()
-        || storage::is_capture_run()
-        || std::env::var_os("GRAVECORD_INERT").is_some()
-    {
+    if streamer_sounds_disabled() || silenced() {
         return handle;
     }
     start_decoded_playback(
@@ -457,6 +506,14 @@ pub(crate) fn play_decoded(decoded: Arc<Decoded>, volume: f32) -> Handle {
 }
 
 pub(crate) fn load_external_cached(cache_name: &str, url: &str) -> Result<Arc<Decoded>, String> {
+    load_external_cached_since(cache_name, url, eviction_generation())
+}
+
+fn load_external_cached_since(
+    cache_name: &str,
+    url: &str,
+    since: u64,
+) -> Result<Arc<Decoded>, String> {
     if let Some(decoded) = external_cache()
         .lock()
         .ok()
@@ -468,9 +525,7 @@ pub(crate) fn load_external_cached(cache_name: &str, url: &str) -> Result<Arc<De
         && let Ok(decoded) = dc_voice::sound::decode_any(bytes)
     {
         let arc = Arc::new(decoded);
-        if let Ok(mut files) = external_cache().lock() {
-            files.insert(cache_name.to_owned(), arc.clone());
-        }
+        cache_unless_evicted(cache_name, &arc, since);
         return Ok(arc);
     }
     static RUNTIME: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
@@ -508,18 +563,13 @@ pub(crate) fn load_external_cached(cache_name: &str, url: &str) -> Result<Arc<De
         }
     }
     let arc = Arc::new(decoded);
-    if let Ok(mut files) = external_cache().lock() {
-        files.insert(cache_name.to_owned(), arc.clone());
-    }
+    cache_unless_evicted(cache_name, &arc, since);
     Ok(arc)
 }
 
 pub(crate) fn play_external_cached(cache_name: &str, url: &str, volume: f32) -> Handle {
     let handle = Handle::new();
-    if streamer_sounds_disabled()
-        || storage::is_capture_run()
-        || std::env::var_os("GRAVECORD_INERT").is_some()
-    {
+    if streamer_sounds_disabled() || silenced() {
         return handle;
     }
     if let Some(decoded) = external_cache()
@@ -533,10 +583,11 @@ pub(crate) fn play_external_cached(cache_name: &str, url: &str, volume: f32) -> 
     let cache_key = cache_name.to_owned();
     let fetch_url = url.to_owned();
     let waiting = handle.clone();
+    let since = eviction_generation();
     let _ = std::thread::Builder::new()
         .name("gravecord-plugin-sound".into())
         .spawn(move || {
-            if let Ok(decoded) = load_external_cached(&cache_key, &fetch_url)
+            if let Ok(decoded) = load_external_cached_since(&cache_key, &fetch_url, since)
                 && !waiting.is_stopped()
             {
                 start_decoded_playback(decoded, volume, Output::Default, false, &waiting);
@@ -551,10 +602,7 @@ pub(crate) fn play_external_loop(cache_name: &str, url: &str, initial_gain: f32)
     let handle = Handle::new();
     handle.set_live_gain(initial_gain);
     keep_loop(session(), &handle);
-    if streamer_sounds_disabled()
-        || storage::is_capture_run()
-        || std::env::var_os("GRAVECORD_INERT").is_some()
-    {
+    if streamer_sounds_disabled() || silenced() {
         return handle;
     }
     if let Some(decoded) = external_cache()
@@ -568,6 +616,7 @@ pub(crate) fn play_external_loop(cache_name: &str, url: &str, initial_gain: f32)
     let cache_key = cache_name.to_owned();
     let fetch_url = url.to_owned();
     let waiting = handle.clone();
+    let since = eviction_generation();
     let _ = std::thread::Builder::new()
         .name("gravecord-loop-sound".into())
         .spawn(move || {
@@ -618,16 +667,30 @@ pub(crate) fn play_external_loop(cache_name: &str, url: &str, initial_gain: f32)
                         Ok(Arc::new(d))
                     })
             };
-            if let Ok(arc) = decoded {
-                if let Ok(mut files) = external_cache().lock() {
-                    files.insert(cache_key, arc.clone());
-                }
-                if !waiting.is_stopped() {
-                    dc_voice::sound::play_looped(arc, 1.0, Output::Default, &waiting);
-                }
+            // A stopped loop is not cached: Checkpoint stops its loop before evicting, so the stop check and the
+            // eviction generation together keep a late decode out of RAM.
+            if let Ok(arc) = decoded
+                && !waiting.is_stopped()
+                && cache_unless_evicted(&cache_key, &arc, since)
+                && !waiting.is_stopped()
+            {
+                dc_voice::sound::play_looped(arc, 1.0, Output::Default, &waiting);
             }
         });
     handle
+}
+
+/// Drops decoded external audio buffers whose cache name starts with `prefix` from RAM
+/// (their compressed disk cache remains untouched).
+/// A loader still running for an evicted name does not cache its result afterwards.
+pub(crate) fn evict_external_cache_prefix(prefix: &str) {
+    if let Ok(mut files) = external_cache().lock() {
+        let generation = EVICT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        if let Ok(mut evicted) = evicted_prefixes().lock() {
+            evicted.insert(prefix.to_owned(), generation);
+        }
+        files.retain(|key, _| !key.starts_with(prefix));
+    }
 }
 
 fn play_local_file(
@@ -682,7 +745,7 @@ fn play_inner(sound: &str, mut volume: f32, output: Output, looped: bool) -> Han
     if let Ok(mut list) = trace().lock() {
         list.push(sound.to_owned());
     }
-    if storage::is_capture_run() || std::env::var_os("GRAVECORD_INERT").is_some() {
+    if silenced() {
         return handle;
     }
     let mut name = pack_sound(current_pack(), sound).to_owned();
@@ -836,7 +899,7 @@ pub fn end_session() {
 
 /// Pre-fetches core voice, stream, and ring sounds in the background once per process when audio is active.
 pub fn prefetch_call_sounds() {
-    if cfg!(test) || storage::is_capture_run() || std::env::var_os("GRAVECORD_INERT").is_some() {
+    if silenced() {
         return;
     }
     static ONCE: Once = Once::new();
@@ -1014,6 +1077,66 @@ pub(crate) fn fetch_url_typed(url: &str, max_bytes: usize) -> Result<(Vec<u8>, S
 
 #[cfg(test)]
 mod tests {
+    /// Only this module reaches a speaker: everything else plays through its guarded functions, so a test run is
+    /// never heard whichever test starts the voice message player first.
+    #[test]
+    fn only_the_sound_module_reaches_a_speaker() {
+        const SPEAKER: [&str; 5] = [
+            "voice_player::engine()",
+            "sound::play(",
+            "sound::play_scaled(",
+            "sound::play_looped(",
+            "sound::play_looped_scaled(",
+        ];
+        fn visit(dir: &std::path::Path, own: &std::path::Path, found: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).expect("source folder").flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    visit(&path, own, found);
+                } else if path.extension().is_some_and(|ext| ext == "rs") && path != own {
+                    let text = std::fs::read_to_string(&path).expect("source file");
+                    for (number, line) in text.lines().enumerate() {
+                        if SPEAKER.iter().any(|call| line.contains(call)) {
+                            found.push(format!("{}:{}", path.display(), number + 1));
+                        }
+                    }
+                }
+            }
+        }
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut found = Vec::new();
+        visit(&src, &src.join("sounds.rs"), &mut found);
+        assert!(found.is_empty(), "{found:#?}");
+        assert!(super::silenced());
+    }
+
+    /// A loader that started before an eviction of its prefix does not cache its result; one that started
+    /// after it, or under another prefix, does.
+    #[test]
+    fn an_evicted_prefix_keeps_late_loads_out_of_the_cache() {
+        let decoded = Arc::new(Decoded {
+            rate: 48_000,
+            channels: 1,
+            samples: vec![0.0; 4],
+        });
+        let cached = |name: &str| {
+            external_cache()
+                .lock()
+                .is_ok_and(|files| files.contains_key(name))
+        };
+        let before = eviction_generation();
+        evict_external_cache_prefix("evtest-a-");
+        assert!(!cache_unless_evicted("evtest-a-bgm", &decoded, before));
+        assert!(!cached("evtest-a-bgm"));
+        assert!(cache_unless_evicted("evtest-b-bgm", &decoded, before));
+        assert!(cached("evtest-b-bgm"));
+        let after = eviction_generation();
+        assert!(cache_unless_evicted("evtest-a-bgm", &decoded, after));
+        assert!(cached("evtest-a-bgm"));
+        evict_external_cache_prefix("evtest-");
+        assert!(!cached("evtest-a-bgm") && !cached("evtest-b-bgm"));
+    }
+
     #[test]
     fn the_settings_rows_read_and_write_the_store() {
         let mut switches = Switches::default();

@@ -11,7 +11,7 @@ const MASS: f64 = 2.;
 const THRESHOLD: f64 = 0.001;
 
 #[derive(Clone, Copy, Debug, Default)]
-pub(super) struct ScrollSpring {
+pub(in crate::ui) struct ScrollSpring {
     /// The integrated position (`from`), in scroll pixels from the top.
     from: f64,
     target: f64,
@@ -23,7 +23,7 @@ pub(super) struct ScrollSpring {
 }
 
 impl ScrollSpring {
-    pub(super) fn is_animating(&self) -> bool {
+    pub(in crate::ui) fn is_animating(&self) -> bool {
         self.animating
     }
 
@@ -31,6 +31,11 @@ impl ScrollSpring {
     /// and only moves its target.
     pub(in crate::ui) fn start(&mut self, from: f64, to: f64) {
         super::super::smooth_scroll::cancel();
+        self.aim(from, to);
+    }
+
+    /// [`Self::start`] for a scroller the mouse wheel is not moving: a wheel glide on another scroller keeps going.
+    pub(in crate::ui) fn aim(&mut self, from: f64, to: f64) {
         self.target = to;
         self.from = from;
         self.accumulator = 0.;
@@ -46,7 +51,7 @@ impl ScrollSpring {
     }
 
     /// Lets go: a wheel scroll or a jump took the scroller over.
-    pub(super) fn abort(&mut self) {
+    pub(in crate::ui) fn abort(&mut self) {
         self.animating = false;
         self.accumulator = 0.;
     }
@@ -59,7 +64,7 @@ impl ScrollSpring {
 
     /// `update(now)`: the position for the frame at `now` (ms), or None on a run's first frame, which only takes
     /// the time.
-    pub(super) fn frame(&mut self, now: f64) -> Option<f64> {
+    pub(in crate::ui) fn frame(&mut self, now: f64) -> Option<f64> {
         if !self.animating {
             return None;
         }

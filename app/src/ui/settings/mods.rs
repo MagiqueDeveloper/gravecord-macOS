@@ -1,4 +1,4 @@
-//! The Gravecord group of the settings sidebar: the master switch, the Plugins list and Backup & Restore. Not part of
+//! The Plugins page and its nested Backup & Restore page, in the Gravecord group of the settings sidebar. Not part of
 //! the pinned client, so there is no capture to match: the pages are built from the settings layer's own pieces
 //! (headings, rows, switches, radio dots, buttons, tokens) so they read as part of it. The plugins are in
 //! `crate::plugins`.
@@ -125,16 +125,19 @@ fn is_plugin_new(id: &str) -> bool {
         || built_in_new_plugins().contains(id)
 }
 
-/// Estimated heights for each item in the virtualized Plugins list: item 0 is the top margin + optional master-off
-/// banner + search box + filter dropdowns, items `1..=shown.len()` are plugin cards (last card includes 65 px padding).
+/// Estimated heights for each item in the virtualized Plugins list: item 0 is the top margin + Enable plugins row +
+/// Backup & Restore row + divider + search box + filter dropdowns, items `1..=shown.len()` are plugin cards (last card
+/// includes 65 px padding).
 fn plugin_item_heights(
     shown: &[&'static Def],
     expanded: &HashSet<&'static str>,
-    master_on: bool,
     has_selected_tags: bool,
 ) -> Vec<f32> {
     let header_h = 64.
-        + if master_on { 0. } else { 78. }
+        + 56.
+        + 12.
+        + 64.
+        + 41.
         + 40.
         + 8.
         + 40.
@@ -179,7 +182,6 @@ pub(in crate::ui) struct State {
     cached_status: StatusFilter,
     cached_tags: Vec<PluginTag>,
     cached_shown: Vec<&'static Def>,
-    cached_master: Option<bool>,
     cached_rev: u64,
     /// Plugins whose settings are unfolded.
     expanded: HashSet<&'static str>,
@@ -198,14 +200,6 @@ pub(in crate::ui) struct State {
 
 /// The largest backup read (a full Equicord backup measured about 100 KB).
 const MAX_BACKUP_BYTES: u64 = 16 * 1024 * 1024;
-
-/// The settings button with a press: the button inside a box that takes the click.
-fn pressable(id: &'static str, text: &'static str, kind: ButtonKind) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(SharedString::from(format!("{id}-press")))
-        .flex_none()
-        .child(button(id, text, kind))
-}
 
 fn heading(text: &'static str) -> AnyElement {
     div()
@@ -458,78 +452,6 @@ impl Root {
         cx.notify();
     }
 
-    /// The Gravecord page: the master switch and what is on.
-    pub(super) fn mods_page(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let state = plugins::snapshot();
-        // Imported plugins that were on in the backup but are not built in yet.
-        let kept = state
-            .plugins
-            .iter()
-            .filter(|(id, entry)| plugins::def(id).is_none() && entry.enabled == Some(true))
-            .count();
-        let master = render::plugin_switch(
-            "mods-master".into(),
-            state.master,
-            |this, on| {
-                plugins::update(|state| state.master = on);
-                this.refresh_notification_badge();
-            },
-            cx,
-        )
-        .into_any_element();
-        let mut overview = vec![
-            row(
-                "Enable plugins",
-                "Off turns every plugin off at once. Each plugin keeps its own switch for when this is on again.",
-                master,
-            ),
-            row(
-                format!(
-                    "{} of {} plugins on",
-                    state.enabled_count(),
-                    plugins::DEFS.len()
-                ),
-                if state.master {
-                    "Turn plugins on and change their settings on the Plugins page."
-                } else {
-                    "Plugins are off: none of them acts until this switch is on."
-                },
-                pressable("mods-open-plugins", "Plugins", ButtonKind::Secondary).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.settings_nav_clicked(super::Page::Plugins, "plugins");
-                        cx.notify();
-                    }),
-                ),
-            ),
-        ];
-        if kept > 0 {
-            overview.push(row(
-                format!("{kept} imported plugins are not built in yet"),
-                "They were on in the imported backup. Their settings are kept and apply once they are built in.",
-                div(),
-            ));
-        }
-        let mut sections = vec![
-            heading("Plugins"),
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(24.))
-                .children(overview)
-                .into_any_element(),
-        ];
-        sections.push(divider());
-        sections.push(heading("Updates"));
-        sections.push(
-            subtle(
-                "Plugins are part of the app: they are rewritten natively, not patched in, so a Discord update does not break \
-                 them, and they update with the app itself. There is no separate plugin updater.",
-            )
-            .into_any_element(),
-        );
-        sections
-    }
-
     /// Resets the Plugins list back to the top when opening or re-clicking the Plugins page.
     pub(super) fn plugins_scroll_to_top(&self) {
         if let Some(list) = &self.settings_extra.mods.list {
@@ -592,7 +514,6 @@ impl Root {
             mods.cached_query = query;
             mods.cached_status = mods.status;
             mods.cached_tags = mods.selected_tags.clone();
-            mods.cached_master = Some(state.master);
             mods.cached_rev = rev;
             let count = 1 + mods.cached_shown.len().max(1);
             let mut list = ListState::new(count, ListAlignment::Top, px(400.));
@@ -609,15 +530,15 @@ impl Root {
             }
             mods.list = Some(list);
         } else {
-            if mods.cached_master != Some(state.master) || tags_had_chips != tags_have_chips {
-                mods.cached_master = Some(state.master);
-                if let Some(existing) = &mods.list {
-                    existing.remeasure_items(0..1);
-                }
+            if tags_had_chips != tags_have_chips
+                && let Some(existing) = &mods.list
+            {
+                existing.remeasure_items(0..1);
             }
             if mods.cached_rev != rev {
                 mods.cached_rev = rev;
                 if let Some(existing) = &mods.list {
+                    existing.remeasure_items(0..1);
                     for &id in &mods.expanded {
                         if let Some(pos) = mods.cached_shown.iter().position(|def| def.id == id) {
                             existing.remeasure_items((pos + 1)..(pos + 2));
@@ -634,12 +555,7 @@ impl Root {
         let list_for_bar = list_state.clone();
         let shown_len = mods.cached_shown.len();
         let (known_total, scroll_to_px) = if shown_len > MEASURE_ALL_LIMIT {
-            let heights = plugin_item_heights(
-                &mods.cached_shown,
-                &mods.expanded,
-                state.master,
-                tags_have_chips,
-            );
+            let heights = plugin_item_heights(&mods.cached_shown, &mods.expanded, tags_have_chips);
             let top = list_state.logical_scroll_top();
             let before: f32 = heights[..top.item_ix.min(heights.len())].iter().sum();
             let total: f32 = heights.iter().sum();
@@ -688,22 +604,110 @@ impl Root {
                 };
                 let item = if index == 0 {
                     let mut header = Vec::new();
-                    if !state.master {
-                        header.push(
+                    let enabled_count = state.enabled_count();
+                    let total_count = plugins::DEFS.len();
+                    let master_switch = this.settings_stop(
+                        render::plugin_switch(
+                            "mods-master".into(),
+                            state.master,
+                            |this, on| {
+                                plugins::update(|state| state.master = on);
+                                this.refresh_notification_badge();
+                            },
+                            cx,
+                        ),
+                        "mods-master",
+                        16.,
+                        cx,
+                    );
+                    header.push(
+                        div()
+                            .mb(px(12.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(16.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_baseline()
+                                            .gap(px(8.))
+                                            .child(label("Enable plugins"))
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.))
+                                                    .line_height(px(18.))
+                                                    .text_color(color("--text-muted"))
+                                                    .child(format!(
+                                                        "{enabled_count} of {total_count} on"
+                                                    )),
+                                            ),
+                                    )
+                                    .child(subtle(
+                                        "Off turns every plugin off at once. Each plugin keeps its own switch for when this is on again.",
+                                    )),
+                            )
+                            .child(master_switch)
+                            .into_any_element(),
+                    );
+                    header.push(
+                        this.settings_stop(
                             div()
-                                .mb(px(16.))
+                                .id("plugins-open-backup")
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(12.))
+                                .min_h(px(48.))
+                                .mx(px(-12.))
                                 .p(px(12.))
-                                .rounded(px(8.))
-                                .bg(color("--background-mod-normal"))
-                                .child(subtle(
-                                    format!(
-                                        "Plugins are turned off on the {} page. Switches here are kept and apply once plugins are on.",
-                                        crate::branding::PRODUCT_NAME
-                                    ),
-                                ))
-                                .into_any_element(),
-                        );
-                    }
+                                .rounded(px(16.))
+                                .cursor_pointer()
+                                .hover(|style| {
+                                    style.bg(color("--interactive-background-hover"))
+                                }),
+                            "plugins-open-backup",
+                            16.,
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings_subpage_open(
+                                super::actions::Subpage::BackupRestore,
+                                cx,
+                            );
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .child(label("Backup & Restore"))
+                                .child(subtle("Import or export your plugin settings.")),
+                        )
+                        .child(mask_icon(
+                            "settings_chevron",
+                            24.,
+                            "--interactive-text-default",
+                        ))
+                        .into_any_element(),
+                    );
+                    header.push(
+                        div()
+                            .my(px(20.))
+                            .h(px(1.))
+                            .bg(color("--border-subtle"))
+                            .into_any_element(),
+                    );
                     if let Some(editor) = this.settings_extra.mods.search.clone() {
                         let focused =
                             gpui::Focusable::focus_handle(editor.read(cx), cx).is_focused(window);
@@ -1986,8 +1990,17 @@ impl Root {
                 "Import a backup",
                 "An Equicord or Vencord backup (their Backup & Restore page, Export Settings), or a file exported here. \
                  Only plugin settings are read; plugins it does not name keep their settings.",
-                pressable("mods-import", "Import", ButtonKind::Primary)
-                    .on_click(cx.listener(|this, _, _, cx| this.pick_backup(cx))),
+                self.settings_stop(
+                    div()
+                        .id("mods-import-press")
+                        .flex_none()
+                        .rounded(px(8.))
+                        .child(button("mods-import", "Import", ButtonKind::Primary)),
+                    "mods-import",
+                    8.,
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.pick_backup(cx))),
             ),
             div()
                 .when_some(outcome, |this, lines| {
@@ -2016,8 +2029,17 @@ impl Root {
             row(
                 "Export plugin settings",
                 "Saves which plugins are on and their settings to a file that can be imported here again.",
-                pressable("mods-export", "Export", ButtonKind::Secondary)
-                    .on_click(cx.listener(|this, _, _, cx| this.save_backup(cx))),
+                self.settings_stop(
+                    div()
+                        .id("mods-export-press")
+                        .flex_none()
+                        .rounded(px(8.))
+                        .child(button("mods-export", "Export", ButtonKind::Secondary)),
+                    "mods-export",
+                    8.,
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.save_backup(cx))),
             ),
             div()
                 .when_some(self.settings_extra.mods.exported.clone(), |this, path| {
@@ -2536,5 +2558,24 @@ mod tests {
                 "Not imported: Quick CSS and themes.",
             ]
         );
+    }
+
+    #[test]
+    fn plugins_master_switch_keeps_individual_switches_and_list_heights_stable() {
+        let mut state = plugins::State::default();
+        let before = state.enabled_count();
+        state.set_enabled("ClearURLs", true);
+        assert_eq!(state.enabled_count(), before + 1);
+        assert!(state.master);
+
+        state.master = false;
+        // Individual switch stays recorded and list stays readable for when master is turned back on.
+        assert!(state.enabled("ClearURLs"));
+        assert!(!state.is_on("ClearURLs"));
+        let shown = filter_plugins(&state, "", StatusFilter::All, &[], |_| false);
+        assert!(!shown.is_empty());
+        let heights = plugin_item_heights(&shown, &HashSet::new(), false);
+        assert_eq!(heights.len(), 1 + shown.len());
+        assert!(heights[0] > 200.);
     }
 }

@@ -9,7 +9,7 @@
 use serde_json::{Map, Value};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -93,8 +93,12 @@ pub fn home_dir() -> Option<PathBuf> {
     }
 }
 
-/// `%LOCALAPPDATA%\gravecord` (or `gravecord-capture`): where this run keeps its files.
+/// `%LOCALAPPDATA%\gravecord` (or `gravecord-capture`): where this run keeps its files. A test keeps its files in a
+/// folder of its own under the system temp folder, so it never reads the install's caches or rotates its logs.
 pub fn data_dir() -> Option<PathBuf> {
+    if cfg!(test) {
+        return Some(std::env::temp_dir().join("gravecord-test"));
+    }
     local_app_data().map(|dir| dir.join(folder(is_capture_run(), dc_auth::credentials::profile())))
 }
 
@@ -223,6 +227,46 @@ pub fn get(key: &str) -> Option<Value> {
     cell().lock().ok()?.get(key).cloned()
 }
 
+/// Counts the changes of the map; each key keeps the count of its last change.
+static CHANGES: AtomicU64 = AtomicU64::new(0);
+
+fn changed_at() -> &'static Mutex<std::collections::HashMap<String, u64>> {
+    static CHANGED_AT: OnceLock<Mutex<std::collections::HashMap<String, u64>>> = OnceLock::new();
+    CHANGED_AT.get_or_init(Mutex::default)
+}
+
+/// Notes a change of `key` (called with the map held, so a reader never sees the value before the count).
+fn note_change(key: &str) {
+    let count = CHANGES.fetch_add(1, Ordering::AcqRel) + 1;
+    if let Ok(mut changed) = changed_at().lock() {
+        match changed.get_mut(key) {
+            Some(at) => *at = count,
+            None => {
+                changed.insert(key.to_owned(), count);
+            }
+        }
+    }
+}
+
+/// When `key` last changed (`set` of a new value, `remove` of a held value), 0 for never: a reader keeps what it
+/// parsed from the key until this moves on.
+pub fn generation(key: &str) -> u64 {
+    changed_at()
+        .lock()
+        .ok()
+        .and_then(|changed| changed.get(key).copied())
+        .unwrap_or(0)
+}
+
+/// `f` on a key's value (`Null` when it holds none) without copying it.
+pub fn read<R>(key: &str, f: impl FnOnce(&Value) -> R) -> R {
+    let map = cell().lock().ok();
+    f(map
+        .as_ref()
+        .and_then(|map| map.get(key))
+        .unwrap_or(&Value::Null))
+}
+
 #[derive(Default)]
 struct WriterState {
     dirty_gen: u64,
@@ -330,6 +374,7 @@ pub fn set(key: &str, value: Value) {
         return;
     }
     map.insert(key.to_owned(), value);
+    note_change(key);
     drop(map);
     schedule_write();
 }
@@ -340,6 +385,7 @@ pub fn remove(key: &str) {
         return;
     };
     if map.remove(key).is_some() {
+        note_change(key);
         drop(map);
         schedule_write();
     }
@@ -405,6 +451,35 @@ pub fn flush() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A change of a key moves its generation on, an unchanged write or another key's change does not; `read` sees
+    /// the value without a copy, and `Null` for a key never set.
+    #[test]
+    fn a_change_moves_the_generation_and_read_sees_it() {
+        let key = "test-generation-read";
+        assert_eq!(generation(key), 0);
+        assert!(read(key, Value::is_null));
+        set(key, Value::from(1));
+        let after_set = generation(key);
+        assert!(after_set > 0);
+        assert_eq!(read(key, |value| value.as_i64()), Some(1));
+        set(key, Value::from(1));
+        set("test-generation-other", Value::from(2));
+        assert_eq!(generation(key), after_set);
+        remove(key);
+        assert!(generation(key) > after_set);
+        assert!(read(key, Value::is_null));
+    }
+
+    /// A test run keeps its files out of the install's folder: voice logs, sound files and caches go to the temp folder.
+    #[test]
+    fn a_test_run_keeps_its_files_out_of_the_install_folder() {
+        let dir = data_dir().expect("a data folder");
+        assert!(dir.starts_with(std::env::temp_dir()), "{}", dir.display());
+        if let Some(install) = local_app_data() {
+            assert!(!dir.starts_with(install.join("gravecord")), "{}", dir.display());
+        }
+    }
 
     #[test]
     fn a_harness_run_keeps_its_changes_in_memory_unless_it_asks() {

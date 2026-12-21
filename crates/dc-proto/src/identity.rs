@@ -210,7 +210,7 @@ impl Identity {
             "presence": {"status": state.status, "since": 0, "activities": [], "afk": false},
             "compress": false,
             "client_state": {"guild_versions": {}},
-            "qos_token": qos::encode_token(state.active, state.qos_derived.as_deref()),
+            "qos_token": qos::encode_token(state.qos.active(), state.qos_derived.as_deref()),
         })
     }
 }
@@ -224,7 +224,9 @@ impl Default for Identity {
 #[derive(Clone, Debug)]
 pub struct IdentifyState {
     pub focused: bool,
-    pub active: bool,
+    /// The session's QoS state as the connection identifies; the `qos_token` says whether it is active
+    /// (`getIsUserActive`, module 890662).
+    pub qos: qos::Qos,
     /// Module 894768 (`SelfPresenceStore`): until the connection opens the local status is `unknown`, so the
     /// server keeps the status saved on the account; `online` here would show an invisible or do-not-disturb
     /// account as online at every login.
@@ -237,7 +239,7 @@ impl Default for IdentifyState {
     fn default() -> Self {
         Self {
             focused: false,
-            active: false,
+            qos: qos::Qos::default(),
             status: "unknown".to_owned(),
             qos_derived: None,
             installation_id: None,
@@ -373,6 +375,20 @@ mod tests {
             "AppSkeleton"
         );
         assert_eq!(value["qos_token"], "CgA=");
+    }
+
+    #[test]
+    fn an_active_session_identifies_with_the_active_token() {
+        let state = IdentifyState {
+            qos: qos::Qos {
+                foregrounded: true,
+                ..qos::Qos::default()
+            },
+            ..IdentifyState::default()
+        };
+        let value = identity().identify(&Token::new("t"), &state);
+        // Field 1 of the client message is `is_active` (`discord_protos.qos_token.v1`).
+        assert_eq!(value["qos_token"], "CgIIAQ==");
     }
 
     #[cfg(windows)]

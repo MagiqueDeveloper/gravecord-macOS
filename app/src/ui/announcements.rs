@@ -5,13 +5,14 @@
 //! is read from the modules and stylesheets named at each place, and the rest is marked as assumed. The harness never
 //! sends a follow or a publish.
 
+use super::tooltip::{Body, Side, Tip};
 use super::{Root, color, icon, modal};
 use crate::net::Request;
 use crate::parity::Parity;
-use dc_state::{Channel, ChannelKind, Id, Message, permissions};
+use dc_state::{Channel, ChannelKind, Id, Message, User, permissions};
 use gpui::{
-    AnyElement, Context, FontWeight, IntoElement, Rgba, SharedString, deferred, div, img,
-    prelude::*, px, rgba,
+    AnyElement, Context, FontWeight, IntoElement, Rgba, SharedString, Window, deferred, div, img,
+    prelude::*, px, rgba, svg,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -85,33 +86,365 @@ struct Target {
 
 pub(super) type StatsMap = HashMap<Id, FollowerStats>;
 
-/// Private text channels deny VIEW_CHANNEL to @everyone. A single role
-/// can grant it back, or carry Administrator. A role with only a server
-/// level VIEW_CHANNEL does not bypass the channel deny (module 891522).
+/// `--radius-sm` of the design system (module 952007): 8px.
+const RADIUS_SM: f32 = 8.;
+/// `em.TpD` (module 652215): default role colour `#99aab5`.
+const DEFAULT_ROLE_COLOR: u32 = 0x99aab5;
+/// `p.yC` (module 488926): permissions that grant access to Server Settings (`canAccessGuildSettings`).
+const GUILD_SETTINGS_ACCESS: u64 = permissions::MANAGE_GUILD
+    | permissions::MANAGE_ROLES
+    | permissions::ADMINISTRATOR
+    | permissions::BAN_MEMBERS
+    | permissions::MANAGE_NICKNAMES
+    | permissions::CREATE_GUILD_EXPRESSIONS
+    | permissions::MANAGE_GUILD_EXPRESSIONS
+    | permissions::MANAGE_WEBHOOKS
+    | permissions::VIEW_AUDIT_LOG
+    | permissions::VIEW_GUILD_ANALYTICS;
+/// `C.M` (module 402655): permissions that grant access to the Members safety page (`canAccessMemberSafetyPage`).
+const MEMBER_SAFETY_ACCESS: u64 = permissions::ADMINISTRATOR
+    | permissions::MANAGE_GUILD
+    | permissions::BAN_MEMBERS
+    | permissions::KICK_MEMBERS
+    | permissions::MODERATE_MEMBERS
+    | permissions::MANAGE_ROLES
+    | permissions::MANAGE_NICKNAMES;
+/// Anchor key for the `+N` access-row overflow button (`342952.js`).
+const ACCESS_OVERFLOW_ANCHOR: &str = "private-access-overflow";
+
+/// `A` in module 891522 `sD`: whether the role chips in the private channel welcome row are clickable buttons
+/// opening Server Settings > Members filtered on that role.
+fn can_open_role_members(guild_perms: u64) -> bool {
+    guild_perms & GUILD_SETTINGS_ACCESS != 0 && guild_perms & MEMBER_SAFETY_ACCESS != 0
+}
+
+/// CSS `color-mix(in oklch, c1 w1, c2 (1 - w1))` for `.role_p3g15p`, `.roleColor_p3g15p` and `.role_ZsHRs7:hover`.
+fn color_mix_oklch(c1: Rgba, w1: f32, c2: Rgba) -> Rgba {
+    fn srgb_to_linear(v: f64) -> f64 {
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    fn linear_to_srgb(v: f64) -> f64 {
+        let v = v.clamp(0., 1.);
+        if v <= 0.0031308 {
+            12.92 * v
+        } else {
+            1.055 * v.powf(1. / 2.4) - 0.055
+        }
+    }
+    fn to_oklch(c: Rgba) -> (f64, f64, Option<f64>) {
+        let r = srgb_to_linear(f64::from(c.r));
+        let g = srgb_to_linear(f64::from(c.g));
+        let b = srgb_to_linear(f64::from(c.b));
+        let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).cbrt();
+        let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).cbrt();
+        let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).cbrt();
+        let big_l = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s;
+        let a = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s;
+        let b_ch = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s;
+        let chroma = a.hypot(b_ch);
+        let hue = (chroma > 1e-6).then(|| b_ch.atan2(a));
+        (big_l, chroma, hue)
+    }
+
+    let w1 = f64::from(w1.clamp(0., 1.));
+    let w2 = 1. - w1;
+    let a1 = f64::from(c1.a) * w1;
+    let a2 = f64::from(c2.a) * w2;
+    let out_a = a1 + a2;
+    if out_a <= 1e-6 {
+        return Rgba {
+            r: 0.,
+            g: 0.,
+            b: 0.,
+            a: 0.,
+        };
+    }
+    let (l1, ch1, h1) = to_oklch(c1);
+    let (l2, ch2, h2) = to_oklch(c2);
+    let big_l = (l1 * a1 + l2 * a2) / out_a;
+    let chroma = (ch1 * a1 + ch2 * a2) / out_a;
+    let hue = match (h1, h2) {
+        (Some(h1), Some(h2)) => {
+            let mut d = h2 - h1;
+            if d > std::f64::consts::PI {
+                d -= std::f64::consts::TAU;
+            } else if d < -std::f64::consts::PI {
+                d += std::f64::consts::TAU;
+            }
+            h1 + w2 * d
+        }
+        (Some(h), None) | (None, Some(h)) => h,
+        (None, None) => 0.,
+    };
+    let a_ch = chroma * hue.cos();
+    let b_ch = chroma * hue.sin();
+    let l = (big_l + 0.3963377774 * a_ch + 0.2158037573 * b_ch).powi(3);
+    let m = (big_l - 0.1055613458 * a_ch - 0.0638541728 * b_ch).powi(3);
+    let s = (big_l - 0.0894841775 * a_ch - 1.2914855480 * b_ch).powi(3);
+    let r = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
+    let g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
+    let b = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s;
+    Rgba {
+        r: linear_to_srgb(r) as f32,
+        g: linear_to_srgb(g) as f32,
+        b: linear_to_srgb(b) as f32,
+        a: out_a.clamp(0., 1.) as f32,
+    }
+}
+
+/// Module 63104 + 7250 `d.j`: picks `--white` or `--primary-630` for the linked-role link glyph by WCAG contrast.
+fn linked_role_icon_color(background: Rgba) -> Rgba {
+    fn luminance(c: Rgba) -> f32 {
+        let lin = |v: f32| {
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+    }
+    fn contrast(a: f32, b: f32) -> f32 {
+        let (hi, lo) = if a > b { (a, b) } else { (b, a) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+    let white = color("--white");
+    let dark = color("--primary-630");
+    let bg = luminance(background);
+    if contrast(bg, luminance(white)) > contrast(bg, luminance(dark)) {
+        white
+    } else {
+        dark
+    }
+}
+
+/// `sv.aH({ forceRoles: { [role]: role }, context: channel })` (module 488926): channel permissions granted to a
+/// synthetic member holding only `@everyone` and `role`.
+fn forced_role_channel_permissions(
+    guild: &dc_state::Guild,
+    overwrites: &[permissions::Overwrite],
+    role: Id,
+) -> u64 {
+    let everyone = guild.role_permissions.get(&guild.id).copied().unwrap_or(0);
+    let own = guild.role_permissions.get(&role).copied().unwrap_or(0);
+    let mut total = everyone | own;
+    if total & permissions::ADMINISTRATOR != 0 {
+        return permissions::ALL;
+    }
+    if let Some(entry) = overwrites
+        .iter()
+        .find(|entry| entry.kind == 0 && entry.id == guild.id)
+    {
+        total = (total & !entry.deny) | entry.allow;
+    }
+    if let Some(entry) = overwrites
+        .iter()
+        .find(|entry| entry.kind == 0 && entry.id == role)
+    {
+        total = (total & !entry.deny) | entry.allow;
+    }
+    total
+}
+
+/// Module 891522 `sD` (`m`): every non-`@everyone` role in the server (including managed bot roles) whose
+/// `forceRoles` channel permissions carry `ADMINISTRATOR` or `VIEW_CHANNEL`, in `getSortedRoles` order
+/// (module 7864: highest position first, lowest id first).
 fn private_role_ids(guild: &dc_state::Guild, overwrites: &[permissions::Overwrite]) -> Vec<Id> {
-    let mut roles = Vec::new();
-    for (&id, &permissions) in &guild.role_permissions {
-        if id != guild.id && permissions & permissions::ADMINISTRATOR != 0 {
-            roles.push(id);
-        }
-    }
-    for entry in overwrites {
-        if entry.kind == 0 && entry.id != guild.id && entry.allow & permissions::VIEW_CHANNEL != 0 {
-            roles.push(entry.id);
-        }
-    }
-    roles.retain(|id| guild.roles.contains_key(id));
+    let mask = permissions::ADMINISTRATOR | permissions::VIEW_CHANNEL;
+    let mut roles: Vec<Id> = guild
+        .roles
+        .keys()
+        .copied()
+        .filter(|&id| id != guild.id)
+        .filter(|&id| forced_role_channel_permissions(guild, overwrites, id) & mask != 0)
+        .collect();
     roles.sort_unstable_by_key(|id| {
         (
             std::cmp::Reverse(guild.role_info.get(id).map_or(0, |role| role.position)),
             *id,
         )
     });
-    roles.dedup();
     roles
 }
 
+/// Candidate user ids that module 891522 `sD` considers for the private channel access row: the server owner first,
+/// then every member overwrite (`type === 1`) in overwrite order, deduplicated.
+pub(super) fn private_access_candidate_ids(
+    guild: &dc_state::Guild,
+    overwrites: &[permissions::Overwrite],
+) -> Vec<Id> {
+    let mut ids = Vec::new();
+    if let Some(owner) = guild.owner_id {
+        ids.push(owner);
+    }
+    for entry in overwrites {
+        if entry.kind == 1 && !ids.contains(&entry.id) {
+            ids.push(entry.id);
+        }
+    }
+    ids
+}
+
+/// `sv.$3({ permission: ADMINISTRATOR, user, context: channel })` (module 488926) for a guild user: the owner
+/// holds Administrator (unless View Server As Role is active for the current account), otherwise any role with
+/// Administrator grants it unless the member is pending screening.
+fn user_is_admin_in_guild(
+    guild: &dc_state::Guild,
+    user_id: Id,
+    member_roles: Option<&[Id]>,
+    member_pending: bool,
+    me: Option<permissions::Me>,
+) -> bool {
+    let is_me = me.is_some_and(|me| me.id == user_id);
+    let mfa_strips = is_me && guild.mfa_level == 1 && me.is_some_and(|me| !me.mfa_enabled);
+    if mfa_strips {
+        return false;
+    }
+    let viewing_roles = is_me && guild.viewing_roles.is_some();
+    if !viewing_roles && guild.owner_id == Some(user_id) {
+        return true;
+    }
+    if member_pending {
+        return false;
+    }
+    let mut perms = guild.role_permissions.get(&guild.id).copied().unwrap_or(0);
+    let roles = if viewing_roles {
+        guild.viewing_roles.as_deref()
+    } else {
+        member_roles
+    };
+    for &role in roles.into_iter().flatten() {
+        perms |= guild.role_permissions.get(&role).copied().unwrap_or(0);
+    }
+    perms & permissions::ADMINISTRATOR != 0
+}
+
+/// Module 891522 `sD` (`g`): loaded candidate users who either hold `ADMINISTRATOR` in the server or have
+/// `VIEW_CHANNEL` allowed in their member overwrite.
+fn private_access_people(
+    guild: &dc_state::Guild,
+    overwrites: &[permissions::Overwrite],
+    stores: &dc_state::Stores,
+) -> Vec<User> {
+    let me = stores.me();
+    let mut out = Vec::new();
+    for id in private_access_candidate_ids(guild, overwrites) {
+        let member = stores.members.get(guild.id, id);
+        let user = stores
+            .users
+            .get(&id)
+            .or_else(|| stores.current_user.as_ref().filter(|u| u.id == id))
+            .or_else(|| member.map(|member| &member.user));
+        let Some(user) = user else {
+            continue;
+        };
+        let member_roles = member.map(|m| m.roles.as_slice()).or_else(|| {
+            me.filter(|me| me.id == id)
+                .map(|_| guild.my_roles.as_slice())
+        });
+        let member_pending = me.is_some_and(|me| me.id == id && guild.my_pending);
+        let is_admin = user_is_admin_in_guild(guild, id, member_roles, member_pending, me);
+        let has_view = overwrites
+            .iter()
+            .any(|entry| entry.kind == 1 && entry.id == id && entry.allow & permissions::VIEW_CHANNEL != 0);
+        if is_admin || has_view {
+            out.push(user.clone());
+        }
+    }
+    out
+}
+
+/// Module 342952 `A` + `891522` `sD`: how the avatars block renders for `people_count` users and whether roles exist.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AccessAvatarLayout {
+    Empty,
+    SingleWithNotice,
+    Stack {
+        visible: usize,
+        overflow: Option<usize>,
+    },
+}
+
+fn access_avatar_layout(people_count: usize, roles_empty: bool) -> AccessAvatarLayout {
+    const MAX_USERS: usize = 5;
+    if people_count == 0 {
+        AccessAvatarLayout::Empty
+    } else if people_count == 1 && roles_empty {
+        AccessAvatarLayout::SingleWithNotice
+    } else if people_count > MAX_USERS {
+        AccessAvatarLayout::Stack {
+            visible: MAX_USERS - 1,
+            overflow: Some(people_count - MAX_USERS + 1),
+        }
+    } else {
+        AccessAvatarLayout::Stack {
+            visible: people_count,
+            overflow: None,
+        }
+    }
+}
+
+/// Module 342952 `N`: `>99` past 99, otherwise `+{count}`.
+fn overflow_count_label(count: usize) -> String {
+    if count > 99 {
+        ">99".to_owned()
+    } else {
+        format!("+{count}")
+    }
+}
+
 impl Root {
+    /// Avatars for loaded private-channel access people (`owner_id` and member overwrites).
+    pub(super) fn request_private_access_avatars(&mut self) {
+        let Some(users) = self.current_guild().and_then(|guild| {
+            let channel = self.current_channel()?;
+            if !self.channel_icon_facts(channel, false).private {
+                return None;
+            }
+            Some(private_access_people(
+                guild,
+                &channel.overwrites,
+                &self.stores,
+            ))
+        }) else {
+            return;
+        };
+        for user in users {
+            let (gkey, gurl) = self.guild_avatar_source(&user);
+            self.request_image(gkey, gurl);
+            let (key, url) = super::avatar_source(&user);
+            self.request_image(key, url);
+        }
+    }
+
+    fn access_avatar_24(&self, user: &User) -> gpui::Div {
+        let picture = self
+            .images
+            .get(&self.guild_avatar_source(user).0)
+            .or_else(|| self.images.get(&super::avatar_source(user).0))
+            .cloned();
+        let face = div()
+            .flex_none()
+            .size(px(24.))
+            .rounded_full()
+            .bg(color("--background-base-lowest"))
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(12.))
+            .line_height(px(16.))
+            .text_color(color("--text-strong"));
+        match picture {
+            Some(image) => face.child(img(image).size(px(24.)).rounded_full()),
+            None => face.child(user.display_name().chars().take(1).collect::<String>()),
+        }
+    }
+
     fn private_channel_access(
         &self,
         guild: &dc_state::Guild,
@@ -119,160 +452,304 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let roles = private_role_ids(guild, &channel.overwrites);
-        let mut people = Vec::new();
-        if let Some(owner) = guild.owner_id {
-            people.push(owner);
-        }
-        for entry in &channel.overwrites {
-            if entry.kind != 1 || Some(entry.id) == guild.owner_id {
-                continue;
-            }
-            if entry.allow & permissions::VIEW_CHANNEL != 0
-                || self
-                    .stores
-                    .members
-                    .get(guild.id, entry.id)
-                    .is_some_and(|member| {
-                        member.roles.iter().any(|role| {
-                            guild
-                                .role_permissions
-                                .get(role)
-                                .is_some_and(|bits| bits & permissions::ADMINISTRATOR != 0)
-                        })
-                    })
-            {
-                people.push(entry.id);
-            }
-        }
-        let mut access = div()
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .gap(px(6.))
-            .mt(px(16.));
-        let alone = people.len() == 1 && roles.is_empty();
-        let mut avatars = div().flex().items_center();
-        let mut count = 0;
-        for &id in &people {
-            let Some(user) = self
-                .stores
-                .users
-                .get(&id)
-                .or_else(|| self.stores.current_user.as_ref().filter(|u| u.id == id))
-                .or_else(|| {
-                    self.stores
-                        .members
-                        .get(guild.id, id)
-                        .map(|member| &member.user)
-                })
-            else {
-                continue;
-            };
-            let picture = self
-                .images
-                .get(&self.guild_avatar_source(user).0)
-                .or_else(|| self.images.get(&super::avatar_source(user).0))
-                .cloned();
-            let face = div()
-                .size(px(24.))
-                .rounded_full()
-                .bg(color("--background-base-lowest"))
-                .overflow_hidden()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(12.))
-                .line_height(px(16.))
-                .text_color(color("--text-strong"));
-            let face = match picture {
-                Some(image) => face.child(img(image).size(px(24.))),
-                None => face.child(user.display_name().chars().take(1).collect::<String>()),
-            };
-            let entry =
-                self.profile_trigger(format!("access-user-{}-{id}", channel.id), id, face, cx);
-            avatars = avatars.child(div().when(count > 0, |el| el.ml(px(-5.))).child(entry));
-            count += 1;
-            if alone {
-                avatars = avatars.child(
+        let people = private_access_people(guild, &channel.overwrites, &self.stores);
+        let guild_perms = self
+            .stores
+            .me()
+            .map_or(0, |me| permissions::guild_permissions(guild, me));
+        let can_open_members = can_open_role_members(guild_perms);
+        let guild_id = guild.id;
+        let channel_id = channel.id;
+
+        // `.members_88IrSD`: flex wrap, margin-top 16px; children carry their own margins.
+        let mut access = div().flex().flex_wrap().mt(px(16.));
+        match access_avatar_layout(people.len(), roles.is_empty()) {
+            AccessAvatarLayout::Empty => {}
+            AccessAvatarLayout::SingleWithNotice => {
+                // Module 891522 `sD`: single user with no roles shows 24px avatar, `singleUserName_88IrSD`
+                // (`margin-inline-start: 8px`, `iw.Ay.getName`), `\xa0`, and muted `rt0ERW` for anybody.
+                let user = &people[0];
+                let name = user.display_name().to_owned();
+                let face = self.access_avatar_24(user);
+                let entry =
+                    self.profile_trigger(format!("access-user-{channel_id}-{}", user.id), user.id, face, cx);
+                access = access.child(
                     div()
-                        .ml(px(6.))
-                        .text_size(px(16.))
-                        .line_height(px(20.))
-                        .text_color(color("--text-default"))
-                        .child(self.guild_display_name(user)),
+                        .flex()
+                        .items_center()
+                        .mr(px(12.))
+                        .mb(px(6.))
+                        .child(entry)
+                        .child(
+                            div()
+                                .ml(px(8.))
+                                .text_size(px(16.))
+                                .line_height(px(20.))
+                                .text_color(color("--text-default"))
+                                .child(name),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(16.))
+                                .line_height(px(20.))
+                                .text_color(color("--text-muted"))
+                                .child(format!("\u{00a0}{}", dc_intl::t("rt0ERW"))),
+                        ),
                 );
-                if self
-                    .stores
-                    .current_user
-                    .as_ref()
-                    .is_some_and(|me| me.id == id)
-                {
+            }
+            AccessAvatarLayout::Stack { visible, overflow } => {
+                // Module 342952 `A` + `.avatars_88IrSD` (`mr 12px`, `mb 6px`) + `.avatar_NbMTpy.size24_NbMTpy`
+                // (`mr -6px`, `isLast_NbMTpy` has `mr 0`).
+                let mut avatars = div().flex().items_center().mr(px(12.)).mb(px(6.));
+                for (index, user) in people.iter().take(visible).enumerate() {
+                    let is_last = index + 1 == visible && overflow.is_none();
+                    let tip_name = self.guild_display_name(user);
+                    let face = self.access_avatar_24(user);
+                    let entry = self.profile_trigger(
+                        format!("access-user-{channel_id}-{}", user.id),
+                        user.id,
+                        face,
+                        cx,
+                    );
+                    let entry = self.with_tip(
+                        format!("access-user-tip-{channel_id}-{}", user.id),
+                        Tip::body(Body::Text(tip_name.into()), Side::Top),
+                        entry,
+                        cx,
+                    );
                     avatars = avatars.child(
                         div()
-                            .ml(px(4.))
-                            .text_size(px(16.))
-                            .line_height(px(20.))
-                            .text_color(color("--text-muted"))
-                            .child(dc_intl::t("rt0ERW")),
+                            .when(!is_last, |el| el.mr(px(-6.)))
+                            .child(entry),
                     );
                 }
-            }
-            if count == 5 {
-                break;
-            }
-        }
-        if count > 0 {
-            if people.len() > 5 && count == 5 {
-                avatars = avatars.child(
-                    div()
-                        .ml(px(4.))
-                        .text_size(px(12.))
-                        .text_color(color("--text-muted"))
-                        .child(format!("+{}", people.len() - 5)),
-                );
-            }
-            access = access.child(avatars);
-        }
-        for id in roles {
-            let tint = guild
-                .role_info
-                .get(&id)
-                .map(|role| role.color)
-                .filter(|c| *c != 0)
-                .unwrap_or(0x99aab5);
-            let rgb = tint << 8;
-            access = access.child(
-                div()
-                    .max_w_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .h(px(26.))
-                    .px(px(7.))
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(rgba(rgb | 0x4d))
-                    .bg(rgba(rgb | 0x22))
-                    .child(
+                if let Some(extra) = overflow {
+                    avatars = avatars.child(
                         div()
-                            .size(px(8.))
-                            .rounded_full()
-                            .flex_none()
-                            .bg(rgba(rgb | 0xff)),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(color("--text-strong"))
+                            .id(ACCESS_OVERFLOW_ANCHOR)
+                            .relative()
+                            .h(px(24.))
+                            .min_w(px(24.))
+                            .px(px(8.))
+                            .rounded(px(16.))
+                            .bg(color("--background-base-lowest"))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
                             .text_size(px(12.))
                             .line_height(px(16.))
                             .font_weight(FontWeight(500.))
-                            .child(guild.roles[&id].clone()),
-                    ),
-            );
+                            .text_color(color("--interactive-text-default"))
+                            .hover(|s| s.text_color(color("--interactive-text-hover")))
+                            .child(self.anchor_probe(ACCESS_OVERFLOW_ANCHOR))
+                            .child(overflow_count_label(extra))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                if this.access_overflow == Some(channel_id) {
+                                    this.access_overflow = None;
+                                } else {
+                                    this.access_overflow = Some(channel_id);
+                                    this.request_private_access_avatars();
+                                }
+                                cx.notify();
+                            })),
+                    );
+                }
+                access = access.child(avatars);
+            }
+        }
+
+        let bg_base_low = color("--background-base-low");
+        let border_subtle = color("--border-subtle");
+        let border_muted = color("--border-muted");
+        let last_role = roles.len().saturating_sub(1);
+        for (index, id) in roles.into_iter().enumerate() {
+            let info = guild.role_info.get(&id).copied().unwrap_or_default();
+            let tint = if info.color != 0 {
+                info.color
+            } else {
+                DEFAULT_ROLE_COLOR
+            };
+            let role_rgba = rgba((tint << 8) | 0xff);
+            let chip_bg = color_mix_oklch(role_rgba, 0.10, bg_base_low);
+            let chip_hover_bg = color_mix_oklch(role_rgba, 0.30, bg_base_low);
+            let chip_border = color_mix_oklch(role_rgba, 0.20, border_subtle);
+            let dot_border = color_mix_oklch(role_rgba, 0.20, border_muted);
+            let leading: AnyElement = if info.guild_connection {
+                // Module 63104 `sx.A` at `size = 12`: 12px role-coloured disc with a 9px contrast-picked LinkIcon.
+                div()
+                    .size(px(12.))
+                    .rounded_full()
+                    .flex_none()
+                    .mr(px(4.))
+                    .bg(role_rgba)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        svg()
+                            .path("icons/share_link.svg")
+                            .size(px(9.))
+                            .text_color(linked_role_icon_color(role_rgba)),
+                    )
+                    .into_any_element()
+            } else {
+                // `.roleColor_p3g15p`: 8px circle with 1px border (20% over `--border-muted`) and 4px trailing margin.
+                div()
+                    .size(px(8.))
+                    .rounded_full()
+                    .flex_none()
+                    .mr(px(4.))
+                    .bg(role_rgba)
+                    .border_1()
+                    .border_color(dot_border)
+                    .into_any_element()
+            };
+            let is_last = index == last_role;
+            let margin_right = if is_last { 12. } else { 6. };
+            // `.role_p3g15p`: 4px 8px padding inside 1px border, `--radius-sm`, `--interactive-text-active`, 12/16.
+            let chip = div()
+                .max_w_full()
+                .flex()
+                .items_center()
+                .py(px(4.))
+                .px(px(8.))
+                .rounded(px(RADIUS_SM))
+                .border_1()
+                .border_color(chip_border)
+                .bg(chip_bg)
+                .child(leading)
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(color("--interactive-text-active"))
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .child(guild.roles[&id].clone()),
+                );
+            if can_open_members {
+                // Module 891522 `sN` + `.button_ZsHRs7` / `.role_ZsHRs7:hover`.
+                access = access.child(
+                    chip.id(SharedString::from(format!("access-role-{channel_id}-{id}")))
+                        .mr(px(margin_right))
+                        .mb(px(6.))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(chip_hover_bg))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_server_settings_members_role(guild_id, id, cx);
+                        })),
+                );
+            } else {
+                access = access.child(chip.mr(px(margin_right)).mb(px(6.)));
+            }
         }
         access.into_any_element()
+    }
+
+    /// Module 342952 `A` overflow popout (`.popoutWrapper_NbMTpy` / `.scroller_NbMTpy`, rows from module 538451):
+    /// lists every person who can access the private channel when the `+N` button is clicked.
+    pub(super) fn private_access_overflow_popout(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let open_channel = self.access_overflow?;
+        let channel = self.current_channel().filter(|c| c.id == open_channel)?;
+        let guild = self.current_guild()?;
+        let people = private_access_people(guild, &channel.overwrites, &self.stores);
+        if people.is_empty() {
+            return None;
+        }
+        let anchor = self
+            .tip_anchors
+            .borrow()
+            .get(&SharedString::from(ACCESS_OVERFLOW_ANCHOR))
+            .copied();
+        let viewport = window.viewport_size();
+        let vw = f32::from(viewport.width);
+        let vh = f32::from(viewport.height);
+        let max_h = (vh * 0.4).clamp(120., 400.);
+        let width = 200.;
+        let (left, top) = match anchor {
+            Some(bounds) => {
+                let x = (f32::from(bounds.origin.x) - 30.).clamp(8., (vw - width - 8.).max(8.));
+                let below = f32::from(bounds.origin.y + bounds.size.height) + 4.;
+                let y = if below + max_h > vh - 8. {
+                    (f32::from(bounds.origin.y) - max_h - 4.).max(8.)
+                } else {
+                    below
+                };
+                (x, y)
+            }
+            None => (16., 120.),
+        };
+        let list = div()
+            .id("private-access-overflow-list")
+            .occlude()
+            .w(px(width))
+            .max_h(px(max_h))
+            .overflow_y_scroll()
+            .rounded(px(4.))
+            .bg(color("--background-surface-high"))
+            .border_1()
+            .border_color(color("--border-subtle"))
+            .shadow(vec![super::shadow_high()])
+            .px(px(16.))
+            .py(px(8.))
+            .flex()
+            .flex_col()
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .children(people.into_iter().enumerate().map(|(index, user)| {
+                let uid = user.id;
+                let name = self.guild_display_name(&user);
+                let face = self.access_avatar_24(&user);
+                let row = div()
+                    .mx(px(-8.))
+                    .my(px(2.))
+                    .px(px(8.))
+                    .py(px(4.))
+                    .rounded(px(4.))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(color("--background-mod-subtle")))
+                    .child(face)
+                    .child(
+                        div()
+                            .ml(px(8.))
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(14.))
+                            .line_height(px(18.))
+                            .font_weight(FontWeight(600.))
+                            .text_color(color("--text-default"))
+                            .child(name),
+                    );
+                self.profile_trigger(
+                    format!("access-overflow-user-{open_channel}-{uid}-{index}"),
+                    uid,
+                    row,
+                    cx,
+                )
+            }));
+        Some(
+            deferred(
+                div()
+                    .id("private-access-overflow-layer")
+                    .occlude()
+                    .absolute()
+                    .inset_0()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.access_overflow = None;
+                        cx.notify();
+                    }))
+                    .child(div().absolute().left(px(left)).top(px(top)).child(list)),
+            )
+            .with_priority(2)
+            .into_any_element(),
+        )
     }
 }
 
@@ -1370,7 +1847,7 @@ mod tests {
 
     #[test]
     fn private_welcome_lists_channel_grants_and_admins_once_in_role_order() {
-        use permissions::{ADMINISTRATOR, VIEW_CHANNEL, Overwrite};
+        use permissions::{ADMINISTRATOR, Overwrite, VIEW_CHANNEL};
         let mut guild = dc_state::Guild {
             id: 1,
             ..Default::default()
@@ -1401,6 +1878,354 @@ mod tests {
         ];
         assert_eq!(private_role_ids(&guild, &overwrites), [4, 2]);
         assert_eq!(private_role_ids(&guild, &overwrites[..1]), [2]);
+    }
+
+    #[test]
+    fn private_roles_include_managed_and_follow_force_roles_overwrite_rules() {
+        use permissions::{ADMINISTRATOR, Overwrite, VIEW_CHANNEL};
+        let mut guild = dc_state::Guild {
+            id: 10,
+            ..Default::default()
+        };
+        for (id, name) in [
+            (10, "@everyone"),
+            (20, "AdminBot"),
+            (21, "ServerViewOnly"),
+            (22, "DeniedInChannel"),
+            (23, "AllowedInChannel"),
+        ] {
+            guild.roles.insert(id, name.to_owned());
+        }
+        guild.role_permissions.insert(10, 0);
+        guild.role_permissions.insert(20, ADMINISTRATOR);
+        guild.role_info.entry(20).or_default().managed = true;
+        guild.role_info.entry(20).or_default().position = 5;
+        guild.role_permissions.insert(21, VIEW_CHANNEL);
+        guild.role_info.entry(21).or_default().position = 4;
+        guild.role_permissions.insert(22, VIEW_CHANNEL);
+        guild.role_info.entry(22).or_default().position = 3;
+        guild.role_info.entry(23).or_default().position = 2;
+
+        // Private via @everyone channel deny: ServerViewOnly is excluded, managed AdminBot + AllowedInChannel stay.
+        let with_everyone_deny = [
+            Overwrite {
+                id: 10,
+                kind: 0,
+                allow: 0,
+                deny: VIEW_CHANNEL,
+            },
+            Overwrite {
+                id: 22,
+                kind: 0,
+                allow: 0,
+                deny: VIEW_CHANNEL,
+            },
+            Overwrite {
+                id: 23,
+                kind: 0,
+                allow: VIEW_CHANNEL,
+                deny: 0,
+            },
+        ];
+        assert_eq!(private_role_ids(&guild, &with_everyone_deny), [20, 23]);
+
+        // Private via @everyone lacking server-level VIEW_CHANNEL (no @everyone channel deny):
+        // ServerViewOnly keeps its server-level VIEW_CHANNEL, while DeniedInChannel is explicitly denied.
+        let without_everyone_deny = [
+            Overwrite {
+                id: 22,
+                kind: 0,
+                allow: 0,
+                deny: VIEW_CHANNEL,
+            },
+            Overwrite {
+                id: 23,
+                kind: 0,
+                allow: VIEW_CHANNEL,
+                deny: 0,
+            },
+        ];
+        assert_eq!(
+            private_role_ids(&guild, &without_everyone_deny),
+            [20, 21, 23]
+        );
+    }
+
+    #[test]
+    fn private_people_lists_owner_member_overwrites_and_admin_overwrites() {
+        use permissions::{ADMINISTRATOR, Overwrite, VIEW_CHANNEL};
+        let mut stores = dc_state::Stores::default();
+        stores.dispatch(
+            "READY",
+            &json!({
+                "user": {"id": "100", "username": "viewer"},
+                "guilds": [{
+                    "id": "1",
+                    "properties": {
+                        "id": "1",
+                        "name": "srv",
+                        "owner_id": "200"
+                    },
+                    "roles": [
+                        {"id": "1", "name": "@everyone", "permissions": "0", "position": 0},
+                        {"id": "2", "name": "Admin", "permissions": ADMINISTRATOR.to_string(), "position": 5}
+                    ],
+                    "channels": []
+                }]
+            }),
+        );
+        let overwrites = [
+            Overwrite {
+                id: 1,
+                kind: 0,
+                allow: 0,
+                deny: VIEW_CHANNEL,
+            },
+            Overwrite {
+                id: 201,
+                kind: 1,
+                allow: VIEW_CHANNEL,
+                deny: 0,
+            },
+            Overwrite {
+                id: 202,
+                kind: 1,
+                allow: 0,
+                deny: VIEW_CHANNEL,
+            },
+            Overwrite {
+                id: 203,
+                kind: 1,
+                allow: 0,
+                deny: 0,
+            },
+        ];
+        let guild = stores.guild(1).unwrap().clone();
+
+        // Owner 200 and member overwrites 201..203 are all candidates so unloaded ones are requested.
+        assert_eq!(
+            private_access_candidate_ids(&guild, &overwrites),
+            [200, 201, 202, 203]
+        );
+        // Before any user loads, none appear yet.
+        assert!(private_access_people(&guild, &overwrites, &stores).is_empty());
+
+        // Once GUILD_MEMBERS_CHUNK delivers them:
+        // - 200 (owner) is included
+        // - 201 (VIEW_CHANNEL allow) is included
+        // - 202 (deny only, non-admin) is excluded
+        // - 203 (allow 0, holds Admin role 2) is included
+        stores.dispatch(
+            "GUILD_MEMBERS_CHUNK",
+            &json!({
+                "guild_id": "1",
+                "members": [
+                    {"user": {"id": "200", "username": "owner"}, "roles": []},
+                    {"user": {"id": "201", "username": "allowed"}, "roles": []},
+                    {"user": {"id": "202", "username": "denied"}, "roles": []},
+                    {"user": {"id": "203", "username": "admin_overwritten"}, "roles": ["2"]}
+                ]
+            }),
+        );
+        let ids: Vec<Id> = private_access_people(&guild, &overwrites, &stores)
+            .into_iter()
+            .map(|u| u.id)
+            .collect();
+        assert_eq!(ids, [200, 201, 203]);
+    }
+
+    #[test]
+    fn access_avatar_layout_matches_342952_and_891522() {
+        assert_eq!(access_avatar_layout(0, true), AccessAvatarLayout::Empty);
+        // Single person with no roles shows name + rt0ERW for anybody.
+        assert_eq!(
+            access_avatar_layout(1, true),
+            AccessAvatarLayout::SingleWithNotice
+        );
+        // With at least one role, a single person renders in the avatar stack instead.
+        assert_eq!(
+            access_avatar_layout(1, false),
+            AccessAvatarLayout::Stack {
+                visible: 1,
+                overflow: None,
+            }
+        );
+        assert_eq!(
+            access_avatar_layout(5, true),
+            AccessAvatarLayout::Stack {
+                visible: 5,
+                overflow: None,
+            }
+        );
+        // More than 5 people: 4 avatars + "+N" where N = count - 5 + 1.
+        assert_eq!(
+            access_avatar_layout(6, true),
+            AccessAvatarLayout::Stack {
+                visible: 4,
+                overflow: Some(2),
+            }
+        );
+        assert_eq!(overflow_count_label(2), "+2");
+        assert_eq!(overflow_count_label(99), "+99");
+        assert_eq!(overflow_count_label(100), ">99");
+    }
+
+    #[test]
+    fn role_chip_members_button_requires_both_guild_settings_and_member_safety_access() {
+        assert!(can_open_role_members(permissions::ADMINISTRATOR));
+        assert!(can_open_role_members(permissions::MANAGE_GUILD));
+        assert!(can_open_role_members(permissions::MANAGE_ROLES));
+        assert!(can_open_role_members(permissions::BAN_MEMBERS));
+        assert!(can_open_role_members(permissions::MANAGE_NICKNAMES));
+        // KICK_MEMBERS / MODERATE_MEMBERS grant Member Safety alone, not Guild Settings.
+        assert!(!can_open_role_members(permissions::KICK_MEMBERS));
+        assert!(!can_open_role_members(permissions::MODERATE_MEMBERS));
+        // VIEW_AUDIT_LOG grants Guild Settings alone, not Member Safety.
+        assert!(!can_open_role_members(permissions::VIEW_AUDIT_LOG));
+        // Together they grant both.
+        assert!(can_open_role_members(
+            permissions::KICK_MEMBERS | permissions::VIEW_AUDIT_LOG
+        ));
+        assert!(!can_open_role_members(permissions::VIEW_CHANNEL));
+    }
+
+    #[test]
+    fn oklch_mix_and_linked_role_contrast_behave_as_expected() {
+        let base = rgba(0x1a1a1eff);
+        let red = rgba(0xe74c3cff);
+        let at_0 = color_mix_oklch(red, 0., base);
+        assert!((at_0.r - base.r).abs() < 0.01 && (at_0.b - base.b).abs() < 0.01);
+        let at_10 = color_mix_oklch(red, 0.10, base);
+        let at_30 = color_mix_oklch(red, 0.30, base);
+        assert!(at_10.r > base.r && at_30.r > at_10.r);
+
+        // Dark background picks light link icon; white background picks dark link icon.
+        let on_dark = linked_role_icon_color(rgba(0x111214ff));
+        let on_light = linked_role_icon_color(rgba(0xffffffff));
+        assert!(on_dark.r > 0.8 && on_light.r < 0.5);
+    }
+
+    #[test]
+    fn rounded_full_avatar_holders_round_their_inner_img_elements() {
+        // GPUI clips `overflow_hidden()` to a rectangle, so an `img(...)` filling a `.rounded_full()`
+        // holder must carry `.rounded_full()` on the `img` itself (otherwise corners paint square).
+        let mut unrounded = img("icons/share_link.svg").size(px(24.));
+        assert!(unrounded.style().corner_radii.top_left.is_none());
+        let mut rounded = img("icons/share_link.svg").size(px(24.)).rounded_full();
+        assert!(rounded.style().corner_radii.top_left.is_some());
+
+        // Regression guard over the audited `rounded_full()` avatar/icon sites.
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let checked_files = [
+            "src/ui/announcements.rs",
+            "src/ui/automod_alert.rs",
+            "src/ui/stage.rs",
+            "src/ui/voice_message.rs",
+            "src/ui/server_onboarding.rs",
+            "src/ui/server_safety_community.rs",
+            "src/ui/components.rs",
+            "src/ui/game_announcements.rs",
+            "src/ui/active_now.rs",
+            "src/ui/chat_notices.rs",
+            "src/ui/friends_popout.rs",
+            "src/ui/gift_ready.rs",
+            "src/ui/nitro.rs",
+            "src/ui/nitro_purchase.rs",
+            "src/ui/voice_view.rs",
+            "src/ui/settings/connection_card.rs",
+            "src/ui/plugin_hooks/server_info.rs",
+            "src/ui/plugin_hooks/userpfp.rs",
+        ];
+        for rel in checked_files {
+            let text = std::fs::read_to_string(manifest_dir.join(rel))
+                .unwrap_or_else(|e| panic!("read {rel}: {e}"));
+            let lines: Vec<&str> = text
+                .lines()
+                .take_while(|line| line.trim() != "mod tests {")
+                .collect();
+            for (idx, line) in lines.iter().enumerate() {
+                if !line.contains(".rounded_full()") {
+                    continue;
+                }
+                // Only inspect holders that pair `.rounded_full()` with `.overflow_hidden()` in the next few lines.
+                let window_end = (idx + 18).min(lines.len());
+                let block = lines[idx..window_end].join("\n");
+                if !block.contains(".overflow_hidden()") {
+                    continue;
+                }
+                let Some(img_rel) = block.find("img(") else {
+                    continue;
+                };
+                // Skip if the `img(` belongs to a later sibling block after the holder closes.
+                let before_img = &block[..img_rel];
+                if before_img.contains("disconnected_background")
+                    || before_img.contains(".absolute()\n")
+                        && !before_img.contains(".size_full()")
+                        && block[img_rel..].contains("side * 1.2")
+                {
+                    continue;
+                }
+                fn img_chain(s: &str) -> &str {
+                    let bytes = s.as_bytes();
+                    let consume_parens = |i: &mut usize| -> bool {
+                        if *i >= bytes.len() || bytes[*i] != b'(' {
+                            return false;
+                        }
+                        let mut depth = 0usize;
+                        while *i < bytes.len() {
+                            match bytes[*i] {
+                                b'(' => depth += 1,
+                                b')' => {
+                                    depth -= 1;
+                                    *i += 1;
+                                    if depth == 0 {
+                                        return true;
+                                    }
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                            *i += 1;
+                        }
+                        false
+                    };
+                    let mut i = 0;
+                    while i < bytes.len() && bytes[i] != b'(' {
+                        i += 1;
+                    }
+                    if !consume_parens(&mut i) {
+                        return s;
+                    }
+                    loop {
+                        let saved = i;
+                        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                            i += 1;
+                        }
+                        if i >= bytes.len() || bytes[i] != b'.' {
+                            return &s[..saved];
+                        }
+                        i += 1;
+                        while i < bytes.len()
+                            && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+                        {
+                            i += 1;
+                        }
+                        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                            i += 1;
+                        }
+                        if !consume_parens(&mut i) {
+                            return &s[..saved];
+                        }
+                    }
+                }
+                let img_expr = img_chain(&block[img_rel..]);
+                assert!(
+                    img_expr.contains(".rounded_full()"),
+                    "{rel}:{}: `img(...)` inside `.rounded_full().overflow_hidden()` holder lacks `.rounded_full()`: {img_expr}",
+                    idx + 1
+                );
+            }
+        }
     }
 
     #[test]

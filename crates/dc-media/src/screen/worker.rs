@@ -1037,6 +1037,13 @@ fn run(
     started: &mpsc::SyncSender<Result<()>>,
 ) -> Result<()> {
     let _unthrottled = crate::throttle::Guard::acquire();
+    tracing::debug!(
+        source = source_kind(settings.source),
+        width = settings.width,
+        height = settings.height,
+        fps = settings.fps,
+        "screen capture worker starting"
+    );
     #[cfg(any(windows, target_os = "linux"))]
     let (frames_send, frames) = mpsc::sync_channel::<Frame>(1);
     #[cfg(any(windows, target_os = "linux"))]
@@ -1288,6 +1295,14 @@ fn run(
             "screen capture started"
         );
     }
+    #[cfg(not(windows))]
+    tracing::info!(
+        source = source_kind(settings.source),
+        width = settings.width,
+        height = settings.height,
+        fps = settings.fps,
+        "screen capture started"
+    );
     let _ = started.try_send(Ok(()));
 
     let mut last_encoded = Instant::now();
@@ -1298,6 +1313,7 @@ fn run(
     let mut initial_preview_attempts: u8 = 0;
     let mut keyframe_wait: Option<Instant> = None;
     let mut stats = ShareStats::new();
+    let mut trace = WorkerTrace::default();
     let mut last_at: Option<Duration> = None;
     let mut last_out: Option<Duration> = None;
     #[cfg(any(windows, target_os = "linux"))]
@@ -1318,6 +1334,11 @@ fn run(
     let mut stale_taken = 0u32;
     #[cfg(windows)]
     let mut wgc_silent = super::capture::WgcSilentTimer::default();
+    #[cfg(windows)]
+    let mut black_watch =
+        super::black_frame::BlackFrameWatch::new(settings.source, capture.method());
+    #[cfg(windows)]
+    let mut black_probe: Option<mpsc::Receiver<super::black_frame::ProbeOutcome>> = None;
     let mut window = WindowDrop::default();
 
     while !state.stop.load(Ordering::Acquire) {
@@ -1402,6 +1423,180 @@ fn run(
                 ));
             }
         }
+        #[cfg(windows)]
+        if let Some(frame) = fresh.as_ref()
+            && let Some(gpu) = frame.gpu.as_ref()
+            && !super::capture::gpu_frame_belongs_to_capture(gpu.capture_id, capture.id())
+        {
+            // Stale GPU frame from a torn-down capture device: drop before touching `last_frame`, sampler, or encoder.
+            continue;
+        }
+        #[cfg(windows)]
+        if black_watch.is_active() {
+            let now = Instant::now();
+            if let Some(class) = capture.poll_gpu_black_sample() {
+                black_watch.record_sample(class, now);
+            }
+            if let Some(frame) = fresh.as_ref()
+                && black_watch.should_sample(now)
+            {
+                if let Some(gpu) = frame.gpu.as_ref() {
+                    if capture.queue_gpu_black_sample(gpu, frame.width, frame.height) {
+                        black_watch.mark_sample_started(now);
+                    }
+                } else {
+                    let class = super::black_frame::classify_bgra(
+                        &frame.data,
+                        frame.width,
+                        frame.height,
+                    );
+                    black_watch.mark_sample_started(now);
+                    black_watch.record_sample(class, now);
+                }
+            }
+            if !black_watch.is_active() {
+                capture.clear_black_sample();
+                black_probe = None;
+            } else {
+                let held_now = state.held.load(Ordering::Acquire);
+                let alive = capture.is_source_alive();
+                let hidden = capture.is_source_hidden();
+                let probe_done = match black_probe.as_ref().map(mpsc::Receiver::try_recv) {
+                    Some(Ok(outcome)) => {
+                        black_probe = None;
+                        Some(outcome)
+                    }
+                    Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                        black_probe = None;
+                        Some(super::black_frame::ProbeOutcome::Unavailable)
+                    }
+                    Some(Err(mpsc::TryRecvError::Empty)) | None => None,
+                };
+                if let Some(outcome) = probe_done {
+                    match black_watch.finish_probe(outcome, alive, hidden, held_now) {
+                        super::black_frame::ProbeDecision::Switch {
+                            attempt,
+                            sub_method,
+                        } => {
+                            drop(fresh);
+                            ready.store(false, Ordering::Release);
+                            if gpu_mode {
+                                gpu_mode = false;
+                                gpu_active.store(false, Ordering::Release);
+                                capture.set_gpu_output(None);
+                            }
+                            encoder = None;
+                            last_frame = None;
+                            capture.stop_delivery();
+                            handoff.drain(&frames);
+                            capture.replace_with_fallback(
+                                super::capture::StartParams {
+                                    source: settings.source,
+                                    cursor: settings.cursor,
+                                    fps: settings.fps,
+                                    policy,
+                                },
+                                super::black_frame::FALLBACK_REASON,
+                                &state.stop,
+                                make_want(),
+                                make_deliver(),
+                                on_closed,
+                            )?;
+                            state.capture_method.store(
+                                capture_method_to_u8(capture.method()),
+                                Ordering::Release,
+                            );
+                            state
+                                .hdr_capable
+                                .store(capture.hdr_capable(), Ordering::Release);
+                            state.keyframe.store(true, Ordering::Release);
+                            stale_taken = 0;
+                            last_fresh = Instant::now();
+                            wgc_silent.reset();
+                            black_watch.disarm();
+                            tracing::info!(
+                                source = "window",
+                                outcome = "switched",
+                                to = ?capture.method(),
+                                probe = sub_method,
+                                reason = super::black_frame::FALLBACK_REASON,
+                                attempt,
+                                "WGC black-frame fallback outcome"
+                            );
+                            ready.store(true, Ordering::Release);
+                            continue;
+                        }
+                        super::black_frame::ProbeDecision::StayWgc {
+                            attempt,
+                            remaining_probes,
+                        } => {
+                            tracing::info!(
+                                source = "window",
+                                outcome = "stayed_wgc",
+                                probe = outcome.label(),
+                                attempt,
+                                remaining_probes,
+                                "WGC black-frame fallback outcome"
+                            );
+                            if !black_watch.is_active() {
+                                capture.clear_black_sample();
+                            }
+                        }
+                        super::black_frame::ProbeDecision::Ignore => {}
+                    }
+                }
+                if let super::black_frame::WatchAction::Probe {
+                    attempt,
+                    black_ms,
+                    samples,
+                    last_class,
+                } = black_watch.tick(now, alive, hidden, held_now)
+                {
+                    if attempt == 1 {
+                        tracing::info!(
+                            source = "window",
+                            black_ms,
+                            samples,
+                            kind = last_class.label(),
+                            "WGC window picture stayed black; probing fallback"
+                        );
+                    } else {
+                        tracing::debug!(
+                            source = "window",
+                            attempt,
+                            black_ms,
+                            samples,
+                            kind = last_class.label(),
+                            "WGC window picture still black; retrying fallback probe"
+                        );
+                    }
+                    black_probe = capture.start_window_fallback_probe(policy, &state.stop);
+                    if black_probe.is_none()
+                        && let super::black_frame::ProbeDecision::StayWgc {
+                            attempt,
+                            remaining_probes,
+                        } = black_watch.finish_probe(
+                            super::black_frame::ProbeOutcome::Unavailable,
+                            alive,
+                            hidden,
+                            held_now,
+                        )
+                    {
+                        tracing::info!(
+                            source = "window",
+                            outcome = "stayed_wgc",
+                            probe = "unavailable",
+                            attempt,
+                            remaining_probes,
+                            "WGC black-frame fallback outcome"
+                        );
+                        if !black_watch.is_active() {
+                            capture.clear_black_sample();
+                        }
+                    }
+                }
+            }
+        }
         let mut publish = |frame| {
             if epoch == state.frame_epoch() {
                 video(epoch, frame);
@@ -1411,12 +1606,12 @@ fn run(
         let captured_at = fresh.as_ref().map_or_else(Instant::now, |frame| frame.at);
         let frame = match fresh {
             Some(frame) => {
-                #[cfg(windows)]
-                if let Some(gpu) = frame.gpu.as_ref()
-                    && !super::capture::gpu_frame_belongs_to_capture(gpu.capture_id, capture.id())
-                {
-                    // Stale GPU frame from a torn-down capture device: drop before touching `last_frame` or encoder.
-                    continue;
+                if trace.record_first_frame() {
+                    tracing::info!(
+                        width = frame.width,
+                        height = frame.height,
+                        "screen capture first frame received"
+                    );
                 }
                 keyframe_wait = None;
                 last_fresh = Instant::now();
@@ -1539,6 +1734,8 @@ fn run(
                         stale_taken = 0;
                         last_fresh = Instant::now();
                         wgc_silent.reset();
+                        black_watch.disarm();
+                        black_probe = None;
                         ready.store(true, Ordering::Release);
                         continue;
                     }
@@ -1596,6 +1793,8 @@ fn run(
                                         stale_taken = 0;
                                         last_fresh = Instant::now();
                                         wgc_silent.reset();
+                                        black_watch.disarm();
+                                        black_probe = None;
                                         ready.store(true, Ordering::Release);
                                         continue;
                                     }
@@ -2186,14 +2385,68 @@ fn run(
             );
             if local_nv12_ready && let Some(sink) = local {
                 publish_local(&sink, settings.width, settings.height, local_chroma, &yuv);
+                note_local_preview(
+                    &mut trace,
+                    LocalPreviewOutcome::Delivered,
+                    settings.width,
+                    settings.height,
+                );
+            } else if !local_wanted {
+                note_local_preview(
+                    &mut trace,
+                    LocalPreviewOutcome::Disabled,
+                    settings.width,
+                    settings.height,
+                );
+            } else if local.is_none() {
+                note_local_preview(
+                    &mut trace,
+                    LocalPreviewOutcome::NoConsumer,
+                    settings.width,
+                    settings.height,
+                );
             }
         } else if let Some(sink) = local {
             state.local_bt709.store(false, Ordering::Release);
             publish_local(&sink, settings.width, settings.height, local_chroma, &yuv);
+            note_local_preview(
+                &mut trace,
+                LocalPreviewOutcome::Delivered,
+                settings.width,
+                settings.height,
+            );
+        } else {
+            note_local_preview(
+                &mut trace,
+                if local_wanted {
+                    LocalPreviewOutcome::NoConsumer
+                } else {
+                    LocalPreviewOutcome::Disabled
+                },
+                settings.width,
+                settings.height,
+            );
         }
         #[cfg(not(windows))]
         if let Some(sink) = local {
             publish_local(&sink, settings.width, settings.height, local_chroma, &yuv);
+            note_local_preview(
+                &mut trace,
+                LocalPreviewOutcome::Delivered,
+                settings.width,
+                settings.height,
+            );
+        } else {
+            note_local_preview(
+                &mut trace,
+                if local_wanted {
+                    LocalPreviewOutcome::NoConsumer
+                } else {
+                    LocalPreviewOutcome::Disabled
+                },
+                settings.width,
+                settings.height,
+            );
         }
         if preview_due {
             let mut produced_preview = false;
@@ -2618,6 +2871,60 @@ pub(super) fn thumbnail(
         max_width,
         max_height,
     )
+}
+
+/// Outcome of attempting to hand a worker frame to the owner's local preview tile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LocalPreviewOutcome {
+    Delivered,
+    NoConsumer,
+    Disabled,
+}
+
+/// One-shot diagnostic latches for a single [`Worker`] run.
+#[derive(Default)]
+struct WorkerTrace {
+    first_frame: bool,
+    local_delivered: bool,
+    local_no_consumer: bool,
+    local_disabled: bool,
+}
+
+impl WorkerTrace {
+    fn record_first_frame(&mut self) -> bool {
+        !std::mem::replace(&mut self.first_frame, true)
+    }
+
+    fn record_local(&mut self, outcome: LocalPreviewOutcome) -> bool {
+        let slot = match outcome {
+            LocalPreviewOutcome::Delivered => &mut self.local_delivered,
+            LocalPreviewOutcome::NoConsumer => &mut self.local_no_consumer,
+            LocalPreviewOutcome::Disabled => &mut self.local_disabled,
+        };
+        !std::mem::replace(slot, true)
+    }
+}
+
+fn note_local_preview(
+    trace: &mut WorkerTrace,
+    outcome: LocalPreviewOutcome,
+    width: u32,
+    height: u32,
+) {
+    if !trace.record_local(outcome) {
+        return;
+    }
+    match outcome {
+        LocalPreviewOutcome::Delivered => {
+            tracing::info!(width, height, "screen share first local preview delivered");
+        }
+        LocalPreviewOutcome::NoConsumer => {
+            tracing::debug!("screen share local preview skipped: no consumer");
+        }
+        LocalPreviewOutcome::Disabled => {
+            tracing::debug!("screen share local preview skipped: disabled");
+        }
+    }
 }
 
 fn publish_local(sink: &LocalSink, width: u32, height: u32, chroma: Chroma, planes: &[u8]) {
@@ -3818,5 +4125,155 @@ mod tests {
                 "expected solid opaque black RGBA thumbnail"
             );
         });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_wgc_window_delivering_black_and_cursor_switches_when_fallback_is_non_black() {
+        use super::super::capture::CapturePolicy;
+        use super::super::duplication::Method;
+        use super::super::gdi;
+        use super::super::{Resolution, Source, SourceId};
+        use windows::Win32::UI::WindowsAndMessaging::WS_EX_NOACTIVATE;
+
+        gdi::tests::on_hidden_desktop(|| {
+            let host = gdi::tests::PumpedWindowHost::spawn(vec![gdi::tests::TestWindowSpec {
+                x: 40,
+                y: 40,
+                w: 160,
+                h: 120,
+                rgb: (20, 200, 80),
+                ex_style: WS_EX_NOACTIVATE,
+            }]);
+            let source = Source {
+                id: SourceId::Window(host.hwnds[0].0 as usize as u64),
+                name: "Black+cursor WGC test".into(),
+                width: 160,
+                height: 120,
+                refresh_hz: 60,
+                icon: None,
+            };
+            let settings = Settings::unlocked(&source, Resolution::P480, 5, true, false).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let policy = CapturePolicy {
+                fail_duplication: true,
+                simulate_wgc_black_cursor: true,
+                ..CapturePolicy::default()
+            };
+            let encoded_count = Arc::new(AtomicU64::new(0));
+            let seen = Arc::clone(&encoded_count);
+            let worker = Worker::start_with_policy(
+                settings,
+                stop,
+                policy,
+                move |frame| {
+                    if !frame.data.is_empty() {
+                        seen.fetch_add(1, Ordering::AcqRel);
+                    }
+                },
+                |_| {},
+            )
+            .expect("worker starts in simulated WGC");
+
+            assert_eq!(worker.capture_method(), Method::GraphicsCapture);
+            // Frames ARE arriving (moving cursor on black), so `wgc_no_frame_timeout` would never fire.
+            std::thread::sleep(Duration::from_secs(2));
+            assert_eq!(worker.capture_method(), Method::GraphicsCapture);
+            assert!(
+                worker.captured() >= 5,
+                "expected continuous black+cursor frames before 5 s, got {}",
+                worker.captured()
+            );
+
+            // After 5 s of continuous black+cursor frames, probing finds the real green window and switches.
+            let deadline = Instant::now() + Duration::from_secs(6);
+            while worker.capture_method() != Method::WindowFallback && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert_eq!(worker.capture_method(), Method::WindowFallback);
+            let before_fallback = encoded_count.load(Ordering::Acquire);
+            let enc_deadline = Instant::now() + Duration::from_secs(3);
+            while encoded_count.load(Ordering::Acquire) <= before_fallback
+                && Instant::now() < enc_deadline
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(encoded_count.load(Ordering::Acquire) > before_fallback);
+            assert!(!worker.finished());
+            assert_eq!(worker.error(), None);
+            drop(worker);
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_wgc_window_that_is_genuinely_black_stays_on_wgc_past_five_seconds() {
+        use super::super::capture::CapturePolicy;
+        use super::super::duplication::Method;
+        use super::super::gdi;
+        use super::super::{Resolution, Source, SourceId};
+        use windows::Win32::UI::WindowsAndMessaging::WS_EX_NOACTIVATE;
+
+        gdi::tests::on_hidden_desktop(|| {
+            let host = gdi::tests::PumpedWindowHost::spawn(vec![gdi::tests::TestWindowSpec {
+                x: 40,
+                y: 40,
+                w: 160,
+                h: 120,
+                rgb: (0, 0, 0),
+                ex_style: WS_EX_NOACTIVATE,
+            }]);
+            let source = Source {
+                id: SourceId::Window(host.hwnds[0].0 as usize as u64),
+                name: "Genuinely black WGC test".into(),
+                width: 160,
+                height: 120,
+                refresh_hz: 60,
+                icon: None,
+            };
+            let settings = Settings::unlocked(&source, Resolution::P480, 5, true, false).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let policy = CapturePolicy {
+                fail_duplication: true,
+                simulate_wgc_black_cursor: true,
+                ..CapturePolicy::default()
+            };
+            let encoded_count = Arc::new(AtomicU64::new(0));
+            let seen = Arc::clone(&encoded_count);
+            let worker = Worker::start_with_policy(
+                settings,
+                stop,
+                policy,
+                move |frame| {
+                    if !frame.data.is_empty() {
+                        seen.fetch_add(1, Ordering::AcqRel);
+                    }
+                },
+                |_| {},
+            )
+            .expect("worker starts in simulated WGC");
+
+            // Wait past the 5 s black detection + probe window: fallback also sees black, so WGC stays active.
+            std::thread::sleep(Duration::from_millis(6_000));
+            assert_eq!(worker.capture_method(), Method::GraphicsCapture);
+            assert!(encoded_count.load(Ordering::Acquire) >= 10);
+            assert!(!worker.finished());
+            assert_eq!(worker.error(), None);
+            drop(worker);
+        });
+    }
+
+    #[test]
+    fn worker_trace_fires_once_per_first_frame_and_local_preview_outcome() {
+        let mut trace = WorkerTrace::default();
+        assert!(trace.record_first_frame());
+        assert!(!trace.record_first_frame());
+
+        assert!(trace.record_local(LocalPreviewOutcome::NoConsumer));
+        assert!(!trace.record_local(LocalPreviewOutcome::NoConsumer));
+        assert!(trace.record_local(LocalPreviewOutcome::Disabled));
+        assert!(!trace.record_local(LocalPreviewOutcome::Disabled));
+        assert!(trace.record_local(LocalPreviewOutcome::Delivered));
+        assert!(!trace.record_local(LocalPreviewOutcome::Delivered));
     }
 }

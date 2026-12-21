@@ -287,7 +287,7 @@ impl Root {
                                 self.images
                                     .get(art)
                                     .cloned()
-                                    .map(|image| gpui::img(image).size(px(40.))),
+                                    .map(|image| gpui::img(image).size(px(40.)).rounded_full()),
                             ),
                     )
                     .child(
@@ -1027,7 +1027,7 @@ impl Root {
                     .line_height(px(40.))
                     .text_color(color("--text-default"))
                     .when_some(icon_image.clone(), |this, image| {
-                        this.child(gpui::img(image).size(px(120.)))
+                        this.child(gpui::img(image).size(px(120.)).rounded_full())
                     })
                     .when(icon_image.is_none(), |this| this.child(acronym)),
             )

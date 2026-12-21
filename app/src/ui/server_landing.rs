@@ -1018,7 +1018,10 @@ impl Root {
                             .bg(solid("--background-base-lower"))
                             .cursor_pointer()
                             .children(image.map(|image| {
-                                img(image).size_full().object_fit(gpui::ObjectFit::Cover)
+                                img(image)
+                                    .size_full()
+                                    .rounded(px(4.))
+                                    .object_fit(gpui::ObjectFit::Cover)
                             }))
                             .on_click(cx.listener(|this, _, _, cx| this.discovery_pick_splash(cx))),
                     )

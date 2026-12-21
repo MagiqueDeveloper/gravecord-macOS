@@ -48,9 +48,10 @@ impl Slide {
             .top(px(13.))
             .h(px(8.))
             .bg(super::color("--interactive-text-active"));
+        let dot_radius = super::theme_radii().xs_or(4.);
         match self.dot {
-            Some(left) => dot.left(px(left)).w(px(8.)).rounded(px(4.)),
-            None => dot.left(px(1.)).w(px(4.)).rounded_r(px(4.)),
+            Some(left) => dot.left(px(left)).w(px(8.)).rounded(px(dot_radius)),
+            None => dot.left(px(1.)).w(px(4.)).rounded_r(px(dot_radius)),
         }
     }
 

@@ -115,6 +115,7 @@ impl Root {
                     let _ = animated;
                     img(pic)
                         .size_full()
+                        .rounded(px(8.))
                         .object_fit(ObjectFit::Cover)
                         .opacity(if hovered || selected { 0.85 } else { 0.65 })
                 }))

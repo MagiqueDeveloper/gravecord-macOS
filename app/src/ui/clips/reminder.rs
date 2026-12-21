@@ -236,11 +236,15 @@ impl Root {
     /// The panel (`pm` in `ps`): the countdown bar, the dismiss button, the stack, the game and the button.
     pub(in crate::ui) fn clips_reminder_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let reminder = self.clips.engine.ui.reminder.as_ref()?;
+        // The store is swept only once a second. Drop the layout box on the final fade frame.
+        let now = motion::now();
+        if reminder.finished(now) {
+            return None;
+        }
         let clips = self.clips_reminder_clips(&reminder.app_id);
         if clips.is_empty() {
             return None;
         }
-        let now = motion::now();
         motion::keep_animating();
         let since_open = now - reminder.opened_at;
         let leaving = reminder
@@ -287,9 +291,12 @@ impl Root {
                     spread_radius: px(0.),
                     inset: false,
                 }])
-                .children(
-                    picture.map(|picture| img(picture).size_full().object_fit(ObjectFit::Cover)),
-                );
+                .children(picture.map(|picture| {
+                    img(picture)
+                        .size_full()
+                        .rounded(px(7.))
+                        .object_fit(ObjectFit::Cover)
+                }));
             stack = stack.child(match pose.slot {
                 Slot::Middle => thumb.left(relative(0.5)).ml(px(-75. + x)),
                 Slot::Left => thumb.left(px(x)),

@@ -992,6 +992,7 @@ impl Root {
         Some(
             div()
                 .id("role-verify-backdrop")
+                .occlude()
                 .track_focus(&modal.focus)
                 .absolute()
                 .inset_0()
@@ -1006,6 +1007,7 @@ impl Root {
                 .child(
                     div()
                         .id("role-verify-modal")
+                        .occlude()
                         .w(px(modal_w))
                         .rounded(px(12.))
                         .overflow_hidden()

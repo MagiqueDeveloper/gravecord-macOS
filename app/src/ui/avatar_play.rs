@@ -280,7 +280,14 @@ impl super::Root {
             div()
                 .relative()
                 .size(px(size))
-                .child(self.gif_art_pixels(key, image, (side, side), size / 2., None, cx))
+                .child(self.gif_art_pixels(
+                    key,
+                    image,
+                    (side, side),
+                    super::theme_radii().avatar_or(size / 2.),
+                    None,
+                    cx,
+                ))
                 .into_any_element(),
         )
     }
@@ -323,7 +330,14 @@ impl super::Root {
             div()
                 .relative()
                 .size(px(40.))
-                .child(self.gif_art_pixels(&key, image, (pixels, pixels), 12., None, cx))
+                .child(self.gif_art_pixels(
+                    &key,
+                    image,
+                    (pixels, pixels),
+                    super::theme_radii().rail_icon_or(12.),
+                    None,
+                    cx,
+                ))
                 .into_any_element(),
         )
     }

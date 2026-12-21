@@ -105,6 +105,14 @@ pub enum ConditionalGet {
 
 const MAX_RATE_LIMIT_RETRIES: u32 = 5;
 
+tokio::task_local! {
+    /// Told the wait each time a request made in the task is answered 429 and waits it out before it asks again, as
+    /// the official client waits a rate limit out (module 138399): a screen that waits for the answer keeps waiting.
+    pub static RATE_LIMIT_WAITS: Box<dyn Fn(Duration) + Send + Sync>;
+    /// Set when a request made in the task is answered 429.
+    static RATE_LIMITED: Arc<AtomicBool>;
+}
+
 /// Every network test runs under this bound, so a mock server that stops answering fails the test instead of
 /// holding the test binary forever.
 #[cfg(test)]
@@ -266,6 +274,19 @@ pub struct Client {
     /// Snapshot of the `x-super-properties` header sent when a route returned a 400 CAPTCHA challenge, so the
     /// retry sends the exact same client properties even if solving the CAPTCHA shifted window focus.
     captcha_super_properties: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    /// The clock skew line went out (`note_clock_skew`).
+    clock_skew_noted: AtomicBool,
+}
+
+/// More than this many seconds between the local clock and Discord's is logged once (`note_clock_skew`).
+const CLOCK_SKEW_NOTED: i64 = 5;
+
+/// The local clock minus Discord's, in whole seconds, from an answer's `Date` header (whole seconds) and the local
+/// time in ms when it came.
+fn clock_skew_secs(date: &str, local_ms: i64) -> Option<i64> {
+    let server_ms = spotify::parse_http_date_ms(date)?;
+    let skew_ms = local_ms.checked_sub(server_ms)?;
+    Some(skew_ms.checked_add(500)?.div_euclid(1000))
 }
 
 const ALT_WEBAPP_ORIGIN: &str = "https://discord.com";
@@ -829,7 +850,35 @@ impl Client {
             alt_api_base: Some(ALT_API_BASE.to_owned()),
             alt_api_origin: AtomicBool::new(false),
             captcha_super_properties: std::sync::Mutex::new(std::collections::HashMap::new()),
+            clock_skew_noted: AtomicBool::new(false),
         })
+    }
+
+    /// Once per client: the local clock is more than 5 s off Discord's by an answer's `Date` header. Every local
+    /// time in the log is off the message times by as much.
+    fn note_clock_skew(&self, headers: &HeaderMap) {
+        if self.clock_skew_noted.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(date) = headers
+            .get(reqwest::header::DATE)
+            .and_then(|value| value.to_str().ok())
+        else {
+            return;
+        };
+        let Some(local_ms) = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|since| i64::try_from(since.as_millis()).ok())
+        else {
+            return;
+        };
+        if let Some(skew) = clock_skew_secs(date, local_ms).filter(|skew| skew.abs() > CLOCK_SKEW_NOTED)
+            && !self.clock_skew_noted.swap(true, Ordering::Relaxed)
+        {
+            let side = if skew < 0 { "behind" } else { "ahead" };
+            info!("clock skew vs discord ~{skew} s (local clock {side})");
+        }
     }
 
     fn use_alt_origin(&self) -> bool {
@@ -1057,7 +1106,8 @@ impl Client {
         } else {
             hedge_after
         };
-        let first = make(first_http);
+        let rate_limited = Arc::new(AtomicBool::new(false));
+        let first = RATE_LIMITED.scope(rate_limited.clone(), make(first_http));
         tokio::pin!(first);
         let first_err = tokio::select! {
             result = &mut first => match result {
@@ -1082,9 +1132,15 @@ impl Client {
             }
         };
         let want_compact = should_hedge_compact_https(is_https, primary_compact);
-        let Ok((fresh_http, hedge_compact)) =
+        // A first request waiting out a 429 was answered on a connection that works, and a second request would be
+        // limited too: the first one waits on alone.
+        let hedge = if first_err.is_none() && rate_limited.load(Ordering::Relaxed) {
+            None
+        } else {
             self.slot_hedge(slot, profile, generation, want_compact)
-        else {
+                .ok()
+        };
+        let Some((fresh_http, hedge_compact)) = hedge else {
             return match first_err {
                 Some(error) => {
                     self.reset_slot_if_gen(slot, profile, generation);
@@ -1929,6 +1985,7 @@ impl Client {
                 }
             };
             let status = response.status();
+            self.note_clock_skew(response.headers());
             let has_set_cookie = response.headers().contains_key(reqwest::header::SET_COOKIE);
             let content_type = content_type(response.headers());
             debug!("{method} {}: {status}", log_path(route));
@@ -1962,6 +2019,8 @@ impl Client {
                     // No attempt follows; the caller gets the wait instead.
                     break;
                 }
+                let _ = RATE_LIMIT_WAITS.try_with(|told| told(wait));
+                let _ = RATE_LIMITED.try_with(|limited| limited.store(true, Ordering::Relaxed));
                 tokio::time::sleep(wait).await;
                 continue;
             }
@@ -2747,6 +2806,17 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn clock_skew_is_the_local_clock_minus_discords() {
+        let discord_ms = spotify::parse_http_date_ms("Sun, 20 Dec 2026 07:28:21 GMT").unwrap();
+        let date = "Sun, 20 Dec 2026 07:28:21 GMT";
+        // A clock 20 s slow, the answer read 300 ms after Discord stamped it.
+        assert_eq!(clock_skew_secs(date, discord_ms - 20_000 + 300), Some(-20));
+        assert_eq!(clock_skew_secs(date, discord_ms + 7_600), Some(8));
+        assert_eq!(clock_skew_secs(date, discord_ms + 400), Some(0));
+        assert_eq!(clock_skew_secs("not a date", discord_ms), None);
+    }
+
+    #[test]
     fn an_audit_reason_rides_the_route_and_leaves_as_a_header() {
         let route = with_audit_reason("/guilds/1/bans/2", "spam & more");
         assert_eq!(route, "/guilds/1/bans/2?__audit_reason=spam%20%26%20more");
@@ -3304,6 +3374,65 @@ mod tests {
         server.abort();
     }
 
+    #[tokio::test]
+    async fn a_page_waiting_out_a_rate_limit_is_not_asked_for_again_meanwhile() {
+        crate::test_bound(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counted = requests.clone();
+            let started = std::time::Instant::now();
+            let server = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let counted = counted.clone();
+                    tokio::spawn(async move {
+                        let mut buffer = [0_u8; 4096];
+                        loop {
+                            let mut seen = Vec::new();
+                            while !seen.windows(4).any(|window| window == b"\r\n\r\n") {
+                                match stream.read(&mut buffer).await {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(read) => seen.extend_from_slice(&buffer[..read]),
+                                }
+                            }
+                            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            // Every request in the first 600 ms is limited for a second.
+                            let limited = started.elapsed() < Duration::from_millis(600);
+                            let (status, body) = if limited {
+                                (
+                                    "429 Too Many Requests",
+                                    r#"{"message":"You are being rate limited.","retry_after":1.0,"global":false}"#,
+                                )
+                            } else {
+                                ("200 OK", "[]")
+                            };
+                            let answer = format!(
+                                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                                body.len()
+                            );
+                            if stream.write_all(answer.as_bytes()).await.is_err() {
+                                return;
+                            }
+                        }
+                    });
+                }
+            });
+            let client = Client::new(Token::new("fixture"), Identity::new())
+                .unwrap()
+                .with_api_base(format!("http://{address}"));
+            let page = client
+                .get_hedged("/channels/1/messages?limit=50", Duration::from_millis(100))
+                .await
+                .unwrap();
+            assert!(page.is_array());
+            // The limited request and the one after its wait: no second request went out while it waited.
+            assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 2);
+            server.abort();
+        })
+        .await;
+    }
+
     #[test]
     fn purchases_and_plan_changes_are_money_requests() {
         assert!(spends_money(&Method::POST, "/store/skus/1/purchase"));
@@ -3420,12 +3549,25 @@ mod tests {
             let client = Client::new(Token::new("fixture"), Identity::new())
                 .unwrap()
                 .with_api_base(format!("http://{address}"));
-            let error = client.get("/streams/call:1:2/preview").await.unwrap_err();
+            let waits = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let told = waits.clone();
+            let error = RATE_LIMIT_WAITS
+                .scope(
+                    Box::new(move |wait| told.lock().unwrap().push(wait)),
+                    client.get("/streams/call:1:2/preview"),
+                )
+                .await
+                .unwrap_err();
             let Error::RateLimited { retry_after, .. } = error else {
                 panic!("{error:?}");
             };
             assert_eq!(retry_after, Some(0.01));
             assert_eq!(server.await.unwrap(), MAX_RATE_LIMIT_RETRIES + 1);
+            // Every wait between the attempts was told; the last answer is the caller's.
+            assert_eq!(
+                *waits.lock().unwrap(),
+                [Duration::from_secs_f64(0.01); MAX_RATE_LIMIT_RETRIES as usize]
+            );
         })
         .await
     }

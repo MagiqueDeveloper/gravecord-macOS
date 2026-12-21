@@ -1435,7 +1435,7 @@ impl Root {
                     data: json!({"sound_id": id, "user_id": user.map(|user| user.to_string())}),
                 };
                 let _ = updates.send(event(PLAY_START));
-                sound::play(decoded.clone(), factor, Output::Voice, &handle);
+                crate::sounds::play_raw(decoded.clone(), factor, Output::Voice, &handle);
                 let (started, length) = (Instant::now(), decoded.duration());
                 while !handle.is_stopped() && started.elapsed() < length && !handle.is_finished() {
                     std::thread::sleep(Duration::from_millis(50));
@@ -1589,13 +1589,7 @@ impl Root {
             .bg(onyx("--background-base-lower"))
             // `--shadow-border` then `--shadow-high` of the dark themes.
             .shadow(vec![
-                BoxShadow {
-                    color: hsla(0., 0., 1., 0.08),
-                    offset: point(px(0.), px(0.)),
-                    blur_radius: px(0.),
-                    spread_radius: px(1.),
-                    inset: false,
-                },
+                super::shadow_border_in(false),
                 BoxShadow {
                     color: hsla(0., 0., 0., 0.24),
                     offset: point(px(0.), px(12.)),
@@ -2239,7 +2233,9 @@ impl Root {
                         .line_height(px(12.))
                         .text_color(color("--text-default"))
                         .map(|this| match picture {
-                            Some(picture) => this.child(img(picture).size(px(32.))),
+                            Some(picture) => {
+                                this.child(img(picture).size(px(32.)).rounded(px(8.)))
+                            }
                             None => this.child(acronym),
                         })
                         .into_any_element()
@@ -2500,13 +2496,7 @@ impl Root {
                 .overflow_hidden()
                 .bg(color("--background-base-low"))
                 .shadow(vec![
-                    BoxShadow {
-                        color: hsla(0., 0., 1., 0.08),
-                        offset: point(px(0.), px(0.)),
-                        blur_radius: px(0.),
-                        spread_radius: px(1.),
-                        inset: false,
-                    },
+                    super::shadow_border(),
                     BoxShadow {
                         color: hsla(0., 0., 0., 0.24),
                         offset: point(px(0.), px(12.)),

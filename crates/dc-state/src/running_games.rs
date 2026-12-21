@@ -21,6 +21,8 @@ pub struct Game {
     /// Unix seconds; set when the game was first seen running (`eM` in 397369).
     pub last_launched: Option<u64>,
     pub pid: Option<u32>,
+    /// Root-to-self process ancestor chain (`pidPath`, modules 253400 and 596339).
+    pub pid_path: Vec<u32>,
     /// Unix milliseconds the game was first seen running this session (`start`).
     pub start: Option<u64>,
     pub hidden: bool,
@@ -37,6 +39,11 @@ pub fn key(game: &Game) -> String {
 }
 
 impl Game {
+    /// Returns the lower-cased executable file name derived from `exe_path`.
+    pub fn exe_name(&self) -> &str {
+        self.exe_path.rsplit('/').next().unwrap_or(&self.exe_path)
+    }
+
     fn to_json(&self) -> Value {
         let mut map = Map::new();
         map.insert("exePath".into(), json!(self.exe_path));
@@ -550,6 +557,216 @@ impl RunningGames {
     }
 }
 
+/// League of Legends application id (`Gy` in module 596339, `R` in module 474834, `v.LEAGUE_OF_LEGENDS` in 297520).
+pub const LEAGUE_OF_LEGENDS_APP_ID: &str = "1402418696126992445";
+/// Applications excluded from application-following mode (`T` in module 474834).
+const FOLLOW_EXCLUDED_APP_IDS: &[&str] = &["356943187589201930"];
+
+/// Whether a window share of `application_id` enters application-following mode (`startStreamWithSource`, module 474834).
+pub fn should_follow_game(application_id: Option<&str>) -> bool {
+    application_id.is_none_or(|id| !FOLLOW_EXCLUDED_APP_IDS.contains(&id))
+}
+
+/// One detected running application entry as `ApplicationSwitchingManager` / `StreamDirector` (module 596339) tracks it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamApp {
+    pub application_id: Option<String>,
+    pub name: String,
+    pub pid: u32,
+    pub pid_path: Vec<u32>,
+    pub window_handle: Option<u64>,
+    pub exe_name: String,
+    pub is_launcher: bool,
+}
+
+impl StreamApp {
+    /// Builds a `StreamApp` from a running [`Game`] and its resolved window handle.
+    pub fn from_game(game: &Game, window_handle: Option<u64>) -> Option<Self> {
+        let pid = game.pid?;
+        let pid_path = if game.pid_path.is_empty() {
+            vec![pid]
+        } else {
+            game.pid_path.clone()
+        };
+        Some(Self {
+            application_id: game.id.clone(),
+            name: game.name.clone().unwrap_or_default(),
+            pid,
+            pid_path,
+            window_handle,
+            exe_name: game.exe_name().to_ascii_lowercase(),
+            is_launcher: game.is_launcher,
+        })
+    }
+}
+
+fn is_league_app(app: &StreamApp) -> bool {
+    app.application_id.as_deref() == Some(LEAGUE_OF_LEGENDS_APP_ID)
+        || app.exe_name.eq_ignore_ascii_case("league of legends.exe")
+        || app.exe_name.eq_ignore_ascii_case("leagueclientux.exe")
+        || app.exe_name.eq_ignore_ascii_case("leagueclient.exe")
+}
+
+/// Chooses the target application window for a game stream (`GD` in module 596339 `StreamDirector`),
+/// preferring the real game process over a launcher in the same process tree or application group.
+pub fn resolve_stream_target(applications: &[StreamApp], current: &StreamApp) -> Option<StreamApp> {
+    if is_league_app(current) {
+        let parent = (current.pid_path.len() > 1)
+            .then(|| current.pid_path[current.pid_path.len() - 2])
+            .filter(|pid| *pid != 0);
+        let same_league = |app: &&StreamApp| {
+            if let Some(id) = current.application_id.as_deref() {
+                app.application_id.as_deref() == Some(id) || is_league_app(app)
+            } else {
+                is_league_app(app)
+            }
+        };
+        let mut group: Vec<&StreamApp> = match parent {
+            Some(parent_pid) => {
+                let by_parent: Vec<&StreamApp> = applications
+                    .iter()
+                    .filter(|app| same_league(app) && app.pid_path.contains(&parent_pid))
+                    .collect();
+                if by_parent.iter().any(|app| !app.is_launcher) {
+                    by_parent
+                } else {
+                    applications.iter().filter(same_league).collect()
+                }
+            }
+            None => applications.iter().filter(same_league).collect(),
+        };
+        if group.is_empty() {
+            return None;
+        }
+        // `GD` in module 596339: prefer windowed entries first so a newly spawned game process without a
+        // window yet does not drop or pause the stream, then prefer `league of legends.exe` over the launcher.
+        group.sort_by_key(|app| {
+            (
+                app.window_handle.is_none(),
+                !app.exe_name.eq_ignore_ascii_case("league of legends.exe"),
+                app.is_launcher,
+            )
+        });
+        return group.first().copied().cloned();
+    }
+
+    let by_pid: HashMap<u32, &StreamApp> = applications.iter().map(|app| (app.pid, app)).collect();
+    let root = current
+        .pid_path
+        .iter()
+        .find_map(|pid| by_pid.get(pid).copied())
+        .or_else(|| by_pid.get(&current.pid).copied());
+
+    let mut rooted: Vec<(&StreamApp, Vec<u32>)> = if let Some(root_app) = root {
+        applications
+            .iter()
+            .filter_map(|app| {
+                let idx = app.pid_path.iter().position(|pid| by_pid.contains_key(pid))?;
+                let slice = &app.pid_path[idx..];
+                (slice.first() == Some(&root_app.pid)).then(|| (app, slice.to_vec()))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    // Launchers that spawn the game via a detached service (no shared detected ancestor in `pid_path`)
+    // still match by identical application id.
+    if let Some(app_id) = current.application_id.as_deref() {
+        for app in applications {
+            if app.application_id.as_deref() == Some(app_id)
+                && !rooted.iter().any(|(known, _)| known.pid == app.pid)
+            {
+                rooted.push((app, app.pid_path.clone()));
+            }
+        }
+    }
+
+    if rooted.is_empty() {
+        return None;
+    }
+
+    rooted.sort_by(|(a, a_path), (b, b_path)| {
+        let a_windowed_ancestors = a_path
+            .iter()
+            .filter(|pid| by_pid.get(pid).is_some_and(|app| app.window_handle.is_some()))
+            .count();
+        let b_windowed_ancestors = b_path
+            .iter()
+            .filter(|pid| by_pid.get(pid).is_some_and(|app| app.window_handle.is_some()))
+            .count();
+        // Prefer non-launcher over launcher, windowed over windowless, then `GD`'s deeper windowed tree path.
+        a.is_launcher
+            .cmp(&b.is_launcher)
+            .then_with(|| a.window_handle.is_none().cmp(&b.window_handle.is_none()))
+            .then_with(|| b_windowed_ancestors.cmp(&a_windowed_ancestors))
+            .then_with(|| b_path.len().cmp(&a_path.len()))
+    });
+
+    rooted
+        .iter()
+        .find(|(app, _)| app.window_handle.is_some())
+        .or_else(|| rooted.first())
+        .map(|(app, _)| (*app).clone())
+}
+
+/// Decision emitted by [`StreamDirector`] when a game stream begins or running games change (`Gv` in module 596339).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DirectorAction {
+    /// Keep capturing the current window.
+    Keep,
+    /// Switch video and soundshare capture to `target` (which carries a non-null `window_handle`).
+    Switch(StreamApp),
+    /// The followed application is still running but has no window yet (transitioning between launcher and match).
+    Pause,
+    /// None of the followed application's processes remain running.
+    Stop,
+}
+
+/// Follows a running game across launcher and match processes (`GP` / `StreamDirector`, module 596339).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamDirector {
+    current: StreamApp,
+}
+
+impl StreamDirector {
+    /// Begins following the application owning `pid`, returning the initial director and the resolved target window.
+    pub fn begin(applications: &[StreamApp], pid: u32) -> Option<(Self, StreamApp)> {
+        let initial = applications.iter().find(|app| app.pid == pid)?;
+        let target = resolve_stream_target(applications, initial)?;
+        let _window = target.window_handle?;
+        Some((
+            Self {
+                current: target.clone(),
+            },
+            target,
+        ))
+    }
+
+    /// The application currently followed.
+    pub fn current(&self) -> &StreamApp {
+        &self.current
+    }
+
+    /// Processes a new game-detection snapshot (`onDetectionUpdate` -> `_update`, module 596339).
+    pub fn on_update(&mut self, applications: &[StreamApp]) -> DirectorAction {
+        let Some(target) = resolve_stream_target(applications, &self.current) else {
+            return DirectorAction::Stop;
+        };
+        let Some(next_window) = target.window_handle else {
+            self.current.window_handle = None;
+            return DirectorAction::Pause;
+        };
+        let changed = self.current.window_handle != Some(next_window) || self.current.pid != target.pid;
+        self.current = target.clone();
+        if changed {
+            DirectorAction::Switch(target)
+        } else {
+            DirectorAction::Keep
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -758,5 +975,130 @@ mod tests {
         assert!(!visible.is_launcher);
         let activity = store.activity().expect("client should produce an activity");
         assert_eq!(activity["name"], "Hytale");
+    }
+
+    #[test]
+    fn stream_director_follows_league_launcher_to_game_and_back_to_lobby() {
+        let launcher = StreamApp {
+            application_id: Some(LEAGUE_OF_LEGENDS_APP_ID.to_owned()),
+            name: "League of Legends".to_owned(),
+            pid: 7892,
+            pid_path: vec![100, 500, 7892],
+            window_handle: Some(0x30392),
+            exe_name: "leagueclientux.exe".to_owned(),
+            is_launcher: true,
+        };
+        let game = StreamApp {
+            application_id: Some(LEAGUE_OF_LEGENDS_APP_ID.to_owned()),
+            name: "League of Legends".to_owned(),
+            pid: 6328,
+            pid_path: vec![100, 500, 6328],
+            window_handle: Some(0x220578),
+            exe_name: "league of legends.exe".to_owned(),
+            is_launcher: false,
+        };
+
+        // Case 1: Starting from the launcher while the game is already running picks the game immediately.
+        let (_, immediate) =
+            StreamDirector::begin(&[launcher.clone(), game.clone()], launcher.pid).unwrap();
+        assert_eq!(immediate.pid, 6328);
+        assert_eq!(immediate.window_handle, Some(0x220578));
+
+        // Case 2: Starting in lobby follows from launcher -> match -> back to lobby.
+        let (mut director, initial) =
+            StreamDirector::begin(std::slice::from_ref(&launcher), launcher.pid).unwrap();
+        assert_eq!(initial.pid, 7892);
+        assert_eq!(initial.window_handle, Some(0x30392));
+
+        // Same lobby state: keep.
+        assert_eq!(
+            director.on_update(std::slice::from_ref(&launcher)),
+            DirectorAction::Keep
+        );
+
+        // Game process spawned before its window is created: keep streaming launcher until the window opens.
+        let spawning_game = StreamApp {
+            window_handle: None,
+            ..game.clone()
+        };
+        assert_eq!(
+            director.on_update(&[launcher.clone(), spawning_game]),
+            DirectorAction::Keep
+        );
+
+        // Match starts (even if launcher stays minimized or closes, or game was reparented under another helper):
+        // switch to game window + pid.
+        let minimized_launcher = StreamApp {
+            window_handle: None,
+            ..launcher.clone()
+        };
+        let reparented_game = StreamApp {
+            pid_path: vec![999, 6328],
+            ..game.clone()
+        };
+        assert_eq!(
+            director.on_update(&[minimized_launcher, reparented_game.clone()]),
+            DirectorAction::Switch(reparented_game)
+        );
+
+        // Match still running: keep.
+        assert_eq!(
+            director.on_update(&[launcher.clone(), game.clone()]),
+            DirectorAction::Keep
+        );
+
+        // Match ends, back to launcher lobby: switch back to launcher.
+        assert_eq!(
+            director.on_update(std::slice::from_ref(&launcher)),
+            DirectorAction::Switch(launcher.clone())
+        );
+
+        // Both closed: stop.
+        assert_eq!(director.on_update(&[]), DirectorAction::Stop);
+    }
+
+    #[test]
+    fn stream_director_prefers_child_game_over_generic_launcher_even_without_shared_parent() {
+        let launcher = StreamApp {
+            application_id: Some("999".to_owned()),
+            name: "Example MMO".to_owned(),
+            pid: 1000,
+            pid_path: vec![1000],
+            window_handle: Some(0x1000),
+            exe_name: "launcher.exe".to_owned(),
+            is_launcher: true,
+        };
+        let child_game = StreamApp {
+            application_id: Some("999".to_owned()),
+            name: "Example MMO".to_owned(),
+            pid: 2000,
+            pid_path: vec![1000, 2000],
+            window_handle: Some(0x2000),
+            exe_name: "game.exe".to_owned(),
+            is_launcher: false,
+        };
+        let (mut director, initial) =
+            StreamDirector::begin(std::slice::from_ref(&launcher), launcher.pid).unwrap();
+        assert_eq!(initial.window_handle, Some(0x1000));
+        assert_eq!(
+            director.on_update(&[launcher.clone(), child_game.clone()]),
+            DirectorAction::Switch(child_game.clone())
+        );
+
+        // Detached launch (different pid_path, same application_id): still follows launcher -> real game.
+        let detached_game = StreamApp {
+            pid: 3000,
+            pid_path: vec![50, 3000],
+            window_handle: Some(0x3000),
+            ..child_game
+        };
+        let (mut director, _) =
+            StreamDirector::begin(std::slice::from_ref(&launcher), launcher.pid).unwrap();
+        assert_eq!(
+            director.on_update(&[launcher, detached_game.clone()]),
+            DirectorAction::Switch(detached_game)
+        );
+        assert!(should_follow_game(Some(LEAGUE_OF_LEGENDS_APP_ID)));
+        assert!(!should_follow_game(Some("356943187589201930")));
     }
 }

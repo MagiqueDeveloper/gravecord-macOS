@@ -1,8 +1,48 @@
 //! `discord_protos.qos_token.v1.QosToken`, hand-encoded: two length-delimited fields.
 //! `derived` is READY's `qos_token`, kept verbatim between sessions.
+//! [`Qos`] is the `qos` of an op 40 heartbeat.
 
+use crate::pin;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use serde_json::{Value, json};
+
+/// The session's QoS state, `K()` of module 903063: active while the window is in the foreground or a call's
+/// connection is up.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Qos {
+    /// `"foregrounded"`: the window has focus (`WINDOW_FOCUS`, `APP_STATE_UPDATE` to active).
+    pub foregrounded: bool,
+    /// `"rtc_connected"`: the call's RTC connection is `RTC_CONNECTED`.
+    pub rtc_connected: bool,
+}
+
+impl Qos {
+    pub fn active(self) -> bool {
+        self.foregrounded || self.rtc_connected
+    }
+
+    /// `handleActiveStateChange` (module 890662) folding an active state into the current payload: the union of
+    /// the reasons.
+    pub fn merged(self, other: Self) -> Self {
+        Self {
+            foregrounded: self.foregrounded || other.foregrounded,
+            rtc_connected: self.rtc_connected || other.rtc_connected,
+        }
+    }
+
+    /// `{active, ver, reasons}`, the reasons in the sorted order the merge leaves them in.
+    pub fn payload(self) -> Value {
+        let reasons: Vec<&str> = [
+            (self.foregrounded, "foregrounded"),
+            (self.rtc_connected, "rtc_connected"),
+        ]
+        .into_iter()
+        .filter_map(|(on, reason)| on.then_some(reason))
+        .collect();
+        json!({"active": self.active(), "ver": pin::QOS_HEARTBEAT_VERSION, "reasons": reasons})
+    }
+}
 
 fn varint(mut value: usize, out: &mut Vec<u8>) {
     while value >= 0x80 {
@@ -43,6 +83,32 @@ mod tests {
             STANDARD.decode(encode_token(true, None)).unwrap(),
             [0x0a, 2, 8, 1]
         );
+    }
+
+    #[test]
+    fn a_heartbeat_names_its_reasons_in_sorted_order() {
+        assert_eq!(
+            Qos::default().payload(),
+            json!({"active": false, "ver": 31, "reasons": []})
+        );
+        let both = Qos {
+            foregrounded: true,
+            rtc_connected: true,
+        };
+        assert_eq!(
+            both.payload(),
+            json!({"active": true, "ver": 31, "reasons": ["foregrounded", "rtc_connected"]})
+        );
+        let call = Qos {
+            rtc_connected: true,
+            ..Qos::default()
+        };
+        assert_eq!(call.payload()["reasons"], json!(["rtc_connected"]));
+        let window = Qos {
+            foregrounded: true,
+            ..Qos::default()
+        };
+        assert_eq!(window.merged(call), both);
     }
 
     #[test]

@@ -7,11 +7,10 @@ use gpui::{AnyElement, Context, FontWeight, div, img, prelude::*, px, svg};
 
 impl Root {
     pub(super) fn panel_running_game(&self) -> Option<Game> {
-        // A whole-display stream uses the stream-metadata card instead of the game (483364 `eh`).
-        if self
-            .own_started()
-            .is_some_and(|stream| matches!(stream.info.id, SourceId::Display(_)))
-        {
+        // A whole-display or capture-device stream uses the stream-metadata card instead of the game (483364 `eh`).
+        if self.own_started().is_some_and(|stream| {
+            stream.is_device() || matches!(stream.screen_id(), Some(SourceId::Display(_)))
+        }) {
             return None;
         }
         #[cfg(all(feature = "capture", windows))]

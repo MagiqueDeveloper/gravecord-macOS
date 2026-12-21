@@ -155,6 +155,8 @@ pub(super) const PRESETS: [Preset; 5] = [
 pub(super) struct Trying {
     pub preset: Option<usize>,
     pub styles: Option<DisplayNameStyles>,
+    /// Try-it-out theme colours (`USER_PROFILE_SETTINGS_SET_TRY_IT_OUT_THEME_COLORS`, modules 207803 / 836602).
+    pub theme_colors: Option<[u32; 2]>,
 }
 
 impl Trying {
@@ -169,6 +171,7 @@ impl Trying {
     pub(super) fn set_preset(&mut self, index: usize) {
         let preset = &PRESETS[index];
         self.preset = Some(index);
+        self.theme_colors = None;
         self.styles = Some(DisplayNameStyles {
             font_id: preset.font,
             effect_id: preset.effect,
@@ -187,7 +190,17 @@ impl Trying {
     }
 
     pub(super) fn theme_colors(&self) -> [u32; 2] {
-        PRESETS[self.preset.unwrap_or(PRESETS.len() - 1)].dark
+        self.theme_colors
+            .unwrap_or_else(|| PRESETS[self.preset.unwrap_or(PRESETS.len() - 1)].dark)
+    }
+
+    pub(super) fn set_theme_color(&mut self, slot: usize, rgb: u32) {
+        if slot >= 2 {
+            return;
+        }
+        let mut pair = self.theme_colors();
+        pair[slot] = rgb;
+        self.theme_colors = Some(pair);
     }
 }
 
@@ -824,6 +837,7 @@ impl Root {
                                 img(image)
                                     .w(px(300.))
                                     .h(px(105.))
+                                    .rounded_t(px(6.))
                                     .object_fit(ObjectFit::Cover)
                             },
                         )))
@@ -1070,11 +1084,16 @@ impl Root {
     /// Apply: in the Nitro preview the style is only tried; otherwise it becomes a pending change (an account
     /// without Nitro is sent to the Nitro page when it saves).
     fn profile_editor_styles_apply(&mut self, cx: &mut Context<Self>) {
-        let saved = self
-            .stores
-            .current_user
-            .as_ref()
-            .and_then(|user| user.display_name_styles.as_deref().cloned());
+        let guild = self.profile_editor.as_ref().and_then(|open| open.guild);
+        let saved = match (self.stores.current_user.as_ref(), guild) {
+            (Some(user), Some(guild_id)) => self
+                .stores
+                .members
+                .get(guild_id, user.id)
+                .and_then(|member| member.display_name_styles.clone()),
+            (Some(user), None) => user.display_name_styles.as_deref().cloned(),
+            (None, _) => None,
+        };
         let Some(open) = self.profile_editor.as_mut() else {
             return;
         };

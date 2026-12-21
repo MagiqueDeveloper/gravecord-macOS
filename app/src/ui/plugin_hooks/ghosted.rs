@@ -290,6 +290,7 @@ impl Root {
             deferred(
                 div()
                     .id("ghosted-modal-backdrop")
+                    .occlude()
                     .absolute()
                     .top_0()
                     .left_0()
@@ -308,6 +309,7 @@ impl Root {
                     .child(
                         div()
                             .id("ghosted-modal-card")
+                            .occlude()
                             .w(px(440.))
                             .max_h(px(520.))
                             .rounded(px(12.))

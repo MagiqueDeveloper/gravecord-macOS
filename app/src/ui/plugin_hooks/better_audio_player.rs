@@ -10,7 +10,6 @@ use crate::plugins::State;
 use crate::plugins::better_audio_player::{
     Analyser, Frame, bar_columns, bars, parse_color, playback_gain, scope,
 };
-use dc_voice::voice_player;
 use gpui::{
     AnyElement, Background, IntoElement, PathBuilder, Styled, canvas, fill, linear_color_stop,
     linear_gradient, point, px, rgb,
@@ -87,7 +86,7 @@ fn settings() -> Option<Settings> {
 
 /// The frame to draw for the player `key`: read anew while it plays, the last one while it does not.
 fn frame_of(key: &str, samples: Option<&[f32]>, gain: f32) -> Option<Rc<Frame>> {
-    let status = voice_player::engine().status();
+    let status = crate::sounds::voice_player().status();
     let playing = status.playing && status.key.as_deref() == Some(key);
     PLAYERS.with(|players| {
         let mut players = players.borrow_mut();

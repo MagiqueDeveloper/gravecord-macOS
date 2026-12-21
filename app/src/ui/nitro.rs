@@ -1430,6 +1430,7 @@ impl Root {
             .children(self.images.get(item.poster).map(|image| {
                 img(image.clone())
                     .size_full()
+                    .rounded(px(if item.large { 8. } else { 12. }))
                     .object_fit(gpui::ObjectFit::Cover)
             }));
         let bento_action = match item.id {
@@ -1855,6 +1856,7 @@ impl Root {
                         .child(match avatar_img {
                             Some(im) => img(im)
                                 .size_full()
+                                .rounded_full()
                                 .object_fit(gpui::ObjectFit::Cover)
                                 .into_any_element(),
                             None => div()
@@ -1965,6 +1967,7 @@ impl Root {
                     .child(match pic {
                         Some(image) => img(image)
                             .size_full()
+                            .rounded_full()
                             .object_fit(gpui::ObjectFit::Cover)
                             .into_any_element(),
                         None => {

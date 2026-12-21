@@ -45,6 +45,7 @@ pub(super) fn wanted(
     message: &Message,
     animate_gifs: bool,
     animate_emoji: bool,
+    checkpoint_cards_enabled: bool,
 ) -> Vec<(String, String)> {
     use dc_markdown::{Kind, parse};
 
@@ -52,7 +53,7 @@ pub(super) fn wanted(
     media.extend(super::files::wanted(message));
     media.extend(super::stickers::wanted(message));
     media.extend(super::poll::wanted(message));
-    media.extend(super::components::wanted(message));
+    media.extend(super::components::wanted(message, checkpoint_cards_enabled));
     for attachment in &message.attachments {
         let Some(url) = attachment_preview_url(attachment) else {
             continue;
@@ -135,7 +136,12 @@ pub(super) fn wanted(
     }));
     if let Some(copy) = message.forwarded_copy() {
         // `forwarded_block` renders this copy with the forwarding message's cache keys.
-        media.extend(wanted(&copy, animate_gifs, animate_emoji));
+        media.extend(wanted(
+            &copy,
+            animate_gifs,
+            animate_emoji,
+            checkpoint_cards_enabled,
+        ));
     }
     media
 }
@@ -360,6 +366,15 @@ const CDN_SIZES: [u32; 31] = [
     512, 600, 640, 1024, 1280, 1536, 2048, 3072, 4096,
 ];
 
+/// The first size the CDN serves that holds `wanted` pixels, else its largest.
+pub(super) fn cdn_size_at_least(wanted: f32) -> u32 {
+    CDN_SIZES
+        .iter()
+        .copied()
+        .find(|size| wanted <= *size as f32)
+        .unwrap_or(4096)
+}
+
 /// The size a custom emoji's copy is asked for at: `getEmojiURL` (486020) asks for the drawn size times
 /// `devicePixelRatio`, the first CDN size that holds it. Every place shares one copy of an emoji (`custom:<id>`), so
 /// it is the picker's and a jumbo emoji's 48px, which also holds a message's 22px.
@@ -377,13 +392,7 @@ pub(super) fn emoji_url_at_ratio(url: &str, ratio: f32) -> Option<String> {
         .find(|(name, _)| name == "size")
         .and_then(|(_, value)| value.parse::<u32>().ok())
         .unwrap_or(0);
-    let wanted = EMOJI_DRAWN * ratio.max(1.);
-    let size = CDN_SIZES
-        .iter()
-        .copied()
-        .find(|size| wanted <= *size as f32)
-        .unwrap_or(4096)
-        .max(existing);
+    let size = cdn_size_at_least(EMOJI_DRAWN * ratio.max(1.)).max(existing);
     let others: Vec<(String, String)> = parsed
         .query_pairs()
         .filter(|(name, _)| name != "size")
@@ -937,14 +946,15 @@ impl Root {
             }
         });
         let failed = image.is_none() && attachment.is_image() && self.image_has_failed(&key);
+        let radius = super::theme_radii().sm_or(8.);
         let inner_media = div()
             .relative()
             .size_full()
-            .rounded(px(8.))
+            .rounded(px(radius))
             .overflow_hidden()
             .when(cfg!(target_os = "macos") && hidden, |this| this.invisible())
             .children(image.map(|image| {
-                self.media_image_frozen(image, &key, (w, h), 8., (mosaic_cell, hidden), cx)
+                self.media_image_frozen(image, &key, (w, h), radius, (mosaic_cell, hidden), cx)
             }))
             .when(failed && !hidden, |this| this.child(self.image_failed(cx)))
             .when(!hidden && attachment.is_clip(), |this| {
@@ -999,7 +1009,7 @@ impl Root {
             .w(w)
             .h(h)
             .when(mosaic_cell, |this| this.flex_none())
-            .rounded(px(8.))
+            .rounded(px(radius))
             .overflow_hidden()
             .when(!hidden, |this| this.cursor_pointer())
             .bg(base_bg)
@@ -1668,7 +1678,7 @@ mod tests {
             ]
         }))
         .unwrap();
-        let assets = wanted(&message, true, true);
+        let assets = wanted(&message, true, true, false);
         assert!(assets.iter().any(|(key, url)| {
             key == "custom:104" && url == "https://cdn.discordapp.com/emojis/104.webp?size=128"
         }));
@@ -1693,7 +1703,7 @@ mod tests {
                 "attachments": [{"id": "109", "content_type": "image/png", "filename": "forward.png", "url": "https://example.test/forward.png", "proxy_url": "https://example.test/forward.png", "width": 100, "height": 100}]
             }}]
         })).unwrap();
-        let assets = wanted(&message, true, true);
+        let assets = wanted(&message, true, true, false);
         for key in [
             "text:105",
             "attachment:106",
@@ -1708,7 +1718,7 @@ mod tests {
         }
         assert!(assets.iter().any(|(_, url)| url.contains("thumb.png")));
         assert!(
-            wanted(&message, false, false)
+            wanted(&message, false, false, false)
                 .iter()
                 .any(|(key, url)| { key == "custom:104" && !url.contains("animated=true") })
         );

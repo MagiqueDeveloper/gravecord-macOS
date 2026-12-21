@@ -35,6 +35,8 @@ const VOLUME_HIDE_GRACE_MS: u64 = 150;
 const INLINE_HIDE_SECS: f64 = 3.0;
 const FULLSCREEN_HIDE_SECS: f64 = 1.0;
 const CENTER_POP_MS: f64 = 400.0;
+/// `.full-motion .loadingSpinner_hFq1lM { animation: animate-fade-in_hFq1lM 1s ease-in forwards }` (CSS 734818).
+const BUFFER_SPINNER_FADE_SECS: f64 = 1.0;
 const MAX_CACHED_PLAYERS: usize = 16;
 /// How long a paused VOD player keeps its background `dc-video-vod` worker, decoder, decoded lookahead ring, and
 /// audio clip alive before suspending them while keeping its currently displayed frame and playhead.
@@ -158,6 +160,7 @@ impl Entry {
         self.tick.duration.filter(|d| *d > 0.0)
     }
 
+    #[cfg(test)]
     fn buffered_fraction(&self) -> f32 {
         if !self.tick.show_buffer || self.tick.buffered_end < BUFFER_MIN_SECONDS {
             return 0.0;
@@ -165,6 +168,42 @@ impl Entry {
         self.effective_duration().map_or(0.0, |duration| {
             (self.tick.buffered_end / duration).clamp(0.0, 1.0) as f32
         })
+    }
+
+    /// Buffered `(start_fraction, width_fraction)` segments for `mediaBar` (module 153440 `handleBuffer`: skips
+    /// ranges shorter than [`BUFFER_MIN_SECONDS`] and waits for `show_buffer`).
+    fn buffered_segments(&self) -> Vec<(f32, f32)> {
+        if !self.tick.show_buffer {
+            return Vec::new();
+        }
+        let Some(duration) = self.effective_duration() else {
+            return Vec::new();
+        };
+        if self.tick.buffered_ranges.is_empty() {
+            if self.tick.buffered_end < BUFFER_MIN_SECONDS {
+                return Vec::new();
+            }
+            let width = (self.tick.buffered_end / duration).clamp(0.0, 1.0) as f32;
+            return if width > 0.0 {
+                vec![(0.0, width)]
+            } else {
+                Vec::new()
+            };
+        }
+        self.tick
+            .buffered_ranges
+            .iter()
+            .filter_map(|&(start, end)| {
+                let start = start.clamp(0.0, duration);
+                let end = end.clamp(start, duration);
+                if end - start < BUFFER_MIN_SECONDS {
+                    return None;
+                }
+                let s = (start / duration) as f32;
+                let w = ((end - start) / duration).clamp(0.0, 1.0 - f64::from(s)) as f32;
+                (w > 0.0).then_some((s, w))
+            })
+            .collect()
     }
 
     fn awaiting_picture(&self) -> bool {
@@ -686,9 +725,9 @@ impl VideoHub {
         if !entry.mouse_inside {
             return false;
         }
-        // Keep Pause reachable over a slow poster, even after the normal
-        // idle timeout. Leaving the video still hides the bar immediately.
-        if entry.awaiting_picture() {
+        // Keep Pause reachable over a slow poster or mid-playback buffer stall,
+        // even after the normal idle timeout. Leaving the video still hides the bar immediately.
+        if entry.awaiting_picture() || entry.tick.buffering {
             return true;
         }
         let timeout = if is_fullscreen {
@@ -1153,7 +1192,7 @@ impl Root {
         self.voice_hub.borrow_mut().drop_play_intents();
         // Sent whatever the status says: it lags, and a play clicked just before leaving may not show in it yet. The
         // clip editor's preview is not a message's media and keeps playing.
-        let engine = dc_voice::voice_player::engine();
+        let engine = crate::sounds::voice_player();
         let lightbox = self.video_hub.borrow().fullscreen_or_lightbox_playing();
         if !lightbox {
             let active_key = engine.status().key;
@@ -1530,6 +1569,8 @@ impl Root {
         let (
             has_clicked_play,
             tick_playing,
+            tick_buffering,
+            tick_buffering_since,
             tick_ended,
             tick_pos,
             tick_dur,
@@ -1551,7 +1592,7 @@ impl Root {
             let entry = hub_mut.ensure_entry(&key, &spec.src, spec.aspect_size, spec.auto_play);
             let dims = entry.display_dimensions();
             let dur = entry.effective_duration();
-            let buffered = entry.buffered_fraction();
+            let buffered = entry.buffered_segments();
             let transfer = entry
                 .tick
                 .download
@@ -1560,6 +1601,8 @@ impl Root {
             let status = entry.tick.status.clone();
             let pos = entry.tick.position;
             let playing = entry.tick.playing;
+            let buffering = entry.tick.buffering;
+            let buffering_since = entry.tick.buffering_since;
             let ended = entry.tick.ended;
             let has_clicked = entry.has_clicked_play;
             let flash = entry.center_flash;
@@ -1580,6 +1623,8 @@ impl Root {
             (
                 has_clicked,
                 playing,
+                buffering,
+                buffering_since,
                 ended,
                 pos,
                 dur,
@@ -1769,8 +1814,44 @@ impl Root {
                     )
                     .into_any_element(),
             )
+        } else if tick_buffering {
+            // Official `DiscordVideoPlayer` (module 955368 / 682176 / CSS 734818 `loadingSpinner_hFq1lM.centered_hFq1lM`):
+            // centered `WANDERING_CUBES` spinner (module 289873) inside a 12 px rounded translucent badge with 8 px
+            // padding, fading in over 1 s `ease-in` under `.full-motion`.
+            let alpha = if super::motion::reduced() {
+                1.0f32
+            } else {
+                let elapsed = tick_buffering_since
+                    .map_or(BUFFER_SPINNER_FADE_SECS, |at| {
+                        now.saturating_duration_since(at).as_secs_f64()
+                    });
+                let t = (elapsed / BUFFER_SPINNER_FADE_SECS).clamp(0.0, 1.0) as f32;
+                t * t
+            };
+            Some(
+                div()
+                    .parity("video-buffering-spinner")
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .p(px(8.0))
+                            .rounded(px(12.0))
+                            .bg(hsla(0.0, 0.0, 0.0, 0.45))
+                            .border_1()
+                            .border_color(hsla(0.0, 0.0, 1.0, 0.05))
+                            .opacity(alpha)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(super::login::wandering_cubes()),
+                    )
+                    .into_any_element(),
+            )
         } else {
-            // While a started video loads, module 153440 draws nothing over it (`onWaiting` only reports analytics).
             None
         };
 
@@ -2017,7 +2098,7 @@ impl Root {
                     preview: scrub_hover.unwrap_or(0.0),
                     // `mediaBarPreview_s1cr3c` shows under `.mediaBarInteraction:hover` only, not while dragging.
                     preview_shown: over && !dragging,
-                    buffered: tick_buffered,
+                    buffered_ranges: tick_buffered,
                     bubble_text,
                     bubble_at,
                 });
@@ -3498,6 +3579,12 @@ mod tests {
         assert_eq!(entry.buffered_fraction(), 0.5);
         entry.tick.buffered_end = 0.95;
         assert_eq!(entry.buffered_fraction(), 0.0);
+        // Disjoint range-seek spans draw only downloaded intervals >= BUFFER_MIN_SECONDS.
+        entry.tick.buffered_ranges = vec![(0.0, 0.5), (4.0, 6.0)];
+        assert_eq!(entry.buffered_segments(), vec![(0.5, 0.25)]);
+        entry.tick.buffered_ranges = vec![(0.0, 2.0), (4.0, 6.0)];
+        assert_eq!(entry.buffered_segments(), vec![(0.0, 0.25), (0.5, 0.25)]);
+        entry.tick.buffered_ranges.clear();
         let past = now + Duration::from_secs(8);
         let entry = hub.entries.get("slow").unwrap();
         assert!(hub.controls_visible("slow", entry, false, past));

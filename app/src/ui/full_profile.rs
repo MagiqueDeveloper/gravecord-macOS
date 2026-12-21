@@ -8,7 +8,7 @@
 
 use super::friends::{RELATIONSHIP_FRIEND, RELATIONSHIP_INCOMING, RELATIONSHIP_OUTGOING};
 use super::profile_editor::save::{PersonalSection, WidgetData, parse_widgets};
-use super::profile_editor::widgets::{featured_app, widget_data_title};
+use super::profile_editor::widgets::widget_data_title;
 use super::profile_menu::Which;
 use super::{Root, avatar_source, color};
 use crate::editor::{Editor, EditorEvent, EditorStyle};
@@ -24,6 +24,61 @@ use serde_json::Value;
 
 /// `UserProfileModalV2`'s editing experiment (module 591179).
 const WYSIWYG_EDITING: &str = "2026-03-wysiwyg-user-profile-editing";
+
+/// `.backgroundImage_s3DB6Y` (module 927071 `u6`): top 280px blurred banner backdrop with vertical fade,
+/// shared by the full profile modal and the profile editor stage.
+pub(super) fn modal_banner_backdrop(
+    image: std::sync::Arc<gpui::Image>,
+    palette: &super::dm_profile::Palette,
+    light_theme: bool,
+    top_left: f32,
+    top_right: f32,
+    parity: &'static str,
+) -> gpui::Div {
+    let modal_bg = palette
+        .theme
+        .map_or_else(|| color("--background-base-lower"), |t| t.modal_background);
+    let modal_fade_end = palette.theme.map_or(modal_bg, |t| {
+        super::profile_theme::blend_over(t.modal_background, t.modal_inner_stops().1)
+    });
+    div()
+        .parity(parity)
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .h(px(280.))
+        .rounded_tl(px(top_left))
+        .rounded_tr(px(top_right))
+        .overflow_hidden()
+        .child(
+            img(image)
+                .size_full()
+                .rounded_tl(px(top_left))
+                .rounded_tr(px(top_right))
+                .object_fit(gpui::ObjectFit::Cover)
+                .opacity(if light_theme { 0.4 } else { 0.3 }),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded_tl(px(top_left))
+                .rounded_tr(px(top_right))
+                .backdrop_blur(px(15.))
+                .bg(gpui::linear_gradient(
+                    180.,
+                    gpui::linear_color_stop(
+                        Rgba {
+                            a: 0.,
+                            ..modal_fade_end
+                        },
+                        0.,
+                    ),
+                    gpui::linear_color_stop(modal_fade_end, 1.),
+                )),
+        )
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Tab {
@@ -318,6 +373,32 @@ struct ConnectedAccount {
     /// The account's `id` on its platform (OpenInApp opens it in the app).
     id: String,
     metadata: Vec<ConnectionMeta>,
+}
+
+/// Options for [`Root::status_bubble_at_with`] (`680581` `e0.A`, `82171` `.container_rmCN9_`).
+pub(super) struct StatusBubbleOptions {
+    pub(super) parity: &'static str,
+    pub(super) probe_id: Option<&'static str>,
+    pub(super) left: f32,
+    pub(super) top: f32,
+    pub(super) max_width: f32,
+    pub(super) prompt: Option<&'static str>,
+    pub(super) click_to_edit: bool,
+    /// The profile surface (`crate::inline::PROFILE_MODAL` and the rest) whose selection takes the status text;
+    /// `None` leaves it unselectable.
+    pub(super) select: Option<u32>,
+}
+
+/// Shared shell geometry and hover group for [`Root::status_bubble_shell`] (`82171` `.container_rmCN9_` /
+/// `.outer_rmCN9_` / `.inner_rmCN9_`).
+pub(super) struct StatusBubbleShell {
+    pub(super) parity: Option<&'static str>,
+    pub(super) probe_id: Option<&'static str>,
+    pub(super) left: f32,
+    pub(super) top: f32,
+    pub(super) max_width: f32,
+    pub(super) editable: bool,
+    pub(super) group: &'static str,
 }
 
 /// The platforms of module 573648 (`type`, `name`, `icon.lightPNG`, `icon.lightSVG`, `icon.darkSVG`): `isSupported` is a
@@ -939,7 +1020,7 @@ impl Root {
         div()
             .id("full-profile-avatar-button")
             .cursor_pointer()
-            .rounded_full()
+            .rounded(px(super::theme_radii().avatar_or(60.)))
             .child(avatar)
             .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
@@ -1019,7 +1100,7 @@ impl Root {
                         || {
                             div()
                                 .size(px(36.))
-                                .rounded_full()
+                                .rounded(px(super::theme_radii().avatar_or(18.)))
                                 .bg(color("--background-mod-subtle"))
                                 .flex()
                                 .items_center()
@@ -1033,13 +1114,18 @@ impl Root {
                                 ))
                                 .into_any_element()
                         },
-                        |image| img(image).size(px(36.)).rounded_full().into_any_element(),
+                        |image| {
+                            img(image)
+                                .size(px(36.))
+                                .rounded(px(super::theme_radii().avatar_or(18.)))
+                                .into_any_element()
+                        },
                     );
                 div()
                     .id(SharedString::from(format!("mutual-group-dm-{channel_id}")))
                     .px(px(8.))
                     .py(px(6.))
-                    .rounded(px(8.))
+                    .rounded(px(super::theme_radii().sm_or(8.)))
                     .cursor_pointer()
                     .hover(move |s| s.bg(row_hover))
                     .flex()
@@ -1543,19 +1629,24 @@ impl Root {
                 .text_color(default)
                 .child(value)
         };
-        let member = guild.and_then(|guild| {
-            self.stores
-                .guild(guild)
-                .zip(self.stores.members.get(guild, user))
-        });
-        let Some((guild, member)) = member else {
+        let guild_info = guild.and_then(|guild| self.stores.guild(guild));
+        let is_me = self
+            .stores
+            .current_user
+            .as_ref()
+            .is_some_and(|me| me.id == user);
+        let member = guild.and_then(|guild| self.stores.members.get(guild, user));
+        let Some(guild) = guild_info.filter(|_| member.is_some() || is_me) else {
             return text(account_date).into_any_element();
         };
         let guild_id = guild.id;
         let guild_name = guild.name.clone();
         let guild_acronym = guild.acronym();
         let guild_has_icon = guild.icon.is_some();
-        let joined_date = member.joined_at.as_deref().and_then(profile_date);
+        let joined_iso = member
+            .and_then(|m| m.joined_at.as_deref())
+            .or_else(|| (is_me && !guild.joined_at.is_empty()).then_some(guild.joined_at.as_str()));
+        let joined_date = joined_iso.and_then(profile_date);
         let guild_image = self.images.get(&format!("guild:{guild_id}")).cloned();
         let clyde = self.with_tip(
             format!("full-profile-clyde-tip-{user}"),
@@ -1586,12 +1677,16 @@ impl Root {
                     "full-profile-guild-icon-{user}-{guild_id}"
                 )))
                 .size(px(16.))
-                .rounded(px(4.))
+                .rounded(px(super::theme_radii().xs_or(4.)))
                 .overflow_hidden()
                 .flex()
                 .items_center()
                 .justify_center()
-                .children(guild_image.map(|image| img(image).size_full()))
+                .children(guild_image.map(|image| {
+                    img(image)
+                        .size_full()
+                        .rounded(px(super::theme_radii().xs_or(4.)))
+                }))
                 .when(!guild_has_icon, |d| {
                     d.text_size(px(8.)).text_color(strong).child(guild_acronym)
                 }),
@@ -1610,7 +1705,12 @@ impl Root {
                     .child(clyde)
                     .child(text(account_date)),
             )
-            .child(div().size(px(4.)).rounded_full().bg(subtle))
+            .child(
+                div()
+                    .size(px(4.))
+                    .rounded(px(super::theme_radii().round_or(2.)))
+                    .bg(subtle),
+            )
             .child(
                 div()
                     .flex()
@@ -1635,7 +1735,12 @@ impl Root {
             user,
             guild,
             palette,
-            ("full-profile-status-bubble", 172., 132.),
+            (
+                "full-profile-status-bubble",
+                172.,
+                132.,
+                crate::inline::PROFILE_MODAL,
+            ),
             window,
             cx,
         )
@@ -1703,13 +1808,151 @@ impl Root {
 
     /// The custom status bubble (`outer_rmCN9_`, at most 181px, its two thought dots trailing to the avatar) at
     /// `(left, top)` of the card, measured as `parity`: someone else's status, or this account's own (with "Add
-    /// Status" when it has none) that opens the custom status editor.
+    /// Status" when it has none) that opens the custom status editor. Its text is selectable on the profile `surface`.
     pub(super) fn status_bubble_at(
         &self,
         user: Id,
         guild: Option<Id>,
         palette: &super::dm_profile::Palette,
-        (parity, left, top): (&'static str, f32, f32),
+        (parity, left, top, surface): (&'static str, f32, f32, u32),
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        self.status_bubble_at_with(
+            user,
+            guild,
+            palette,
+            StatusBubbleOptions {
+                parity,
+                probe_id: None,
+                left,
+                top,
+                max_width: 181.,
+                prompt: None,
+                click_to_edit: false,
+                select: Some(surface),
+            },
+            window,
+            cx,
+        )
+    }
+
+    /// Wraps `inner` in the shared 4-layer borderless thought-bubble shell (`82171` `.container_rmCN9_` /
+    /// `.outer_rmCN9_` / `.inner_rmCN9_`), matching Chromium's stacking order:
+    /// 1. `outer_frame` (childless, so its 1px border paints before sibling 2),
+    /// 2. `large_dot` (20x20 at `(10, -8)` from the borderless outer box, erasing the top-border seam),
+    /// 3. `inner` (in-flow inside `p(1px)`, opaque fill hiding the lower dot arc behind text/emoji),
+    /// 4. `small_dot` (10x10 at `(-3, -15)`), followed by optional `actions` outside `inner`'s clip.
+    pub(super) fn status_bubble_shell(
+        &self,
+        palette: &super::dm_profile::Palette,
+        shell: StatusBubbleShell,
+        inner: impl FnOnce(gpui::Div) -> AnyElement,
+        actions: Option<AnyElement>,
+    ) -> AnyElement {
+        let light_theme = palette.theme.is_some_and(|t| t.light());
+        let is_light = palette
+            .theme
+            .map_or(super::theme() == dc_tokens::Theme::Light, |t| t.light());
+        let bubble_bg = palette.token("--background-surface-highest");
+        // `82171` `.container_rmCN9_.editable_rmCN9_:hover`: blends 4% white (dark) or 4% black (light) over
+        // `--background-surface-highest` on both the bubble and its thought dots.
+        let hover_tint = if is_light {
+            gpui::rgba(0x0000000a)
+        } else {
+            gpui::rgba(0xffffff0a)
+        };
+        let bubble_hover_bg = super::profile_theme::blend_over(bubble_bg, hover_tint);
+        let bubble_border = palette.token(if palette.themed && !light_theme {
+            "--border-strong"
+        } else {
+            "--border-muted"
+        });
+        let radii = super::theme_radii();
+        let outer_r = radii.lg_or(16.);
+        let max_width = shell.max_width.clamp(42., 181.);
+        let inner_max_w = (max_width - 2.).max(40.);
+        let group = shell.group;
+        let editable = shell.editable;
+
+        let outer_frame = div()
+            .absolute()
+            .inset_0()
+            .rounded(px(outer_r))
+            .bg(bubble_bg)
+            .when(editable, |d| {
+                d.group_hover(group, move |s| s.bg(bubble_hover_bg))
+            })
+            .border_1()
+            .border_color(bubble_border)
+            .shadow(vec![super::shadow_low_in(is_light)]);
+
+        let large_dot = div()
+            .absolute()
+            .left(px(10.))
+            .top(px(-8.))
+            .size(px(20.))
+            .rounded(px(radii.round_or(10.)))
+            .bg(bubble_bg)
+            .when(editable, |d| {
+                d.group_hover(group, move |s| s.bg(bubble_hover_bg))
+            })
+            .border_1()
+            .border_color(bubble_border)
+            .shadow(vec![super::shadow_low_in(is_light)]);
+
+        let inner_shell = div()
+            .relative()
+            .min_w(px(40.))
+            .max_w(px(inner_max_w))
+            .rounded(px((outer_r - 1.).max(0.)))
+            .overflow_hidden()
+            .bg(bubble_bg)
+            .when(editable, |d| {
+                d.group_hover(group, move |s| s.bg(bubble_hover_bg))
+            });
+
+        let small_dot = div()
+            .absolute()
+            .left(px(-3.))
+            .top(px(-15.))
+            .size(px(10.))
+            .rounded(px(radii.round_or(5.)))
+            .bg(bubble_bg)
+            .when(editable, |d| {
+                d.group_hover(group, move |s| s.bg(bubble_hover_bg))
+            })
+            .border_1()
+            .border_color(bubble_border)
+            .shadow(vec![super::shadow_low_in(is_light)]);
+
+        div()
+            .when_some(shell.parity, |d, parity| d.parity(parity))
+            .when(editable, |d| d.group(group))
+            .absolute()
+            .top(px(shell.top))
+            .left(px(shell.left))
+            .flex()
+            .min_w(px(42.))
+            .max_w(px(max_width))
+            .p(px(1.))
+            .when_some(shell.probe_id, |d, id| d.child(self.anchor_probe(id)))
+            .child(outer_frame)
+            .child(large_dot)
+            .child(inner(inner_shell))
+            .child(small_dot)
+            .children(actions)
+            .into_any_element()
+    }
+
+    /// Official `e0.A` (`680581.js`, `82171` `.container_rmCN9_` / `.outer_rmCN9_` / `.inner_rmCN9_`) shared by full
+    /// profiles, DM profiles and the Settings > Profiles preview card (`927071`).
+    pub(super) fn status_bubble_at_with(
+        &self,
+        user: Id,
+        guild: Option<Id>,
+        palette: &super::dm_profile::Palette,
+        opts: StatusBubbleOptions,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -1718,172 +1961,191 @@ impl Root {
             .current_user
             .as_ref()
             .is_some_and(|current| current.id == user);
-        let light_theme = palette.theme.is_some_and(|t| t.light());
         let strong: Hsla = palette.token("--text-strong").into();
         let default: Hsla = palette.token("--text-default").into();
         let subtle: Hsla = palette.token("--text-subtle").into();
+        let muted: Hsla = palette.token("--text-muted").into();
         let status = self.resolve_custom_status_in(user, guild);
         if status.is_none() && !me {
             return None;
         }
-        let bubble_bg = palette.token("--background-surface-highest");
-        let bubble_border = palette.token(if palette.themed && !light_theme {
-            "--border-strong"
-        } else {
-            "--border-muted"
-        });
-        let small_dot = div()
-            .absolute()
-            .left(px(-3.))
-            .top(px(-15.))
-            .size(px(10.))
-            .rounded_full()
-            .bg(bubble_bg)
-            .border_1()
-            .border_color(bubble_border);
-        let large_dot = div()
-            .absolute()
-            .left(px(10.))
-            .top(px(-8.))
-            .size(px(20.))
-            .rounded_full()
-            .bg(bubble_bg)
-            .border_1()
-            .border_color(bubble_border);
-        let inner: AnyElement = match status {
-            None => div()
-                .id(SharedString::from(format!(
-                    "full-profile-add-status-{user}"
-                )))
-                .group("full-profile-add-status")
-                .relative()
-                .rounded(px(16.))
-                .bg(bubble_bg)
-                .border_1()
-                .border_color(bubble_border)
-                .px(px(10.))
-                .py(px(6.))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .child(
-                    svg()
-                        .path("icons/status_add.svg")
-                        .size(px(16.))
-                        .text_color(subtle)
-                        .group_hover("full-profile-add-status", move |s| s.text_color(strong)),
-                )
-                .child(
-                    div()
-                        .id("full-profile-add-status-label")
-                        .text_size(px(14.))
-                        .line_height(px(18.))
-                        .text_color(subtle)
-                        .group_hover("full-profile-add-status", move |s| s.text_color(strong))
-                        .child(dc_intl::t!("evw0oz")),
-                )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.open_custom_status(window, cx);
-                }))
-                .into_any_element(),
-            Some(status) => {
-                let emoji_only = status.text.is_empty();
-                // `statusEmoji_rmCN9_`: 32px alone, 16px and a 4px margin before the text.
-                let emoji_px = if emoji_only { 32. } else { 16. };
-                let emoji_el = self.status_emoji(
-                    status.emoji_id.as_deref(),
-                    status.emoji_name.as_deref(),
-                    status.animated,
-                    emoji_px,
-                    cx,
-                );
-                let body = div()
-                    .id(SharedString::from(format!("{parity}-{user}")))
-                    .relative()
-                    .rounded(px(16.))
-                    .bg(bubble_bg)
-                    .border_1()
-                    .border_color(bubble_border)
-                    .map(|d| {
-                        if emoji_only {
-                            d.px(px(12.))
-                                .py(px(8.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .children(emoji_el)
-                        } else {
-                            let text = status.text;
-                            let line = || {
-                                div()
-                                    .cursor_text()
-                                    .text_size(px(14.))
-                                    .line_height(px(18.))
-                                    .text_color(default)
-                            };
-                            let has_emoji = emoji_el.is_some();
-                            let (first, rest) = if has_emoji {
-                                super::profile_board::float_first_line(&text, 155. - 20., |part| {
-                                    super::threads::measure_text(window, part, 14., 400.)
-                                })
+        let editable = me;
+        let group = opts.probe_id.unwrap_or("profile-custom-status");
+        let max_width = opts.max_width.clamp(42., 181.);
+        // `.inner_rmCN9_` has 12px horizontal padding + 1px outer frame inset on each side (`181 - 26 = 155px`).
+        let content_max_w = (max_width - 26.).max(16.);
+        let actions = (me && status.is_some())
+            .then(|| self.custom_status_actions(group, palette, cx).into_any_element());
+        Some(self.status_bubble_shell(
+            palette,
+            StatusBubbleShell {
+                parity: Some(opts.parity),
+                probe_id: opts.probe_id,
+                left: opts.left,
+                top: opts.top,
+                max_width,
+                editable,
+                group,
+            },
+            |inner_shell| match status {
+                None => {
+                    let prompt = opts.prompt;
+                    let (idle_color, hover_color, pad_x, pad_y, italic, label) = match prompt {
+                        Some(prompt) => (muted, default, 12., 8., true, dc_intl::tr(prompt)),
+                        None => (subtle, strong, 10., 6., false, dc_intl::t!("evw0oz")),
+                    };
+                    inner_shell
+                        .id(SharedString::from(format!(
+                            "{}-add-status-{user}",
+                            opts.parity
+                        )))
+                        .px(px(pad_x))
+                        .py(px(pad_y))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(
+                            svg()
+                                .path("icons/status_add.svg")
+                                .size(px(16.))
+                                .flex_none()
+                                .text_color(idle_color)
+                                .group_hover(group, move |s| s.text_color(hover_color)),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "{}-add-status-label",
+                                    opts.parity
+                                )))
+                                .min_w(px(0.))
+                                .max_w(px((content_max_w - 20.).max(16.)))
+                                .text_size(px(14.))
+                                .line_height(px(18.))
+                                .when(italic, |d| d.italic())
+                                .line_clamp(2)
+                                .text_ellipsis()
+                                .text_color(idle_color)
+                                .group_hover(group, move |s| s.text_color(hover_color))
+                                .child(label),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(prompt) = prompt {
+                                this.open_custom_status_with(Some(prompt), window, cx);
                             } else {
-                                (String::new(), text)
-                            };
-                            d.px(px(12.))
-                                .py(px(8.))
-                                .flex()
-                                .flex_col()
-                                .when(has_emoji, |column| {
-                                    column.child(
-                                        div()
-                                            .flex()
-                                            .items_start()
-                                            .when_some(emoji_el, |row, art| {
-                                                row.child(
-                                                    div()
-                                                        .mr(px(4.))
-                                                        .mt(px(1.))
-                                                        .flex_none()
-                                                        .child(art),
-                                                )
-                                            })
-                                            .when(!first.is_empty(), |row| {
-                                                row.child(line().whitespace_nowrap().child(first))
-                                            }),
+                                this.open_custom_status(window, cx);
+                            }
+                        }))
+                        .into_any_element()
+                }
+                Some(status) => {
+                    let emoji_only = status.text.is_empty();
+                    // `statusEmoji_rmCN9_`: 32px alone, 16px and a 4px margin before the text.
+                    let emoji_px = if emoji_only { 32. } else { 16. };
+                    let emoji_el = self.status_emoji(
+                        status.emoji_id.as_deref(),
+                        status.emoji_name.as_deref(),
+                        status.animated,
+                        emoji_px,
+                        cx,
+                    );
+                    let click_to_edit = opts.click_to_edit && me;
+                    // `statusText_rmCN9_` can be selected; only the Add Status prompt is `clickable_rmCN9_`
+                    // (`user-select: none`, module 804329). The text beside the emoji is one field, the lines under it
+                    // the next.
+                    let select = opts
+                        .select
+                        .filter(|_| !click_to_edit)
+                        .map(|surface| (user, surface));
+                    inner_shell
+                        .id(SharedString::from(format!("{}-{user}", opts.parity)))
+                        .when(click_to_edit, |d| d.cursor_pointer())
+                        .map(|d| {
+                            if emoji_only {
+                                d.px(px(12.))
+                                    .py(px(8.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .children(emoji_el)
+                            } else {
+                                let text = status.text;
+                                let line = || {
+                                    div()
+                                        .when(!click_to_edit, |d| d.cursor_text())
+                                        .text_size(px(14.))
+                                        .line_height(px(18.))
+                                        .text_color(default)
+                                };
+                                let has_emoji = emoji_el.is_some();
+                                let (first, rest) = if has_emoji {
+                                    super::profile_board::float_first_line(
+                                        &text,
+                                        (content_max_w - 20.).max(16.),
+                                        |part| super::threads::measure_text(window, part, 14., 400.),
                                     )
-                                })
-                                .when(!rest.is_empty(), |column| {
-                                    column.child(
-                                        line()
-                                            .max_w(px(155.))
-                                            .line_clamp(if has_emoji { 1 } else { 2 })
-                                            .text_ellipsis()
-                                            .child(rest),
-                                    )
-                                })
-                        }
-                    })
-                    .when(me, |d| {
-                        d.group("profile-custom-status")
-                            .child(self.custom_status_actions("profile-custom-status", palette, cx))
-                    });
-                body.into_any_element()
-            }
-        };
-        Some(
-            div()
-                .parity(parity)
-                .absolute()
-                .top(px(top))
-                .left(px(left))
-                .max_w(px(181.))
-                .min_w(px(42.))
-                .child(small_dot)
-                .child(large_dot)
-                .child(inner)
-                .into_any_element(),
-        )
+                                } else {
+                                    (String::new(), text)
+                                };
+                                d.px(px(12.))
+                                    .py(px(8.))
+                                    .flex()
+                                    .flex_col()
+                                    .when(has_emoji, |column| {
+                                        column.child(
+                                            div()
+                                                .flex()
+                                                .items_start()
+                                                .when_some(emoji_el, |row, art| {
+                                                    row.child(
+                                                        div()
+                                                            .mr(px(4.))
+                                                            .mt(px(1.))
+                                                            .flex_none()
+                                                            .child(art),
+                                                    )
+                                                })
+                                                .when(!first.is_empty(), |row| {
+                                                    row.child(line().whitespace_nowrap().child(
+                                                        self.profile_text(
+                                                            select,
+                                                            crate::inline::PROFILE_STATUS,
+                                                            first,
+                                                            cx,
+                                                        ),
+                                                    ))
+                                                }),
+                                        )
+                                    })
+                                    .when(!rest.is_empty(), |column| {
+                                        column.child(
+                                            line()
+                                                .max_w(px(content_max_w))
+                                                .line_clamp(if has_emoji { 1 } else { 2 })
+                                                .text_ellipsis()
+                                                .child(self.profile_wrapped_text(
+                                                    select,
+                                                    crate::inline::PROFILE_STATUS + 1,
+                                                    rest,
+                                                    default,
+                                                    Some(if has_emoji { 1 } else { 2 }),
+                                                    cx,
+                                                )),
+                                        )
+                                    })
+                            }
+                        })
+                        .when(click_to_edit, |d| {
+                            d.on_click(cx.listener(|this, _, window, cx| {
+                                this.open_custom_status_with(None, window, cx);
+                            }))
+                        })
+                        .into_any_element()
+                }
+            },
+            actions,
+        ))
     }
 
     /// The Connections section's list (`t5` of module 927071, `container_O2KI4e` / `connectionList_O2KI4e`: a column,
@@ -1893,6 +2155,7 @@ impl Root {
         user: Id,
         body: Option<&Value>,
         palette: &super::dm_profile::Palette,
+        select: Option<u32>,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let default: Hsla = palette.token("--text-default").into();
@@ -1927,7 +2190,7 @@ impl Root {
                     )))
                     .size(px(24.))
                     .flex_none()
-                    .rounded(px(8.))
+                    .rounded(px(super::theme_radii().sm_or(8.)))
                     .border_1()
                     .border_color(border)
                     .bg(color("--white"))
@@ -1952,6 +2215,20 @@ impl Root {
                     .line_height(px(18.))
                     .text_color(default)
                     .child(account.name.clone());
+                // `accountNameText_O2KI4e` can be selected on a profile `select` names; the metadata under it not.
+                let name_text = match select {
+                    Some(surface) => self
+                        .profile_selectable(
+                            (user, surface),
+                            crate::inline::PROFILE_CONNECTION + index as u32,
+                            account.name.clone(),
+                            name_text,
+                            cx,
+                        )
+                        .min_w(px(0.))
+                        .into_any_element(),
+                    None => name_text.into_any_element(),
+                };
                 // `platformUrlAnchor_O2KI4e` around `accountName_O2KI4e` (2px gap) with the 16px LinkExternalSmall
                 // glyph (module 509434), underlined on hover; a platform without a profile link shows the name alone.
                 let (account_kind, account_id) = (account.kind.clone(), account.id.clone());
@@ -1975,7 +2252,10 @@ impl Root {
                                     .flex_none()
                                     .text_color(default),
                             )
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, event, _, cx| {
+                                if this.profile_text_selected(event) {
+                                    return;
+                                }
                                 // Not in the pinned client: OpenInApp's account view
                                 // (`plugin_hooks/open_in_app.rs`).
                                 if this.open_in_app_account(&account_kind, &account_id, cx) {
@@ -2009,7 +2289,7 @@ impl Root {
                         match item {
                             ConnectionMeta::Text(text) => base.child(text),
                             ConnectionMeta::Tag { label, paypal } => base
-                                .rounded(px(12.))
+                                .rounded(px(super::theme_radii().md_or(12.)))
                                 .px(px(8.))
                                 .py(px(1.))
                                 .map(|this| {
@@ -2146,11 +2426,11 @@ impl Root {
             .into_iter()
             .filter(|widget| widget.data.is_valid())
             .enumerate()
-            .map(|(index, widget)| {
+            .filter_map(|(index, widget)| {
                 let title = widget_data_title(&widget.data);
                 let key = widget.data.unique_key();
                 let open = expanded.contains(&key);
-                // An application widget with its config and identity read draws edge to edge in its card.
+                // An application widget draws edge to edge in its card.
                 let mut embedded = false;
                 let content: AnyElement = match &widget.data {
                     // `ns` / `na` of module 720060: game detail cards, Games in Rotation cut to two.
@@ -2219,74 +2499,19 @@ impl Root {
                             })
                             .into_any_element()
                     }
+                    // 591410 draws no card until the app's config with both surfaces arrived.
                     WidgetData::Application { application_id } => {
-                        let resolved = self.profile_editor_resolve_game(application_id);
-                        let featured = featured_app(application_id);
-                        let (app_name, icon_url) = featured.map_or_else(
-                            || (resolved.name, resolved.icon),
-                            |(name, url)| (name.to_owned(), Some(url)),
-                        );
-                        let picture = icon_url
-                            .as_deref()
-                            .and_then(|url| self.images.get(url).cloned())
-                            .or_else(|| {
-                                self.images
-                                    .get(&format!("profile-game:{application_id}"))
-                                    .cloned()
-                            });
-                        if let Some(laid_out) = self.app_widget_body(
+                        let ch = super::app_widget::ch_per_px(window.text_system());
+                        let laid_out = self.app_widget_body(
                             user,
                             application_id,
-                            &app_name,
-                            picture.clone(),
                             content_width + 32.,
+                            ch,
                             palette,
-                        ) {
-                            embedded = true;
-                            laid_out
-                        } else {
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(12.))
-                                .child(
-                                    div()
-                                        .size(px(48.))
-                                        .flex_none()
-                                        .rounded(px(8.))
-                                        .overflow_hidden()
-                                        .bg(tile_bg)
-                                        .children(picture.map(|picture| {
-                                            img(picture)
-                                                .size(px(48.))
-                                                .object_fit(gpui::ObjectFit::Cover)
-                                        })),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(2.))
-                                        .child(
-                                            div()
-                                                .text_size(px(16.))
-                                                .line_height(px(20.))
-                                                .font_weight(FontWeight(600.))
-                                                .text_color(strong)
-                                                .child(app_name),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(12.))
-                                                .line_height(px(16.))
-                                                .text_color(subtle)
-                                                .child(dc_intl::t!("EKR8Ps")),
-                                        ),
-                                )
-                                .into_any_element()
-                        }
+                            cx,
+                        )?;
+                        embedded = true;
+                        laid_out
                     }
                     WidgetData::Personal { sections, .. } => {
                         let rendered: Vec<AnyElement> = sections
@@ -2298,7 +2523,7 @@ impl Root {
                                     Some(
                                         div()
                                             .p(px(10.))
-                                            .rounded(px(8.))
+                                            .rounded(px(super::theme_radii().sm_or(8.)))
                                             .bg(tile_bg)
                                             .flex()
                                             .flex_col()
@@ -2333,7 +2558,7 @@ impl Root {
                                         .children(fields.iter().map(|field| {
                                             div()
                                                 .p(px(10.))
-                                                .rounded(px(8.))
+                                                .rounded(px(super::theme_radii().sm_or(8.)))
                                                 .bg(tile_bg)
                                                 .flex()
                                                 .flex_col()
@@ -2375,7 +2600,7 @@ impl Root {
                     }
                     WidgetData::ClipsGallery { clips } => div()
                         .p(px(10.))
-                        .rounded(px(8.))
+                        .rounded(px(super::theme_radii().sm_or(8.)))
                         .bg(tile_bg)
                         .text_size(px(14.))
                         .line_height(px(18.))
@@ -2383,7 +2608,7 @@ impl Root {
                         .child(dc_intl::t!("pb2Was", numClips = clips.len()))
                         .into_any_element(),
                 };
-                self.board_widget_frame(
+                Some(self.board_widget_frame(
                     user,
                     index,
                     widget.id.as_deref(),
@@ -2393,7 +2618,7 @@ impl Root {
                     content,
                     palette,
                     cx,
-                )
+                ))
             })
             .collect()
     }
@@ -2465,7 +2690,7 @@ impl Root {
                             .id("full-profile-board-browse-widgets")
                             .h(px(32.))
                             .px(px(12.))
-                            .rounded(px(8.))
+                            .rounded(px(super::theme_radii().sm_or(8.)))
                             .border_1()
                             .border_color(secondary_border)
                             .bg(secondary_bg)
@@ -2593,7 +2818,7 @@ impl Root {
                         .id("full-profile-wishlist-explore-shop")
                         .h(px(32.))
                         .px(px(12.))
-                        .rounded(px(8.))
+                        .rounded(px(super::theme_radii().sm_or(8.)))
                         .border_1()
                         .border_color(border)
                         .bg(primary_bg)
@@ -2644,7 +2869,7 @@ impl Root {
                     div()
                         .id(SharedString::from(format!("full-profile-wl-heart-{sku}")))
                         .size(px(32.))
-                        .rounded(px(8.))
+                        .rounded(px(super::theme_radii().sm_or(8.)))
                         .border_1()
                         .border_color(border)
                         .bg(heart_bg)
@@ -2691,7 +2916,7 @@ impl Root {
                     .right(px(8.))
                     .bottom(px(8.))
                     .h(px(32.))
-                    .rounded(px(8.))
+                    .rounded(px(super::theme_radii().sm_or(8.)))
                     .bg(primary_bg)
                     .hover(move |s| s.bg(primary_hover))
                     .active(move |s| s.bg(primary_active))
@@ -2724,7 +2949,7 @@ impl Root {
                     .group(group_name.clone())
                     .relative()
                     .size(px(133.))
-                    .rounded(px(12.))
+                    .rounded(px(super::theme_radii().md_or(12.)))
                     .border_1()
                     .border_color(border)
                     .overflow_hidden()
@@ -2753,7 +2978,7 @@ impl Root {
                                 .child(
                                     div()
                                         .size(px(38.))
-                                        .rounded_full()
+                                        .rounded(px(super::theme_radii().round_or(19.)))
                                         .bg(hsla(0., 0., 0., 0.56))
                                         .flex()
                                         .items_center()
@@ -2808,7 +3033,7 @@ impl Root {
                     .id("full-profile-wishlist-open-shop")
                     .h(px(32.))
                     .px(px(12.))
-                    .rounded(px(8.))
+                    .rounded(px(super::theme_radii().sm_or(8.)))
                     .border_1()
                     .border_color(secondary_border)
                     .bg(secondary_bg)
@@ -2930,7 +3155,7 @@ impl Root {
             .id(id)
             .p(px(4.))
             .my(px(1.))
-            .rounded(px(4.))
+            .rounded(px(super::theme_radii().xs_or(4.)))
             .cursor_pointer()
             .hover(move |style| style.bg(hover_bg))
             .flex()
@@ -3186,7 +3411,15 @@ impl Root {
         // connection cards (`plugin_hooks/show_connections.rs`).
         let connections = self
             .connections_row(id, true, cx)
-            .or_else(|| self.full_profile_connections(id, body, &palette, cx));
+            .or_else(|| {
+                self.full_profile_connections(
+                    id,
+                    body,
+                    &palette,
+                    Some(crate::inline::PROFILE_MODAL),
+                    cx,
+                )
+            });
         let viewport = window.viewport_size();
         let geo =
             full_profile_modal_geometry(f32::from(viewport.width), f32::from(viewport.height));
@@ -3196,6 +3429,8 @@ impl Root {
             color("--background-surface-high")
         };
 
+        let radii = super::theme_radii();
+        let banner_radius = radii.lg_or(16.);
         // `profileHeader_s3DB6Y`: 220px tall (140px banner + 60px avatar overhang + 20px spacer), 8px cutout ring at (24, 72),
         // 120px decorated avatar at (32, 80), and custom status thought bubble at (172, 132).
         let header = div()
@@ -3204,28 +3439,30 @@ impl Root {
             .child(
                 div()
                     .h(px(140.))
-                    .rounded_t(px(16.))
+                    .rounded_t(px(banner_radius))
                     .overflow_hidden()
                     .relative()
                     .bg(self.profile_banner_fill(&user, open_guild))
                     .children(banner_img.clone().map(|image| {
                         img(image)
                             .size_full()
-                            .rounded_t(px(16.))
+                            .rounded_t(px(banner_radius))
                             .object_fit(gpui::ObjectFit::Cover)
                     }))
                     .children(self.live_banner_in(id, open_guild, geo.card_width, 140., cx)),
             )
-            .child(
-                div()
-                    .absolute()
-                    .left(px(24.))
-                    .top(px(72.))
-                    .size(px(136.))
-                    .rounded_full()
-                    .bg(card_bg)
-                    .child(div().size_full().rounded_full().bg(palette.overlay)),
-            )
+            .when(!radii.avatar.is_some_and(|r| r <= 0.5), |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left(px(24.))
+                        .top(px(72.))
+                        .size(px(136.))
+                        .rounded_full()
+                        .bg(card_bg)
+                        .child(div().size_full().rounded_full().bg(palette.overlay)),
+                )
+            })
             .child(
                 div()
                     .absolute()
@@ -3249,11 +3486,17 @@ impl Root {
                     .line_height(px(32.))
                     .font_weight(FontWeight(600.))
                     .text_color(strong)
-                    .child(super::name_styles::name(
-                        format!("full-profile-name-{}", user.id),
-                        display_name,
-                        self.name_styles(&user, open_guild).as_ref(),
-                        super::name_styles::Display::Animated,
+                    .child(self.profile_selectable(
+                        (id, crate::inline::PROFILE_MODAL),
+                        crate::inline::PROFILE_NAME,
+                        display_name.clone(),
+                        super::name_styles::name(
+                            format!("full-profile-name-{}", user.id),
+                            display_name,
+                            self.name_styles(&user, open_guild).as_ref(),
+                            super::name_styles::Display::Animated,
+                        ),
+                        cx,
                     ))
                     // Not in the pinned client: MoreUserTags (`plugin_hooks/more_user_tags.rs`).
                     .children(self.more_user_tags_profile_tag(&user, open_guild))
@@ -3280,7 +3523,13 @@ impl Root {
                         self.streamer_tip(
                             format!("full-profile-username-streamer-{id}"),
                             concealed,
-                            div().child(shown),
+                            self.profile_selectable(
+                                (id, crate::inline::PROFILE_MODAL),
+                                crate::inline::PROFILE_USERNAME,
+                                shown.clone(),
+                                shown,
+                                cx,
+                            ),
                             cx,
                         )
                     })
@@ -3293,13 +3542,19 @@ impl Root {
                         let target = div()
                             .id(SharedString::from(format!("full-profile-pronouns-{id}")))
                             .mr(px(2.))
-                            .child(pronouns);
+                            .child(self.profile_selectable(
+                                (id, crate::inline::PROFILE_MODAL),
+                                crate::inline::PROFILE_PRONOUNS,
+                                pronouns.clone(),
+                                pronouns,
+                                cx,
+                            ));
                         this.child(
                             div()
                                 .mx(px(1.))
                                 .flex_none()
                                 .size(px(4.))
-                                .rounded_full()
+                                .rounded(px(radii.round_or(2.)))
                                 .bg(default),
                         )
                         .child(self.with_tip(
@@ -3341,7 +3596,7 @@ impl Root {
                 .id(key)
                 .relative()
                 .size(px(32.))
-                .rounded(px(8.))
+                .rounded(px(radii.sm_or(8.)))
                 .border_1()
                 .border_color(secondary_border)
                 .bg(secondary_bg)
@@ -3365,7 +3620,7 @@ impl Root {
                     .id("full-profile-add-friend")
                     .h(px(32.))
                     .px(px(11.))
-                    .rounded(px(8.))
+                    .rounded(px(radii.sm_or(8.)))
                     .border_1()
                     .border_color(border_muted)
                     .bg(primary_bg)
@@ -3437,7 +3692,7 @@ impl Root {
                         .id("full-profile-message-primary")
                         .h(px(32.))
                         .px(px(11.))
-                        .rounded(px(8.))
+                        .rounded(px(radii.sm_or(8.)))
                         .border_1()
                         .border_color(border_muted)
                         .bg(primary_bg)
@@ -3481,7 +3736,7 @@ impl Root {
                                 .id("full-profile-edit")
                                 .h(px(32.))
                                 .px(px(11.))
-                                .rounded(px(8.))
+                                .rounded(px(radii.sm_or(8.)))
                                 .border_1()
                                 .border_color(border_muted)
                                 .bg(primary_bg)
@@ -3571,7 +3826,7 @@ impl Root {
             .mt(px(-4.))
             .px(px(7.))
             .py(px(1.))
-            .rounded(px(8.))
+            .rounded(px(radii.sm_or(8.)))
             .hover(move |style| style.bg(note_hover))
             .child(open.note.clone());
         // `<ProfileEffects>` is the last child of `main.profile` (module 927071, `u8`): the identity column.
@@ -3594,7 +3849,7 @@ impl Root {
             .w(px(geo.card_width))
             .flex_1()
             .min_h(px(0.))
-            .rounded_t(px(16.))
+            .rounded_t(px(banner_radius))
             .overflow_hidden()
             // `profile_s3DB6Y` has no border, only its shadow (design/dom/profile/full-loreanxavier: the avatar at
             // 240,160 is the card's 208,80 plus 32 and 80).
@@ -3643,7 +3898,12 @@ impl Root {
                             .child(buttons)
                             .children(upsell)
                             .when_some(bio.filter(|_| !streamer), |this, bio| {
-                                this.child(section(None).child(self.bio(&bio, default, cx)))
+                                this.child(section(None).child(self.bio(
+                                    &bio,
+                                    default,
+                                    Some((id, crate::inline::PROFILE_MODAL)),
+                                    cx,
+                                )))
                             })
                             .child(
                                 section(Some(if user.bot {
@@ -3863,7 +4123,11 @@ impl Root {
                     let leading = div()
                         .relative()
                         .size(px(40.))
-                        .children(picture.map(|picture| img(picture).size(px(40.)).rounded_full()))
+                        .children(picture.map(|picture| {
+                            img(picture)
+                                .size(px(40.))
+                                .rounded(px(radii.avatar_or(20.)))
+                        }))
                         .child(super::status_dot_40_mobile(&status, mobile, dot_cutout))
                         .into_any_element();
                     let friend_id = friend.id;
@@ -3927,7 +4191,7 @@ impl Root {
                     let leading = div()
                         .size(px(40.))
                         .flex_none()
-                        .rounded(px(12.))
+                        .rounded(px(radii.md_or(12.)))
                         .overflow_hidden()
                         .bg(tile_bg)
                         .flex()
@@ -3936,7 +4200,7 @@ impl Root {
                         .text_size(px(14.))
                         .text_color(default)
                         .when_some(picture, |this, picture| {
-                            this.child(img(picture).size(px(40.)).rounded(px(12.)))
+                            this.child(img(picture).size(px(40.)).rounded(px(radii.md_or(12.))))
                         })
                         .when(known.icon.is_none(), |this| this.child(known.acronym()))
                         .into_any_element();
@@ -4001,46 +4265,21 @@ impl Root {
         let modal_bg = palette
             .theme
             .map_or_else(|| color("--background-base-lower"), |t| t.modal_background);
-        let modal_fade_end = palette.theme.map_or(modal_bg, |t| {
-            super::profile_theme::blend_over(t.modal_background, t.modal_inner_stops().1)
-        });
-        let inner_radius = (geo.radius - 1.).max(0.);
+        let modal_radius = if geo.radius > 0. {
+            radii.lg_or(geo.radius)
+        } else {
+            0.
+        };
+        let inner_radius = (modal_radius - 1.).max(0.);
         let top_banner_backdrop = banner_img.map(|image| {
-            // `.backgroundImage_s3DB6Y` (927071.js:7177-7184): top 280px blurred banner backdrop with vertical fade.
-            div()
-                .parity("full-profile-banner-backdrop")
-                .absolute()
-                .top_0()
-                .left_0()
-                .right_0()
-                .h(px(280.))
-                .rounded_t(px(inner_radius))
-                .overflow_hidden()
-                .child(
-                    img(image)
-                        .size_full()
-                        .rounded_t(px(inner_radius))
-                        .object_fit(gpui::ObjectFit::Cover)
-                        .opacity(if light_theme { 0.4 } else { 0.3 }),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .rounded_t(px(inner_radius))
-                        .backdrop_blur(px(15.))
-                        .bg(gpui::linear_gradient(
-                            180.,
-                            gpui::linear_color_stop(
-                                Rgba {
-                                    a: 0.,
-                                    ..modal_fade_end
-                                },
-                                0.,
-                            ),
-                            gpui::linear_color_stop(modal_fade_end, 1.),
-                        )),
-                )
+            modal_banner_backdrop(
+                image,
+                &palette,
+                light_theme,
+                inner_radius,
+                inner_radius,
+                "full-profile-banner-backdrop",
+            )
         });
         let top_band = geo
             .sys_pad
@@ -4078,7 +4317,7 @@ impl Root {
             .relative()
             .w(px(geo.width))
             .h(px(geo.height))
-            .rounded(px(geo.radius))
+            .rounded(px(modal_radius))
             // Nothing reaches the rounded corners but layers rounded themselves; a frame's crest must not be cut.
             .when(!framed, |modal| modal.overflow_hidden())
             // `f4f30bf79660bbe0.css` (`outer_ZhNJfE`): `border-inline: 1px solid var(--border-normal)` from 929px wide,
@@ -4158,7 +4397,7 @@ impl Root {
                     .top(px(geo.close_top - geo.sys_pad + top_band))
                     .right(px(8.))
                     .size(px(32.))
-                    .rounded(px(8.))
+                    .rounded(px(radii.sm_or(8.)))
                     .border_1()
                     .border_color(secondary_border)
                     .bg(secondary_bg)
@@ -4635,4 +4874,375 @@ mod tests {
         assert_eq!(compact.close_top, 40.);
         assert_eq!(compact.radius, 0.);
     }
+}
+
+/// Text on an open profile can be selected, copied and right-clicked, and goes when the profile closes.
+#[cfg(all(test, feature = "capture"))]
+mod select_tests {
+    use super::Root;
+    use crate::inline::{
+        PROFILE_BIO, PROFILE_CONNECTION, PROFILE_MODAL, PROFILE_NAME, PROFILE_POPOUT, PROFILE_STATUS,
+        profile_block,
+    };
+    use crate::net::{RequestQueue, request_channel};
+    use crate::ui::context_menu::Target;
+    use gpui::{Bounds, Entity, Modifiers, MouseButton, Pixels, VisualTestContext, point, px};
+    use serde_json::json;
+
+    const ME: u64 = 1;
+    const USER: u64 = 9;
+
+    fn run_on_big_stack(f: impl FnOnce(&mut gpui::TestAppContext) + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(move || f(&mut gpui::TestAppContext::single()))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// The full profile of someone with `bio`, a GitHub connection and, when given, a custom `status`.
+    fn open_profile<'a>(
+        cx: &'a mut gpui::TestAppContext,
+        bio: &str,
+        status: Option<&str>,
+    ) -> (Entity<Root>, RequestQueue, &'a mut VisualTestContext) {
+        super::super::motion::force_reduced(Some(true));
+        let (requests, queue) = request_channel();
+        let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+        let (root, cx) = cx.add_window_view(|_, cx| Root::new(requests, updates, cx));
+        root.update(cx, |root, cx| {
+            root.stores.dispatch(
+                "READY",
+                &json!({
+                    "user": {"id": ME.to_string(), "username": "me"},
+                    "guilds": [],
+                    "private_channels": [{
+                        "id": "500", "type": 1,
+                        "recipients": [{"id": USER.to_string(), "username": "someone", "global_name": "Some One"}],
+                    }],
+                }),
+            );
+            if let Some(status) = status {
+                root.stores.dispatch(
+                    "PRESENCE_UPDATE",
+                    &json!({
+                        "user": {"id": USER.to_string()},
+                        "status": "online",
+                        "activities": [{"type": 4, "name": "Custom Status", "state": status}],
+                    }),
+                );
+            }
+            root.fetched.insert(
+                format!("profile:{USER}"),
+                json!({
+                    "user": {"id": USER.to_string(), "username": "someone", "global_name": "Some One"},
+                    "user_profile": {"bio": bio},
+                    "connected_accounts": [{"type": "github", "id": "77", "name": "octo", "verified": true}],
+                }),
+            );
+            root.open_full_profile_modal(USER, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        (root, queue, cx)
+    }
+
+    fn drawn(root: &Entity<Root>, field: u32, cx: &mut VisualTestContext) -> Bounds<Pixels> {
+        drawn_on(root, PROFILE_MODAL, field, cx)
+    }
+
+    fn drawn_on(
+        root: &Entity<Root>,
+        surface: u32,
+        field: u32,
+        cx: &mut VisualTestContext,
+    ) -> Bounds<Pixels> {
+        root.read_with(cx, |root, _| {
+            root.selection
+                .borrow()
+                .drawn_bounds(profile_block(USER, surface, field))
+                .expect("profile text drawn")
+        })
+    }
+
+    /// Presses inside `from`, drags to the end of `to` and lets go; gives what Ctrl+C copies.
+    fn drag(
+        root: &Entity<Root>,
+        from: Bounds<Pixels>,
+        to: Bounds<Pixels>,
+        cx: &mut VisualTestContext,
+    ) -> String {
+        let start = point(from.left() + px(1.), from.center().y);
+        let end = point(to.right() - px(1.), to.center().y);
+        drag_between(root, start, end, cx)
+    }
+
+    fn drag_between(
+        root: &Entity<Root>,
+        start: gpui::Point<Pixels>,
+        end: gpui::Point<Pixels>,
+        cx: &mut VisualTestContext,
+    ) -> String {
+        cx.simulate_mouse_move(start, None, Modifiers::none());
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        root.read_with(cx, |root, _| root.selected_text())
+    }
+
+    fn right_click(at: gpui::Point<Pixels>, cx: &mut VisualTestContext) {
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    /// The custom status comes before the names (it sits in the header), so a drag from the name into the bio
+    /// leaves it out; Ctrl+C copies what is selected.
+    #[test]
+    fn a_drag_selects_from_the_name_into_the_bio() {
+        run_on_big_stack(|cx| {
+            let (root, _queue, cx) = open_profile(cx, "Hello there", Some("Out fishing"));
+            let name = drawn(&root, PROFILE_NAME, cx);
+            let bio = drawn(&root, PROFILE_BIO, cx);
+            assert_eq!(drag(&root, name, bio, cx), "Some One\nsomeone\nHello there");
+            cx.simulate_keystrokes("ctrl-c");
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+                Some("Some One\nsomeone\nHello there")
+            );
+        });
+    }
+
+    #[test]
+    fn a_right_click_on_a_selection_opens_text_actions_with_it() {
+        run_on_big_stack(|cx| {
+            let (root, _queue, cx) = open_profile(cx, "Hello there", None);
+            let bio = drawn(&root, PROFILE_BIO, cx);
+            assert_eq!(drag(&root, bio, bio, cx), "Hello there");
+            // On the text: the block is as wide as the column.
+            right_click(point(bio.left() + px(10.), bio.center().y), cx);
+            root.read_with(cx, |root, _| {
+                let open = root.context.open.as_ref().expect("a menu opened");
+                assert!(matches!(open.target, Target::TextSelection));
+                assert_eq!(root.context.text_selection_target.as_deref(), Some("Hello there"));
+            });
+        });
+    }
+
+    #[test]
+    fn closing_the_profile_takes_its_selection_with_it() {
+        run_on_big_stack(|cx| {
+            let (root, _queue, cx) = open_profile(cx, "Hello there", None);
+            let bio = drawn(&root, PROFILE_BIO, cx);
+            assert_eq!(drag(&root, bio, bio, cx), "Hello there");
+            root.update(cx, |root, cx| root.close_full_profile(cx));
+            cx.run_until_parked();
+            root.read_with(cx, |root, _| {
+                assert_eq!(root.selected_text(), "");
+                assert!(root.selection.borrow().anchor().is_none());
+            });
+        });
+    }
+
+    /// With nothing selected a right click on a link in the bio opens the link menu, and on plain text nothing.
+    #[test]
+    fn a_right_click_in_the_bio_opens_the_link_menu_on_a_link_and_nothing_on_text() {
+        run_on_big_stack(|cx| {
+            let (root, _queue, cx) = open_profile(cx, "https://example.com\nplain words", None);
+            let first = drawn(&root, PROFILE_BIO, cx);
+            let plain = root
+                .read_with(cx, |root, _| {
+                    root.selection
+                        .borrow()
+                        .drawn_bounds(profile_block(USER, PROFILE_MODAL, PROFILE_BIO + 1))
+                })
+                .map_or(point(first.left() + px(2.), first.top() + px(27.)), |next| {
+                    point(next.left() + px(2.), next.center().y)
+                });
+            right_click(plain, cx);
+            root.read_with(cx, |root, _| assert!(root.context.open.is_none()));
+            right_click(point(first.left() + px(2.), first.top() + px(9.)), cx);
+            root.read_with(cx, |root, _| {
+                let open = root.context.open.as_ref().expect("the link menu opened");
+                assert!(matches!(open.target, Target::Link));
+                assert_eq!(root.context.link_target.as_deref(), Some("https://example.com"));
+            });
+        });
+    }
+
+    /// A status on two lines selects line by line: a drag along its first line takes that line only.
+    #[test]
+    fn the_custom_status_can_be_selected_line_by_line() {
+        run_on_big_stack(|cx| {
+            let status = "Out fishing until the sun goes down";
+            let (root, _queue, cx) = open_profile(cx, "Hello there", Some(status));
+            let bubble = drawn(&root, PROFILE_STATUS + 1, cx);
+            assert_eq!(bubble.size.height, px(36.), "two lines");
+            let (left, right) = (bubble.left() + px(1.), bubble.right() - px(1.));
+            let (first, last) = (bubble.top() + px(9.), bubble.bottom() - px(9.));
+            assert_eq!(
+                drag_between(&root, point(left, first), point(right, last), cx),
+                status
+            );
+            let copied = drag_between(&root, point(left, first), point(right, first), cx);
+            assert!(
+                !copied.is_empty() && copied.len() < status.len() && status.starts_with(&copied),
+                "{copied:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn a_connection_name_can_be_selected() {
+        run_on_big_stack(|cx| {
+            let (root, _queue, cx) = open_profile(cx, "Hello there", None);
+            let connection = drawn(&root, PROFILE_CONNECTION, cx);
+            assert_eq!(drag(&root, connection, connection, cx), "octo");
+        });
+    }
+
+    /// In the popout the name opens the full profile on a click, but not at the end of a drag that selected it.
+    #[test]
+    fn a_drag_over_the_popout_name_selects_it_without_opening_the_full_profile() {
+        run_on_big_stack(|cx| {
+            let (root, _queue, cx) = open_profile(cx, "Hello there", None);
+            root.update(cx, |root, cx| {
+                root.close_full_profile(cx);
+                let anchor = Bounds::new(point(px(300.), px(200.)), gpui::size(px(40.), px(40.)));
+                root.open_profile(USER, anchor, false, cx);
+            });
+            cx.run_until_parked();
+            let name = drawn_on(&root, PROFILE_POPOUT, PROFILE_NAME, cx);
+            assert_eq!(drag(&root, name, name, cx), "Some One");
+            root.read_with(cx, |root, _| {
+                assert!(root.profile.is_some() && root.full_profile.is_none());
+            });
+            cx.simulate_click(name.center(), Modifiers::none());
+            cx.run_until_parked();
+            root.read_with(cx, |root, _| {
+                assert_eq!(root.full_profile.as_ref().map(|open| open.user), Some(USER));
+            });
+        });
+    }
+
+    /// A click that shakes by two pixels across a letter boundary still opens the full profile.
+    #[test]
+    fn a_click_that_shakes_on_the_popout_name_still_opens_the_full_profile() {
+        run_on_big_stack(|cx| {
+            let (root, _queue, cx) = open_profile(cx, "Hello there", None);
+            root.update(cx, |root, cx| {
+                root.close_full_profile(cx);
+                let anchor = Bounds::new(point(px(300.), px(200.)), gpui::size(px(40.), px(40.)));
+                root.open_profile(USER, anchor, false, cx);
+            });
+            cx.run_until_parked();
+            let name = drawn_on(&root, PROFILE_POPOUT, PROFILE_NAME, cx);
+            // Between the fourth and fifth of "Some One"'s eight letters: one pixel each side selects a letter.
+            let boundary = name.left() + name.size.width * (3.5 / 8.);
+            drag_between(
+                &root,
+                point(boundary - px(1.), name.center().y),
+                point(boundary + px(1.), name.center().y),
+                cx,
+            );
+            root.read_with(cx, |root, _| {
+                assert_eq!(root.full_profile.as_ref().map(|open| open.user), Some(USER));
+            });
+        });
+    }
+
+    #[test]
+    fn full_profile_status_bubble_paint_order_and_dot_offsets_hide_circle_behind_text() {
+        run_on_big_stack(|cx| {
+            let (root, _queue, cx) = open_profile(cx, "Hello there", Some("Nitrous"));
+            root.update(cx, |root, cx| {
+                let profile = root.fetched.get_mut(&format!("profile:{USER}")).unwrap();
+                profile["premium_type"] = json!(2);
+                profile["user_profile"]["theme_colors"] = json!([0, 0]);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let text_bounds = drawn(&root, PROFILE_STATUS + 1, cx);
+            let (quads, scale) =
+                cx.update(|window, _| (window.painted_quads(), window.scale_factor()));
+            super::assert_status_bubble_quads(&quads, scale, text_bounds);
+        });
+    }
+}
+
+/// Verifies the shared 4-layer custom status bubble quad stack (`outer_frame` -> `large_dot` -> `inner` -> `small_dot`),
+/// exact dot offsets relative to `outer_frame`'s border box, and that no circle or top-border seam paints over text.
+#[cfg(all(test, feature = "capture"))]
+pub(super) fn assert_status_bubble_quads(
+    quads: &[gpui::Quad],
+    scale: f32,
+    text_bounds: gpui::Bounds<gpui::Pixels>,
+) {
+    let rect = |q: &gpui::Quad| -> [f32; 4] {
+        [
+            q.bounds.origin.x.as_f32() / scale,
+            q.bounds.origin.y.as_f32() / scale,
+            q.bounds.size.width.as_f32() / scale,
+            q.bounds.size.height.as_f32() / scale,
+        ]
+    };
+    let approx = |a: [f32; 4], b: [f32; 4], tol: f32| -> bool {
+        (a[0] - b[0]).abs() < tol
+            && (a[1] - b[1]).abs() < tol
+            && (a[2] - b[2]).abs() < tol
+            && (a[3] - b[3]).abs() < tol
+    };
+    let is_border = |q: &gpui::Quad| {
+        q.border_color.a > 0. && (q.border_widths.top.as_f32() - scale).abs() < 0.25
+    };
+    let tb = text_bounds;
+    let tx = f32::from(tb.origin.x);
+    let ty = f32::from(tb.origin.y);
+    let tw = f32::from(tb.size.width);
+    let th = f32::from(tb.size.height);
+    let (frame, outer) = quads
+        .iter()
+        .enumerate()
+        .find_map(|(idx, q)| {
+            let [x, y, w, h] = rect(q);
+            (is_border(q)
+                && (x + 13. - tx).abs() < 2.
+                && (y + 9. - ty).abs() < 2.
+                && w >= tw + 24.
+                && (h - th - 18.).abs() < 2.)
+                .then_some((idx, rect(q)))
+        })
+        .unwrap_or_else(|| panic!("no status frame around {tb:?}"));
+    let [x, y, w, h] = outer;
+    let border = |bounds| {
+        quads
+            .iter()
+            .rposition(|q| is_border(q) && approx(rect(q), bounds, 0.25))
+            .unwrap_or_else(|| panic!("missing border at {bounds:?}"))
+    };
+    let large = border([x + 10., y - 8., 20., 20.]);
+    let small = border([x - 3., y - 15., 10., 10.]);
+    let inner = [x + 1., y + 1., w - 2., h - 2.];
+    let mask = quads
+        .iter()
+        .position(|q| {
+            approx(rect(q), inner, 0.25)
+                && q.background.as_solid().is_some_and(|c| c.a > 0.)
+                && !is_border(q)
+        })
+        .unwrap_or_else(|| panic!("missing status fill at {inner:?}"));
+    assert!(
+        frame < large && large < mask,
+        "frame {frame}, dome {large}, mask {mask}"
+    );
+    // Disjoint dots can be batched independently by GPUI.
+    assert!(rect(&quads[small])[1] + 10. < y);
+    assert!(
+        !quads
+            .iter()
+            .any(|q| is_border(q) && approx(rect(q), inner, 0.25))
+    );
 }

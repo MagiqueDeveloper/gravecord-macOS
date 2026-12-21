@@ -251,18 +251,32 @@ impl Root {
             _ => return,
         };
         if let Some(channel) = channel {
+            let deleted = |target| match event {
+                "MESSAGE_DELETE" => id(&data["id"]) == Some(target),
+                "MESSAGE_DELETE_BULK" => data["ids"]
+                    .as_array()
+                    .is_some_and(|ids| ids.iter().any(|value| id(value) == Some(target))),
+                _ => true,
+            };
             self.composer_draft.replies.forget(
                 &mut self.replying,
                 &mut self.reply_ping,
                 channel,
-                |target| match event {
-                    "MESSAGE_DELETE" => id(&data["id"]) == Some(target),
-                    "MESSAGE_DELETE_BULK" => data["ids"]
-                        .as_array()
-                        .is_some_and(|ids| ids.iter().any(|value| id(value) == Some(target))),
-                    _ => true,
-                },
+                deleted,
             );
+            // PendingReplyStore (module 853145) is keyed by channel: a view beside the chat has a reply of its own.
+            for side in self.side_views_mut() {
+                if side.channel == channel
+                    && side
+                        .draft
+                        .replying
+                        .as_ref()
+                        .is_some_and(|reply| deleted(reply.id))
+                {
+                    side.draft.replying = None;
+                    side.draft.reply_ping = true;
+                }
+            }
         }
     }
 
@@ -325,7 +339,11 @@ impl Root {
             }
         };
         self.composer_draft.last_text = text.clone();
-        if self.composer.read(cx).text() != text {
+        // Another channel's box starts with no history, even when both are empty: module 699344 keys the chat by
+        // channel, so its text area mounts a new editor (module 68059), and undo never brings back what was written
+        // in the channel left. Only the account becoming known keeps the box as it is.
+        let account_became_known = same_channel && previous.is_some_and(|(_, was)| was.is_none());
+        if !account_became_known || self.composer.read(cx).text() != text {
             self.composer.update(cx, |editor, cx| {
                 editor.set_text(&text);
                 cx.notify();
@@ -577,5 +595,101 @@ mod tests {
         draft.sync_attachments(&mut files, &mut sticker, Some(dm_b), me);
         assert!(draft.pending_files_for(dm_a).is_empty());
         assert!(draft.pending_files_for_mut(dm_a).is_none());
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod window_tests {
+    use super::super::Root;
+    use crate::net::request_channel;
+    use dc_state::Id;
+    use gpui::{Entity, Focusable as _, VisualTestContext};
+    use serde_json::json;
+
+    const ME: Id = 1;
+    const ALICE_DM: Id = 501;
+    const BOB_DM: Id = 502;
+
+    /// Presses `keys` in the composer: its text and caret after them.
+    fn press(
+        root: &Entity<Root>,
+        cx: &mut VisualTestContext,
+        keys: &str,
+    ) -> (String, Option<usize>) {
+        let composer = root.read_with(cx, |root, _| root.composer.clone());
+        cx.update(|window, cx| window.focus(&composer.read(cx).focus_handle(cx), cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes(keys);
+        composer.read_with(cx, |editor, _| {
+            (editor.text().to_owned(), editor.collapsed_caret())
+        })
+    }
+
+    fn open(root: &Entity<Root>, cx: &mut VisualTestContext, dm: Id) {
+        root.update(cx, |root, cx| {
+            root.select_home(Some(dm));
+            root.drafts_frame(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    #[test]
+    fn undo_brings_a_send_back_but_never_another_channels_text() {
+        std::thread::Builder::new()
+            .stack_size(256 << 20)
+            .spawn(|| {
+                let mut app = gpui::TestAppContext::single();
+                let (requests, _queue) = request_channel();
+                let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+                let (root, cx) = app.add_window_view(|_, cx| Root::new(requests, updates, cx));
+                root.update(cx, |root, _| {
+                    root.stores.dispatch(
+                        "READY",
+                        &json!({
+                            "user": {"id": ME.to_string(), "username": "me"},
+                            "guilds": [],
+                            "private_channels": [
+                                {"id": ALICE_DM.to_string(), "type": 1,
+                                    "recipients": [{"id": "14", "username": "alice"}]},
+                                {"id": BOB_DM.to_string(), "type": 1,
+                                    "recipients": [{"id": "15", "username": "bob"}]},
+                            ],
+                        }),
+                    );
+                });
+                open(&root, cx, ALICE_DM);
+                root.update(cx, |root, cx| {
+                    root.composer.update(cx, |editor, cx| {
+                        editor.insert("hello", cx);
+                        editor.submit(cx);
+                    });
+                });
+                cx.run_until_parked();
+                root.read_with(cx, |root, cx| assert_eq!(root.composer.read(cx).text(), ""));
+                // The sent text comes back with its caret, and redo shows it again with the caret at its start.
+                assert_eq!(press(&root, cx, "ctrl-z"), ("hello".to_owned(), Some(5)));
+                assert_eq!(press(&root, cx, "ctrl-y"), ("hello".to_owned(), Some(0)));
+                assert_eq!(press(&root, cx, "ctrl-a backspace").0, "");
+                // Both boxes are empty, yet the next channel's box starts with no history.
+                open(&root, cx, BOB_DM);
+                assert_eq!(press(&root, cx, "ctrl-z").0, "");
+                open(&root, cx, ALICE_DM);
+                assert_eq!(press(&root, cx, "ctrl-z").0, "");
+                // A switch right after a send leaves the sent text behind too: what is typed next is undone to empty.
+                root.update(cx, |root, cx| {
+                    root.composer.update(cx, |editor, cx| {
+                        editor.insert("hey", cx);
+                        editor.submit(cx);
+                    });
+                });
+                cx.run_until_parked();
+                open(&root, cx, BOB_DM);
+                assert_eq!(press(&root, cx, "x ctrl-z").0, "");
+                app.update(|cx| cx.quit());
+                app.run_until_parked();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

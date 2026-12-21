@@ -289,6 +289,8 @@ pub(super) fn guild_channel_selectable(
                 permissions::can_in_channel(guild, channel, me, permissions::VIEW_CHANNEL)
             });
     }
+    // A thread is seen through its parent, and a private one only by its members or with Manage Threads
+    // (module 488926 `x`).
     if let Some(thread) = guild.threads.iter().find(|thread| thread.id == channel_id) {
         return guild
             .channels
@@ -298,6 +300,9 @@ pub(super) fn guild_channel_selectable(
                 !parent.is_obfuscated()
                     && me.is_none_or(|me| {
                         permissions::can_in_channel(guild, parent, me, permissions::VIEW_CHANNEL)
+                            && permissions::thread_permissions(guild, parent, thread, me)
+                                & permissions::VIEW_CHANNEL
+                                != 0
                     })
             });
     }
@@ -692,24 +697,27 @@ impl Root {
         let guild = self.current_guild()?;
         let guild_id = guild.id;
         let selected = self.channel_browser_open;
+        let density = self.ui_density();
+        let row_h = density.channel_row_height();
+        let space_xs = density.space_xs();
         Some(
             div()
                 .flex_none()
-                .h(px(34.))
+                .h(px(row_h))
                 .pt(px(1.))
-                .px(px(8.))
+                .px(px(space_xs))
                 .child(
                     div()
                         .id("channel-browser-link")
                         .group("channel-browser-link")
                         .parity("browser-link")
-                        .h(px(32.))
-                        .w(px(self.sidebar_row_width()))
-                        .px(px(8.))
+                        .h(px(row_h - 2.))
+                        .w(px(self.sidebar_row_width() + 8. - space_xs))
+                        .px(px(space_xs))
                         .rounded(px(8.))
                         .flex()
                         .items_center()
-                        .gap(px(8.))
+                        .gap(px(space_xs))
                         .cursor_pointer()
                         .when(selected, |row| row.bg(color("--background-mod-normal")))
                         // A channel-like row: `.wrapper:hover .link` and `:active .link` (f4b2f93f8f92b7).

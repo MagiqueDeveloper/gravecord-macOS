@@ -861,8 +861,9 @@ impl Root {
     }
 }
 
-fn tab_strip_left_inset(traffic_light_inset: f32) -> f32 {
-    traffic_light_inset + 66.
+fn tab_strip_left_inset(traffic_light_inset: f32, rail_width: f32) -> f32 {
+    // Matches `history.rs`: two 26px arrows + 2px gap (54px) centred in `rail_width`, plus a 3px gap.
+    traffic_light_inset + (rail_width + 54.) / 2. + 3.
 }
 
 fn tab_strip_reserved_width(is_macos: bool, traffic_light_inset: f32) -> f32 {
@@ -1100,7 +1101,7 @@ impl Root {
         div()
             .flex_1()
             .min_w(px(0.))
-            .pl(px(tab_strip_left_inset(inset)))
+            .pl(px(tab_strip_left_inset(inset, self.rail_width())))
             .pr(px(28.))
             .flex()
             .items_center()
@@ -1395,8 +1396,12 @@ mod tests {
         assert_eq!(super::super::macos_traffic_light_inset(false, false), 0.);
 
         for inset in [0., 68.] {
-            let forward_right_edge = inset + 37. + 26.;
-            assert!(tab_strip_left_inset(inset) > forward_right_edge);
+            for (rail_width, expected_offset) in [(64., 62.), (72., 66.), (80., 70.)] {
+                let forward_right_edge = inset + (rail_width - 54.) / 2. + 54.;
+                let left = tab_strip_left_inset(inset, rail_width);
+                assert_eq!(left, inset + expected_offset);
+                assert!(left > forward_right_edge);
+            }
         }
 
         assert_eq!(tab_strip_reserved_width(true, 68.), 300.);

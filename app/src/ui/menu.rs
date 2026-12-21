@@ -1690,10 +1690,10 @@ impl Root {
             // Not in the pinned client: Translate+ / Translate (`plugin_hooks/translate_plus.rs`, `translate.rs`).
             Action::PluginTranslate => {
                 if super::plugin_hooks::translate_plus(&found.content) {
-                    self.translate_plus_start(message, found.content.clone());
+                    self.translate_plus_start(found.channel_id, message, found.content.clone());
                 }
                 if super::plugin_hooks::translate::offers_translate(&found.content) {
-                    self.translate_start_message(message, found.content.clone());
+                    self.translate_start_message(found.channel_id, message, found.content.clone());
                 }
             }
             Action::PluginDecryptInvisible => {
@@ -2229,6 +2229,7 @@ impl Root {
             let (name, emoji_id) = parse_reaction_route(&op.emoji);
             self.stores
                 .apply_own_reaction(channel, message, name, emoji_id, op.add);
+            self.apply_forum_starter_own_reaction(channel, message, name, emoji_id, op.add);
             self.who_reacted_own_change(message, &op.emoji, false, op.add);
             cx.notify();
         }

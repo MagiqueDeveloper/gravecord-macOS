@@ -5,6 +5,7 @@
 #![allow(unsafe_code)]
 
 use super::SourceId;
+use super::black_frame::{self, FrameClass, GPU_SAMPLE_HEIGHT, GPU_SAMPLE_WIDTH, ProbeOutcome};
 use super::duplication::{self, Acquired, Duplicator, Method, Pointer};
 use super::gdi;
 use super::worker::{ClosePolicy, SourceState, classify_source_state};
@@ -116,6 +117,8 @@ pub(crate) struct CapturePolicy {
     pub simulate_wgc_silent: bool,
     #[cfg(test)]
     pub simulate_wgc_one_frame: bool,
+    #[cfg(test)]
+    pub simulate_wgc_black_cursor: bool,
     #[cfg(test)]
     pub simulate_wgc_refresh_fail: bool,
     #[cfg(test)]
@@ -1482,6 +1485,8 @@ struct Reader {
     nv12_staging: Option<Nv12StagingRing>,
     /// Persistent VPE processor, small BGRA target, and 2-slot BGRA staging ring for uploaded thumbnails.
     preview_vpe: Option<PreviewVpeState>,
+    /// Tiny (`64x36` BGRA or `16x16` NV12 grid) non-blocking GPU sampler used only until the first real picture.
+    black_sample: Option<BlackSampleState>,
     /// GPU completion marker source for deferring `Direct3D11CaptureFrame::Close()` until reads finish.
     close_sync: CaptureCloseSync,
     /// Event-driven worker thread closing WGC frames right after the GPU finishes reading them.
@@ -3029,6 +3034,471 @@ fn nv12_preview_cpu(nv12: &[u8], gpu: &GpuFrame, pw: u32, ph: u32) -> Option<Pic
     Some(Picture::from_bytes(pw, ph, Layout::Rgba, out))
 }
 
+const SPARSE_NV12_GRID: u32 = 16;
+
+enum BlackSampleBackend {
+    /// Fixed-function VPE downscale from NV12 `content_rect` into a `64x36` BGRA render target + single staging slot.
+    Vpe {
+        vpov: ID3D11VideoProcessorOutputView,
+        rt: ID3D11Texture2D,
+        staging: ID3D11Texture2D,
+        processor: ID3D11VideoProcessor,
+        enumerator: ID3D11VideoProcessorEnumerator,
+        video_device: ID3D11VideoDevice,
+        video_context: ID3D11VideoContext,
+        src_size: (u32, u32),
+    },
+    /// Fallback when VPE is unavailable: copies a 16x16 sparse grid of 2x2 NV12 blocks into a 32x32 NV12 staging texture.
+    Nv12Grid { staging: ID3D11Texture2D },
+}
+
+/// Tiny (`<= 9 KiB`) non-blocking GPU sampler for detecting black / cursor-only WGC window pictures without a
+/// full-resolution CPU readback. Dropped as soon as the first non-black picture is seen.
+struct BlackSampleState {
+    backend: BlackSampleBackend,
+    pending: Option<(u32, u32)>,
+}
+
+impl BlackSampleState {
+    fn create_vpe(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        src_size: (u32, u32),
+    ) -> std::result::Result<BlackSampleBackend, ()> {
+        let video_device: ID3D11VideoDevice = device.cast().map_err(|_| ())?;
+        let video_context: ID3D11VideoContext = context.cast().map_err(|_| ())?;
+        let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameRate: DXGI_RATIONAL {
+                Numerator: 30,
+                Denominator: 1,
+            },
+            InputWidth: src_size.0,
+            InputHeight: src_size.1,
+            OutputFrameRate: DXGI_RATIONAL {
+                Numerator: 30,
+                Denominator: 1,
+            },
+            OutputWidth: GPU_SAMPLE_WIDTH,
+            OutputHeight: GPU_SAMPLE_HEIGHT,
+            Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+        };
+        // SAFETY: creates a tiny 64x36 BGRA render target and single staging texture on the live capture device.
+        unsafe {
+            let enumerator = video_device
+                .CreateVideoProcessorEnumerator(&desc)
+                .map_err(|_| ())?;
+            let processor = video_device
+                .CreateVideoProcessor(&enumerator, 0)
+                .map_err(|_| ())?;
+            video_context.VideoProcessorSetStreamFrameFormat(
+                &processor,
+                0,
+                D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            );
+            video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+            let src_bt709 = crate::picture::is_hd_bt709(src_size.1);
+            if let Ok(ctx1) = context.cast::<ID3D11VideoContext1>() {
+                ctx1.VideoProcessorSetStreamColorSpace1(
+                    &processor,
+                    0,
+                    if src_bt709 {
+                        DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
+                    } else {
+                        DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601
+                    },
+                );
+                ctx1.VideoProcessorSetOutputColorSpace1(
+                    &processor,
+                    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                );
+            } else {
+                let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                    _bitfield: (1 << 4) | if src_bt709 { 1 << 2 } else { 0 },
+                };
+                let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 2 << 4 };
+                video_context.VideoProcessorSetStreamColorSpace(&processor, 0, &in_cs);
+                video_context.VideoProcessorSetOutputColorSpace(&processor, &out_cs);
+            }
+            let rt_desc = D3D11_TEXTURE2D_DESC {
+                Width: GPU_SAMPLE_WIDTH,
+                Height: GPU_SAMPLE_HEIGHT,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut rt = None;
+            device
+                .CreateTexture2D(&rt_desc, None, Some(&mut rt))
+                .map_err(|_| ())?;
+            let rt = rt.ok_or(())?;
+            let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+                },
+            };
+            let mut vpov = None;
+            video_device
+                .CreateVideoProcessorOutputView(&rt, &enumerator, &out_desc, Some(&mut vpov))
+                .map_err(|_| ())?;
+            let vpov = vpov.ok_or(())?;
+            let staging_desc = D3D11_TEXTURE2D_DESC {
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                ..rt_desc
+            };
+            let mut staging = None;
+            device
+                .CreateTexture2D(&staging_desc, None, Some(&mut staging))
+                .map_err(|_| ())?;
+            Ok(BlackSampleBackend::Vpe {
+                vpov,
+                rt,
+                staging: staging.ok_or(())?,
+                processor,
+                enumerator,
+                video_device,
+                video_context,
+                src_size,
+            })
+        }
+    }
+
+    fn create_nv12_grid(device: &ID3D11Device) -> std::result::Result<BlackSampleBackend, ()> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: SPARSE_NV12_GRID * 2,
+            Height: SPARSE_NV12_GRID * 2,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        // SAFETY: creates a tiny 32x32 NV12 staging texture on the live capture device.
+        unsafe {
+            let mut staging = None;
+            device
+                .CreateTexture2D(&desc, None, Some(&mut staging))
+                .map_err(|_| ())?;
+            Ok(BlackSampleBackend::Nv12Grid {
+                staging: staging.ok_or(())?,
+            })
+        }
+    }
+
+    fn ensure<'a>(
+        slot: &'a mut Option<Self>,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        src_size: (u32, u32),
+    ) -> std::result::Result<&'a mut Self, ()> {
+        let need_recreate = match slot.as_ref() {
+            None => true,
+            Some(Self {
+                backend: BlackSampleBackend::Vpe { src_size: prev, .. },
+                ..
+            }) => *prev != src_size,
+            Some(Self {
+                backend: BlackSampleBackend::Nv12Grid { .. },
+                ..
+            }) => false,
+        };
+        if need_recreate {
+            *slot = None;
+            let backend = Self::create_vpe(device, context, src_size)
+                .or_else(|()| Self::create_nv12_grid(device))?;
+            *slot = Some(Self {
+                backend,
+                pending: None,
+            });
+        }
+        slot.as_mut().ok_or(())
+    }
+
+    unsafe fn queue_nv12_grid(
+        staging: &ID3D11Texture2D,
+        context: &ID3D11DeviceContext,
+        gpu: &GpuFrame,
+    ) -> std::result::Result<(), ()> {
+        let (out_w, out_h) = (gpu.out_width, gpu.out_height);
+        let (lx, ly, lw, lh) = gpu.content_rect;
+        if out_w < 2 || out_h < 2 {
+            return Err(());
+        }
+        let lx_even = (lx & !1).min(out_w - 2);
+        let ly_even = (ly & !1).min(out_h - 2);
+        let span_w = lw.min(out_w - lx_even);
+        let span_h = lh.min(out_h - ly_even);
+        if span_w < 2 || span_h < 2 {
+            return Err(());
+        }
+        let max_dx = span_w - 2;
+        let max_dy = span_h - 2;
+        // SAFETY: `gpu.texture()` and `staging` are both `DXGI_FORMAT_NV12` on the capture device; all box and
+        // destination offsets are even and within bounds.
+        unsafe {
+            for gy in 0..SPARSE_NV12_GRID {
+                let sy = (ly_even + (gy * max_dy / (SPARSE_NV12_GRID - 1))) & !1;
+                for gx in 0..SPARSE_NV12_GRID {
+                    let sx = (lx_even + (gx * max_dx / (SPARSE_NV12_GRID - 1))) & !1;
+                    let region = D3D11_BOX {
+                        left: sx,
+                        top: sy,
+                        front: 0,
+                        right: sx + 2,
+                        bottom: sy + 2,
+                        back: 1,
+                    };
+                    context.CopySubresourceRegion(
+                        staging,
+                        0,
+                        gx * 2,
+                        gy * 2,
+                        0,
+                        gpu.texture(),
+                        0,
+                        Some(&region),
+                    );
+                }
+            }
+            context.Flush();
+        }
+        Ok(())
+    }
+
+    /// Schedules a non-blocking tiny GPU copy of `gpu` into this sampler's staging texture.
+    unsafe fn queue(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        gpu: &GpuFrame,
+        src_w: u32,
+        src_h: u32,
+    ) -> bool {
+        if self.pending.is_some() {
+            return false;
+        }
+        let queued = match &self.backend {
+            BlackSampleBackend::Vpe {
+                vpov,
+                rt,
+                staging,
+                processor,
+                enumerator,
+                video_device,
+                video_context,
+                ..
+            } => {
+                let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                    FourCC: 0,
+                    ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_VPIV {
+                            MipSlice: 0,
+                            ArraySlice: 0,
+                        },
+                    },
+                };
+                // SAFETY: `gpu.texture()` belongs to the capture device; transient VPIV drops right after blit so
+                // `Nv12Slot::idle_refcount` is never elevated.
+                let vpe_ok = unsafe {
+                    let mut vpiv = None;
+                    video_device
+                        .CreateVideoProcessorInputView(
+                            gpu.texture(),
+                            enumerator,
+                            &in_desc,
+                            Some(&mut vpiv),
+                        )
+                        .and_then(|()| {
+                            let (lx, ly, lw, lh) = gpu.content_rect;
+                            let src_rect = RECT {
+                                left: lx as i32,
+                                top: ly as i32,
+                                right: (lx + lw.max(1)) as i32,
+                                bottom: (ly + lh.max(1)) as i32,
+                            };
+                            let dst_rect = RECT {
+                                left: 0,
+                                top: 0,
+                                right: GPU_SAMPLE_WIDTH as i32,
+                                bottom: GPU_SAMPLE_HEIGHT as i32,
+                            };
+                            video_context.VideoProcessorSetStreamSourceRect(
+                                processor,
+                                0,
+                                true,
+                                Some(&raw const src_rect),
+                            );
+                            video_context.VideoProcessorSetStreamDestRect(
+                                processor,
+                                0,
+                                true,
+                                Some(&raw const dst_rect),
+                            );
+                            video_context.VideoProcessorSetOutputTargetRect(
+                                processor,
+                                true,
+                                Some(&raw const dst_rect),
+                            );
+                            let stream = D3D11_VIDEO_PROCESSOR_STREAM {
+                                Enable: true.into(),
+                                pInputSurface: ManuallyDrop::new(vpiv),
+                                ..Default::default()
+                            };
+                            let blit = video_context.VideoProcessorBlt(
+                                processor,
+                                vpov,
+                                0,
+                                std::slice::from_ref(&stream),
+                            );
+                            drop(ManuallyDrop::into_inner(stream.pInputSurface));
+                            blit?;
+                            context.CopyResource(staging, rt);
+                            context.Flush();
+                            Ok(())
+                        })
+                        .is_ok()
+                };
+                if vpe_ok {
+                    true
+                } else if let Ok(grid_backend) = Self::create_nv12_grid(device) {
+                    self.backend = grid_backend;
+                    if let BlackSampleBackend::Nv12Grid { staging } = &self.backend {
+                        // SAFETY: newly created NV12 staging texture on the same capture device.
+                        unsafe { Self::queue_nv12_grid(staging, context, gpu).is_ok() }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+            BlackSampleBackend::Nv12Grid { staging } => {
+                // SAFETY: `staging` is a live 32x32 NV12 staging texture on the capture device.
+                unsafe { Self::queue_nv12_grid(staging, context, gpu).is_ok() }
+            }
+        };
+        if queued {
+            self.pending = Some((src_w, src_h));
+        }
+        queued
+    }
+
+    /// Polls an in-flight GPU sample with `D3D11_MAP_FLAG_DO_NOT_WAIT`, classifying the tiny mapped buffer immediately.
+    unsafe fn poll(&mut self, context: &ID3D11DeviceContext) -> Option<FrameClass> {
+        let (src_w, src_h) = self.pending?;
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        match &self.backend {
+            BlackSampleBackend::Vpe { staging, .. } => {
+                // SAFETY: non-blocking map on our owned 64x36 BGRA staging texture under `reader` lock.
+                match unsafe {
+                    context.Map(
+                        staging,
+                        0,
+                        D3D11_MAP_READ,
+                        D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
+                        Some(&mut mapped),
+                    )
+                } {
+                    Ok(()) => {
+                        let pitch = mapped.RowPitch as usize;
+                        let total = pitch * GPU_SAMPLE_HEIGHT as usize;
+                        let class = if mapped.pData.is_null() {
+                            FrameClass::Real
+                        } else {
+                            // SAFETY: `mapped.pData` is valid for `pitch * GPU_SAMPLE_HEIGHT` bytes until `Unmap`.
+                            let bytes = unsafe {
+                                std::slice::from_raw_parts(mapped.pData.cast::<u8>(), total)
+                            };
+                            black_frame::classify_bgra_strided(
+                                bytes,
+                                pitch,
+                                GPU_SAMPLE_WIDTH,
+                                GPU_SAMPLE_HEIGHT,
+                                src_w,
+                                src_h,
+                            )
+                        };
+                        // SAFETY: balances the `Map` above on the same staging texture.
+                        unsafe {
+                            context.Unmap(staging, 0);
+                        }
+                        self.pending = None;
+                        Some(class)
+                    }
+                    Err(err) if err.code() == DXGI_ERROR_WAS_STILL_DRAWING => None,
+                    Err(_) => {
+                        self.pending = None;
+                        None
+                    }
+                }
+            }
+            BlackSampleBackend::Nv12Grid { staging } => {
+                // SAFETY: non-blocking map on our owned 32x32 NV12 staging texture under `reader` lock.
+                match unsafe {
+                    context.Map(
+                        staging,
+                        0,
+                        D3D11_MAP_READ,
+                        D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
+                        Some(&mut mapped),
+                    )
+                } {
+                    Ok(()) => {
+                        let pitch = mapped.RowPitch as usize;
+                        let tex_h = (SPARSE_NV12_GRID * 2) as usize;
+                        let total = (tex_h + SPARSE_NV12_GRID as usize) * pitch;
+                        let class = if mapped.pData.is_null() {
+                            FrameClass::Real
+                        } else {
+                            // SAFETY: `mapped.pData` is valid for the full NV12 Y + UV plane slice until `Unmap`.
+                            let bytes = unsafe {
+                                std::slice::from_raw_parts(mapped.pData.cast::<u8>(), total)
+                            };
+                            black_frame::classify_nv12_blocks(
+                                bytes,
+                                pitch,
+                                SPARSE_NV12_GRID,
+                                SPARSE_NV12_GRID,
+                                src_w,
+                                src_h,
+                            )
+                        };
+                        // SAFETY: balances the `Map` above on the same staging texture.
+                        unsafe {
+                            context.Unmap(staging, 0);
+                        }
+                        self.pending = None;
+                        Some(class)
+                    }
+                    Err(err) if err.code() == DXGI_ERROR_WAS_STILL_DRAWING => None,
+                    Err(_) => {
+                        self.pending = None;
+                        None
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn linear_to_srgb_cpu(v: f32) -> f32 {
     let v = v.clamp(0.0, 1.0);
     if v <= 0.003_130_8 {
@@ -3326,6 +3796,8 @@ pub(crate) struct Capture {
     encode_bridge: Option<EncodeBridge>,
     /// Fast atomic guard so `clear_local_staging()` is lock-free when no local NV12 staging ring is allocated.
     local_staging_active: AtomicBool,
+    /// Fast atomic guard so `poll_gpu_black_sample()` and `clear_black_sample()` are lock-free once disarmed.
+    black_sample_active: AtomicBool,
     /// Owned on the worker thread and dropped before `_mf_runtime` (`MFShutdown`).
     dxgi_manager: Option<IMFDXGIDeviceManager>,
     _mf_runtime: Option<crate::mfrt::Runtime>,
@@ -3458,7 +3930,10 @@ impl Capture {
         let os_build = duplication::os_build();
         let wgc_supported = GraphicsCaptureSession::IsSupported().unwrap_or(false);
         #[cfg(test)]
-        let initial = if params.policy.simulate_wgc_silent || params.policy.simulate_wgc_one_frame {
+        let initial = if params.policy.simulate_wgc_silent
+            || params.policy.simulate_wgc_one_frame
+            || params.policy.simulate_wgc_black_cursor
+        {
             Method::GraphicsCapture
         } else {
             duplication::method(os_build, params.source, wgc_supported)
@@ -3572,7 +4047,10 @@ impl Capture {
             |method| match method {
                 Method::GraphicsCapture => {
                     #[cfg(test)]
-                    if params.policy.simulate_wgc_silent || params.policy.simulate_wgc_one_frame {
+                    if params.policy.simulate_wgc_silent
+                        || params.policy.simulate_wgc_one_frame
+                        || params.policy.simulate_wgc_black_cursor
+                    {
                         return Self::start_simulated_wgc(
                             params,
                             expected_identity,
@@ -3730,6 +4208,8 @@ impl Capture {
             #[cfg(test)]
             simulate_wgc_one_frame: false,
             #[cfg(test)]
+            simulate_wgc_black_cursor: false,
+            #[cfg(test)]
             simulate_wgc_refresh_fail: false,
             ..params.policy
         };
@@ -3829,6 +4309,7 @@ impl Capture {
                 staging: None,
                 nv12_staging: None,
                 preview_vpe: None,
+                black_sample: None,
                 close_sync,
                 close_queue: WgcCloseQueue::start(POOL_BUFFERS as usize),
                 window: None,
@@ -3883,6 +4364,7 @@ impl Capture {
             adapter_vendor,
             encode_bridge: None,
             local_staging_active: AtomicBool::new(false),
+            black_sample_active: AtomicBool::new(false),
             dxgi_manager: None,
             _mf_runtime: None,
             source: TrackedSource::Display {
@@ -3966,6 +4448,7 @@ impl Capture {
             adapter_vendor: None,
             encode_bridge: None,
             local_staging_active: AtomicBool::new(false),
+            black_sample_active: AtomicBool::new(false),
             dxgi_manager: None,
             _mf_runtime: None,
             source: TrackedSource::Display {
@@ -4047,6 +4530,7 @@ impl Capture {
             adapter_vendor: None,
             encode_bridge: None,
             local_staging_active: AtomicBool::new(false),
+            black_sample_active: AtomicBool::new(false),
             dxgi_manager: None,
             _mf_runtime: None,
             source: TrackedSource::Window { handle, identity },
@@ -4087,6 +4571,7 @@ impl Capture {
         let stop = Arc::new(AtomicBool::new(false));
         let desktop = gdi::ThreadDesktop::current();
         let send_one = params.policy.simulate_wgc_one_frame;
+        let send_black_cursor = params.policy.simulate_wgc_black_cursor;
         let thread = {
             let stop = Arc::clone(&stop);
             let closed = Arc::clone(&closed_flag);
@@ -4095,13 +4580,40 @@ impl Capture {
                 .spawn(move || {
                     let _desktop = desktop.attach();
                     let mut sent = false;
+                    let mut step = 0u32;
                     while !stop.load(Ordering::Acquire) {
                         if !window_exists_with_identity(handle, identity) {
                             closed.store(true, Ordering::Release);
                             on_closed();
                             break;
                         }
-                        if send_one && !sent && want() {
+                        if send_black_cursor && want() {
+                            let (w, h) = (160u32, 120u32);
+                            let mut data = vec![0u8; (w * h * 4) as usize];
+                            for px in data.chunks_exact_mut(4) {
+                                px[3] = 255;
+                            }
+                            // Paint a moving 16x16 cursor on solid black, mimicking WGC cursor compositing over an
+                            // invisible game surface.
+                            let cx = 10 + (step.wrapping_mul(11) % (w - 36));
+                            let cy = 10 + (step.wrapping_mul(7) % (h - 36));
+                            step = step.wrapping_add(1);
+                            for y in cy..cy + 16 {
+                                for x in cx..cx + 16 {
+                                    let off = (y * w + x) as usize * 4;
+                                    data[off..off + 4].copy_from_slice(&[255, 255, 255, 255]);
+                                }
+                            }
+                            deliver_fn(Frame {
+                                width: w,
+                                height: h,
+                                data,
+                                at: Instant::now(),
+                                hdr: false,
+                                gpu: None,
+                                pool: None,
+                            });
+                        } else if send_one && !sent && want() {
                             let (w, h) = (160u32, 120u32);
                             let mut data = vec![0u8; (w * h * 4) as usize];
                             for px in data.chunks_exact_mut(4) {
@@ -4130,6 +4642,7 @@ impl Capture {
             adapter_vendor: None,
             encode_bridge: None,
             local_staging_active: AtomicBool::new(false),
+            black_sample_active: AtomicBool::new(false),
             dxgi_manager: None,
             _mf_runtime: None,
             source: TrackedSource::Window { handle, identity },
@@ -4323,6 +4836,7 @@ impl Capture {
                 staging: None,
                 nv12_staging: None,
                 preview_vpe: None,
+                black_sample: None,
                 close_sync,
                 close_queue,
                 window: match source {
@@ -4426,6 +4940,7 @@ impl Capture {
             adapter_vendor,
             encode_bridge: None,
             local_staging_active: AtomicBool::new(false),
+            black_sample_active: AtomicBool::new(false),
             dxgi_manager: None,
             _mf_runtime: None,
             source: tracked_source,
@@ -4561,7 +5076,9 @@ impl Capture {
                 reader.gpu_pipeline = None;
                 reader.nv12_staging = None;
                 reader.preview_vpe = None;
+                reader.black_sample = None;
                 self.local_staging_active.store(false, Ordering::Release);
+                self.black_sample_active.store(false, Ordering::Release);
                 true
             }
         }
@@ -4611,6 +5128,88 @@ impl Capture {
     pub(crate) fn poll_encode_releases(&mut self) {
         if let Some(bridge) = self.encode_bridge.as_mut() {
             bridge.poll_releases();
+        }
+    }
+
+    /// Releases the tiny GPU black-frame sampler once a real picture has been observed (zero cost afterward).
+    pub(crate) fn clear_black_sample(&self) {
+        if !self.black_sample_active.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(shared) = self.reader.as_ref() else {
+            self.black_sample_active.store(false, Ordering::Release);
+            return;
+        };
+        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0.0.black_sample = None;
+        self.black_sample_active.store(false, Ordering::Release);
+    }
+
+    /// Schedules a tiny (`<= 9 KiB`) non-blocking GPU sample of `gpu` for black/cursor-only detection.
+    pub(crate) fn queue_gpu_black_sample(&self, gpu: &GpuFrame, src_w: u32, src_h: u32) -> bool {
+        if !gpu_frame_belongs_to_capture(gpu.capture_id, self.id) {
+            return false;
+        }
+        let Some(shared) = self.reader.as_ref() else {
+            return false;
+        };
+        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+        let Locked((reader, _)) = &mut *guard;
+        if reader.stopped {
+            return false;
+        }
+        let Ok(sampler) = BlackSampleState::ensure(
+            &mut reader.black_sample,
+            &reader.device,
+            &reader.context,
+            (gpu.out_width, gpu.out_height),
+        ) else {
+            return false;
+        };
+        self.black_sample_active.store(true, Ordering::Release);
+        // SAFETY: serialized under `reader` lock; `gpu.texture()` belongs to `reader.device`.
+        unsafe { sampler.queue(&reader.device, &reader.context, gpu, src_w, src_h) }
+    }
+
+    /// Polls any in-flight GPU black-frame sample with `D3D11_MAP_FLAG_DO_NOT_WAIT`.
+    pub(crate) fn poll_gpu_black_sample(&self) -> Option<FrameClass> {
+        if !self.black_sample_active.load(Ordering::Acquire) {
+            return None;
+        }
+        let shared = self.reader.as_ref()?;
+        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+        let Locked((reader, _)) = &mut *guard;
+        if reader.stopped {
+            return None;
+        }
+        let sampler = reader.black_sample.as_mut()?;
+        // SAFETY: serialized under `reader` lock; non-blocking map on owned staging texture.
+        unsafe { sampler.poll(&reader.context) }
+    }
+
+    /// Launches a one-shot background probe of the window fallback chain (`PrintWindow` -> `BitBlt`, without drawing a
+    /// cursor) so WGC keeps streaming without a gap while verifying whether the fallback sees a non-black picture.
+    pub(crate) fn start_window_fallback_probe(
+        &self,
+        policy: CapturePolicy,
+        stop: &Arc<AtomicBool>,
+    ) -> Option<std::sync::mpsc::Receiver<ProbeOutcome>> {
+        let TrackedSource::Window { handle, identity } = self.source else {
+            return None;
+        };
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let desktop = gdi::ThreadDesktop::current();
+        let stop = Arc::clone(stop);
+        let spawned = std::thread::Builder::new()
+            .name("dc-media-black-probe".into())
+            .spawn(move || {
+                let _desktop = desktop.attach();
+                let outcome = probe_window_fallback(handle, identity, policy, &stop);
+                let _ = tx.try_send(outcome);
+            });
+        match spawned {
+            Ok(_) => Some(rx),
+            Err(_) => None,
         }
     }
 
@@ -5164,7 +5763,9 @@ impl Capture {
             }
             reader.nv12_staging = None;
             reader.preview_vpe = None;
+            reader.black_sample = None;
             self.local_staging_active.store(false, Ordering::Release);
+            self.black_sample_active.store(false, Ordering::Release);
             reader.gpu_pipeline = None;
             reader.staging = None;
             reader.tonemapper = None;
@@ -6584,21 +7185,22 @@ struct WindowFallbackConfig {
     desktop: gdi::ThreadDesktop,
 }
 
-/// Chooses between a `PrintWindow` frame and a fallback `BitBlt` attempt when `PrintWindow` returned all-black.
+/// Chooses between a `PrintWindow` frame and a fallback `BitBlt` attempt when `PrintWindow`'s window content was
+/// all-black (measured before any cursor was drawn on top).
 ///
-/// If `PrintWindow` is non-black it is used directly. If `PrintWindow` is all-black, `try_bitblt` is tried and used
-/// if it returns a non-black picture; otherwise the black `PrintWindow` picture is still delivered so a window that
-/// genuinely renders black (classic GDI `(0,0,0,0)` or opaque `(0,0,0,255)`) is shown as black.
-fn choose_gdi_window_frame(
-    pw_frame: (Vec<u8>, u32, u32),
-    try_bitblt: impl FnOnce() -> Option<(Vec<u8>, u32, u32)>,
+/// If `PrintWindow` content is non-black it is used directly. If it is all-black, `try_bitblt` is tried and used if
+/// its content is non-black; otherwise the black `PrintWindow` picture is still delivered so a window that genuinely
+/// renders black (classic GDI `(0,0,0,0)` or opaque `(0,0,0,255)`) is shown as black.
+fn choose_gdi_window_frame_checked(
+    pw_frame: (Vec<u8>, u32, u32, bool),
+    try_bitblt: impl FnOnce() -> Option<(Vec<u8>, u32, u32, bool)>,
 ) -> (WindowSubMethod, Vec<u8>, u32, u32, Option<Vec<u8>>) {
-    let (pw_bgra, pw_w, pw_h) = pw_frame;
-    if !gdi::is_all_black_bgra(&pw_bgra, pw_w, pw_h) {
+    let (pw_bgra, pw_w, pw_h, pw_black) = pw_frame;
+    if !pw_black {
         return (WindowSubMethod::GdiPrintWindow, pw_bgra, pw_w, pw_h, None);
     }
-    if let Some((blt_bgra, blt_w, blt_h)) = try_bitblt() {
-        if !gdi::is_all_black_bgra(&blt_bgra, blt_w, blt_h) {
+    if let Some((blt_bgra, blt_w, blt_h, blt_black)) = try_bitblt() {
+        if !blt_black {
             return (
                 WindowSubMethod::GdiBitBlt,
                 blt_bgra,
@@ -6616,6 +7218,86 @@ fn choose_gdi_window_frame(
         );
     }
     (WindowSubMethod::GdiPrintWindow, pw_bgra, pw_w, pw_h, None)
+}
+
+#[cfg(test)]
+fn choose_gdi_window_frame(
+    pw_frame: (Vec<u8>, u32, u32),
+    try_bitblt: impl FnOnce() -> Option<(Vec<u8>, u32, u32)>,
+) -> (WindowSubMethod, Vec<u8>, u32, u32, Option<Vec<u8>>) {
+    let (pw_bgra, pw_w, pw_h) = pw_frame;
+    let pw_black = gdi::is_all_black_bgra(&pw_bgra, pw_w, pw_h);
+    choose_gdi_window_frame_checked((pw_bgra, pw_w, pw_h, pw_black), || {
+        try_bitblt().map(|(blt_bgra, blt_w, blt_h)| {
+            let blt_black = gdi::is_all_black_bgra(&blt_bgra, blt_w, blt_h);
+            (blt_bgra, blt_w, blt_h, blt_black)
+        })
+    })
+}
+
+/// One-shot probe of the window fallback chain (`PrintWindow` -> `BitBlt`) without drawing a cursor, preserving all
+/// identity, display-affinity, hidden-window, and Z-order occlusion protections.
+fn probe_window_fallback(
+    hwnd_raw: u64,
+    identity: gdi::WindowIdentity,
+    policy: CapturePolicy,
+    stop: &AtomicBool,
+) -> ProbeOutcome {
+    if policy.fail_gdi || stop.load(Ordering::Acquire) {
+        return ProbeOutcome::Unavailable;
+    }
+    let hwnd = HWND(hwnd_raw as usize as _);
+    if !window_exists_with_identity(hwnd_raw, identity)
+        || is_window_minimized_or_cloaked(hwnd)
+        || !gdi::window_display_affinity_allowed(hwnd)
+    {
+        return ProbeOutcome::Unavailable;
+    }
+    let mut saw_black = false;
+    let mut pw_worker = gdi::PrintWindowWorker::new();
+    match pw_worker.capture_into(
+        hwnd,
+        false,
+        gdi::PRINT_WINDOW_THUMBNAIL_TIMEOUT,
+        stop,
+        Vec::new(),
+    ) {
+        Ok((bgra, w, h)) => {
+            if !window_exists_with_identity(hwnd_raw, identity)
+                || !gdi::window_display_affinity_allowed(hwnd)
+            {
+                return ProbeOutcome::Unavailable;
+            }
+            if black_frame::classify_bgra(&bgra, w, h) == FrameClass::Real {
+                return ProbeOutcome::NonBlack("gdi_printwindow");
+            }
+            saw_black = true;
+        }
+        Err(
+            gdi::PrintWindowError::DisplayAffinity
+            | gdi::PrintWindowError::Cancelled
+            | gdi::PrintWindowError::InvalidWindow,
+        ) => return ProbeOutcome::Unavailable,
+        Err(_) => {}
+    }
+    if stop.load(Ordering::Acquire) {
+        return ProbeOutcome::Unavailable;
+    }
+    let mut dib = None;
+    if let Ok((bgra, w, h)) = gdi::capture_window_bitblt(hwnd, false, &mut dib) {
+        if !window_exists_with_identity(hwnd_raw, identity) {
+            return ProbeOutcome::Unavailable;
+        }
+        if black_frame::classify_bgra(&bgra, w, h) == FrameClass::Real {
+            return ProbeOutcome::NonBlack("gdi_bitblt");
+        }
+        saw_black = true;
+    }
+    if saw_black {
+        ProbeOutcome::StillBlack
+    } else {
+        ProbeOutcome::Unavailable
+    }
 }
 
 /// How long a window that is black both ways waits before `BitBlt` is tried again.
@@ -6695,14 +7377,14 @@ fn run_window_fallback(
         let at = Instant::now();
         let worker = print_worker.get_or_insert_with(gdi::PrintWindowWorker::new);
         let pw_buf = buffers.take(0);
-        match worker.capture_into(
+        match worker.capture_into_checked(
             hwnd,
             config.cursor,
             gdi::PRINT_WINDOW_LIVE_TIMEOUT,
             stop,
             pw_buf,
         ) {
-            Ok((bgra, width, height)) => {
+            Ok((bgra, width, height, pw_black)) => {
                 if !window_exists_with_identity(config.hwnd_raw, config.identity) {
                     buffers.put(bgra);
                     closed.store(true, Ordering::Release);
@@ -6711,19 +7393,19 @@ fn run_window_fallback(
                 }
                 let mut probed = false;
                 let (chosen_sub, chosen_bgra, chosen_w, chosen_h, unused) =
-                    choose_gdi_window_frame((bgra, width, height), || {
+                    choose_gdi_window_frame_checked((bgra, width, height, pw_black), || {
                         if next_black_probe.is_some_and(|next| at < next) {
                             return None;
                         }
                         probed = true;
                         let mut blt_buf = buffers.take(width as usize * height as usize * 4);
-                        match gdi::capture_window_bitblt_into(
+                        match gdi::capture_window_bitblt_into_checked(
                             hwnd,
                             config.cursor,
                             &mut bitblt_dib,
                             &mut blt_buf,
                         ) {
-                            Ok((bw, bh)) => Some((blt_buf, bw, bh)),
+                            Ok((bw, bh, blt_black)) => Some((blt_buf, bw, bh, blt_black)),
                             Err(_) => {
                                 buffers.put(blt_buf);
                                 None
@@ -9892,5 +10574,129 @@ mod tests {
         // Without a recorded device name, fall back to matching the original HMONITOR.
         assert!(display_is_present(200, None, &only_primary));
         assert!(!display_is_present(100, None, &only_primary));
+    }
+
+    #[test]
+    fn choose_gdi_window_frame_checked_uses_pre_cursor_blackness() {
+        // PrintWindow content was black (`pw_black = true`), even though a cursor was painted on top afterward:
+        // must still try BitBlt and switch when BitBlt has real window pixels.
+        let mut black_with_cursor = vec![0u8; 4 * 4 * 4];
+        black_with_cursor[0..4].copy_from_slice(&[255, 255, 255, 255]);
+        let green = [20u8, 220, 40, 255].repeat(16);
+        let (sub, data, _, _, unused) =
+            choose_gdi_window_frame_checked((black_with_cursor.clone(), 4, 4, true), || {
+                Some((green.clone(), 4, 4, false))
+            });
+        assert_eq!(sub, WindowSubMethod::GdiBitBlt);
+        assert_eq!(data, green);
+        assert!(unused.is_some());
+
+        // When BitBlt's pre-cursor content is also black, stay on PrintWindow (cursor still preserved on frame).
+        let (sub, data, _, _, unused) =
+            choose_gdi_window_frame_checked((black_with_cursor.clone(), 4, 4, true), || {
+                Some((black_with_cursor.clone(), 4, 4, true))
+            });
+        assert_eq!(sub, WindowSubMethod::GdiPrintWindow);
+        assert_eq!(data, black_with_cursor);
+        assert!(unused.is_some());
+    }
+
+    #[test]
+    fn gpu_black_sampler_classifies_black_cursor_dark_and_real_nv12_frames() {
+        let Ok((device, context)) = create_device() else {
+            return;
+        };
+        let (src_w, src_h) = (640u32, 360u32);
+        let mut pipeline = GpuNv12Pipeline::new(&device, &context, src_w, src_h)
+            .expect("create GPU NV12 pipeline");
+        pipeline.set_capture_id(1);
+        let crop = Crop {
+            x: 0,
+            y: 0,
+            width: src_w,
+            height: src_h,
+        };
+        let make_frame = |pipeline: &mut GpuNv12Pipeline, bgra: &[u8]| -> GpuFrame {
+            let tex = make_bgra_texture(&device, src_w, src_h, bgra);
+            // SAFETY: synthetic BGRA texture on the same test device.
+            let gpu = unsafe {
+                pipeline
+                    .convert(&device, &context, &tex, (src_w, src_h), crop)
+                    .expect("convert BGRA to NV12")
+                    .expect("idle NV12 slot")
+            };
+            // SAFETY: flush before sampling.
+            unsafe {
+                context.Flush();
+            }
+            gpu
+        };
+        let poll_until_ready = |sampler: &mut BlackSampleState, gpu: &GpuFrame| -> FrameClass {
+            // SAFETY: test owns `device` and `context` exclusively.
+            assert!(unsafe { sampler.queue(&device, &context, gpu, src_w, src_h) });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                // SAFETY: non-blocking poll on test device.
+                if let Some(class) = unsafe { sampler.poll(&context) } {
+                    return class;
+                }
+                assert!(Instant::now() < deadline, "GPU black sample timed out");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+
+        let solid = |b: u8, g: u8, r: u8| -> Vec<u8> {
+            let mut out = vec![0u8; (src_w * src_h * 4) as usize];
+            for px in out.chunks_exact_mut(4) {
+                px.copy_from_slice(&[b, g, r, 255]);
+            }
+            out
+        };
+        let pure_black = solid(0, 0, 0);
+        let mut black_cursor = solid(0, 0, 0);
+        for y in 160..192 {
+            for x in 300..332 {
+                let off = (y * src_w + x) as usize * 4;
+                black_cursor[off..off + 4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+        let dark_gray = solid(12, 12, 12);
+        let colored = solid(40, 180, 30);
+
+        // Exercise both the primary VPE 64x36 path (if supported) and the 16x16 sparse NV12 fallback path.
+        let mut samplers: Vec<BlackSampleState> = Vec::new();
+        if let Ok(vpe) = BlackSampleState::create_vpe(&device, &context, (src_w, src_h)) {
+            samplers.push(BlackSampleState {
+                backend: vpe,
+                pending: None,
+            });
+        }
+        let grid = BlackSampleState::create_nv12_grid(&device).expect("create NV12 grid sampler");
+        samplers.push(BlackSampleState {
+            backend: grid,
+            pending: None,
+        });
+
+        for mut sampler in samplers {
+            let gpu = make_frame(&mut pipeline, &pure_black);
+            assert_eq!(poll_until_ready(&mut sampler, &gpu), FrameClass::Black);
+            drop(gpu);
+
+            let gpu = make_frame(&mut pipeline, &black_cursor);
+            let cursor_class = poll_until_ready(&mut sampler, &gpu);
+            assert!(
+                matches!(cursor_class, FrameClass::Black | FrameClass::BlackWithCursor),
+                "expected black or black+cursor on GPU sample, got {cursor_class:?}"
+            );
+            drop(gpu);
+
+            let gpu = make_frame(&mut pipeline, &dark_gray);
+            assert_eq!(poll_until_ready(&mut sampler, &gpu), FrameClass::Real);
+            drop(gpu);
+
+            let gpu = make_frame(&mut pipeline, &colored);
+            assert_eq!(poll_until_ready(&mut sampler, &gpu), FrameClass::Real);
+            drop(gpu);
+        }
     }
 }

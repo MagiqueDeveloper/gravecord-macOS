@@ -84,13 +84,7 @@ pub(super) fn more_label(count: Option<u64>, listed: usize) -> Option<String> {
 /// `--shadow-high`, as the profile popout paints it.
 fn shadow_high() -> Vec<gpui::BoxShadow> {
     vec![
-        gpui::BoxShadow {
-            color: gpui::hsla(0., 0., 1., 0.08),
-            offset: point(px(0.), px(0.)),
-            blur_radius: px(0.),
-            spread_radius: px(1.),
-            inset: false,
-        },
+        super::shadow_border(),
         gpui::BoxShadow {
             color: gpui::hsla(0., 0., 0., 0.24),
             offset: point(px(0.), px(12.)),

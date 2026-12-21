@@ -13,7 +13,7 @@ use std::rc::Rc;
 use tokio::sync::mpsc::UnboundedSender;
 
 const OPEN_WINDOW_TAG: isize = 0;
-const ACTIONS: [Action; 8] = [
+const ACTIONS: [Action; 9] = [
     Action::Mute,
     Action::Deafen,
     Action::VoiceSettings,
@@ -22,6 +22,7 @@ const ACTIONS: [Action; 8] = [
     Action::CheckUpdates,
     Action::Camera,
     Action::Disconnect,
+    Action::Restart,
 ];
 
 struct TargetIvars {
@@ -189,4 +190,30 @@ fn status_image(state: State) -> Option<Retained<NSImage>> {
     let image = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(&png))?;
     image.setSize(NSSize::new(16.0, 16.0));
     Some(image)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_menu_action_is_dispatched() {
+        for connected in [false, true] {
+            let state = State {
+                voice: super::super::Voice {
+                    connected,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            for item in state.menu().into_iter().flatten() {
+                if let Some(action) = item.action {
+                    assert!(
+                        ACTIONS.contains(&action),
+                        "tray menu action {action:?} missing from macOS ACTIONS"
+                    );
+                }
+            }
+        }
+    }
 }

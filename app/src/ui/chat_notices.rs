@@ -1988,7 +1988,7 @@ impl Root {
                                     .text_color(super::color("--text-default"))
                                     .when(picture.is_none(), |this| this.child(acronym))
                                     .when_some(picture, |this, picture| {
-                                        this.child(gpui::img(picture).size(px(30.)))
+                                        this.child(gpui::img(picture).size(px(30.)).rounded_full())
                                     }),
                             )
                             .child(

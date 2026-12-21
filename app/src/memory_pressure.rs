@@ -2,8 +2,9 @@
 //! `GlobalMemoryStatusEx` every 10 seconds and takes the available physical memory as a percentage of all of it. Under
 //! 5 % is critical, under 10 % moderate. A level is sent when the pressure begins or grows from moderate to critical,
 //! and again every minute while it lasts; the end of the pressure sends nothing. The main view releases its caches by
-//! level (`ui::memory_release`).
+//! level (`ui::memory_release`); [`current`] is the latest reading's level.
 
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -21,6 +22,23 @@ pub(crate) enum Level {
     Normal,
     Moderate,
     Critical,
+}
+
+/// The latest reading's level as its index in [`Level`]; normal before the first.
+static CURRENT: AtomicU8 = AtomicU8::new(0);
+
+/// The level of the latest reading (normal before the first, and when the thread does not run).
+pub(crate) fn current() -> Level {
+    match CURRENT.load(Ordering::Relaxed) {
+        1 => Level::Moderate,
+        2 => Level::Critical,
+        _ => Level::Normal,
+    }
+}
+
+/// Records `level` as the latest reading's.
+pub(crate) fn set_current(level: Level) {
+    CURRENT.store(level as u8, Ordering::Relaxed);
 }
 
 /// The level for `available` of `total` bytes of physical memory. A failed reading or a total of zero is normal.
@@ -65,6 +83,7 @@ pub(crate) fn start() -> UnboundedReceiver<Level> {
             loop {
                 std::thread::sleep(POLL);
                 let now = level(reading());
+                set_current(now);
                 let since = sent.map(|at| at.elapsed().as_millis() as u64);
                 if sends(previous, now, since) {
                     if sender.send(now).is_err() {

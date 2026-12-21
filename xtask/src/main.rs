@@ -17,6 +17,7 @@ mod plugins_off;
 mod replay;
 mod report;
 mod snapshot;
+mod theme_parity;
 mod zip;
 
 use anyhow::{Result, bail};

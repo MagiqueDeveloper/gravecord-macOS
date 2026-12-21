@@ -5,8 +5,8 @@
 //! - The profile avatar and banner (module 468450 `XD`), the server banner (module 989433 `EK`, `GUILD_BANNER`) and
 //!   the group DM icon (module 396787, "Change Icon", no recent avatars, 8 MiB) open the select image modal; its
 //!   Upload Image tile takes a file and opens the cropper over it.
-//! - The server icon (989433, `GUILD_ICON`) and the Server Guide banner (989433, `HOME_HEADER`) open the cropper
-//!   straight from the file.
+//! - The server icon (989433, `GUILD_ICON`), the Server Guide banner (989433, `HOME_HEADER`) and an event's cover
+//!   image (module 688218, `SCHEDULED_EVENT_IMAGE`) open the cropper straight from the file.
 //! - Apply hands the crop to the call site (`onCrop`); Cancel closes the cropper and leaves the select modal open.
 //!
 //! The geometry is in `image_crop/math.rs`, the pixels in `image_crop/output.rs`.
@@ -122,6 +122,7 @@ pub(super) enum Purpose {
     GuildBanner,
     HomeHeader,
     GroupIcon,
+    EventCover,
 }
 
 impl Purpose {
@@ -132,6 +133,7 @@ impl Purpose {
             Self::ServerIcon => UploadType::GuildIcon,
             Self::GuildBanner => UploadType::GuildBanner,
             Self::HomeHeader => UploadType::HomeHeader,
+            Self::EventCover => UploadType::ScheduledEventImage,
         }
     }
 
@@ -157,6 +159,7 @@ impl Purpose {
             Self::GuildBanner => "guild-banner",
             Self::HomeHeader => "home-header",
             Self::GroupIcon => "group-icon",
+            Self::EventCover => "event-cover",
         }
     }
 
@@ -169,6 +172,7 @@ impl Purpose {
             Self::GuildBanner,
             Self::HomeHeader,
             Self::GroupIcon,
+            Self::EventCover,
         ]
         .into_iter()
         .find(|purpose| purpose.key() == text)
@@ -519,6 +523,7 @@ impl Root {
             Purpose::GuildBanner => self.boost_banner_cropped(uri, image, cx),
             Purpose::HomeHeader => self.onboarding_home_header(Some(uri), cx),
             Purpose::GroupIcon => self.group_icon_cropped(uri, image, cx),
+            Purpose::EventCover => self.event_cover_cropped(uri, cx),
         }
     }
 
@@ -795,6 +800,7 @@ impl Root {
             Purpose::GuildBanner => self.boost_banner_cropped(uri, cropped.gpui_image(), cx),
             Purpose::HomeHeader => self.onboarding_home_header(Some(uri), cx),
             Purpose::GroupIcon => self.group_icon_cropped(uri, cropped.gpui_image(), cx),
+            Purpose::EventCover => self.event_cover_cropped(uri, cx),
         }
     }
 
@@ -2289,7 +2295,7 @@ impl Root {
                     .size(px(grabber))
                     .rounded_full()
                     .border_1()
-                    .border_color(color("--border-normal"))
+                    .border_color(color(super::settings::client_theme::slider_grabber_border_token()))
                     .bg(gpui::white()),
             )
             .when(!disabled, |this| {
@@ -2512,11 +2518,11 @@ impl Root {
     }
 
     /// Capture only: opens the select image modal of a site by its key (`avatar`, `banner`, `guild-banner`,
-    /// `group-icon`) or waits for the file of a direct site (`server-icon`, `home-header`).
+    /// `group-icon`) or waits for the file of a direct site (`server-icon`, `home-header`, `event-cover`).
     #[cfg(feature = "capture")]
     pub(crate) fn harness_open_image_select(&mut self, purpose: &str, cx: &mut Context<Self>) {
         match Purpose::parse(purpose) {
-            Some(direct @ (Purpose::ServerIcon | Purpose::HomeHeader)) => {
+            Some(direct @ (Purpose::ServerIcon | Purpose::HomeHeader | Purpose::EventCover)) => {
                 self.pick_crop_file(direct, cx)
             }
             Some(purpose) => self.open_image_select(purpose, cx),
@@ -2602,6 +2608,9 @@ mod tests {
         assert_eq!(Purpose::GroupIcon.kind(), UploadType::Avatar);
         assert_eq!(Purpose::GroupIcon.title(), "Change Icon");
         assert_eq!(Purpose::parse("home-header"), Some(Purpose::HomeHeader));
+        assert!(!Purpose::EventCover.recent_avatars());
+        assert_eq!(Purpose::EventCover.kind(), UploadType::ScheduledEventImage);
+        assert_eq!(Purpose::parse("event-cover"), Some(Purpose::EventCover));
     }
 
     #[test]

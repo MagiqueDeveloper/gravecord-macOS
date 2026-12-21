@@ -63,8 +63,9 @@ impl Root {
             Action::CheckUpdates => {
                 crate::updater::request_check();
             }
-            // The window's root view brings the window back (`shell.rs`), where the window is at hand.
-            Action::Show => {}
+            // The window's root view handles these (`shell.rs`): the window is at hand there, and a restart works
+            // from the login screen too.
+            Action::Show | Action::Restart => {}
         }
     }
     #[cfg(feature = "capture")]

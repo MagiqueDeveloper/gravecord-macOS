@@ -175,7 +175,7 @@ impl Root {
             settings.disable_clickable_regions = !on;
             self.set_overlay_settings(&settings);
         } else if let Some(kind) = widget_kind(key) {
-            let mut layout = self.overlay_layout();
+            let mut layout = Layout::clone(&self.overlay_layout());
             layout.set_enabled(kind, on, &mut new_widget_id);
             self.save_overlay_layout(&layout);
         } else if let Some(setting) = notification_setting(key) {
@@ -206,7 +206,7 @@ impl Root {
         if key != MAX_USERS {
             return false;
         }
-        let mut layout = self.overlay_layout();
+        let mut layout = Layout::clone(&self.overlay_layout());
         layout.set_voice_max_shown(value, &mut new_widget_id);
         self.save_overlay_layout(&layout);
         self.setting_choices.remove(MAX_USERS);
@@ -215,7 +215,7 @@ impl Root {
 
     /// "Reset Default Layout" (`OVERLAY_WIDGETS_RESET`, module 667419 `eL`: `resetDefaultLayout(GJ, 4)`).
     pub(super) fn overlay_widgets_reset(&mut self) {
-        let mut layout = self.overlay_layout();
+        let mut layout = Layout::clone(&self.overlay_layout());
         layout.reset(&mut new_widget_id);
         self.save_overlay_layout(&layout);
     }

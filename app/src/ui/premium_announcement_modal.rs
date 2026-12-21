@@ -138,6 +138,7 @@ impl Root {
                         .child(match card_img {
                             Some(im) => img(im)
                                 .size_full()
+                                .rounded(px(10.))
                                 .object_fit(gpui::ObjectFit::Cover)
                                 .into_any_element(),
                             None => icon("nitro_wheel", 28., "--text-brand").into_any_element(),
@@ -156,6 +157,7 @@ impl Root {
                         .child(match card_img {
                             Some(im) => img(im)
                                 .size_full()
+                                .rounded(px(10.))
                                 .object_fit(gpui::ObjectFit::Cover)
                                 .into_any_element(),
                             None => icon("nitro_wheel", 30., "--text-brand").into_any_element(),
@@ -338,6 +340,7 @@ impl Root {
                                             .child(match hero_img {
                                                 Some(im) => img(im)
                                                     .size_full()
+                                                    .rounded(px(16.))
                                                     .object_fit(gpui::ObjectFit::Cover)
                                                     .into_any_element(),
                                                 None => div()

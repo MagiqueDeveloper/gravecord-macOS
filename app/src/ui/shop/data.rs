@@ -50,6 +50,8 @@ pub const PRICE_NITRO: &str = "4";
 
 /// The 1-day Nitro credit, which the feed and the Orbs grid hide (`PREMIUM_TIER_2_1_DAY` in module 253782).
 pub const NITRO_1_DAY: &str = "1298745361602449479";
+/// Nitro Tier 2 subscription SKU (`pe.TIER_2` in module 682901, used by wishlist Nitro takeover `840411.rI`).
+pub const NITRO_TIER_2_SKU: &str = "521847234246082599";
 
 /// The Orbs currency name inside a price list (`Yr.DISCORD_ORB`).
 pub const ORB: &str = "discord_orb";
@@ -62,6 +64,8 @@ pub const KIND_PROFILE_FRAME: i64 = 3;
 pub const KIND_BUNDLE: i64 = 1000;
 pub const KIND_VARIANTS_GROUP: i64 = 2000;
 pub const KIND_EXTERNAL: i64 = 3000;
+/// Synthetic product kind for Social Layer Game Item SKUs (`EZt.SOCIAL_LAYER_GAME_ITEM == 14`, module 652215).
+pub const KIND_SOCIAL_LAYER_GAME_ITEM: i64 = 4000;
 
 /// Animated Shop item URL (`/animated`) matching `item_static`.
 pub(super) fn item_animated(id: &str) -> String {
@@ -620,9 +624,10 @@ pub fn parse_category(value: &serde_json::Value) -> Category {
     }
 }
 
-/// One SKU record of the storefront (`/storefront/collections/applications`: `{id, type, name, description, prices,
-/// preview_asset_paths, bundled_skus, tenant_metadata.collectibles{type, premium_type, item, is_first_party}}`) in the
-/// shape `parse_product` reads. `styles` are the collection styles of the product that holds the SKU.
+/// One SKU record of the storefront (`/storefront/collections/applications`, `/wishlist/gift-recommendations`, or
+/// `/wishlists/<id>`): `{id, type, name, description, prices, preview_asset_paths, bundled_skus,
+/// tenant_metadata.collectibles{type, premium_type, item, is_first_party}}` in the shape `parse_product` reads.
+/// `styles` are the collection styles of the product that holds the SKU.
 fn storefront_sku(
     sku: &serde_json::Value,
     category: &serde_json::Value,
@@ -640,7 +645,20 @@ fn storefront_sku(
     let items: Vec<serde_json::Value> = if bundled.is_empty() {
         meta["item"]
             .as_object()
-            .map(|_| meta["item"].clone())
+            .map(|_| {
+                let mut item = meta["item"].clone();
+                if item["sku_id"].as_str().is_none_or(str::is_empty)
+                    && let Some(sku_id) = sku["id"].as_str().filter(|id| !id.is_empty())
+                    && let Some(map) = item.as_object_mut()
+                {
+                    // Module 474012 (`T7`) keys collectibles items off the parent SKU id when `item.sku_id` is omitted.
+                    map.insert(
+                        "sku_id".to_owned(),
+                        serde_json::Value::String(sku_id.to_owned()),
+                    );
+                }
+                item
+            })
             .into_iter()
             .collect()
     } else {
@@ -649,11 +667,21 @@ fn storefront_sku(
             .flat_map(|part| part["items"].as_array().cloned().unwrap_or_default())
             .collect()
     };
+    let kind = if meta["type"].is_i64() {
+        meta["type"].clone()
+    } else if sku["type"].as_i64() == Some(4) || !bundled.is_empty() {
+        // `Puh.BUNDLE == 4` (module 652215 / 474012 `T7`).
+        serde_json::json!(KIND_BUNDLE)
+    } else if meta["item"]["type"].is_i64() {
+        meta["item"]["type"].clone()
+    } else {
+        serde_json::Value::Null
+    };
     serde_json::json!({
         "sku_id": sku["id"],
         "name": sku["name"],
         "summary": sku["description"],
-        "type": meta["type"],
+        "type": kind,
         "premium_type": meta["premium_type"],
         "category_sku_id": category,
         "prices": sku["prices"],
@@ -922,23 +950,137 @@ pub fn parse_products(body: &serde_json::Value) -> Vec<Product> {
     out
 }
 
-/// Complete product records embedded directly inside a `/wishlists/<id>` payload (`wishlist_items[*].sku`).
-/// Minimal `{sku: {id}}` stubs without collectibles metadata are skipped so batch lookup still runs for them.
+/// Parses a single server SKU object (as returned in `/wishlist/gift-recommendations` `skus[*]` or `/wishlists/<id>`
+/// `wishlist_items[*].sku`, module 431955) into a `Product` when it carries enough metadata to render its preview.
+/// Minimal `{id}` stubs without collectibles or social-layer metadata return `None` so batch lookup still runs.
+pub fn parse_sku_product(sku: &serde_json::Value) -> Option<Product> {
+    if !sku.is_object() {
+        return None;
+    }
+    let product_line = sku["product_line"].as_i64();
+    if product_line == Some(14) || sku["tenant_metadata"]["social_layer"].is_object() {
+        let sku_id = sku["id"].as_str().filter(|id| !id.is_empty())?.to_owned();
+        let app_id = sku["application_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())?;
+        let social = &sku["tenant_metadata"]["social_layer"];
+        // Module 871123 (`fq`, `xf`) + module 371794 (`YE`): social-layer card image & background URLs.
+        let card_asset = social["card_image_asset_id"]
+            .as_str()
+            .or_else(|| sku["thumbnail_asset_id"].as_str())
+            .filter(|s| !s.is_empty())?;
+        let bg_asset = social["card_background_image_asset_id"]
+            .as_str()
+            .filter(|s| !s.is_empty());
+        return Some(Product {
+            sku_id,
+            name: sku["name"].as_str().unwrap_or_default().to_owned(),
+            summary: sku["description"]
+                .as_str()
+                .or_else(|| sku["summary"].as_str())
+                .unwrap_or_default()
+                .to_owned(),
+            kind: KIND_SOCIAL_LAYER_GAME_ITEM,
+            category_sku_id: app_id.to_owned(),
+            prices: parse_prices_map(sku),
+            fg_static: Some(format!(
+                "https://cdn.discordapp.com/app-assets/{app_id}/store/{card_asset}.webp?size=512"
+            )),
+            bg_static: bg_asset.map(|asset| {
+                format!("https://cdn.discordapp.com/app-assets/{app_id}/store/{asset}.webp?size=1024")
+            }),
+            ..Product::default()
+        });
+    }
+    let meta = &sku["tenant_metadata"]["collectibles"];
+    let is_collectibles = meta["type"].is_i64()
+        || meta["item"]["type"].is_i64()
+        || (sku["type"].as_i64() == Some(4)
+            && (sku["bundled_skus"]
+                .as_array()
+                .is_some_and(|list| !list.is_empty())
+                || sku["preview_asset_paths"]["fg_static"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())));
+    if is_collectibles {
+        let shaped = storefront_sku(sku, &serde_json::Value::Null, &serde_json::Value::Null);
+        return parse_product(&shaped);
+    }
+    if sku["sku_id"].is_string()
+        && sku["type"].is_i64()
+        && sku["name"].as_str().is_some_and(|n| !n.is_empty())
+    {
+        return parse_product(sku);
+    }
+    None
+}
+
+/// Complete product records embedded directly inside a `/wishlist/gift-recommendations` payload (`skus[*]`,
+/// modules 808247, 310209, 431955).
+pub fn parse_recommendation_products(body: &serde_json::Value) -> Vec<Product> {
+    if body["fetch_failed"] == true {
+        return Vec::new();
+    }
+    body["skus"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(parse_sku_product)
+        .collect()
+}
+
+/// Complete product records embedded directly inside a `/wishlists/<id>` payload (`wishlist_items[*].sku`, plus
+/// `collectibles_item` / `bundle_items` from module 872472).
+/// Minimal `{sku: {id}}` stubs without collectibles or social-layer metadata are skipped so batch lookup still runs.
 pub fn parse_wishlist_products(body: &serde_json::Value) -> Vec<Product> {
     let mut out = Vec::new();
     for entry in body["wishlist_items"].as_array().into_iter().flatten() {
-        let sku = &entry["sku"];
-        if !sku.is_object() {
+        if let Some(product) = parse_sku_product(&entry["sku"]) {
+            out.push(product);
             continue;
         }
-        if sku["tenant_metadata"]["collectibles"]["type"].is_i64() {
-            let shaped = storefront_sku(sku, &serde_json::Value::Null, &serde_json::Value::Null);
-            out.extend(parse_product(&shaped));
-        } else if sku["sku_id"].is_string()
-            && sku["type"].is_i64()
-            && sku["name"].as_str().is_some_and(|n| !n.is_empty())
+        let Some(sku_id) = entry["sku_id"]
+            .as_str()
+            .or_else(|| entry["sku"]["id"].as_str())
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        let name = entry["sku_name"]
+            .as_str()
+            .or_else(|| entry["sku"]["name"].as_str())
+            .unwrap_or_default();
+        if let Some(bundle_items) = entry["bundle_items"]
+            .as_array()
+            .filter(|list| !list.is_empty())
         {
-            out.extend(parse_product(sku));
+            let shaped = serde_json::json!({
+                "sku_id": sku_id,
+                "name": name,
+                "type": KIND_BUNDLE,
+                "preview_assets": entry["sku"]["preview_asset_paths"],
+                "items": bundle_items,
+            });
+            out.extend(parse_product(&shaped));
+        } else if entry["collectibles_item"].is_object()
+            && entry["collectibles_item"]["type"].is_i64()
+        {
+            let mut item = entry["collectibles_item"].clone();
+            if item["sku_id"].as_str().is_none_or(str::is_empty)
+                && let Some(map) = item.as_object_mut()
+            {
+                map.insert(
+                    "sku_id".to_owned(),
+                    serde_json::Value::String(sku_id.to_owned()),
+                );
+            }
+            let shaped = serde_json::json!({
+                "sku_id": sku_id,
+                "name": name,
+                "type": item["type"],
+                "items": [item],
+            });
+            out.extend(parse_product(&shaped));
         }
     }
     out
@@ -1016,6 +1158,16 @@ pub fn parse_profile_effects(
     for entry in body["wishlist_items"].as_array().into_iter().flatten() {
         if entry["sku"].is_object() {
             collect_effects_from_sku(&entry["sku"], &mut out);
+        }
+        let parent_sku = entry["sku_id"]
+            .as_str()
+            .or_else(|| entry["sku"]["id"].as_str())
+            .and_then(|s| s.parse::<u64>().ok());
+        if entry["collectibles_item"].is_object() {
+            push_effect_item(parent_sku, &entry["collectibles_item"], &mut out);
+        }
+        for item in entry["bundle_items"].as_array().into_iter().flatten() {
+            push_effect_item(None, item, &mut out);
         }
     }
     out

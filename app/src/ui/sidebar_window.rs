@@ -9,6 +9,7 @@ use dc_state::Id;
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct State {
     guild: Option<Id>,
+    density: Option<u8>,
     /// The bookkept height and the laid-out content height of the last frame that built every row.
     full: Option<(f32, f32)>,
     /// The bookkept height of the last frame, and whether it left rows out.
@@ -20,10 +21,11 @@ pub(super) struct State {
 impl State {
     /// Before the rows of `guild` are built: `content` is the height the last frame laid out, when the list
     /// scrolls. Says whether rows far from view may be left out of this frame.
-    pub(super) fn begin(&mut self, guild: Id, content: Option<f32>) -> bool {
-        if self.guild != Some(guild) {
+    pub(super) fn begin(&mut self, guild: Id, density: u8, content: Option<f32>) -> bool {
+        if self.guild != Some(guild) || self.density != Some(density) {
             *self = Self {
                 guild: Some(guild),
+                density: Some(density),
                 ..Self::default()
             };
             return false;
@@ -70,29 +72,35 @@ mod tests {
     fn rows_are_left_out_only_after_a_frame_that_built_them_all_was_measured() {
         let mut state = State::default();
         // The first frame of a server builds every row, and so does the next: nothing is measured yet.
-        assert!(!state.begin(7, Some(900.)));
+        assert!(!state.begin(7, 1, Some(900.)));
         state.end(2000., false);
         // That frame laid out 2016px for 2000px of rows (the list's own padding): rows may be left out now.
-        assert!(state.begin(7, Some(2016.)));
+        assert!(state.begin(7, 1, Some(2016.)));
         state.end(2000., true);
         // A channel is created: 34px more in the books and on screen.
-        assert!(state.begin(7, Some(2016.)));
+        assert!(state.begin(7, 1, Some(2016.)));
         state.end(2034., true);
-        assert!(state.begin(7, Some(2050.)));
+        assert!(state.begin(7, 1, Some(2050.)));
         state.end(2034., true);
         // A list that fits the view says nothing either way.
-        assert!(state.begin(7, None));
+        assert!(state.begin(7, 1, None));
         state.end(2034., true);
+        // Changing density resets the bookkeeping without tripping `off`.
+        assert!(!state.begin(7, 0, Some(2050.)));
+        assert!(!state.is_off());
+        state.end(1800., false);
+        assert!(state.begin(7, 0, Some(1816.)));
+        state.end(1800., true);
         // The content is 6px off the books: every row is built from here on.
         assert!(!state.is_off());
-        assert!(!state.begin(7, Some(2056.)));
+        assert!(!state.begin(7, 0, Some(1822.)));
         assert!(state.is_off());
-        state.end(2034., false);
-        assert!(!state.begin(7, Some(2056.)));
+        state.end(1800., false);
+        assert!(!state.begin(7, 0, Some(1822.)));
         // Another server starts over.
-        assert!(!state.begin(8, Some(2056.)));
+        assert!(!state.begin(8, 0, Some(1822.)));
         state.end(500., false);
-        assert!(state.begin(8, Some(516.)));
+        assert!(state.begin(8, 0, Some(516.)));
     }
 
     #[test]

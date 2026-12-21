@@ -51,9 +51,11 @@ impl Root {
         {
             return;
         }
-        if let Ok(exe) = std::env::current_exe() {
-            let _ = std::process::Command::new(exe).spawn();
+        // The new copy waits for this process to exit before it claims the single instance.
+        if crate::relaunch::start_successor().is_ok() {
             cx.quit();
+        } else {
+            TRIGGERED.store(false, Ordering::SeqCst);
         }
     }
 }

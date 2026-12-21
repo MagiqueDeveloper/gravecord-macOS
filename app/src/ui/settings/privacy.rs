@@ -501,7 +501,7 @@ impl Root {
                             .font_weight(FontWeight(600.))
                             .text_color(crate::ui::color("--text-subtle"))
                             .when_some(picture.filter(|_| guild.icon.is_some()), |this, picture| {
-                                this.child(img(picture).size(px(48.)))
+                                this.child(img(picture).size(px(48.)).rounded(px(16.)))
                             })
                             .when(guild.icon.is_none(), |this| {
                                 this.child(dc_state::Guild::acronym_of(&guild.name))

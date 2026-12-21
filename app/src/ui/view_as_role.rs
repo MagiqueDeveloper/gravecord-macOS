@@ -232,13 +232,7 @@ pub(super) fn pickable_roles(guild: &Guild, me: permissions::Me) -> Vec<Id> {
 /// `--shadow-border, --shadow-high` of `container_V7nUkK`, as the role popout paints them.
 fn shadow_high() -> Vec<gpui::BoxShadow> {
     vec![
-        gpui::BoxShadow {
-            color: gpui::hsla(0., 0., 1., 0.08),
-            offset: gpui::point(px(0.), px(0.)),
-            blur_radius: px(0.),
-            spread_radius: px(1.),
-            inset: false,
-        },
+        super::shadow_border(),
         gpui::BoxShadow {
             color: gpui::hsla(0., 0., 0., 0.24),
             offset: gpui::point(px(0.), px(12.)),

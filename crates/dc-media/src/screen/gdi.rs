@@ -816,13 +816,14 @@ fn bitblt_window_dc_into_dib(
 }
 
 /// Captures an uncovered window's client area via GDI `BitBlt(SRCCOPY)` into `out`, with before-and-after occlusion
-/// and geometry verification so another window's pixels can never be leaked.
-pub(crate) fn capture_window_bitblt_into(
+/// and geometry verification so another window's pixels can never be leaked. Also reports whether the captured window
+/// pixels were all black *before* any cursor was drawn on top.
+pub(crate) fn capture_window_bitblt_into_checked(
     hwnd: HWND,
     draw_cursor: bool,
     dib: &mut Option<MemDib>,
     out: &mut Vec<u8>,
-) -> Result<(u32, u32)> {
+) -> Result<(u32, u32, bool)> {
     if !window_display_affinity_allowed(hwnd) {
         return Err(Error::unavailable("window does not allow screen capture"));
     }
@@ -853,6 +854,7 @@ pub(crate) fn capture_window_bitblt_into(
             "window moved or became covered during BitBlt",
         ));
     }
+    let content_black = is_all_black_bgra(target.pixels(), width, height);
     if draw_cursor
         && let Some(cursor) = cursor_over_unoccluded_window(hwnd, geom_before.capture)
     {
@@ -864,6 +866,18 @@ pub(crate) fn capture_window_bitblt_into(
     }
     out.clear();
     out.extend_from_slice(target.pixels());
+    Ok((width, height, content_black))
+}
+
+/// Captures an uncovered window's client area via GDI `BitBlt(SRCCOPY)` into `out`, with before-and-after occlusion
+/// and geometry verification so another window's pixels can never be leaked.
+pub(crate) fn capture_window_bitblt_into(
+    hwnd: HWND,
+    draw_cursor: bool,
+    dib: &mut Option<MemDib>,
+    out: &mut Vec<u8>,
+) -> Result<(u32, u32)> {
+    let (width, height, _) = capture_window_bitblt_into_checked(hwnd, draw_cursor, dib, out)?;
     Ok((width, height))
 }
 
@@ -899,7 +913,7 @@ struct PrintJob {
     draw_cursor: bool,
     out: Vec<u8>,
     _guard: InFlightGuard,
-    reply: mpsc::SyncSender<std::result::Result<Vec<u8>, PrintWindowError>>,
+    reply: mpsc::SyncSender<std::result::Result<(Vec<u8>, bool), PrintWindowError>>,
 }
 
 /// Owning duplicated `HDESK` handle safe to send across threads.
@@ -1063,15 +1077,16 @@ impl PrintWindowWorker {
     }
 
     /// Runs `PrintWindow` for `hwnd` on the dedicated worker thread with `timeout`, copying into `out` and polling
-    /// `stop` every 20 ms so stopping a share returns promptly even while `PrintWindow` hangs.
-    pub(crate) fn capture_into(
+    /// `stop` every 20 ms so stopping a share returns promptly even while `PrintWindow` hangs. Also reports whether
+    /// the captured window pixels were all black *before* any cursor was drawn on top.
+    pub(crate) fn capture_into_checked(
         &mut self,
         hwnd: HWND,
         draw_cursor: bool,
         timeout: Duration,
         stop: &AtomicBool,
         out: Vec<u8>,
-    ) -> std::result::Result<(Vec<u8>, u32, u32), PrintWindowError> {
+    ) -> std::result::Result<(Vec<u8>, u32, u32, bool), PrintWindowError> {
         if stop.load(Ordering::Acquire) {
             return Err(PrintWindowError::Cancelled);
         }
@@ -1124,14 +1139,14 @@ impl PrintWindowWorker {
                 return Err(PrintWindowError::TimedOut);
             }
             match reply_rx.recv_timeout(remaining.min(Duration::from_millis(20))) {
-                Ok(Ok(bgra)) => {
+                Ok(Ok((bgra, content_black))) => {
                     if stop.load(Ordering::Acquire) {
                         return Err(PrintWindowError::Cancelled);
                     }
                     if !window_display_affinity_allowed(hwnd) {
                         return Err(PrintWindowError::DisplayAffinity);
                     }
-                    return Ok((bgra, width, height));
+                    return Ok((bgra, width, height, content_black));
                 }
                 Ok(Err(err)) => return Err(err),
                 Err(RecvTimeoutError::Timeout) => continue,
@@ -1144,6 +1159,21 @@ impl PrintWindowWorker {
                 }
             }
         }
+    }
+
+    /// Runs `PrintWindow` for `hwnd` on the dedicated worker thread with `timeout`, copying into `out` and polling
+    /// `stop` every 20 ms so stopping a share returns promptly even while `PrintWindow` hangs.
+    pub(crate) fn capture_into(
+        &mut self,
+        hwnd: HWND,
+        draw_cursor: bool,
+        timeout: Duration,
+        stop: &AtomicBool,
+        out: Vec<u8>,
+    ) -> std::result::Result<(Vec<u8>, u32, u32), PrintWindowError> {
+        let (bgra, width, height, _) =
+            self.capture_into_checked(hwnd, draw_cursor, timeout, stop, out)?;
+        Ok((bgra, width, height))
     }
 
     /// Runs `PrintWindow` for `hwnd` on the dedicated worker thread with `timeout`.
@@ -1191,6 +1221,7 @@ fn run_print_window_thread(desktop: ThreadDesktop, rx: mpsc::Receiver<PrintJob>)
                     .as_bool()
                 };
                 if ok {
+                    let content_black = is_all_black_bgra(target.pixels(), job.width, job.height);
                     if job.draw_cursor
                         && let Some(cursor) = cursor_over_unoccluded_window(hwnd, job.capture_rect)
                     {
@@ -1203,7 +1234,7 @@ fn run_print_window_thread(desktop: ThreadDesktop, rx: mpsc::Receiver<PrintJob>)
                     let mut out = std::mem::take(&mut job.out);
                     out.clear();
                     out.extend_from_slice(target.pixels());
-                    Ok(out)
+                    Ok((out, content_black))
                 } else {
                     Err(PrintWindowError::Failed)
                 }

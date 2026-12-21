@@ -92,6 +92,10 @@ pub(super) struct EscapeState {
     pub sidebar_open: bool,
     pub has_more_after: bool,
     pub unread: bool,
+    /// The thread open beside the chat is unread (`b(c)` of module 92960 for the `VIEW_CHANNEL` sidebar).
+    pub side_unread: bool,
+    /// The thread open beside the chat is cut off from its newest messages (`hasMoreAfter` of `b(c)`).
+    pub side_has_more_after: bool,
     pub at_bottom: bool,
     pub voice_chat_open: bool,
 }
@@ -108,6 +112,12 @@ pub(super) struct EscapeEffects {
     pub close_sidebar: bool,
     pub jump_to_present: bool,
     pub mark_read: bool,
+    /// The thread beside the chat is acked too.
+    pub mark_side_read: bool,
+    /// The thread beside the chat goes back to its newest messages.
+    pub side_jump_to_present: bool,
+    /// `CHANNEL_LOCAL_ACK` (module 334738 `fb`): the last stage takes the NEW line away, read or not.
+    pub clear_line: bool,
     pub scroll_to_present: bool,
     pub close_voice_chat: bool,
 }
@@ -138,10 +148,16 @@ pub(super) fn escape_effects(state: EscapeState) -> EscapeEffects {
         effects.close_sidebar = true;
     } else {
         effects.jump_to_present = state.has_more_after;
+        effects.side_jump_to_present = state.side_has_more_after;
         effects.mark_read = state.unread;
-        let acted = effects.jump_to_present || effects.mark_read;
-        if acted || !state.sidebar_open {
-            if !acted && state.at_bottom && state.voice_chat_open {
+        effects.mark_side_read = state.side_unread;
+        effects.clear_line = true;
+        // `b(a)` for the chat, `b(c)` for the thread beside it: either acting keeps the panel open, and only the
+        // chat's keeps its voice chat open.
+        let chat_acted = effects.jump_to_present || effects.mark_read;
+        let side_acted = effects.side_jump_to_present || effects.mark_side_read;
+        if chat_acted || side_acted || !state.sidebar_open {
+            if !chat_acted && state.at_bottom && state.voice_chat_open {
                 effects.close_voice_chat = true;
             } else {
                 effects.scroll_to_present = true;
@@ -407,6 +423,8 @@ pub(in crate::ui) struct State {
     /// Account and channel whose latest message still needs a visible,
     /// foreground list at its bottom.
     pub(in crate::ui) pending_live_read: Option<(Id, Id)>,
+    /// A read refused while idle (`read_waits_for_a_trigger`): the channel, and where its view was then.
+    pub(in crate::ui) read_waits_at: Option<(Id, Option<(Id, f32)>)>,
     pub(super) last_step: Option<std::time::Instant>,
     /// The Keyboard Shortcuts help, while it is open.
     pub(super) help: Option<super::help::Help>,
@@ -537,7 +555,7 @@ impl Root {
     }
 
     /// Everything that sits over the page and gives focus back when it closes: dialogs and menus plus popouts.
-    fn layer_count(&self) -> usize {
+    pub(in crate::ui) fn layer_count(&self) -> usize {
         self.modal_open()
             + [
                 self.picker.is_some(),
@@ -670,11 +688,29 @@ impl Root {
     /// composer invisibly.
     fn prune_unrenderable_modals(&mut self) {
         self.drop_unseen_call_popups();
-        if self.vv.invite_suggestions_open
-            && self.call.is_none()
-            && self.guild.zip(self.channel).is_none()
-        {
-            self.vv.invite_suggestions_open = false;
+        if self.vv.invite_suggestions.open {
+            #[cfg(feature = "capture")]
+            let script_open = self.vv.invite_suggestions.script_open;
+            #[cfg(not(feature = "capture"))]
+            let script_open = false;
+            let row_visible = !self.vv.fullscreen
+                && self.call.as_ref().is_some_and(|call| {
+                    call.connected
+                        && call.guild != 0
+                        && self.guild == Some(call.guild)
+                        && !self.vv.invite_suggestions.dismissed
+                        && !self.names_hidden(call.channel)
+                });
+            let script_valid = script_open && self.guild.zip(self.channel).is_some();
+            if !row_visible && !script_valid {
+                self.vv.invite_suggestions.open = false;
+                self.vv.invite_suggestions.row_hovered = false;
+                self.vv.invite_suggestions.popover_hovered = false;
+                self.vv.invite_suggestions.force_open = false;
+                self.vv.invite_suggestions.hovered_user = None;
+                self.vv.invite_suggestions.close_gen =
+                    self.vv.invite_suggestions.close_gen.wrapping_add(1);
+            }
         }
         if self.thread_modal && self.current_guild().is_none() {
             self.thread_modal = false;
@@ -833,7 +869,13 @@ impl Root {
         }
         let anchor_before = self.keys.anchor.clone();
         let restore = self.keys.stack.observe(layers, &anchor_before);
-        let mut target = restore;
+        // A click outside a non-trapping popout (`clickTrap: false`) can close the layer and focus an input field in
+        // the same press; keep the newly focused field instead of snapping focus back to the popout's trigger.
+        let clicked_field = matches!(
+            self.anchor_now(window, cx),
+            Anchor::Other(ref handle) if is_field(handle) && Anchor::Other(handle.clone()) != anchor_before
+        );
+        let mut target = if clicked_field { None } else { restore };
         if (composer_returns(before, now) && self.composer_reachable())
             || pending_composer_takes_focus(
                 pending_composer,
@@ -900,6 +942,7 @@ impl Root {
         self.watch_undrawn_focus(window, cx);
         self.recheck_live_chat(window, cx);
         self.finish_pending_live_read(window, cx);
+        self.read_side_thread(window.is_window_active(), cx);
         // Channel changes can render a placeholder first. Like FOCUS_CHANNEL_TEXT_AREA
         // (699344), verify the channel again after the new editor has mounted.
         if let Some(channel) = self.keys.opening_editor {
@@ -918,7 +961,6 @@ impl Root {
             return;
         }
         self.vv.soundboard_nux_preview = false;
-        self.vv.invite_suggestions_open = false;
         if !self.call_popped_out() {
             self.vv.menu = None;
         }
@@ -1031,7 +1073,7 @@ impl Root {
     /// Ends the inline edit without saving and gives the composer focus (Escape in the edit box, module 91624 and
     /// `endEditMessage`).
     pub(in crate::ui) fn end_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.editing = None;
+        self.clear_editing();
         self.focus_composer(window, cx);
         cx.notify();
     }
@@ -1043,15 +1085,11 @@ impl Root {
     }
 
     fn escape_state(&self, window: &Window) -> EscapeState {
-        let unread = self.channel.is_some_and(|channel| {
-            self.stores.is_unread(channel)
-                && !self
-                    .stores
-                    .read_states
-                    .states
-                    .get(&channel)
-                    .is_some_and(|state| state.manual)
-        });
+        // Module 92960 `hasUnread` does not look at Mark Unread's hold: Escape reads a held channel too, as an
+        // explicit ack (`isExplicitUserAction`).
+        let unread = self
+            .channel
+            .is_some_and(|channel| self.stores.is_unread(channel));
         EscapeState {
             channel_open: self.channel.is_some() && self.composer_reachable_or_voice(),
             search_results: self
@@ -1069,6 +1107,19 @@ impl Root {
             sidebar_open: self.new_thread.is_some() || self.post_sidebar_open(window),
             has_more_after: self.window_detached(),
             unread,
+            // A thread panel on screen: one kept while another page has the chat's place is not read.
+            side_unread: self
+                .thread_side
+                .as_ref()
+                .is_some_and(|side| side.drawn && self.stores.is_unread(side.channel)),
+            side_has_more_after: self.thread_side.as_ref().is_some_and(|side| {
+                side.drawn
+                    && self
+                        .stores
+                        .windows
+                        .get(&side.channel)
+                        .is_some_and(|window| window.has_more_after)
+            }),
             at_bottom: self.list.is_scrolled_to_end().unwrap_or(true),
             voice_chat_open: self.voice_chat_docked(),
         }
@@ -1113,6 +1164,15 @@ impl Root {
         }
         if effects.mark_read {
             self.mark_current_read(cx);
+        }
+        if effects.mark_side_read {
+            self.mark_side_thread_read(cx);
+        }
+        if effects.side_jump_to_present {
+            self.side_thread_to_present();
+        }
+        if effects.clear_line {
+            self.clear_new_line();
         }
         if effects.jump_to_present {
             // `jumpToPresent(channelId, 30)` in module 92960 under-fills tall viewports;
@@ -1221,11 +1281,21 @@ impl Root {
                 .is_some_and(|state| state.manual)
         {
             self.keys.pending_live_read = None;
+            self.keys.read_waits_at = None;
             return;
         }
+        if let Some((waiting, at)) = self.keys.read_waits_at
+            && waiting == channel
+        {
+            if self.scroll_anchor() == at {
+                return;
+            }
+            self.keys.read_waits_at = None;
+        }
         if !self.notification_focused
+            || self.idle_for_reads()
             || !window.is_window_active()
-            || !self.is_at_bottom()
+            || !self.at_bottom_for_reads(channel)
             || !self.composer_drawn()
             || self.layer_count() != 0
             || !self
@@ -1269,7 +1339,10 @@ impl Root {
         }
         self.notification_focused = true;
         self.resume_foreground_updates(cx);
-        if self.is_at_bottom() {
+        if self
+            .channel
+            .is_some_and(|channel| self.at_bottom_for_reads(channel))
+        {
             self.read_current_channel_live();
         }
         cx.notify();
@@ -1588,11 +1661,12 @@ mod tests {
     }
 
     #[test]
-    fn escape_in_a_read_channel_only_scrolls() {
+    fn escape_in_a_read_channel_scrolls_and_takes_the_new_line_away() {
         let effects = escape_effects(open());
         assert_eq!(
             effects,
             EscapeEffects {
+                clear_line: true,
                 scroll_to_present: true,
                 ..EscapeEffects::default()
             }
@@ -1626,6 +1700,27 @@ mod tests {
             effects,
             EscapeEffects {
                 close_sidebar: true,
+                clear_line: true,
+                ..EscapeEffects::default()
+            }
+        );
+    }
+
+    #[test]
+    fn escape_reads_an_unread_thread_beside_the_chat_and_keeps_the_panel() {
+        let effects = escape_effects(EscapeState {
+            sidebar_open: true,
+            side_unread: true,
+            at_bottom: true,
+            voice_chat_open: true,
+            ..open()
+        });
+        assert_eq!(
+            effects,
+            EscapeEffects {
+                mark_side_read: true,
+                clear_line: true,
+                close_voice_chat: true,
                 ..EscapeEffects::default()
             }
         );
@@ -2801,6 +2896,33 @@ mod root_tests {
                 }
             }
             assert_eq!(count, 1);
+        });
+    }
+
+    #[test]
+    fn a_send_to_another_channel_keeps_the_open_list_in_place_and_unread() {
+        with_window(|cx| {
+            let (root, mut queue, cx) = root(cx);
+            scrolled_live_dm(&root, cx);
+            let before = root.update(cx, |root, _| root.scroll_anchor().map(|(message, _)| message));
+            assert!(before.is_some());
+            root.update(cx, |root, cx| {
+                root.start_local_send(CHAT, "elsewhere".into(), Vec::new(), None, Vec::new());
+                cx.notify();
+            });
+            cx.run_until_parked();
+            root.update(cx, |root, _| {
+                assert!(!root.is_at_bottom());
+                assert_eq!(root.scroll_anchor().map(|(message, _)| message), before);
+                assert_eq!(root.stores.read_states.acked(DM, 0), ARRIVAL - 1);
+                assert!(root.has_unread_or_mentions(DM));
+            });
+            while let Some(request) = queue.try_recv() {
+                assert!(
+                    !matches!(request, Request::Ack { channel: DM, .. }),
+                    "a send elsewhere read the open conversation"
+                );
+            }
         });
     }
 

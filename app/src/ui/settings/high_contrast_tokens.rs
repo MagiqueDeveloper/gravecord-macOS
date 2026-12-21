@@ -1,7 +1,8 @@
-//! The "High Contrast Mode" overrides (`S`, the SemanticColorHighContrast table of module 646514): when
+//! The "High Contrast Mode" overrides (`S`, the SemanticColorHighContrast table of module 646514,
+//! and `.high-contrast-mode .theme-*` of `952007.c7b995731f0792cf.css`): when
 //! `isHighContrastModeEnabled` is on the colour resolver replaces a semantic token by another raw colour, with its own
-//! opacity, for the theme. Values are `0xRRGGBBAA` for Ash (`dark`), Light, Dark (`darker`) and Onyx (`midnight`), the
-//! raw colour read from the generated token tables of the pinned build. Sorted by name.
+//! opacity (`e.alpha(s)`, not multiplied by the raw colour's alpha), for the theme. Values are `0xRRGGBBAA` for
+//! Ash (`dark`), Light, Dark (`darker`) and Onyx (`midnight`), read from the pinned build. Sorted by name.
 
 pub(super) static TOKENS: &[(&str, [u32; 4])] = &[
     (
@@ -38,47 +39,47 @@ pub(super) static TOKENS: &[(&str, [u32; 4])] = &[
     ),
     (
         "--background-code",
-        [0x5865f204, 0x5865f202, 0x5865f204, 0x5865f204],
+        [0x5865f21f, 0x5865f214, 0x5865f21f, 0x5865f21f],
     ),
     (
         "--background-feedback-mod-critical",
-        [0xd22d3904, 0xd22d3904, 0xd22d3904, 0xd22d3904],
+        [0xd22d391f, 0xd22d391f, 0xd22d391f, 0xd22d391f],
     ),
     (
         "--background-feedback-mod-info",
-        [0x0074e304, 0x0074e304, 0x0074e304, 0x0074e304],
+        [0x0074e31f, 0x0074e31f, 0x0074e31f, 0x0074e31f],
     ),
     (
         "--background-feedback-mod-positive",
-        [0x00854504, 0x00854504, 0x00854504, 0x00854504],
+        [0x0085451f, 0x0085451f, 0x0085451f, 0x0085451f],
     ),
     (
         "--background-feedback-mod-warning",
-        [0xf8a30004, 0xf8a30004, 0xf8a30004, 0xf8a30004],
+        [0xf8a3001f, 0xf8a3001f, 0xf8a3001f, 0xf8a3001f],
     ),
     (
         "--background-mod-muted",
-        [0x97979f02, 0x97979f04, 0x97979f02, 0x97979f04],
+        [0x97979f14, 0x97979f1f, 0x97979f14, 0x97979f1f],
     ),
     (
         "--background-mod-normal",
-        [0x97979f0a, 0x97979f0a, 0x97979f0a, 0x97979f0f],
+        [0x97979f33, 0x97979f33, 0x97979f33, 0x97979f3d],
     ),
     (
         "--background-mod-strong",
-        [0x97979f0f, 0x97979f14, 0x97979f0f, 0x97979f14],
+        [0x97979f3d, 0x97979f47, 0x97979f3d, 0x97979f47],
     ),
     (
         "--background-mod-subtle",
-        [0x97979f04, 0x97979f07, 0x97979f04, 0x97979f07],
+        [0x97979f1f, 0x97979f29, 0x97979f1f, 0x97979f29],
     ),
     (
         "--badge-secondary-background",
-        [0x97979f0a, 0x97979f0a, 0x97979f0a, 0x97979f0f],
+        [0x97979f33, 0x97979f33, 0x97979f33, 0x97979f3d],
     ),
     (
         "--badge-secondary-border",
-        [0x97979f0a, 0x97979f0a, 0x97979f0a, 0x97979f0f],
+        [0x97979f33, 0x97979f33, 0x97979f33, 0x97979f3d],
     ),
     (
         "--badge-secondary-text",
@@ -126,7 +127,7 @@ pub(super) static TOKENS: &[(&str, [u32; 4])] = &[
     ),
     (
         "--card-secondary-bg",
-        [0x97979f04, 0x97979f07, 0x97979f04, 0x97979f07],
+        [0x97979f1f, 0x97979f29, 0x97979f1f, 0x97979f29],
     ),
     (
         "--channel-icon",
@@ -194,11 +195,15 @@ pub(super) static TOKENS: &[(&str, [u32; 4])] = &[
     ),
     (
         "--control-critical-secondary-background-active",
-        [0x97979f0f, 0x97979f14, 0x97979f0f, 0x97979f14],
+        [0x97979f3d, 0x97979f47, 0x97979f3d, 0x97979f47],
+    ),
+    (
+        "--control-critical-secondary-background-default",
+        [0x97979f1f, 0x97979f29, 0x97979f1f, 0x97979f29],
     ),
     (
         "--control-critical-secondary-background-hover",
-        [0x97979f0a, 0x97979f0a, 0x97979f0a, 0x97979f0f],
+        [0x97979f33, 0x97979f33, 0x97979f33, 0x97979f3d],
     ),
     (
         "--control-critical-secondary-border-active",
@@ -238,11 +243,11 @@ pub(super) static TOKENS: &[(&str, [u32; 4])] = &[
     ),
     (
         "--control-icon-only-background-active",
-        [0x97979f0f, 0x97979f14, 0x97979f0f, 0x97979f14],
+        [0x97979f3d, 0x97979f47, 0x97979f3d, 0x97979f47],
     ),
     (
         "--control-icon-only-background-hover",
-        [0x97979f0a, 0x97979f0a, 0x97979f0a, 0x97979f0f],
+        [0x97979f33, 0x97979f33, 0x97979f33, 0x97979f3d],
     ),
     (
         "--control-icon-only-border-active",
@@ -290,15 +295,15 @@ pub(super) static TOKENS: &[(&str, [u32; 4])] = &[
     ),
     (
         "--control-secondary-background-active",
-        [0x97979f0f, 0x97979f14, 0x97979f0f, 0x97979f14],
+        [0x97979f3d, 0x97979f47, 0x97979f3d, 0x97979f47],
     ),
     (
         "--control-secondary-background-default",
-        [0x97979f04, 0x97979f07, 0x97979f04, 0x97979f07],
+        [0x97979f1f, 0x97979f29, 0x97979f1f, 0x97979f29],
     ),
     (
         "--control-secondary-background-hover",
-        [0x97979f0a, 0x97979f0a, 0x97979f0a, 0x97979f0f],
+        [0x97979f33, 0x97979f33, 0x97979f33, 0x97979f3d],
     ),
     (
         "--control-secondary-border-active",
@@ -342,7 +347,7 @@ pub(super) static TOKENS: &[(&str, [u32; 4])] = &[
     ),
     (
         "--icon-brand",
-        [0xd1daffff, 0x3a48a3ff, 0xa3b5ffff, 0x8ca0fdff],
+        [0xd4d7fcff, 0x3c45a5ff, 0xa8aff8ff, 0x949cf7ff],
     ),
     (
         "--icon-default",
@@ -386,7 +391,7 @@ pub(super) static TOKENS: &[(&str, [u32; 4])] = &[
     ),
     (
         "--input-background-default",
-        [0x00000014, 0x00000004, 0x00000007, 0x00000004],
+        [0x00000047, 0x0000001f, 0x00000029, 0x0000001f],
     ),
     (
         "--input-border-default",
@@ -418,23 +423,23 @@ pub(super) static TOKENS: &[(&str, [u32; 4])] = &[
     ),
     (
         "--interactive-accent-background-default",
-        [0x97979f04, 0x97979f07, 0x97979f04, 0x97979f07],
+        [0x97979f1f, 0x97979f29, 0x97979f1f, 0x97979f29],
     ),
     (
         "--interactive-background-active",
-        [0x97979f0a, 0x97979f0a, 0x97979f0a, 0x97979f0f],
+        [0x97979f33, 0x97979f33, 0x97979f33, 0x97979f3d],
     ),
     (
         "--interactive-background-default",
-        [0x97979f02, 0x97979f04, 0x97979f02, 0x97979f04],
+        [0x97979f14, 0x97979f1f, 0x97979f14, 0x97979f1f],
     ),
     (
         "--interactive-background-hover",
-        [0x97979f04, 0x97979f07, 0x97979f04, 0x97979f07],
+        [0x97979f1f, 0x97979f29, 0x97979f1f, 0x97979f29],
     ),
     (
         "--interactive-background-selected",
-        [0x97979f0f, 0x97979f14, 0x97979f0f, 0x97979f14],
+        [0x97979f3d, 0x97979f47, 0x97979f3d, 0x97979f47],
     ),
     (
         "--interactive-icon-active",
@@ -466,11 +471,11 @@ pub(super) static TOKENS: &[(&str, [u32; 4])] = &[
     ),
     (
         "--keyword-highlight-background",
-        [0x97979f0f, 0x97979f14, 0x97979f0f, 0x97979f14],
+        [0x97979f3d, 0x97979f47, 0x97979f3d, 0x97979f47],
     ),
     (
         "--mention-background",
-        [0x5865f23a, 0x5865f214, 0x5865f23a, 0x5865f23a],
+        [0x5865f27a, 0x5865f247, 0x5865f27a, 0x5865f27a],
     ),
     (
         "--mention-foreground",
@@ -478,31 +483,31 @@ pub(super) static TOKENS: &[(&str, [u32; 4])] = &[
     ),
     (
         "--message-automod-background-default",
-        [0xd22d390a, 0xd22d3904, 0xd22d390a, 0xd22d390f],
+        [0xd22d3933, 0xd22d391f, 0xd22d3933, 0xd22d393d],
     ),
     (
         "--message-automod-background-hover",
-        [0xd22d390f, 0xd22d3907, 0xd22d390f, 0xd22d3914],
+        [0xd22d393d, 0xd22d3929, 0xd22d393d, 0xd22d3947],
     ),
     (
         "--message-background-hover",
-        [0x97979f04, 0x97979f07, 0x97979f04, 0x97979f07],
+        [0x97979f1f, 0x97979f29, 0x97979f1f, 0x97979f29],
     ),
     (
         "--message-highlight-background-default",
-        [0x5865f20a, 0x5865f20a, 0x5865f20a, 0x5865f20a],
+        [0x5865f233, 0x5865f233, 0x5865f233, 0x5865f233],
     ),
     (
         "--message-highlight-background-hover",
-        [0x5865f20f, 0x5865f20f, 0x5865f20f, 0x5865f20f],
+        [0x5865f23d, 0x5865f23d, 0x5865f23d, 0x5865f23d],
     ),
     (
         "--message-mentioned-background-default",
-        [0xf8a3000a, 0xf8a30004, 0xf8a3000a, 0xf8a3000f],
+        [0xf8a30033, 0xf8a3001f, 0xf8a30033, 0xf8a3003d],
     ),
     (
         "--message-mentioned-background-hover",
-        [0xf8a3000f, 0xf8a30007, 0xf8a3000f, 0xf8a30014],
+        [0xf8a3003d, 0xf8a30029, 0xf8a3003d, 0xf8a30047],
     ),
     (
         "--mobile-guildbar-icon-default",
@@ -514,7 +519,7 @@ pub(super) static TOKENS: &[(&str, [u32; 4])] = &[
     ),
     (
         "--progressbar-track-background",
-        [0x97979f0f, 0x97979f14, 0x97979f0f, 0x97979f14],
+        [0x97979f3d, 0x97979f47, 0x97979f3d, 0x97979f47],
     ),
     (
         "--radio-border-active",
@@ -538,15 +543,15 @@ pub(super) static TOKENS: &[(&str, [u32; 4])] = &[
     ),
     (
         "--reaction-background-active",
-        [0x97979f0f, 0x97979f14, 0x97979f0f, 0x97979f14],
+        [0x97979f3d, 0x97979f47, 0x97979f3d, 0x97979f47],
     ),
     (
         "--reaction-background-default",
-        [0x97979f04, 0x97979f07, 0x97979f04, 0x97979f07],
+        [0x97979f1f, 0x97979f29, 0x97979f1f, 0x97979f29],
     ),
     (
         "--reaction-background-hover",
-        [0x97979f0a, 0x97979f0a, 0x97979f0a, 0x97979f0f],
+        [0x97979f33, 0x97979f33, 0x97979f33, 0x97979f3d],
     ),
     (
         "--reaction-border-active",
@@ -574,7 +579,7 @@ pub(super) static TOKENS: &[(&str, [u32; 4])] = &[
     ),
     (
         "--redesign-button-tertiary-pressed-background",
-        [0x97979f0f, 0x97979f14, 0x97979f0f, 0x97979f14],
+        [0x97979f3d, 0x97979f47, 0x97979f3d, 0x97979f47],
     ),
     (
         "--redesign-button-tertiary-text",
@@ -606,7 +611,7 @@ pub(super) static TOKENS: &[(&str, [u32; 4])] = &[
     ),
     (
         "--tabs-indicator-default",
-        [0xd1daffff, 0x3a48a3ff, 0xa3b5ffff, 0x8ca0fdff],
+        [0xd4d7fcff, 0x3c45a5ff, 0xa8aff8ff, 0x949cf7ff],
     ),
     (
         "--tabs-indicator-overlay",
@@ -614,7 +619,7 @@ pub(super) static TOKENS: &[(&str, [u32; 4])] = &[
     ),
     (
         "--text-brand",
-        [0xd1daffff, 0x3a48a3ff, 0xa3b5ffff, 0x8ca0fdff],
+        [0xd4d7fcff, 0x3c45a5ff, 0xa8aff8ff, 0x949cf7ff],
     ),
     (
         "--text-code",
@@ -754,7 +759,7 @@ pub(super) static TOKENS: &[(&str, [u32; 4])] = &[
     ),
     (
         "--togglebutton-background-selected-active",
-        [0x97979f0f, 0x97979f14, 0x97979f0f, 0x97979f14],
+        [0x97979f3d, 0x97979f47, 0x97979f3d, 0x97979f47],
     ),
     (
         "--togglebutton-critical-icon-default",
@@ -806,7 +811,7 @@ pub(super) static TOKENS: &[(&str, [u32; 4])] = &[
     ),
     (
         "--user-profile-background-hover",
-        [0x97979f04, 0x97979f07, 0x97979f04, 0x97979f07],
+        [0x97979f1f, 0x97979f29, 0x97979f1f, 0x97979f29],
     ),
     (
         "--user-profile-border",
@@ -814,21 +819,70 @@ pub(super) static TOKENS: &[(&str, [u32; 4])] = &[
     ),
     (
         "--user-profile-overlay-background-hover",
-        [0x97979f04, 0x97979f07, 0x97979f04, 0x97979f07],
+        [0x97979f1f, 0x97979f29, 0x97979f1f, 0x97979f29],
     ),
     (
         "--user-profile-toolbar-border",
         [0x96979eff, 0x7a7b83ff, 0x7d7e87ff, 0x6c6d76ff],
     ),
 ];
+
 #[cfg(test)]
 mod tests {
     use super::TOKENS;
 
+    fn entry(name: &str) -> [u32; 4] {
+        let index = TOKENS
+            .binary_search_by(|(key, _)| (*key).cmp(name))
+            .unwrap_or_else(|_| panic!("missing high-contrast token {name}"));
+        TOKENS[index].1
+    }
+
     #[test]
-    fn sorted_and_every_value_is_opaque_or_has_the_opacity_of_the_bundle() {
+    fn sorted_and_matches_pinned_table_size() {
         assert!(TOKENS.windows(2).all(|pair| pair[0].0 < pair[1].0));
         assert!(TOKENS.iter().all(|(name, _)| name.starts_with("--")));
-        assert!(TOKENS.len() > 200);
+        assert_eq!(TOKENS.len(), 205);
+    }
+
+    #[test]
+    fn translucent_tokens_keep_direct_opacity_rather_than_squaring_alpha() {
+        // Module 646514 sets `e = e.alpha(s)` (matching `952007` CSS `hsl(var(--opacity-*-hsl)/s)`).
+        assert_eq!(
+            entry("--background-mod-muted"),
+            [0x97979f14, 0x97979f1f, 0x97979f14, 0x97979f1f]
+        );
+        assert_eq!(
+            entry("--background-mod-subtle"),
+            [0x97979f1f, 0x97979f29, 0x97979f1f, 0x97979f29]
+        );
+        assert_eq!(
+            entry("--background-mod-normal"),
+            [0x97979f33, 0x97979f33, 0x97979f33, 0x97979f3d]
+        );
+        assert_eq!(
+            entry("--background-mod-strong"),
+            [0x97979f3d, 0x97979f47, 0x97979f3d, 0x97979f47]
+        );
+        assert_eq!(
+            entry("--interactive-background-selected"),
+            [0x97979f3d, 0x97979f47, 0x97979f3d, 0x97979f47]
+        );
+        assert_eq!(
+            entry("--control-secondary-background-default"),
+            [0x97979f1f, 0x97979f29, 0x97979f1f, 0x97979f29]
+        );
+        assert_eq!(
+            entry("--control-critical-secondary-background-default"),
+            [0x97979f1f, 0x97979f29, 0x97979f1f, 0x97979f29]
+        );
+        assert_eq!(
+            entry("--input-background-default"),
+            [0x00000047, 0x0000001f, 0x00000029, 0x0000001f]
+        );
+        assert_eq!(
+            entry("--mention-background"),
+            [0x5865f27a, 0x5865f247, 0x5865f27a, 0x5865f27a]
+        );
     }
 }

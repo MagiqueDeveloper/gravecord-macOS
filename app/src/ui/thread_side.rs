@@ -159,6 +159,15 @@ pub(super) struct SideView {
     pub(super) rows: Vec<Row>,
     /// What the rows were last built from.
     built_from: Option<Built>,
+    /// What each row draws, by id, as last built (`row_ids`): the rows hold indices into the messages they were built
+    /// from, which a delete shifts, so the place of a view scrolled up is found again by id.
+    row_ids: Vec<Id>,
+    /// The ack of a thread opened with unread messages: the first build that holds a message after it lands there
+    /// (module 891522 `restoreScroll` with `hasUnreads`), and nothing is read before.
+    land_after: Option<Id>,
+    /// Whether the last frame drew the view: a thread panel kept while another page has the chat's place is not on
+    /// screen, and nothing reads it there.
+    pub(super) drawn: bool,
     pub(super) composer: Entity<Editor>,
     /// The composer's hint while the account may send here (`IYKTTc` stands in when it may not).
     placeholder: String,
@@ -183,6 +192,9 @@ impl SideView {
             list: ListState::new(0, ListAlignment::Bottom, px(1000.)),
             rows: Vec::new(),
             built_from: None,
+            row_ids: Vec::new(),
+            land_after: None,
+            drawn: false,
             composer,
             placeholder,
             width,
@@ -289,6 +301,111 @@ pub(super) fn dragged_width(start_width: f32, start_x: f32, x: f32, page_width: 
     (start_width + (start_x - x)).clamp(MIN_WIDTH, max)
 }
 
+/// Whether a view's list follows its bottom: a bottom-aligned list with no anchor sits past its last row, and a
+/// scrolled one is at its end (the side view's `isAtBottom`, as `Root::is_at_bottom` for the chat).
+pub(super) fn list_at_bottom(list: &ListState) -> bool {
+    list.logical_scroll_top().item_ix >= list.item_count() || list.is_scrolled_to_end() == Some(true)
+}
+
+/// What each of `rows` draws, by id: its message, the first message of a fold, or 0.
+fn row_ids(rows: &[Row], messages: &[dc_state::Message]) -> Vec<Id> {
+    rows.iter()
+        .map(|row| match row {
+            Row::Message { index, .. } => messages.get(*index).map_or(0, |message| message.id),
+            Row::Blocked { first, .. } => *first,
+            _ => 0,
+        })
+        .collect()
+}
+
+/// Where a list scrolled up is: the first row at or below its top that draws a message (by `ids`), and how far into
+/// that row the view starts. `None` at the bottom.
+fn place(list: &ListState, ids: &[Id]) -> Option<(Id, f32)> {
+    if list_at_bottom(list) {
+        return None;
+    }
+    let top = list.logical_scroll_top();
+    let (at, id) = ids
+        .iter()
+        .enumerate()
+        .skip(top.item_ix)
+        .find(|(_, id)| **id != 0)?;
+    let offset = if at == top.item_ix {
+        f32::from(top.offset_in_item)
+    } else {
+        0.
+    };
+    Some((*id, offset))
+}
+
+/// The scroll that puts `place` back at the top of rows drawing `ids`; the nearest newer message stands in for one
+/// that went.
+fn place_offset(ids: &[Id], (message, offset): (Id, f32)) -> Option<gpui::ListOffset> {
+    let drawn: Vec<Id> = ids.iter().copied().filter(|id| *id != 0).collect();
+    let target = super::jump::resolve_anchor_message(&drawn, message)?;
+    let row = ids.iter().position(|id| *id == target)?;
+    Some(gpui::ListOffset {
+        item_ix: row,
+        offset_in_item: px(if target == message { offset } else { 0. }),
+    })
+}
+
+impl Root {
+    /// Module 596344 passes `isAtBottom(channelId)` into `receiveMessage`, and every scroller reports its own
+    /// channel's dimensions: a channel shown only beside the chat takes the side view's position, so a view kept at
+    /// its bottom cuts the oldest messages instead of the newest (module 755364 `truncateTop` / `truncateBottom`).
+    pub(super) fn sync_side_scroll_state(&mut self, channel: Id) {
+        let mut shown = false;
+        let mut at_bottom = false;
+        if self.channel != Some(channel) {
+            for side in self.side_views().filter(|side| side.channel == channel) {
+                shown = true;
+                at_bottom |= list_at_bottom(&side.list);
+            }
+        }
+        let Some(window) = self.stores.windows.get_mut(&channel) else {
+            return;
+        };
+        window.shown_beside_only = shown;
+        if shown {
+            window.at_bottom = at_bottom;
+            if at_bottom {
+                window.anchor_message_id = None;
+            }
+        }
+    }
+
+    /// A send from a side view's composer: its window follows the bottom, as the chat's does for its own sends.
+    /// Returns whether the views showing `channel` scroll to the sent message once its row is built.
+    pub(super) fn side_send_follows(&mut self, channel: Id) -> bool {
+        if self.channel == Some(channel) || !self.side_views().any(|side| side.channel == channel) {
+            return false;
+        }
+        match self.stores.windows.get_mut(&channel) {
+            Some(window) if window.has_more_after => false,
+            Some(window) => {
+                window.at_bottom = true;
+                window.anchor_message_id = None;
+                true
+            }
+            None => true,
+        }
+    }
+
+    /// Module 891522 `componentDidUpdate`: a new last message in state SENDING scrolls the list to its bottom
+    /// (`setScrollToBottom`), in every view that shows `channel`.
+    pub(super) fn scroll_side_views_to_end(&mut self, channel: Id) {
+        for kind in [SideKind::Thread, SideKind::Popout] {
+            if self.side_view(kind).is_some_and(|side| side.channel == channel) {
+                self.refresh_side_view(kind);
+                if let Some(side) = self.side_view(kind) {
+                    side.list.scroll_to_end();
+                }
+            }
+        }
+    }
+}
+
 impl Root {
     /// The open view of `kind`, if any.
     pub(super) fn side_view(&self, kind: SideKind) -> Option<&SideView> {
@@ -332,6 +449,7 @@ impl Root {
             editor.set_markdown_preview(true);
             editor.set_ellipsis_placeholder(true);
             editor.set_placeholder(placeholder.clone());
+            editor.set_undoable_send(true);
             editor
         });
         cx.subscribe(&composer, move |this, composer, event, cx| {
@@ -352,7 +470,7 @@ impl Root {
                 };
                 this.start_local_send(channel, content, send.files, send.reply, Vec::new());
                 composer.update(cx, |editor, cx| {
-                    editor.set_text("");
+                    editor.clear_sent();
                     cx.notify();
                 });
                 cx.notify();
@@ -382,7 +500,14 @@ impl Root {
             &[("channel", format!("\u{201c}{name}\u{201d}").into())],
         );
         let width = self.thread_side.as_ref().map_or(WIDTH, |side| side.width);
-        let view = self.new_side_view(SideKind::Thread, thread, placeholder, width, cx);
+        let mut view = self.new_side_view(SideKind::Thread, thread, placeholder, width, cx);
+        view.land_after = self.stores.is_unread(thread).then(|| {
+            let joined = self
+                .stores
+                .guild_of_channel(thread)
+                .map_or(0, dc_state::Guild::joined_snowflake);
+            self.stores.read_states.acked(thread, joined)
+        });
         self.thread_side = Some(view);
         cx.notify();
     }
@@ -440,10 +565,47 @@ impl Root {
         true
     }
 
-    /// Files picked from a view's attach button join that view's composer.
-    fn pick_side_files(&mut self, kind: SideKind, cx: &mut Context<Self>) {
-        let target = self.side_view(kind).map(|side| side.channel);
-        let picked = super::native_dialog::open_paths(
+    fn apply_picked_side_files(
+        &mut self,
+        kind: SideKind,
+        target: Id,
+        target_guild: Option<Id>,
+        target_user: Option<Id>,
+        paths: Vec<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let current_user = self.stores.current_user.as_ref().map(|user| user.id);
+        if target_user.is_some() && current_user != target_user {
+            return;
+        }
+        if self.side_view(kind).map(|side| side.channel) != Some(target) {
+            return;
+        }
+        if !self.can_attach_files_for(target_guild, target) {
+            return;
+        }
+        self.attach_side_files(kind, paths, cx);
+    }
+
+    pub(super) fn pick_side_files_with(
+        &mut self,
+        kind: SideKind,
+        open: impl FnOnce(
+            gpui::PathPromptOptions,
+            &'static [super::native_dialog::FileFilter],
+            &gpui::App,
+        ) -> tokio::sync::oneshot::Receiver<anyhow::Result<Option<Vec<std::path::PathBuf>>>>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(target) = self.side_view(kind).map(|side| side.channel) else {
+            return false;
+        };
+        let target_guild = self.guild_of_channel(target);
+        if !self.can_attach_files_for(target_guild, target) {
+            return false;
+        }
+        let target_user = self.stores.current_user.as_ref().map(|user| user.id);
+        let picked = open(
             gpui::PathPromptOptions {
                 files: true,
                 directories: false,
@@ -456,13 +618,17 @@ impl Root {
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = picked.await {
                 let _ = this.update(cx, |this, cx| {
-                    if target.is_some() && this.side_view(kind).map(|side| side.channel) == target {
-                        this.attach_side_files(kind, paths, cx);
-                    }
+                    this.apply_picked_side_files(kind, target, target_guild, target_user, paths, cx);
                 });
             }
         })
         .detach();
+        true
+    }
+
+    /// Files picked from a view's attach button join that view's composer.
+    fn pick_side_files(&mut self, kind: SideKind, cx: &mut Context<Self>) {
+        let _ = self.pick_side_files_with(kind, super::native_dialog::open_paths, cx);
     }
 
     /// `attach_files` with a view's files standing in for the chat composer's.
@@ -575,7 +741,7 @@ impl Root {
                 .is_some_and(|list| list.iter().any(|known| known.id == *id))
         });
         if edits_here {
-            self.editing = None;
+            self.clear_editing();
         }
         if self.picker_field.as_ref() == Some(&view.composer) {
             self.picker_field = None;
@@ -590,18 +756,21 @@ impl Root {
             return;
         };
         let channel = view.channel;
-        if !self.has_unread_or_mentions(channel) {
+        // Module 218461 `eP`: "Is idle".
+        if !self.has_unread_or_mentions(channel) || self.idle_for_reads() {
             return;
         }
         // A focused call may show an older page, or be scrolled up within
         // the latest one. Check this view's rows and scroll position, not
         // those of the main window, before acknowledging the newest message.
         let latest = self.ack_target_id(channel);
-        if self
-            .stores
-            .windows
-            .get(&channel)
-            .is_some_and(|page| page.has_more_after)
+        // A view still to land on its unread messages is not at its bottom ("Not at bottom").
+        if view.land_after.is_some()
+            || self
+                .stores
+                .windows
+                .get(&channel)
+                .is_some_and(|page| page.has_more_after)
             || view
                 .built_from
                 .is_none_or(|page| page.rows == 0 || page.last < latest)
@@ -625,8 +794,58 @@ impl Root {
         cx.notify();
     }
 
+    /// Module 218461 `eP` reads the thread open beside the chat as it reads the chat: the window focused and in
+    /// front with nothing over it, and the thread's list at its bottom.
+    pub(super) fn read_side_thread(&mut self, active: bool, cx: &mut Context<Self>) {
+        let Some(side) = self.thread_side.as_mut() else {
+            return;
+        };
+        // Drawn on the last frame; this frame's draw marks it again.
+        let drawn = std::mem::take(&mut side.drawn);
+        let channel = side.channel;
+        if !drawn
+            || !self.has_unread_or_mentions(channel)
+            || !self.notification_focused
+            || !active
+            || self.layer_count() != 0
+            || !self.notification_runtime.foreground(active)
+        {
+            return;
+        }
+        self.read_side_view(SideKind::Thread, cx);
+    }
+
+    /// Escape acks the thread beside the chat as it acks the chat (module 92960 `b(c)`), Mark Unread or not.
+    pub(super) fn mark_side_thread_read(&mut self, cx: &mut Context<Self>) {
+        let Some(channel) = self.thread_side.as_ref().map(|side| side.channel) else {
+            return;
+        };
+        if let Some(state) = self.stores.read_states.states.get_mut(&channel) {
+            state.manual = false;
+        }
+        if self.has_unread_or_mentions(channel) {
+            let latest = self.ack_target_id(channel);
+            self.notification_runtime.clear(channel);
+            self.send_channel_ack(channel, latest);
+        }
+        cx.notify();
+    }
+
+    /// Escape takes the thread beside the chat back to its newest messages when its window is cut off from them
+    /// (module 92960 `b(c)`: `jumpToPresent(c, 30)`), the panel at its bottom.
+    pub(super) fn side_thread_to_present(&mut self) {
+        let Some(side) = self.thread_side.as_ref() else {
+            return;
+        };
+        let channel = side.channel;
+        side.list.scroll_to_end();
+        // The same page as the chat's own Escape (`jump_to_present_with`).
+        self.jump_channel_to_present(channel, dc_state::message_window::INITIAL_PAGE);
+    }
+
     pub(super) fn close_thread_side(&mut self, cx: &mut Context<Self>) {
         self.thread_side = None;
+        self.clear_edit_autocomplete();
         cx.notify();
     }
 
@@ -687,6 +906,17 @@ impl Root {
             .is_some_and(|input| input.disabled)
     }
 
+    /// Scrolls a side or popped-out forum post to its first row.
+    pub(super) fn jump_side_to_top(&mut self, kind: SideKind, cx: &mut Context<Self>) {
+        if let Some(side) = self.side_view(kind) {
+            side.list.scroll_to(gpui::ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        }
+    }
+
     /// Runs `f` with the view's channel and rows standing in for the chat's, and the message width of the view.
     fn with_side_rows<R>(&mut self, kind: SideKind, f: impl FnOnce(&mut Self) -> R) -> Option<R> {
         let side = self.side_view_mut(kind)?;
@@ -703,7 +933,9 @@ impl Root {
         }
         let width = self.content_width;
         self.content_width = view_width - 2. - 112.;
+        let prev_side = self.side_view_rendering.replace(true);
         let out = f(self);
+        self.side_view_rendering.set(prev_side);
         self.content_width = width;
         self.guild = server;
         self.channel = chat;
@@ -741,7 +973,15 @@ impl Root {
         }) {
             return;
         }
+        // Where a view scrolled up is, found by id before the rows change under it.
+        let kept = place(&side.list, &side.row_ids);
         self.with_side_rows(kind, |this| this.rebuild_rows_only());
+        let ids = self.side_view(kind).map_or_else(Vec::new, |side| {
+            row_ids(
+                &side.rows,
+                self.stores.messages.get(&channel).map_or(&[][..], Vec::as_slice),
+            )
+        });
         if let Some(side) = self.side_view_mut(kind) {
             let now = Built {
                 first,
@@ -752,9 +992,29 @@ impl Root {
             match list_change(before, now, old_last_now) {
                 ListChange::Keep => {}
                 ListChange::Append { from, count } => side.list.splice(from..from + 1, count),
-                ListChange::Reset(rows) => side.list.reset(rows),
+                ListChange::Reset(rows) => {
+                    side.list.reset(rows);
+                    // A view scrolled up keeps its place (the chat's `restore_scroll_anchor`).
+                    if let Some(at) = kept.and_then(|kept| place_offset(&ids, kept)) {
+                        side.list.scroll_to(at);
+                    }
+                }
+            }
+            // The first rows that draw messages land on the first one after the ack, or stay at the bottom when
+            // none is after it.
+            if let Some(line) = side.land_after
+                && ids.iter().any(|id| *id != 0)
+            {
+                side.land_after = None;
+                if let Some(row) = ids.iter().position(|id| *id > line) {
+                    side.list.scroll_to(gpui::ListOffset {
+                        item_ix: row,
+                        offset_in_item: px(0.),
+                    });
+                }
             }
             side.built_from = Some(now);
+            side.row_ids = ids;
         }
     }
 
@@ -800,6 +1060,7 @@ impl Root {
         };
         let side = self.side_view(kind)?;
         let channel = side.channel;
+        let can_upload = !disabled && self.can_attach_files_for(self.guild_of_channel(channel), channel);
         let replying = side.draft.replying.clone();
         let ping = side.draft.reply_ping;
         let files: Vec<(usize, String)> = side
@@ -809,11 +1070,24 @@ impl Root {
             .enumerate()
             .map(|(index, pending)| (index, pending.name.clone()))
             .collect();
+        let side_list = side.list.clone();
+        self.cache_forum_strip_width(&side_list, false);
         let rows = list(
-            side.list.clone(),
+            side_list.clone(),
             cx.processor(move |this, index, _, cx| this.side_view_row(kind, index, cx)),
         )
         .size_full();
+        let stuck_strip = self
+            .with_side_rows(kind, |this| {
+                this.stuck_forum_post_actions_with(&side_list, Some(kind), cx)
+            })
+            .flatten();
+        let rows = gpui::div()
+            .relative()
+            .size_full()
+            .child(rows)
+            .children(stuck_strip);
+        let side = self.side_view(kind)?;
         let composer = side.composer.clone();
         // The reply bar over the text area, as the chat composer's (`8E4GxS` "Replying to {userHook}", 36px on
         // `--background-surface-higher`), and the files waiting to go.
@@ -945,14 +1219,15 @@ impl Root {
                         )
                 }))
         });
-        // `form_z_gUBg` of the panel: 8px in, over the list's last 16px; the 58px text area with the attach button,
+        // `form_z_gUBg` of the panel: `--space-xs` in, over the list's last 16px; the 58px text area with the attach button,
         // the text, and Emoji and Apps (the narrow text area keeps only those two, as module 989161 condenses it).
+        let inset = self.ui_density().space_xs();
         let composer_bar =
             gpui::div()
                 .flex_none()
                 .mt(px(-16.))
-                .px(px(8.))
-                .pb(px(8.))
+                .px(px(inset))
+                .pb(px(inset))
                 .children(reply_bar)
                 .children(tray)
                 .child(
@@ -968,7 +1243,7 @@ impl Root {
                         .pl(px(11.))
                         .pr(px(12.))
                         .cursor(text_cursor)
-                        .when(!disabled, |bar| {
+                        .when(can_upload, |bar| {
                             bar.child(
                                 gpui::div()
                                     .id(kind.id(Part::Attach))
@@ -988,7 +1263,7 @@ impl Root {
                         .child(
                             gpui::div()
                                 // `.sansAttachButton_2x8-Qn`: with no attach button the text starts 15px in.
-                                .ml(px(if disabled { 15. - 11. } else { 20. }))
+                                .ml(px(if !can_upload { 15. - 11. } else { 20. }))
                                 .flex_1()
                                 .min_w(px(0.))
                                 .py(px(17.))
@@ -1063,6 +1338,7 @@ impl Root {
     /// The panel: the thread's header (icon, name, Notification Settings, More, Close), its messages and its composer.
     pub(super) fn thread_side_panel(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (rows, composer_bar) = self.side_view_body(SideKind::Thread, cx)?;
+        self.thread_side.as_mut()?.drawn = true;
         let side = self.thread_side.as_ref()?;
         let thread = side.channel;
         let name = self
@@ -1505,6 +1781,95 @@ mod tests {
         assert_eq!(dragged_width(480., 800., 760., 905.), 497.);
         assert_eq!(dragged_width(480., 800., 900., 905.), 400.);
         assert_eq!(dragged_width(480., 800., 100., 1545.), 1137.);
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod send_tests {
+    use crate::{net::request_channel, ui::Root};
+    use dc_state::Id;
+    use gpui::Focusable as _;
+    use serde_json::json;
+
+    const ME: Id = 1;
+    const GUILD: Id = 100;
+    const CHAT: Id = 32;
+    const THREAD: Id = 33;
+
+    #[test]
+    fn undo_after_a_send_beside_the_channel_brings_the_message_back() {
+        std::thread::Builder::new()
+            .stack_size(256 << 20)
+            .spawn(|| {
+                let mut app = gpui::TestAppContext::single();
+                undo_after_a_send_beside_the_channel_brings_the_message_back_body(&mut app);
+                app.update(|cx| cx.quit());
+                app.run_until_parked();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn undo_after_a_send_beside_the_channel_brings_the_message_back_body(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (requests, _queue) = request_channel();
+        let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+        let (root, cx) = app.add_window_view(|_, cx| Root::new(requests, updates, cx));
+        root.update(cx, |root, cx| {
+            root.stores.dispatch(
+                "READY",
+                &json!({
+                    "user": {"id": ME.to_string(), "username": "me"},
+                    "guilds": [{
+                        "id": GUILD.to_string(),
+                        "properties": {"name": "fixture", "owner_id": ME.to_string()},
+                        "roles": [{"id": GUILD.to_string(), "name": "@everyone", "permissions": "3072"}],
+                        "channels": [{"id": CHAT.to_string(), "type": 0, "name": "chat", "position": 0}],
+                        "threads": [{
+                            "id": THREAD.to_string(), "guild_id": GUILD.to_string(),
+                            "parent_id": CHAT.to_string(), "owner_id": ME.to_string(), "type": 11,
+                            "name": "plans", "thread_metadata": {"archived": false, "locked": false},
+                        }],
+                    }],
+                    "private_channels": [],
+                }),
+            );
+            root.select(GUILD, Some(CHAT));
+            root.open_thread_side(THREAD, cx);
+        });
+        cx.run_until_parked();
+        let composer = root.read_with(cx, |root, _| {
+            root.thread_side
+                .as_ref()
+                .expect("the side panel")
+                .composer
+                .clone()
+        });
+        composer.update(cx, |editor, cx| {
+            editor.insert("hello", cx);
+            editor.submit(cx);
+        });
+        cx.run_until_parked();
+        root.read_with(cx, |root, cx| {
+            let sent = root
+                .stores
+                .messages
+                .get(&THREAD)
+                .is_some_and(|list| list.iter().any(|message| message.content == "hello"));
+            assert!(sent, "the message went out");
+            assert_eq!(composer.read(cx).text(), "");
+        });
+        cx.update(|window, cx| window.focus(&composer.read(cx).focus_handle(cx), cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-z");
+        composer.read_with(cx, |editor, _| {
+            assert_eq!(
+                (editor.text(), editor.collapsed_caret()),
+                ("hello", Some(5))
+            );
+        });
     }
 }
 

@@ -13,11 +13,10 @@
 
 use super::tooltip::{Side, Tip};
 use super::voice_message::{Hub, Load, fraction_of};
-use super::{MONO, Root, color, icon};
+use super::{Root, color, icon};
 use crate::parity::Parity;
 use dc_state::{Attachment, Message};
 use dc_tokens::Theme;
-use dc_voice::voice_player;
 use gpui::{
     AnyElement, Bounds, Context, DispatchPhase, FontWeight, IntoElement, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, SharedString, canvas, div, img, point,
@@ -91,7 +90,7 @@ impl Hub {
         };
         let span = duration.unwrap_or(0.);
         self.start_if_ready(key, span);
-        let status = voice_player::engine().status();
+        let status = crate::sounds::voice_player().status();
         let me = status.key.as_deref() == Some(key);
         let now = super::motion::now();
         let slider_drag = self.volume_drag.as_deref() == Some(key);
@@ -172,8 +171,8 @@ pub(super) struct MediaBarLook {
     pub preview: f32,
     /// The preview shows (`opacity: .3` while the bar is hovered).
     pub preview_shown: bool,
-    /// The fraction of the track buffered from the start, 0 to 1.
-    pub buffered: f32,
+    /// The buffered spans `(start_fraction, width_fraction)` of the track (`buffers` in module 122641).
+    pub buffered_ranges: Vec<(f32, f32)>,
     pub bubble_text: String,
     /// Where the time bubble stands, 0 to 1: the pointer, or the progress while dragging.
     pub bubble_at: f32,
@@ -188,20 +187,20 @@ pub(super) fn media_bar_parts(look: MediaBarLook) -> (gpui::Div, gpui::Div, gpui
         fraction,
         preview,
         preview_shown,
-        buffered,
+        buffered_ranges,
         bubble_text,
         bubble_at,
     } = look;
     let mut rail = color("--primary-300");
     rail.a *= 0.3;
     // A segment of the rail with its caps: `fakeEdges_s1cr3c` puts 3 px round ends outside both sides.
-    let segment = |width: f32, tone: gpui::Rgba, alpha: f32| {
+    let segment_at = |start: f32, width: f32, tone: gpui::Rgba, alpha: f32| {
         let mut tone = tone;
         tone.a *= alpha;
         div()
             .absolute()
             .top_0()
-            .left_0()
+            .left(relative(start))
             .h_full()
             .w(relative(width))
             .bg(tone)
@@ -226,6 +225,7 @@ pub(super) fn media_bar_parts(look: MediaBarLook) -> (gpui::Div, gpui::Div, gpui
                     .bg(tone),
             )
     };
+    let segment = |width: f32, tone: gpui::Rgba, alpha: f32| segment_at(0.0, width, tone, alpha);
     let mut track = div()
         .relative()
         .flex_1()
@@ -251,8 +251,12 @@ pub(super) fn media_bar_parts(look: MediaBarLook) -> (gpui::Div, gpui::Div, gpui
                 .rounded_r(px(3.))
                 .bg(rail),
         );
-    if buffered > 0. {
-        track = track.child(segment(buffered.min(1.), color("--white"), 0.3));
+    for (start, width) in buffered_ranges {
+        let start = start.clamp(0.0, 1.0);
+        let width = width.clamp(0.0, 1.0 - start);
+        if width > 0.0 {
+            track = track.child(segment_at(start, width, color("--white"), 0.3));
+        }
     }
     track = track
         .child(segment(
@@ -326,7 +330,7 @@ impl Root {
     ) -> (AnyElement, bool) {
         let hub = self.voice_hub.clone();
         if !playable {
-            let status = voice_player::engine().status();
+            let status = crate::sounds::voice_player().status();
             let active = status.key.as_deref() == Some(key) && status.playing;
             let mut guard = hub.borrow_mut();
             let span = match guard.load(key) {
@@ -414,7 +418,7 @@ impl Root {
             .flex_none()
             .m(px(4.))
             .h(px(12.))
-            .font_family(MONO)
+            .font_family(super::ui_code_font())
             .text_size(px(12.))
             .line_height(px(12.))
             .font_weight(FontWeight::MEDIUM)
@@ -517,8 +521,8 @@ impl Root {
                 .on_click(move |_, window, _| {
                     let next =
                         super::plugin_hooks::media_playback_speed::cycle_for(&speed_key, cfg.audio);
-                    if voice_player::engine().status().key.as_deref() == Some(speed_key.as_str()) {
-                        voice_player::engine().set_speed(next);
+                    if crate::sounds::voice_player().status().key.as_deref() == Some(speed_key.as_str()) {
+                        crate::sounds::voice_player().set_speed(next);
                     }
                     window.refresh();
                 })
@@ -532,7 +536,7 @@ impl Root {
             .w_full()
             .h(px(32.))
             .mt(px(4.))
-            .rounded(px(8.))
+            .rounded(px(super::theme_radii().sm_or(8.)))
             .bg(color("--opacity-black-40"))
             .child(div().flex_none().mr(px(8.)).child(play))
             .child(time)
@@ -568,7 +572,7 @@ impl Root {
             .w(px(432.))
             .max_w_full()
             .p(px(16.))
-            .rounded(px(8.))
+            .rounded(px(super::theme_radii().sm_or(8.)))
             .border_1()
             .border_color(color("--border-subtle"))
             .bg(color("--background-base-lower"))
@@ -765,7 +769,7 @@ impl Root {
             .p(px(16.))
             .border_1()
             .border_color(color("--border-subtle"))
-            .rounded(px(8.))
+            .rounded(px(super::theme_radii().sm_or(8.)))
             .bg(super::settings::client_theme::solid(
                 "--background-base-lower",
             ))
@@ -810,7 +814,11 @@ impl Root {
             fraction,
             preview,
             preview_shown: show,
-            buffered: if buffered { 1. } else { 0. },
+            buffered_ranges: if buffered {
+                vec![(0.0, 1.0)]
+            } else {
+                Vec::new()
+            },
             bubble_text,
             bubble_at: preview,
         });
@@ -942,7 +950,7 @@ impl Root {
                         Some(Load::Ready(clip)) => clip.seconds(),
                         _ => 0.,
                     };
-                    let status = voice_player::engine().status();
+                    let status = crate::sounds::voice_player().status();
                     let playing = status.key.as_deref() == Some(key.as_str()) && status.playing;
                     if (*verb == "play") != playing {
                         hub.borrow_mut().toggle(&key, &attachment.url, span);
@@ -966,7 +974,7 @@ impl Root {
             },
             ["state", name] => match self.audio_target(name) {
                 Some((key, _)) => {
-                    let status = voice_player::engine().status();
+                    let status = crate::sounds::voice_player().status();
                     let load = match hub.borrow().load(&key) {
                         Some(Load::Ready(clip)) => format!("ready {:.3}s", clip.seconds()),
                         Some(Load::Loading) => "loading".to_owned(),
@@ -984,7 +992,7 @@ impl Root {
             },
             // The shared sound engine and any Play still waiting for a download, whichever channel is open.
             ["engine"] => {
-                let status = voice_player::engine().status();
+                let status = crate::sounds::voice_player().status();
                 let waiting = hub
                     .borrow()
                     .pills

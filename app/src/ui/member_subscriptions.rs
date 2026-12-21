@@ -220,29 +220,12 @@ impl Root {
         let Some(list) = list else {
             return Vec::new();
         };
-        let hide_headers = super::plugin_hooks::no_role_headers::is_enabled();
-        let mut heights = vec![42.; list.rows.len()];
-        if hide_headers {
-            for (index, height) in heights.iter_mut().enumerate() {
-                if list.group_at(index).is_some() {
-                    *height = 0.;
-                }
-            }
-        }
-        for (&index, row) in list.rows.populated() {
-            if index >= heights.len() {
-                break;
-            }
-            if hide_headers && matches!(row, member_list::Row::Group { .. }) {
-                heights[index] = 0.;
-            } else if let member_list::Row::Member { user, .. } = row
-                && list.group_at(index).is_none()
-                && self.has_presence_line(user, self.guild)
-            {
-                heights[index] = 44.;
-            }
-        }
-        heights
+        member_row_heights_for(
+            list,
+            self.ui_density(),
+            super::plugin_hooks::no_role_headers::is_enabled(),
+            |user| self.has_presence_line(user, self.guild),
+        )
     }
 
     /// The ranges the member list's scrolled view wants (289287 `getDimensions`, less what sits above the rows as
@@ -462,6 +445,39 @@ impl Root {
     }
 }
 
+/// Computes the exact drawn height of every row in `list` for `density`.
+fn member_row_heights_for(
+    list: &member_list::MemberList,
+    density: super::Density,
+    hide_headers: bool,
+    has_activity: impl Fn(&dc_state::User) -> bool,
+) -> Vec<f32> {
+    let group_height = if hide_headers {
+        0.
+    } else {
+        density.member_group_height()
+    };
+    let mut heights = vec![density.member_row_height(false); list.rows.len()];
+    for (index, height) in heights.iter_mut().enumerate() {
+        if list.group_at(index).is_some() {
+            *height = group_height;
+        }
+    }
+    for (&index, row) in list.rows.populated() {
+        if index >= heights.len() {
+            break;
+        }
+        if matches!(row, member_list::Row::Group { .. }) {
+            heights[index] = group_height;
+        } else if let member_list::Row::Member { user, .. } = row
+            && list.group_at(index).is_none()
+        {
+            heights[index] = density.member_row_height(has_activity(user));
+        }
+    }
+    heights
+}
+
 /// The member list `channel` reads, for a channel a member list is subscribed for (so never a thread); none when
 /// the guild or the channel is not known.
 fn subscribed_list(guilds: &[dc_state::Guild], guild: Id, channel: Id) -> Option<String> {
@@ -526,5 +542,77 @@ mod tests {
         // A server, or a channel, that is not known reads no list.
         assert!(subscribed_list(guilds, 200, 201).is_none());
         assert!(subscribed_list(guilds, 100, 999).is_none());
+    }
+
+    #[test]
+    fn member_row_heights_agree_with_drawn_rows_across_all_densities() {
+        use super::super::Density;
+
+        let mut stores = stores();
+        stores.dispatch(
+            "GUILD_MEMBER_LIST_UPDATE",
+            &json!({
+                "guild_id": "100",
+                "id": "everyone",
+                "groups": [{"id": "online", "count": 2}, {"id": "offline", "count": 1}],
+                "ops": [{
+                    "op": "SYNC",
+                    "range": [0, 99],
+                    "items": [
+                        {"group": {"id": "online", "count": 2}},
+                        {"member": {"user": {"id": "10", "username": "plain"}, "roles": [], "presence": {"status": "online"}}},
+                        {"member": {"user": {"id": "20", "username": "active"}, "roles": [], "presence": {"status": "online"}}},
+                        {"group": {"id": "offline", "count": 1}},
+                    ]
+                }],
+            }),
+        );
+        let list = stores.member_lists.get(&100).unwrap();
+        // Row 0: group "online", Row 1: plain member (id 10), Row 2: active member (id 20),
+        // Row 3: group "offline", Row 4: unloaded Row::Unknown placeholder.
+        assert_eq!(list.rows.len(), 5);
+
+        let drawn_height = |row_index: usize, density: Density, hide_headers: bool| -> f32 {
+            if list.group_at(row_index).is_some()
+                || matches!(list.rows[row_index], member_list::Row::Group { .. })
+            {
+                if hide_headers {
+                    0.
+                } else {
+                    density.member_group_height()
+                }
+            } else if let member_list::Row::Member { user, .. } = &list.rows[row_index] {
+                let inner = density.member_row_height(user.id == 20) - 2.;
+                inner + 2.
+            } else {
+                // `member_placeholder_row` draws at 42px across all densities.
+                42.
+            }
+        };
+
+        for (density, expected_group) in [
+            (Density::Compact, 38.),
+            (Density::Default, 42.),
+            (Density::Spacious, 46.),
+        ] {
+            let computed = member_row_heights_for(list, density, false, |user| user.id == 20);
+            let drawn: Vec<f32> = (0..list.rows.len())
+                .map(|index| drawn_height(index, density, false))
+                .collect();
+            assert_eq!(
+                computed,
+                vec![expected_group, 42., 44., expected_group, 42.],
+                "density {density:?}"
+            );
+            assert_eq!(computed, drawn, "drawn vs computed mismatch at {density:?}");
+
+            let computed_hidden =
+                member_row_heights_for(list, density, true, |user| user.id == 20);
+            let drawn_hidden: Vec<f32> = (0..list.rows.len())
+                .map(|index| drawn_height(index, density, true))
+                .collect();
+            assert_eq!(computed_hidden, vec![0., 42., 44., 0., 42.]);
+            assert_eq!(computed_hidden, drawn_hidden);
+        }
     }
 }

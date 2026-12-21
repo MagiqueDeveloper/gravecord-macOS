@@ -84,6 +84,8 @@ impl Root {
         let nick = guild
             .and_then(|id| self.stores.members.get(id, me.id))
             .and_then(|member| member.nick.clone());
+        let cached_main = self.fetched.get(&format!("profile:{}", me.id)).cloned();
+        let now = crate::ui::profile_effects::wall_now_ms();
         let Some(open) = self.profile_editor.as_mut() else {
             return;
         };
@@ -97,13 +99,48 @@ impl Root {
         if let Some(back) = open.stashed.remove(&guild) {
             open.pending = back;
         }
+        let prev_guild = open.guild;
+        let prev_saved = std::mem::take(&mut open.saved);
         open.guild = guild;
         open.bio_edit = super::InlineEdit::default();
         open.name_edit = super::InlineEdit::default();
-        let kept_widgets = std::mem::take(&mut open.saved.widgets);
-        open.saved = super::Saved::default();
-        open.saved.widgets = kept_widgets;
-        open.avatar_image = None;
+        open.pronouns_edit = super::InlineEdit::default();
+        let mut next_saved = match (&cached_main, guild) {
+            (Some(body), None) => super::parse_saved_from_profile(body, None, None, now),
+            (Some(body), Some(gid)) => {
+                // Seed inherited main-profile values immediately so there is no unstyled flash
+                // while the server profile request is in flight.
+                super::Saved {
+                    inherited: super::parse_saved_from_profile(body, None, Some(gid), now)
+                        .inherited,
+                    ..super::Saved::default()
+                }
+            }
+            (None, Some(_)) => super::Saved {
+                inherited: if prev_guild.is_none() {
+                    super::Inherited {
+                        bio: prev_saved.bio,
+                        pronouns: prev_saved.pronouns,
+                        banner: prev_saved.banner,
+                        accent_color: prev_saved.accent_color,
+                        theme_colors: prev_saved.theme_colors,
+                        equipped: prev_saved.equipped,
+                    }
+                } else {
+                    prev_saved.inherited
+                },
+                ..super::Saved::default()
+            },
+            (None, None) => super::Saved::default(),
+        };
+        next_saved.widgets = prev_saved.widgets;
+        open.saved = next_saved;
+        open.avatar_image = open
+            .pending
+            .avatar
+            .as_ref()
+            .and_then(Option::as_ref)
+            .and_then(|picked| crate::ui::unread_dms::decode_data_image(&picked.image_uri));
         open.banner_image = open
             .pending
             .banner
@@ -113,7 +150,7 @@ impl Root {
         open.banner_menu_open = false;
         open.avatar_menu_open = false;
         open.picker = None;
-        open.banner_color = None;
+        open.color_picker = None;
         open.styles = None;
         open.tag_select_open = false;
         open.badge_customize_open = false;
@@ -121,24 +158,59 @@ impl Root {
         open.widget_modal = None;
         open.widget_confirm_remove = None;
         open.error = None;
+        // A server nickname field holds the pending nickname, else the member's own, else nothing (`m` of module
+        // 957383 `uR`); the global name is only its preview.
         let shown = match (&open.pending.global_name, &open.pending.nickname, guild) {
             (_, Some(pending), Some(_)) | (Some(pending), _, None) => {
                 pending.clone().unwrap_or_default()
             }
-            (_, _, Some(_)) => nick.unwrap_or_else(|| me.display_name().to_owned()),
+            (_, _, Some(_)) => nick.unwrap_or_default(),
             _ => me.display_name().to_owned(),
         };
-        let bio_text = open.pending.bio.as_deref().unwrap_or("").to_owned();
-        let pronouns_text = open.pending.pronouns.as_deref().unwrap_or("").to_owned();
+        let bio_text = open
+            .pending
+            .bio
+            .as_deref()
+            .unwrap_or(&open.saved.bio)
+            .to_owned();
+        let pronouns_text = open
+            .pending
+            .pronouns
+            .as_deref()
+            .unwrap_or(&open.saved.pronouns)
+            .to_owned();
+        // An empty server nickname shows the global name in its place (the field's `preview`), so its placeholder
+        // ("Set a per-server nickname") is never drawn.
+        let name_placeholder = if guild.is_some() {
+            me.display_name().to_owned()
+        } else {
+            me.username.clone()
+        };
+        let pronouns_placeholder = dc_intl::t(if guild.is_some() { "AXiE0i" } else { "76Aqhl" });
+        let bio_placeholder = if guild.is_some() {
+            dc_intl::t("yPJ9xr")
+        } else {
+            dc_intl::tr("Share a fun fact about yourself")
+        };
         let (name, bio, pronouns) = (open.name.clone(), open.bio.clone(), open.pronouns.clone());
-        name.update(cx, |editor, _| editor.set_text(&shown));
-        bio.update(cx, |editor, _| editor.set_text(&bio_text));
-        pronouns.update(cx, |editor, _| editor.set_text(&pronouns_text));
+        name.update(cx, |editor, _| {
+            editor.set_placeholder(name_placeholder);
+            editor.set_text(&shown);
+        });
+        bio.update(cx, |editor, _| {
+            editor.set_placeholder(bio_placeholder.to_owned());
+            editor.set_text(&bio_text);
+        });
+        pronouns.update(cx, |editor, _| {
+            editor.set_placeholder(pronouns_placeholder.to_owned());
+            editor.set_text(&pronouns_text);
+        });
         let route = super::profile_route(me.id, guild);
         let _ = self.requests.send(Request::Fetch {
             key: open.profile_fetch.start(),
             route,
         });
+        self.clear_profile_editor_selection();
         cx.notify();
     }
 
@@ -191,7 +263,7 @@ impl Root {
                             .text_size(px(10.))
                             .text_color(color("--text-default"));
                         match image {
-                            Some(image) => tile.child(img(image).size(px(24.))),
+                            Some(image) => tile.child(img(image).size(px(24.)).rounded(px(4.))),
                             None => tile.child(acronym),
                         }
                         .into_any_element()
@@ -271,11 +343,17 @@ impl Root {
                     .border_color(color("--border-subtle"))
                     .bg(color("--background-surface-higher"))
                     .on_mouse_down_out(cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
+                        // Own trigger toggles on click; outside clicks close and pass through (265872 clickTrap: false).
+                        if this
+                            .tip_anchors
+                            .borrow()
+                            .get("profile-editor-select")
+                            .is_some_and(|at| at.contains(&event.position))
+                        {
+                            return;
+                        }
                         if let Some(open) = this.profile_editor.as_mut() {
                             open.select_open = false;
-                        }
-                        if event.button != gpui::MouseButton::Right {
-                            cx.stop_propagation();
                         }
                         cx.notify();
                     }))
@@ -522,52 +600,63 @@ impl Root {
     }
 
     /// The top of a server profile's panel: the dismissible notice with Nitro (`lA`), the upsell without
-    /// (`lI`, with the lock divider below it).
+    /// (`lI`, with the lock divider below it). Returns `None` once the Nitro notice is dismissed.
     pub(super) fn profile_editor_server_intro(
         &self,
         premium: bool,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Option<AnyElement> {
         if premium {
             if crate::storage::get(NOTICE_KEY).and_then(|value| value.as_bool()) == Some(true) {
-                return div().into_any_element();
+                return None;
             }
-            return div()
-                .flex()
-                .p(px(8.))
-                .rounded(px(8.))
-                .border_1()
-                .border_color(color("--icon-feedback-info"))
-                .bg(color("--background-feedback-mod-info"))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .text_size(px(14.))
-                        .line_height(px(18.))
-                        .text_color(color("--text-default"))
-                        .child(
-                            dc_intl::tr("You can customize styles, display name, pronouns, and bio for each server."),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("profile-editor-notice-dismiss")
-                        .size(px(24.))
-                        .mt(px(-2.))
-                        .mr(px(-2.))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .child(icon("modal_close", 16., "--icon-subtle"))
-                        .on_click(cx.listener(|_, _, _, cx| {
-                            crate::storage::set(NOTICE_KEY, serde_json::json!(true));
-                            cx.notify();
-                        })),
-                )
-                .into_any_element();
+            return Some(
+                div()
+                    .id("profile-editor-per-server-notice")
+                    .flex()
+                    .p(px(8.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(color("--icon-feedback-info"))
+                    .bg(color("--background-feedback-mod-info"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_size(px(14.))
+                            .line_height(px(18.))
+                            .text_color(color("--text-default"))
+                            .child(dc_intl::t("gBIG/N")),
+                    )
+                    .child(
+                        div()
+                            .id("profile-editor-notice-dismiss")
+                            .group("profile-editor-notice-dismiss")
+                            .aria_label(dc_intl::t("rSe9ra"))
+                            .size(px(24.))
+                            .mt(px(-2.))
+                            .mr(px(-2.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .child(
+                                gpui::svg()
+                                    .path("icons/modal_close.svg")
+                                    .size(px(16.))
+                                    .text_color(color("--icon-subtle"))
+                                    .group_hover("profile-editor-notice-dismiss", |s| {
+                                        s.text_color(color("--icon-strong"))
+                                    }),
+                            )
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                crate::storage::set(NOTICE_KEY, serde_json::json!(true));
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element(),
+            );
         }
         let pitch = div()
             .flex()
@@ -650,14 +739,16 @@ impl Root {
                     .justify_center()
                     .child(icon("channel_lock", 16., "--icon-subtle")),
             );
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .child(pitch)
-            .child(unlock)
-            .child(divider)
-            .into_any_element()
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(pitch)
+                .child(unlock)
+                .child(divider)
+                .into_any_element(),
+        )
     }
 }
 

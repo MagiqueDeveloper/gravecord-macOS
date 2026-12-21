@@ -342,6 +342,9 @@ impl Root {
                         });
                     }
                     self.apply_guild_join_privacy(g, allow_dms, show_activity);
+                    if self.settings.is_some() {
+                        self.close_settings(cx);
+                    }
                     if self.stores.guilds.iter().any(|known| known.id == g) {
                         self.select(g, joined_channel);
                     } else {

@@ -1615,7 +1615,8 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let stroke = &event.keystroke;
-        let control = stroke.modifiers.control || stroke.modifiers.platform;
+        let control = (stroke.modifiers.control || stroke.modifiers.platform)
+            && !crate::editor::is_altgr_text(stroke);
         let editing_tag = self
             .automod()
             .and_then(|state| state.fields.as_ref())
@@ -3330,6 +3331,7 @@ impl Root {
                             .capture_key_down(cx.listener(
                                 move |this, event: &KeyDownEvent, _, cx| {
                                     if event.keystroke.key == "v"
+                                        && !crate::editor::is_altgr_text(&event.keystroke)
                                         && (event.keystroke.modifiers.control
                                             || event.keystroke.modifiers.platform)
                                         && cx

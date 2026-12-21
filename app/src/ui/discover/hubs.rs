@@ -568,29 +568,39 @@ impl Root {
                 .count(),
         );
 
+        let density = self.ui_density();
+        let row_h = density.channel_row_height();
+        let space_xs = density.space_xs();
         let row = |id: &'static str,
                    icon_name: &'static str,
                    label: &'static str,
                    badge: Option<usize>| {
             div()
                 .id(id)
-                .mx(px(8.))
-                .px(px(8.))
-                .h(px(34.))
+                .mx(px(space_xs))
+                .px(px(space_xs))
+                .h(px(row_h))
                 .rounded(px(6.))
                 .cursor_pointer()
                 .hover(|s| s.bg(color("--background-mod-subtle")))
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap(px(space_xs))
+                .overflow_hidden()
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .child(icon(icon_name, 18., "--channels-default"))
+                        .child(icon(icon_name, 18., "--channels-default").flex_none())
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
                                 .text_size(px(15.))
                                 .line_height(px(20.))
                                 .font_weight(gpui::FontWeight(500.))
@@ -601,6 +611,7 @@ impl Root {
                 .when_some(badge, |r, count| {
                     r.child(
                         div()
+                            .flex_none()
                             .min_w(px(18.))
                             .h(px(18.))
                             .px(px(5.))

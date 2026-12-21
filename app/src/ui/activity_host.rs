@@ -694,10 +694,12 @@ impl Root {
                         spread_radius: px(0.),
                         inset: false,
                     }])
-                    .children(
-                        cover
-                            .map(|cover| img(cover).size_full().object_fit(gpui::ObjectFit::Cover)),
-                    )
+                    .children(cover.map(|cover| {
+                        img(cover)
+                            .size_full()
+                            .rounded(px(7.))
+                            .object_fit(gpui::ObjectFit::Cover)
+                    }))
                     .when(
                         self.images.get(&format!("shelf-banner:{app_id}")).is_none(),
                         |card| {
@@ -2018,6 +2020,7 @@ impl Root {
         Some(
             div()
                 .id("frame-activity-backdrop")
+                .occlude()
                 .absolute()
                 .inset_0()
                 .bg(gpui::rgba(0x000000A6))
@@ -2029,6 +2032,7 @@ impl Root {
                 .child(
                     div()
                         .id("frame-activity-stage")
+                        .occlude()
                         .size_full()
                         .max_w(px(1160.))
                         .max_h(px(740.))

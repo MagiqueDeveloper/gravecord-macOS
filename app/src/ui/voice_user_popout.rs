@@ -201,6 +201,11 @@ impl Root {
             self.voice_hover_leave(&key, cx);
             return;
         }
+        // `.dragging_pog62O * { pointer-events: none }` (795186): never start a hover card during a
+        // sidebar resize drag.
+        if self.sidebar_resizing.is_some() {
+            return;
+        }
         // `isSelfOnOtherClient`: the account's own row for another session has no popout.
         let me = self.stores.current_user.as_ref().map(|me| me.id);
         let other_client = me == Some(target.user)

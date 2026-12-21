@@ -91,6 +91,7 @@ impl Root {
                             message,
                             self.pref_on("animate_gifs", true) && !super::motion::reduced(),
                             self.pref_on("animate_emojis", true),
+                            self.checkpoint_cards_enabled(),
                         )
                     })
                     .collect();
@@ -113,10 +114,13 @@ impl Root {
     pub(super) fn prefetch_pin_assets(&mut self, messages: &[Message]) {
         let animate_gifs = self.pref_on("animate_gifs", true) && !super::motion::reduced();
         let animate_emoji = self.pref_on("animate_emojis", true);
+        let checkpoint_cards = self.checkpoint_cards_enabled();
         for message in messages {
             let (avatar_key, avatar_url) = self.guild_avatar_source(&message.author);
             self.request_image(avatar_key, avatar_url);
-            for (key, url) in super::media_image::wanted(message, animate_gifs, animate_emoji) {
+            for (key, url) in
+                super::media_image::wanted(message, animate_gifs, animate_emoji, checkpoint_cards)
+            {
                 self.request_image(key, url);
             }
         }

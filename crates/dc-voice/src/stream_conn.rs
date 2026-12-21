@@ -58,6 +58,12 @@ use zeroize::Zeroizing;
 const SCREEN_CAPTURE_ENDED: &str = "Screen capture ended";
 const SCREEN_CAPTURE_FAILED: &str = "Screen capture could not start";
 pub(crate) const SCREEN_CAPTURE_DENIED: &str = "Windows denied screen capture access";
+const DEVICE_CAPTURE_FAILED: &str = "Capture device could not start";
+const DEVICE_CAPTURE_BUSY: &str = "Capture device is already in use by another app";
+const DEVICE_CAPTURE_DENIED: &str = "Camera access is blocked by system privacy settings";
+const DEVICE_CAPTURE_NOT_FOUND: &str = "Capture device was not found or was disconnected";
+const DEVICE_CAPTURE_ENDED: &str = "Capture device stream ended unexpectedly";
+const DEVICE_CAPTURE_UNPLUGGED: &str = "Capture device was disconnected";
 
 fn capture_start_error(error: &dc_media::Error) -> &'static str {
     if matches!(error, dc_media::Error::WindowsCaptureDenied) {
@@ -65,6 +71,39 @@ fn capture_start_error(error: &dc_media::Error) -> &'static str {
     } else {
         SCREEN_CAPTURE_FAILED
     }
+}
+
+fn device_start_error(error: &dc_media::Error) -> &'static str {
+    if matches!(error, dc_media::Error::DeviceDisconnected(_)) {
+        return DEVICE_CAPTURE_NOT_FOUND;
+    }
+    let text = error.to_string();
+    if text == dc_media::camera::NOT_FOUND {
+        DEVICE_CAPTURE_NOT_FOUND
+    } else if text == dc_media::camera::BUSY {
+        DEVICE_CAPTURE_BUSY
+    } else if text == dc_media::camera::DENIED {
+        DEVICE_CAPTURE_DENIED
+    } else {
+        DEVICE_CAPTURE_FAILED
+    }
+}
+
+/// Specific user-facing message when a capture-device stream fails to start or ends due to device loss.
+pub fn device_stream_error(reason: &DisconnectReason) -> Option<&'static str> {
+    let DisconnectReason::Failed(text) = reason else {
+        return None;
+    };
+    [
+        DEVICE_CAPTURE_FAILED,
+        DEVICE_CAPTURE_BUSY,
+        DEVICE_CAPTURE_DENIED,
+        DEVICE_CAPTURE_NOT_FOUND,
+        DEVICE_CAPTURE_ENDED,
+        DEVICE_CAPTURE_UNPLUGGED,
+    ]
+    .into_iter()
+    .find(|known| known == text)
 }
 
 const NO_SOURCE: &str = "A stream sender needs a source";
@@ -83,6 +122,12 @@ pub fn ended_locally(reason: &DisconnectReason) -> bool {
             SCREEN_CAPTURE_ENDED,
             SCREEN_CAPTURE_FAILED,
             SCREEN_CAPTURE_DENIED,
+            DEVICE_CAPTURE_FAILED,
+            DEVICE_CAPTURE_BUSY,
+            DEVICE_CAPTURE_DENIED,
+            DEVICE_CAPTURE_NOT_FOUND,
+            DEVICE_CAPTURE_ENDED,
+            DEVICE_CAPTURE_UNPLUGGED,
             NO_SOURCE,
             PACER_STOPPED,
             MEDIA_CLOCK_STOPPED,
@@ -92,11 +137,22 @@ pub fn ended_locally(reason: &DisconnectReason) -> bool {
     }
 }
 
+/// A capture device Go Live source (`cameraSettings` of modules 742527, 754712, 31595).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceSource {
+    pub settings: dc_media::camera::DeviceStreamSettings,
+    /// Optional audio input device name (`dc_voice::input_devices()`), ignored when `sound` is false.
+    pub audio_device: Option<String>,
+    pub sound: bool,
+}
+
 /// What a stream sender shows.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum StreamSource {
     /// A display or window with the picker's settings (`dc_media::screen`).
     Screen(screen::Settings),
+    /// A capture device (`dc_media::camera`) with optional audio input endpoint.
+    Device(DeviceSource),
     /// A moving test pattern, for capture-only runs that must not touch the real screen.
     Synthetic {
         width: u32,
@@ -107,8 +163,16 @@ pub enum StreamSource {
 }
 
 impl StreamSource {
+    fn kind_label(&self) -> &'static str {
+        match self {
+            Self::Screen(_) => "screen",
+            Self::Device(_) => "device",
+            Self::Synthetic { .. } => "synthetic",
+        }
+    }
+
     fn limits(&self) -> Limits {
-        match *self {
+        match self {
             Self::Screen(s) => Limits {
                 bitrate: s.bitrate,
                 framerate: s.fps,
@@ -116,17 +180,24 @@ impl StreamSource {
                 height: s.height,
                 resolution: s.max_resolution,
             },
+            Self::Device(d) => Limits {
+                bitrate: d.settings.bitrate,
+                framerate: d.settings.fps,
+                width: d.settings.width,
+                height: d.settings.height,
+                resolution: d.settings.max_resolution,
+            },
             Self::Synthetic {
                 width,
                 height,
                 fps,
                 bitrate,
             } => Limits {
-                bitrate,
-                framerate: fps,
-                width,
-                height,
-                resolution: Some((width, height)),
+                bitrate: *bitrate,
+                framerate: *fps,
+                width: *width,
+                height: *height,
+                resolution: Some((*width, *height)),
             },
         }
     }
@@ -159,7 +230,7 @@ pub enum StreamEvent {
     Ended { reason: DisconnectReason },
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct StreamControlState {
     pub stop: bool,
     pub paused: bool,
@@ -171,8 +242,16 @@ pub(crate) struct StreamControlState {
     pub reconfigure: Option<(u64, StreamSource)>,
 }
 
+struct DeviceCapture {
+    /// Dropped before `video` so audio callbacks stop before the capture worker shuts down.
+    audio: Option<crate::audio::DeviceAudioCapture>,
+    video: dc_media::camera::StreamWorker,
+    soundshare_failed: bool,
+}
+
 enum Capture {
     Screen(screen::Worker),
+    Device(DeviceCapture),
     Synthetic(Synthetic, u32, u32),
     /// The call simulator's share (`sim` feature): it stands in for the screen, rate control included.
     #[cfg(feature = "sim")]
@@ -237,8 +316,9 @@ fn start_simulated_capture(
     )
     .map_err(|_| "Simulated share could not start")?;
     let tone = Arc::new(AtomicBool::new(true));
-    let with_sound = match source {
+    let with_sound = match &source {
         StreamSource::Screen(s) => s.audio,
+        StreamSource::Device(d) => d.sound,
         StreamSource::Synthetic { .. } => true,
     };
     if with_sound && let Some(hz) = plan.share_tone_hz {
@@ -326,55 +406,74 @@ impl Capture {
     }
 
     fn stop_for_replacement(self) -> bool {
-        #[cfg(any(windows, target_os = "linux"))]
-        if let Self::Screen(worker) = self {
-            return worker.stop_for_replacement(CaptureStop::LIMIT);
+        match self {
+            #[cfg(any(windows, target_os = "linux"))]
+            Self::Screen(worker) => worker.stop_for_replacement(CaptureStop::LIMIT),
+            Self::Device(device) => {
+                drop(device.audio);
+                device.video.stop_for_replacement(CaptureStop::LIMIT)
+            }
+            other => {
+                drop(other);
+                true
+            }
         }
-        drop(self);
-        true
     }
 
     fn force_keyframe(&self) {
         match self {
             Self::Screen(worker) => worker.force_keyframe(),
+            Self::Device(device) => device.video.force_keyframe(),
             Self::Synthetic(source, ..) => source.force_keyframe(),
             #[cfg(feature = "sim")]
             Self::Sim(share) => share.source.force_keyframe(),
         }
     }
     fn set_bitrate(&self, bitrate: u32) {
-        if let Self::Screen(worker) = self {
-            worker.set_bitrate(bitrate);
-        }
-        #[cfg(feature = "sim")]
-        if let Self::Sim(share) = self {
-            share.source.set_bitrate(bitrate);
+        match self {
+            Self::Screen(worker) => worker.set_bitrate(bitrate),
+            Self::Device(device) => device.video.set_bitrate(bitrate),
+            Self::Synthetic(..) => {}
+            #[cfg(feature = "sim")]
+            Self::Sim(share) => share.source.set_bitrate(bitrate),
         }
     }
     /// The congestion window drops one picture in `interval` before encoding. The synthetic and simulated sources
     /// encode every picture.
     fn drop_every(&self, interval: Option<u32>) {
-        if let Self::Screen(worker) = self {
-            worker.drop_every(interval);
+        match self {
+            Self::Screen(worker) => worker.drop_every(interval),
+            Self::Device(device) => device.video.drop_every(interval),
+            Self::Synthetic(..) => {}
+            #[cfg(feature = "sim")]
+            Self::Sim(_) => {}
         }
     }
     fn hold(&self, held: bool) {
-        if let Self::Screen(worker) = self {
-            worker.hold(held);
-        }
-        #[cfg(feature = "sim")]
-        if let Self::Sim(share) = self {
-            share.source.hold(held);
+        match self {
+            Self::Screen(worker) => worker.hold(held),
+            Self::Device(device) => device.video.hold(held),
+            Self::Synthetic(..) => {}
+            #[cfg(feature = "sim")]
+            Self::Sim(share) => share.source.hold(held),
         }
     }
     fn set_codec(&self, codec: VideoCodec) {
-        if let Self::Screen(worker) = self {
-            worker.set_codec(codec.to_media());
+        match self {
+            Self::Screen(worker) => worker.set_codec(codec.to_media()),
+            Self::Device(device) => device.video.set_codec(codec.to_media()),
+            Self::Synthetic(..) => {}
+            #[cfg(feature = "sim")]
+            Self::Sim(_) => {}
         }
     }
     fn take_codec_failure(&self) -> Option<VideoCodec> {
         match self {
             Self::Screen(worker) => worker
+                .take_codec_failure()
+                .and_then(VideoCodec::from_media),
+            Self::Device(device) => device
+                .video
                 .take_codec_failure()
                 .and_then(VideoCodec::from_media),
             Self::Synthetic(..) => None,
@@ -383,31 +482,49 @@ impl Capture {
         }
     }
     fn encoder_name(&self) -> &'static str {
-        match self {
-            Self::Screen(worker) => {
-                #[cfg(windows)]
-                if worker.backend() == Some(dc_media::Backend::Hardware) {
-                    return "MediaFoundation";
-                }
-                #[cfg(target_os = "macos")]
-                if worker.backend() == Some(dc_media::Backend::Hardware) {
-                    return "VideoToolbox";
-                }
-                #[cfg(target_os = "linux")]
-                if worker.backend() == Some(dc_media::Backend::Hardware) {
-                    return "GStreamer";
-                }
-                let _ = worker;
-                "OpenH264"
-            }
-            Self::Synthetic(..) => "OpenH264",
+        let backend = match self {
+            Self::Screen(worker) => worker.backend(),
+            Self::Device(device) => device.video.backend(),
+            Self::Synthetic(..) => return "OpenH264",
             #[cfg(feature = "sim")]
-            Self::Sim(_) => "Simulated",
+            Self::Sim(_) => return "Simulated",
+        };
+        #[cfg(windows)]
+        if backend == Some(dc_media::Backend::Hardware) {
+            return "MediaFoundation";
         }
+        #[cfg(target_os = "macos")]
+        if backend == Some(dc_media::Backend::Hardware) {
+            return "VideoToolbox";
+        }
+        #[cfg(target_os = "linux")]
+        if backend == Some(dc_media::Backend::Hardware) {
+            return "GStreamer";
+        }
+        let _ = backend;
+        "OpenH264"
     }
+    fn effective_limits(&self, source: &StreamSource) -> Limits {
+        let mut limits = source.limits();
+        if let Self::Device(device) = self {
+            let (width, height) = device.video.dimensions();
+            limits.width = width;
+            limits.height = height;
+            limits.resolution = Some(device.video.max_resolution());
+        }
+        limits
+    }
+
     fn soundshare_failed(&self) -> bool {
         match self {
             Self::Screen(worker) => worker.soundshare_failed(),
+            Self::Device(device) => {
+                device.soundshare_failed
+                    || device
+                        .audio
+                        .as_ref()
+                        .is_some_and(crate::audio::DeviceAudioCapture::failed)
+            }
             Self::Synthetic(..) => false,
             #[cfg(feature = "sim")]
             Self::Sim(_) => false,
@@ -421,6 +538,11 @@ impl Capture {
                 hdr_frames: worker.hdr_frames(),
                 hdr_capable: worker.hdr_capable(),
             }),
+            Self::Device(device) => Some(ScreenshareStats {
+                screenshare_frames: device.video.captured(),
+                hdr_frames: 0,
+                hdr_capable: false,
+            }),
             Self::Synthetic(..) => None,
             #[cfg(feature = "sim")]
             Self::Sim(_) => None,
@@ -430,6 +552,7 @@ impl Capture {
     fn delivered(&self) -> u64 {
         match self {
             Self::Screen(worker) => worker.delivered(),
+            Self::Device(device) => device.video.delivered(),
             Self::Synthetic(source, ..) => source.produced(),
             #[cfg(feature = "sim")]
             Self::Sim(share) => {
@@ -445,16 +568,20 @@ impl Capture {
         match self {
             Self::Screen(worker) => {
                 let bt709 = worker.local_bt709_flag();
+                let trace = LocalHubTrace::default();
                 worker.set_local_sink(Some(Arc::new(move |picture| {
+                    deliver_local_preview(&hub, owner, picture, bt709.load(Ordering::Acquire), &trace);
+                })));
+                true
+            }
+            Self::Device(device) => {
+                device.video.set_local_sink(Some(Arc::new(move |picture| {
                     if hub.has_sink() {
                         hub.deliver(RemoteFrame {
                             user: owner,
                             source: VideoSource::Stream(owner),
                             picture,
-                            colour: dc_media::Colour {
-                                bt709: bt709.load(Ordering::Acquire),
-                                ..dc_media::Colour::default()
-                            },
+                            colour: dc_media::Colour::default(),
                         });
                     }
                 })));
@@ -480,6 +607,7 @@ impl Capture {
     fn set_local_preview_enabled(&self, enabled: bool) {
         match self {
             Self::Screen(worker) => worker.set_local_preview_enabled(enabled),
+            Self::Device(device) => device.video.set_local_preview_enabled(enabled),
             Self::Synthetic(..) => {}
             #[cfg(feature = "sim")]
             Self::Sim(share) => share.source.set_local_preview_enabled(enabled),
@@ -488,6 +616,7 @@ impl Capture {
     fn preview(&self) -> Option<dc_media::Picture> {
         match self {
             Self::Screen(worker) => worker.take_preview(),
+            Self::Device(device) => device.video.take_preview(),
             Self::Synthetic(_, width, height) => {
                 let yuv = synthetic::pattern_i420(*width, *height, 0);
                 let picture =
@@ -522,6 +651,29 @@ impl Capture {
                 }
                 capture_end_reason(closed)
             }),
+            Self::Device(device) => device.video.finished().then(|| {
+                let unplugged = device.video.unplugged();
+                let error = device.video.error();
+                if unplugged {
+                    warn!(
+                        captured = device.video.captured(),
+                        encoded = device.video.encoded(),
+                        "capture device disconnected mid-stream"
+                    );
+                    DisconnectReason::Failed(DEVICE_CAPTURE_UNPLUGGED)
+                } else if let Some(error) = error {
+                    warn!(
+                        %error,
+                        captured = device.video.captured(),
+                        encoded = device.video.encoded(),
+                        backend = ?device.video.backend(),
+                        "capture device stream ended unexpectedly"
+                    );
+                    DisconnectReason::Failed(DEVICE_CAPTURE_ENDED)
+                } else {
+                    DisconnectReason::Requested
+                }
+            }),
             Self::Synthetic(source, ..) => source.finished().then(|| capture_end_reason(false)),
             #[cfg(feature = "sim")]
             Self::Sim(share) => share.source.finished().then(|| capture_end_reason(false)),
@@ -529,9 +681,61 @@ impl Capture {
     }
 }
 
-fn source_overrides(source: Option<StreamSource>) -> screen::Overrides {
+/// One-shot diagnostic latches for local stream preview handoff into [`VideoHub`].
+#[derive(Default)]
+struct LocalHubTrace {
+    delivered: AtomicBool,
+    no_sink: AtomicBool,
+}
+
+impl LocalHubTrace {
+    fn claim(flag: &AtomicBool) -> bool {
+        !flag.load(Ordering::Relaxed) && !flag.swap(true, Ordering::Relaxed)
+    }
+
+    fn record_delivered(&self) -> bool {
+        Self::claim(&self.delivered)
+    }
+
+    fn record_no_sink(&self) -> bool {
+        Self::claim(&self.no_sink)
+    }
+}
+
+fn deliver_local_preview(
+    hub: &VideoHub,
+    owner: u64,
+    picture: dc_media::Picture,
+    bt709: bool,
+    trace: &LocalHubTrace,
+) -> bool {
+    if hub.has_sink() {
+        let (width, height) = (picture.width, picture.height);
+        hub.deliver(RemoteFrame {
+            user: owner,
+            source: VideoSource::Stream(owner),
+            picture,
+            colour: dc_media::Colour {
+                bt709,
+                ..dc_media::Colour::default()
+            },
+        });
+        if trace.record_delivered() {
+            debug!(width, height, "stream local preview delivered to video hub");
+        }
+        true
+    } else {
+        if trace.record_no_sink() {
+            debug!("stream local preview dropped: no video sink");
+        }
+        false
+    }
+}
+
+fn source_overrides(source: Option<&StreamSource>) -> screen::Overrides {
     match source {
         Some(StreamSource::Screen(s)) => s.overrides,
+        Some(StreamSource::Device(d)) => d.settings.overrides,
         _ => screen::Overrides::default(),
     }
 }
@@ -573,6 +777,32 @@ fn capture_end_reason(source_closed: bool) -> DisconnectReason {
     }
 }
 
+/// Bounded retry window when a capture device is transiently `BUSY` (e.g. during
+/// `STREAM_SERVER_UPDATE` reconnect while the previous connection is closing its handle).
+const DEVICE_BUSY_RETRY_TIMEOUT: Duration = Duration::from_millis(2500);
+const DEVICE_BUSY_RETRY_STEP: Duration = Duration::from_millis(125);
+
+fn start_device_with_busy_retry<T>(
+    timeout: Duration,
+    step: Duration,
+    mut start: impl FnMut() -> dc_media::Result<T>,
+) -> dc_media::Result<T> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match start() {
+            Ok(worker) => return Ok(worker),
+            Err(error)
+                if error.to_string() == dc_media::camera::BUSY
+                    && std::time::Instant::now() < deadline =>
+            {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                std::thread::sleep(step.min(remaining));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 fn start_capture(
     source: StreamSource,
     active_codec: VideoCodec,
@@ -585,16 +815,24 @@ fn start_capture(
 ) -> Result<Capture, &'static str> {
     // Only H.264 streams attach to `dc_clips::recorder()`. HEVC/AV1 streams leave the clip buffer
     // untouched so standalone H.264 game clip capture keeps recording without interruption.
-    let video_tap = clips.clone();
-    let video = move |epoch, frame: EncodedFrame| {
-        if frame.codec == dc_media::VideoCodec::H264
-            && let Some(tap) = video_tap.as_ref()
-        {
-            tap.push_video(&frame);
+    let make_video_tagged = || {
+        let video_tap = clips.clone();
+        let frames = frames.clone();
+        let dropped = dropped.clone();
+        move |epoch, frame: EncodedFrame| {
+            if frame.codec == dc_media::VideoCodec::H264
+                && let Some(tap) = video_tap.as_ref()
+            {
+                tap.push_video(&frame);
+            }
+            if frames.try_send(CapturedFrame { epoch, frame }).is_err() {
+                dropped.store(true, Ordering::Release);
+            }
         }
-        if frames.try_send(CapturedFrame { epoch, frame }).is_err() {
-            dropped.store(true, Ordering::Release);
-        }
+    };
+    let make_video = || {
+        let video = make_video_tagged();
+        move |frame: EncodedFrame| video(0, frame)
     };
     let audio_tap = clips.clone();
     let sound = move |chunk: AudioChunk| {
@@ -625,11 +863,11 @@ fn start_capture(
                     )
                 });
             #[cfg(target_os = "macos")]
-            let worker = screen::Worker::start_at_tagged(settings, start, video, sound);
+            let worker = screen::Worker::start_at_tagged(settings, start, make_video_tagged(), sound);
             #[cfg(any(windows, target_os = "linux"))]
-            let worker = screen::Worker::start_at(settings, start, move |frame| video(0, frame), sound);
+            let worker = screen::Worker::start_at(settings, start, make_video(), sound);
             #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-            let worker = screen::Worker::start(settings, move |frame| video(0, frame), sound);
+            let worker = screen::Worker::start(settings, make_video(), sound);
             worker
                 .map(|worker| {
                     worker.set_bitrate(start);
@@ -651,16 +889,71 @@ fn start_capture(
                     capture_start_error(&error)
                 })
         }
+        StreamSource::Device(device) => {
+            let mut settings = device.settings;
+            settings.codec = active_codec.to_media();
+            let start = initial_bitrate
+                .map(|bps| {
+                    bps.clamp(
+                        screen::BITRATE_OVERRIDE_MIN.min(settings.bitrate),
+                        settings.bitrate,
+                    )
+                })
+                .unwrap_or_else(|| {
+                    settings.overrides.start_bitrate.map_or_else(
+                        || stream_start_bitrate(settings.bitrate),
+                        |s| {
+                            s.clamp(
+                                settings.effective_min_bitrate().min(settings.bitrate),
+                                settings.bitrate,
+                            )
+                        },
+                    )
+                });
+            let worker = start_device_with_busy_retry(
+                DEVICE_BUSY_RETRY_TIMEOUT,
+                DEVICE_BUSY_RETRY_STEP,
+                || dc_media::camera::StreamWorker::start_at(settings.clone(), start, make_video()),
+            )
+            .map_err(|error| {
+                warn!(
+                    %error,
+                    codec = active_codec.wire_name(),
+                    width = settings.width,
+                    height = settings.height,
+                    fps = settings.fps,
+                    "capture device stream could not start"
+                );
+                device_start_error(&error)
+            })?;
+            worker.set_bitrate(start);
+            let (audio_capture, soundshare_failed) = if device.sound {
+                match crate::audio::DeviceAudioCapture::start(device.audio_device, sound) {
+                    Ok(capture) => (Some(capture), false),
+                    Err(error) => {
+                        warn!(%error, "capture device audio input did not start");
+                        (None, true)
+                    }
+                }
+            } else {
+                (None, false)
+            };
+            Ok(Capture::Device(DeviceCapture {
+                audio: audio_capture,
+                video: worker,
+                soundshare_failed,
+            }))
+        }
         StreamSource::Synthetic {
             width,
             height,
             fps,
             bitrate,
         } => {
-            if let Some(tap) = clips {
+            if let Some(tap) = clips.clone() {
                 test_tone(tap);
             }
-            Synthetic::start(width, height, fps, bitrate, move |frame| video(0, frame))
+            Synthetic::start(width, height, fps, bitrate, make_video())
                 .map(|source| Capture::Synthetic(source, width, height))
                 .map_err(|_| "Test source could not start")
         }
@@ -1241,7 +1534,7 @@ pub(crate) async fn run(
     // One picture in this many the capture drops for the sender's congestion window.
     let mut cwnd_drop: Option<u32> = None;
     let mut sender: Option<VideoSender> = None;
-    let mut overrides = source_overrides(source);
+    let mut overrides = source_overrides(source.as_ref());
     // The server's keyframe interval (op 4 or 14) or plugin override, applied to the sender when it starts.
     let mut keyframe_interval = overrides.keyframe_interval_ms.unwrap_or(0);
     let mut announced = false;
@@ -1334,7 +1627,7 @@ pub(crate) async fn run(
     let mut last_sr_audio_packets = 0u64;
     let mut last_sr_video_packets = 0u64;
     let mut next_sr_at = Instant::now() + Duration::from_secs(2);
-    let mut sent_dims = source.map(|s| {
+    let mut sent_dims = source.as_ref().map(|s| {
         let l = s.limits();
         (l.width, l.height)
     });
@@ -1380,6 +1673,12 @@ pub(crate) async fn run(
             changed = controls.changed() => {
                 if changed.is_err() || controls.borrow().stop {
                     if let Some(task) = ws_resume_task.take() {
+                        task.abort();
+                    }
+                    // Release capture hardware before waiting on the WebSocket close handshake so
+                    // a STREAM_SERVER_UPDATE replacement connection can reopen the device promptly.
+                    drop(capture.take());
+                    if let Some(task) = capture_task.take() {
                         task.abort();
                     }
                     if announced && sending && let Some(sock) = ws.as_mut() {
@@ -1647,13 +1946,23 @@ pub(crate) async fn run(
                             SCREEN_CAPTURE_FAILED
                         })??;
                         #[cfg(target_os = "macos")]
-                        if started.soundshare_failed() {
+                        if matches!(started, Capture::Screen(_)) && started.soundshare_failed() {
                             let _ = events.send(StreamEvent::ScreenAudioUnavailable);
+                        }
+                        if let Some(source) = source.as_ref() {
+                            let limits = started.effective_limits(source);
+                            sent_dims = Some((limits.width, limits.height));
                         }
                         started.set_codec(active_outbound_codec);
                         shown_locally = started.show_locally(hub.clone(), owner);
                         last_local_preview = controls.borrow().local_preview;
                         started.set_local_preview_enabled(last_local_preview);
+                        debug!(
+                            shown_locally,
+                            local_preview = last_local_preview,
+                            has_video_sink = hub.has_sink(),
+                            "stream capture ready"
+                        );
                         capture = Some(started);
                     }
                     if let Some(stop) = &mut capture_stop && stop.finished(now)? {
@@ -1662,16 +1971,21 @@ pub(crate) async fn run(
                     // Keep just the latest settings while the old capture drains. Replace
                     // the queues immediately so no old picture or audio reaches the new source.
                     if capture_task.is_none()
-                        && let Some((seq, new_source)) = controls.borrow().reconfigure
+                        && let Some((seq, new_source)) = controls.borrow().reconfigure.clone()
                         && seq != last_reconfigure_seq
                     {
                         last_reconfigure_seq = seq;
+                        let audio_muted = match &new_source {
+                            StreamSource::Screen(s) => !s.audio,
+                            StreamSource::Device(d) => !d.sound,
+                            StreamSource::Synthetic { .. } => false,
+                        };
+                        let limits = new_source.limits();
                         source = Some(new_source);
-                        overrides = source_overrides(source);
+                        overrides = source_overrides(source.as_ref());
                         if let Some(interval) = overrides.keyframe_interval_ms {
                             keyframe_interval = interval;
                         }
-                        let limits = new_source.limits();
                         sent_dims = Some((limits.width, limits.height));
                         if let Some(old) = capture.take() {
                             delivered_offset = delivered_offset.saturating_add(old.delivered());
@@ -1685,7 +1999,7 @@ pub(crate) async fn run(
                         (audio_send, sound) = mpsc::channel(AUDIO_QUEUE);
                         dropped = Arc::new(AtomicBool::new(false));
                         pending_audio.clear();
-                        if matches!(new_source, StreamSource::Screen(s) if !s.audio) && audio_speaking {
+                        if audio_muted && audio_speaking {
                             if !resuming && ws.is_some() {
                                 text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::speaking_flags(0, ssrc)).await?;
                             }
@@ -1720,13 +2034,15 @@ pub(crate) async fn run(
                             "stream source reconfigured in place"
                         );
                     }
-                    if capture_stop.is_none() && announce_update_pending && announced && ws.is_some() && !discovering && !resuming && let Some(source) = source {
-                        text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::video(ssrc, Some((video_ssrc, rtx_ssrc, Context::Stream, Some(source.limits()))))).await?;
+                    if capture_stop.is_none() && announce_update_pending && announced && ws.is_some() && !discovering && !resuming && let (Some(source), Some(cap)) = (source.as_ref(), capture.as_ref()) {
+                        let limits = cap.effective_limits(source);
+                        sent_dims = Some((limits.width, limits.height));
+                        text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::video(ssrc, Some((video_ssrc, rtx_ssrc, Context::Stream, Some(limits))))).await?;
                         announce_update_pending = false;
                     }
                     // Capture starts once the connection is secured or waiting; the blocking start runs off the loop.
                     if (enabled || waiting) && capture.is_none() && capture_task.is_none()
-                        && capture_stop.is_none() && let Some(source) = source
+                        && capture_stop.is_none() && let Some(source) = source.clone()
                     {
                         let (frames, audio, dropped) = (frame_send.clone(), audio_send.clone(), dropped.clone());
                         let initial_bitrate = pending_capture_bitrate.take();
@@ -1738,6 +2054,13 @@ pub(crate) async fn run(
                         let simulated = crate::sim::active().then(|| crate::sim::plan(&join.session_id));
                         #[cfg(target_os = "macos")]
                         let capture_events = events.clone();
+                        debug!(
+                            source = source.kind_label(),
+                            codec = initial_codec.wire_name(),
+                            enabled,
+                            waiting,
+                            "stream capture starting"
+                        );
                         capture_task = Some(tokio::task::spawn_blocking(move || {
                             #[cfg(feature = "sim")]
                             if let Some(plan) = simulated {
@@ -1800,8 +2123,10 @@ pub(crate) async fn run(
                         return Ok(reason);
                     }
                     // Announce the source once, as soon as both ends are ready for it.
-                    if !announced && capture.is_some() && ws.is_some() && transport.is_some() && !discovering && !resuming && let Some(source) = source {
-                        let bitrate = source.limits().bitrate;
+                    if !announced && ws.is_some() && transport.is_some() && !discovering && !resuming && let (Some(source), Some(cap)) = (source.as_ref(), capture.as_ref()) {
+                        let limits = cap.effective_limits(source);
+                        sent_dims = Some((limits.width, limits.height));
+                        let bitrate = limits.bitrate;
                         let min_bitrate = overrides
                             .min_bitrate
                             .unwrap_or(STREAM_MIN_BITRATE)
@@ -1825,10 +2150,10 @@ pub(crate) async fn run(
                         video.set_keyframe_interval(keyframe_interval);
                         video.set_screen_share(true);
                         video.set_congestion_window(true);
-                        video.set_framerate(source.limits().framerate);
+                        video.set_framerate(limits.framerate);
                         video.set_round_trip(stream_round_trip(&loss_tracker, video_ssrc, ssrc, now));
                         sender = Some(video);
-                        text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::video(ssrc, Some((video_ssrc, rtx_ssrc, Context::Stream, Some(source.limits()))))).await?;
+                        text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::video(ssrc, Some((video_ssrc, rtx_ssrc, Context::Stream, Some(limits))))).await?;
                         announced = true;
                         debug!("stream source announced");
                     }
@@ -1861,23 +2186,26 @@ pub(crate) async fn run(
                             capture.force_keyframe();
                         }
                     }
-                    // A stream that waits for a keyframe longer than an encoder needs to make one: warn once with
-                    // the state, and keep asking the encoder every second (each refused picture asks too).
-                    if sending && secure && capture.is_some() && sender.is_some()
-                        && send_watch.awaiting(awaiting_keyframe, now)
-                        && let Some(capture) = &capture
-                    {
-                        let (queued, age) = sender.as_ref().map_or((0, Duration::ZERO), |s| s.queue_state(now));
-                        warn!(
-                            waited_ms = send_watch.awaiting_ms(now),
-                            since_keyframe_ms = sender.as_ref().and_then(|s| s.since_keyframe(now)).map(|d| d.as_millis() as u64),
-                            dropped_awaiting = send_watch.dropped_awaiting,
-                            pacer_queue = queued,
-                            pacer_age_ms = age.as_millis() as u64,
-                            "stream still waits for a keyframe from the encoder; asking again"
-                        );
-                        send_watch.forced(Force::Escalated);
-                        capture.force_keyframe();
+                    // A stream that waits for a keyframe longer than an encoder needs to make one: ask the encoder
+                    // every second (each refused picture asks too), and back off the warning so a minimized window
+                    // does not flood logs every second for minutes.
+                    if sending && secure && capture.is_some() && sender.is_some() {
+                        let action = send_watch.awaiting_action(awaiting_keyframe, now);
+                        if action.ask && let Some(capture) = &capture {
+                            if action.warn {
+                                let (queued, age) = sender.as_ref().map_or((0, Duration::ZERO), |s| s.queue_state(now));
+                                warn!(
+                                    waited_ms = send_watch.awaiting_ms(now),
+                                    since_keyframe_ms = sender.as_ref().and_then(|s| s.since_keyframe(now)).map(|d| d.as_millis() as u64),
+                                    dropped_awaiting = send_watch.dropped_awaiting,
+                                    pacer_queue = queued,
+                                    pacer_age_ms = age.as_millis() as u64,
+                                    "stream still waits for a keyframe from the encoder; asking again"
+                                );
+                            }
+                            send_watch.forced(Force::Escalated);
+                            capture.force_keyframe();
+                        }
                     }
                     // Media leaves but no transport-wide feedback describes it any more: the server stopped hearing
                     // this socket while its own reports still arrive. A fresh socket (`fastUdpReconnect`) brings the
@@ -2019,11 +2347,14 @@ pub(crate) async fn run(
                     }
                     if !shown_locally && now >= local_preview_at && let Some(capture) = &capture {
                         local_preview_at = now + LOCAL_PREVIEW_INTERVAL;
-                        let ctrl = *controls.borrow();
-                        if (ctrl.local_preview || ctrl.previews)
+                        let (local_preview, previews) = {
+                            let ctrl = controls.borrow();
+                            (ctrl.local_preview, ctrl.previews)
+                        };
+                        if (local_preview || previews)
                             && let Some(picture) = capture.preview()
                         {
-                            if ctrl.local_preview && hub.has_sink() {
+                            if local_preview && hub.has_sink() {
                                 hub.deliver(RemoteFrame {
                                     user: owner,
                                     source: VideoSource::Stream(owner),
@@ -3423,6 +3754,16 @@ enum Force {
 const KEYFRAME_OVERDUE: Duration = Duration::from_secs(2);
 /// How often an overdue keyframe is asked for again.
 const KEYFRAME_ASK_AGAIN: Duration = Duration::from_secs(1);
+/// Initial and maximum backoff intervals between repeated overdue-keyframe warnings.
+const KEYFRAME_WARN_BACKOFF_INITIAL: Duration = Duration::from_secs(2);
+const KEYFRAME_WARN_BACKOFF_MAX: Duration = Duration::from_secs(60);
+
+/// What [`SendWatch::awaiting_action`] tells the sender loop to do on this tick.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AwaitingAction {
+    ask: bool,
+    warn: bool,
+}
 
 /// The sending side's keyframe bookkeeping between two tally lines: pictures the stream dropped and why, keyframe
 /// requests to the encoder by cause, and how long the stream has been waiting for a keyframe.
@@ -3439,6 +3780,8 @@ struct SendWatch {
     awaiting_since: Option<Instant>,
     asked_again: Option<Instant>,
     warned: bool,
+    last_warned: Option<Instant>,
+    warn_interval: Duration,
 }
 
 impl SendWatch {
@@ -3455,9 +3798,10 @@ impl SendWatch {
         })
     }
 
-    /// Follows the stream's wait for a keyframe; true when the encoder should be asked again now (the wait passed
-    /// [`KEYFRAME_OVERDUE`], then every [`KEYFRAME_ASK_AGAIN`]). The first time also warns, from the caller.
-    fn awaiting(&mut self, awaiting: bool, now: Instant) -> bool {
+    /// Follows the stream's wait for a keyframe: asks the encoder every [`KEYFRAME_ASK_AGAIN`] after
+    /// [`KEYFRAME_OVERDUE`], while backing off repeated warnings from [`KEYFRAME_WARN_BACKOFF_INITIAL`] up to
+    /// [`KEYFRAME_WARN_BACKOFF_MAX`].
+    fn awaiting_action(&mut self, awaiting: bool, now: Instant) -> AwaitingAction {
         if !awaiting {
             if let Some(since) = self.awaiting_since.take()
                 && self.warned
@@ -3469,7 +3813,9 @@ impl SendWatch {
             }
             self.warned = false;
             self.asked_again = None;
-            return false;
+            self.last_warned = None;
+            self.warn_interval = Duration::ZERO;
+            return AwaitingAction::default();
         }
         let since = *self.awaiting_since.get_or_insert(now);
         if now.saturating_duration_since(since) < KEYFRAME_OVERDUE
@@ -3477,11 +3823,35 @@ impl SendWatch {
                 .asked_again
                 .is_some_and(|at| now.saturating_duration_since(at) < KEYFRAME_ASK_AGAIN)
         {
-            return false;
+            return AwaitingAction::default();
         }
         self.asked_again = Some(now);
-        self.warned = true;
-        true
+        let warn = match self.last_warned {
+            None => {
+                self.last_warned = Some(now);
+                self.warn_interval = KEYFRAME_WARN_BACKOFF_INITIAL;
+                true
+            }
+            Some(at) if now.saturating_duration_since(at) >= self.warn_interval => {
+                self.last_warned = Some(now);
+                self.warn_interval = self
+                    .warn_interval
+                    .saturating_mul(2)
+                    .min(KEYFRAME_WARN_BACKOFF_MAX);
+                true
+            }
+            Some(_) => false,
+        };
+        if warn {
+            self.warned = true;
+        }
+        AwaitingAction { ask: true, warn }
+    }
+
+    /// Follows the stream's wait for a keyframe; true when the encoder should be asked again now.
+    #[cfg(test)]
+    fn awaiting(&mut self, awaiting: bool, now: Instant) -> bool {
+        self.awaiting_action(awaiting, now).ask
     }
 
     /// The counts since the last call; the wait goes on.
@@ -3490,6 +3860,8 @@ impl SendWatch {
         self.awaiting_since = counts.awaiting_since.take();
         self.asked_again = counts.asked_again.take();
         self.warned = std::mem::take(&mut counts.warned);
+        self.last_warned = counts.last_warned.take();
+        self.warn_interval = std::mem::take(&mut counts.warn_interval);
         counts
     }
 }
@@ -3688,6 +4060,40 @@ mod tests {
         assert!(
             !watch.awaiting(true, at(4_000)),
             "a new wait starts from zero"
+        );
+    }
+
+    #[test]
+    fn overdue_keyframe_warning_backs_off_across_minutes_and_resets_after_keyframe() {
+        let start = Instant::now();
+        let at_s = |secs: u64| start + Duration::from_secs(secs);
+        let mut watch = SendWatch::default();
+        let mut warn_times = Vec::new();
+        let mut ask_count = 0usize;
+        for sec in 0..=180 {
+            let action = watch.awaiting_action(true, at_s(sec));
+            if action.ask {
+                ask_count += 1;
+            }
+            if action.warn {
+                warn_times.push(sec);
+            }
+            // Tally drains every 5 seconds must not reset warning backoff.
+            if sec > 0 && sec % 5 == 0 {
+                let _ = watch.take();
+            }
+        }
+        // Still asks the encoder every second after the initial 2s grace,
+        // while warnings back off exponentially (2, 4, 8, 16, 32, 64, 124).
+        assert_eq!(ask_count, 179);
+        assert_eq!(warn_times, vec![2, 4, 8, 16, 32, 64, 124]);
+
+        // Once a keyframe arrives, a subsequent stall starts fresh at +2s again.
+        assert_eq!(watch.awaiting_action(false, at_s(181)), AwaitingAction::default());
+        assert_eq!(watch.awaiting_action(true, at_s(182)), AwaitingAction::default());
+        assert_eq!(
+            watch.awaiting_action(true, at_s(184)),
+            AwaitingAction { ask: true, warn: true }
         );
     }
 
@@ -5022,5 +5428,366 @@ mod tests {
             !deadline.is_some_and(|d| now >= d),
             "lone Stage v0 stream upgraded via Op 24 must not time out after 30 s"
         );
+    }
+
+    #[test]
+    fn device_source_limits_and_error_classification_are_local() {
+        let settings = dc_media::camera::DeviceStreamSettings::new(
+            "mf:ugreen-25773".into(),
+            screen::Resolution::P1080,
+            60,
+        )
+        .expect("1080p60 device settings");
+        let source = StreamSource::Device(DeviceSource {
+            settings,
+            audio_device: Some("Digital Audio Interface (UGREEN)".into()),
+            sound: true,
+        });
+        assert_eq!(
+            source.limits(),
+            Limits {
+                bitrate: screen::BITRATE_HIGH,
+                framerate: 60,
+                width: 1920,
+                height: 1080,
+                resolution: Some((1920, 1080)),
+            }
+        );
+
+        let not_found = dc_media::Error::Unavailable(dc_media::camera::NOT_FOUND.into());
+        assert_eq!(device_start_error(&not_found), DEVICE_CAPTURE_NOT_FOUND);
+        let busy = dc_media::Error::Unavailable(dc_media::camera::BUSY.into());
+        assert_eq!(device_start_error(&busy), DEVICE_CAPTURE_BUSY);
+        let denied = dc_media::Error::Unavailable(dc_media::camera::DENIED.into());
+        assert_eq!(device_start_error(&denied), DEVICE_CAPTURE_DENIED);
+
+        for text in [
+            DEVICE_CAPTURE_FAILED,
+            DEVICE_CAPTURE_BUSY,
+            DEVICE_CAPTURE_DENIED,
+            DEVICE_CAPTURE_NOT_FOUND,
+            DEVICE_CAPTURE_ENDED,
+            DEVICE_CAPTURE_UNPLUGGED,
+        ] {
+            let reason = DisconnectReason::Failed(text);
+            assert!(ended_locally(&reason), "{text} must not trigger reconnect loop");
+            assert_eq!(device_stream_error(&reason), Some(text));
+        }
+        assert_eq!(device_stream_error(&DisconnectReason::Requested), None);
+    }
+
+    #[test]
+    fn fake_device_stream_delivers_encoded_frames_to_sender_preview_stop_and_unplug() {
+        let settings = dc_media::camera::DeviceStreamSettings::new(
+            "mf:fake-card".into(),
+            screen::Resolution::P480,
+            30,
+        )
+        .unwrap();
+        let (frame_tx, mut frame_rx) = mpsc::channel::<EncodedFrame>(FRAME_QUEUE);
+        let worker = dc_media::camera::StreamWorker::start_with_source(
+            settings.clone(),
+            screen::BITRATE_STANDARD,
+            |stop, target, opened, emit| {
+                let (w, h) = (target.width as u32, target.height as u32);
+                opened(w, h);
+                let mut shade = 30u8;
+                while !stop.load(Ordering::Acquire) {
+                    let mut rgba = vec![shade; target.width * target.height * 4];
+                    for px in rgba.as_chunks_mut::<4>().0.iter_mut().take(target.width) {
+                        px[3] = 255;
+                    }
+                    emit(dc_media::camera::CapturedFrame {
+                        width: w,
+                        height: h,
+                        rgba,
+                    })?;
+                    shade = shade.wrapping_add(11);
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Ok(())
+            },
+            move |frame| {
+                let _ = frame_tx.try_send(frame);
+            },
+        )
+        .expect("fake device stream started");
+
+        let capture = Capture::Device(DeviceCapture {
+            audio: None,
+            video: worker,
+            soundshare_failed: false,
+        });
+
+        let hub = VideoHub::new();
+        let local_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let local_seen_cb = local_seen.clone();
+        hub.set_sink(Some(Arc::new(move |frame| {
+            assert_eq!(frame.user, 42);
+            assert_eq!(frame.source, VideoSource::Stream(42));
+            local_seen_cb.fetch_add(1, Ordering::Relaxed);
+        })));
+        assert!(capture.show_locally(hub, 42));
+
+        let mut sender = VideoSender::new(
+            2001,
+            2002,
+            STREAM_MIN_BITRATE,
+            screen::BITRATE_STANDARD,
+            screen::BITRATE_STANDARD,
+        );
+        sender.set_screen_share(true);
+        sender.set_framerate(settings.fps);
+
+        let mut queued_frames = 0usize;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while queued_frames < 2 && std::time::Instant::now() < deadline {
+            if let Ok(frame) = frame_rx.try_recv() {
+                if queued_frames == 0 {
+                    assert!(frame.keyframe, "first device frame must be a keyframe");
+                }
+                let ok = sender
+                    .offer_plain(&frame.data, frame.timestamp, frame.keyframe, Instant::now())
+                    .expect("sender accepted encoded device frame");
+                assert!(ok);
+                queued_frames += 1;
+            } else {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert!(queued_frames >= 2, "encoded frames reached VideoSender");
+        assert!(sender.queue_state(Instant::now()).0 > 0, "RTP packets queued");
+        assert!(local_seen.load(Ordering::Relaxed) >= 1, "local stream tile got pictures");
+        let thumb = capture.preview().expect("preview thumbnail available");
+        assert!(jpeg_thumbnail(&thumb).is_some(), "thumbnail encodes to JPEG");
+        assert!(capture.end_reason().is_none());
+        assert!(capture.stop_for_replacement(), "stop released device thread");
+
+        // Mid-stream unplug ends cleanly with DEVICE_CAPTURE_UNPLUGGED.
+        let (unplug_tx, _unplug_rx) = mpsc::channel::<EncodedFrame>(FRAME_QUEUE);
+        let unplug_worker = dc_media::camera::StreamWorker::start_with_source(
+            settings,
+            screen::BITRATE_STANDARD,
+            |_stop, target, opened, emit| {
+                let (w, h) = (target.width as u32, target.height as u32);
+                opened(w, h);
+                emit(dc_media::camera::CapturedFrame {
+                    width: w,
+                    height: h,
+                    rgba: vec![99u8; target.width * target.height * 4],
+                })?;
+                Err(dc_media::Error::device_disconnected(
+                    "The camera was disconnected",
+                ))
+            },
+            move |frame| {
+                let _ = unplug_tx.try_send(frame);
+            },
+        )
+        .expect("unplug fake device opened");
+        let unplug_capture = Capture::Device(DeviceCapture {
+            audio: None,
+            video: unplug_worker,
+            soundshare_failed: false,
+        });
+        let wait_end = std::time::Instant::now() + Duration::from_secs(2);
+        let mut reason = None;
+        while std::time::Instant::now() < wait_end {
+            if let Some(found) = unplug_capture.end_reason() {
+                reason = Some(found);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(reason, Some(DisconnectReason::Failed(DEVICE_CAPTURE_UNPLUGGED)));
+        assert!(ended_locally(reason.as_ref().unwrap()));
+        assert!(unplug_capture.stop_for_replacement());
+    }
+
+    #[test]
+    fn device_capture_reports_audio_worker_death_and_negotiated_limits() {
+        // A 720p-only device started at 1080p must announce 1280x720, not 1920x1080.
+        let settings = dc_media::camera::DeviceStreamSettings::new(
+            "mf:720p-card".into(),
+            screen::Resolution::P1080,
+            30,
+        )
+        .unwrap();
+        let source = StreamSource::Device(DeviceSource {
+            settings: settings.clone(),
+            audio_device: None,
+            sound: true,
+        });
+        let worker = dc_media::camera::StreamWorker::start_with_source(
+            settings,
+            screen::BITRATE_STANDARD,
+            |stop, _target, opened, emit| {
+                opened(1280, 720);
+                while !stop.load(Ordering::Acquire) {
+                    emit(dc_media::camera::CapturedFrame {
+                        width: 1280,
+                        height: 720,
+                        rgba: vec![64u8; 1280 * 720 * 4],
+                    })?;
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Ok(())
+            },
+            |_| {},
+        )
+        .expect("fake device started");
+
+        let audio_stop = Arc::new(AtomicBool::new(false));
+        let audio_failed = Arc::new(AtomicBool::new(false));
+        let audio_finished = Arc::new(AtomicBool::new(false));
+        let capture = Capture::Device(DeviceCapture {
+            audio: Some(crate::audio::DeviceAudioCapture::from_test_flags(
+                audio_stop.clone(),
+                audio_failed.clone(),
+                audio_finished.clone(),
+            )),
+            video: worker,
+            soundshare_failed: false,
+        });
+
+        let limits = capture.effective_limits(&source);
+        assert_eq!((limits.width, limits.height), (1280, 720));
+        assert_eq!(limits.resolution, Some((1280, 720)));
+
+        // Healthy audio worker -> soundshare_failed is false.
+        assert!(!capture.soundshare_failed());
+        // Worker dies silently without a stop request -> reported via soundshare_failed.
+        audio_finished.store(true, Ordering::Release);
+        assert!(capture.soundshare_failed());
+        // Reset finished and simulate fatal cpal error callback -> also reported.
+        audio_finished.store(false, Ordering::Release);
+        assert!(!capture.soundshare_failed());
+        audio_failed.store(true, Ordering::Release);
+        assert!(capture.soundshare_failed());
+
+        assert!(capture.stop_for_replacement());
+    }
+
+    #[test]
+    fn device_start_retries_transient_busy_and_stops_immediately_on_other_errors() {
+        let mut attempts = 0usize;
+        let ok = start_device_with_busy_retry(
+            Duration::from_millis(300),
+            Duration::from_millis(5),
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(dc_media::Error::Unavailable(dc_media::camera::BUSY.into()))
+                } else {
+                    Ok(42usize)
+                }
+            },
+        );
+        assert_eq!(ok.unwrap(), 42);
+        assert_eq!(attempts, 3);
+
+        // Persistent BUSY times out cleanly and maps to DEVICE_CAPTURE_BUSY.
+        let mut busy_attempts = 0usize;
+        let err = start_device_with_busy_retry(
+            Duration::from_millis(30),
+            Duration::from_millis(5),
+            || -> dc_media::Result<()> {
+                busy_attempts += 1;
+                Err(dc_media::Error::Unavailable(dc_media::camera::BUSY.into()))
+            },
+        )
+        .unwrap_err();
+        assert!(busy_attempts >= 2);
+        assert_eq!(device_start_error(&err), DEVICE_CAPTURE_BUSY);
+
+        // Non-BUSY errors (e.g. DENIED) fail immediately without retrying.
+        let mut denied_attempts = 0usize;
+        let err = start_device_with_busy_retry(
+            Duration::from_millis(200),
+            Duration::from_millis(5),
+            || -> dc_media::Result<()> {
+                denied_attempts += 1;
+                Err(dc_media::Error::Unavailable(dc_media::camera::DENIED.into()))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(denied_attempts, 1);
+        assert_eq!(device_start_error(&err), DEVICE_CAPTURE_DENIED);
+    }
+
+    #[test]
+    fn local_preview_handoff_tracks_no_sink_and_first_delivery_once() {
+        let hub = VideoHub::new();
+        let trace = LocalHubTrace::default();
+        let make_picture = || {
+            dc_media::Picture::from_bytes(4, 2, dc_media::Layout::I420, vec![128u8; 4 * 2 * 3 / 2])
+        };
+
+        // Without a registered video sink, handoff drops cleanly and latches `no_sink` once.
+        assert!(!deliver_local_preview(&hub, 77, make_picture(), false, &trace));
+        assert!(!trace.record_no_sink());
+        assert!(!deliver_local_preview(&hub, 77, make_picture(), false, &trace));
+
+        // Once a UI sink attaches, frames deliver to the own stream tile and latch `delivered` once.
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_seen = seen.clone();
+        hub.set_sink(Some(Arc::new(move |frame| {
+            sink_seen.lock().unwrap().push((
+                frame.user,
+                frame.source,
+                frame.picture.width,
+                frame.picture.height,
+                frame.colour.bt709,
+            ));
+        })));
+        assert!(deliver_local_preview(&hub, 77, make_picture(), true, &trace));
+        assert!(!trace.record_delivered());
+        assert!(deliver_local_preview(&hub, 77, make_picture(), false, &trace));
+
+        let frames = seen.lock().unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0], (77, VideoSource::Stream(77), 4, 2, true));
+        assert_eq!(frames[1], (77, VideoSource::Stream(77), 4, 2, false));
+    }
+
+    #[test]
+    fn stream_source_kind_label_identifies_capture_variant() {
+        let screen = StreamSource::Screen(screen::Settings {
+            source: screen::SourceId::Display(1),
+            width: 1280,
+            height: 720,
+            fps: 30,
+            bitrate: screen::BITRATE_STANDARD,
+            cursor: true,
+            audio: false,
+            max_resolution: Some((1280, 720)),
+            codec: dc_media::VideoCodec::H264,
+            overrides: screen::Overrides::default(),
+        });
+        assert_eq!(screen.kind_label(), "screen");
+
+        let device = StreamSource::Device(DeviceSource {
+            settings: dc_media::camera::DeviceStreamSettings {
+                device_id: "cam0".into(),
+                width: 1280,
+                height: 720,
+                fps: 30,
+                bitrate: screen::BITRATE_STANDARD,
+                max_resolution: Some((1280, 720)),
+                codec: dc_media::VideoCodec::H264,
+                overrides: screen::Overrides::default(),
+            },
+            audio_device: None,
+            sound: false,
+        });
+        assert_eq!(device.kind_label(), "device");
+
+        let synthetic = StreamSource::Synthetic {
+            width: 640,
+            height: 360,
+            fps: 15,
+            bitrate: screen::BITRATE_MIN,
+        };
+        assert_eq!(synthetic.kind_label(), "synthetic");
     }
 }

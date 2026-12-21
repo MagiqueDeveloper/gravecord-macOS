@@ -558,6 +558,7 @@ impl Root {
 
             div()
                 .id("guild-space-catalog-backdrop")
+                .occlude()
                 .absolute()
                 .inset_0()
                 .bg(rgba(0x00000099))
@@ -576,6 +577,7 @@ impl Root {
                 .child(
                     div()
                         .id("guild-space-catalog-modal")
+                        .occlude()
                         .w(px(580.))
                         .p(px(20.))
                         .rounded(px(14.))

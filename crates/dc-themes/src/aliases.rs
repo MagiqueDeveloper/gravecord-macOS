@@ -6,6 +6,15 @@ use std::collections::HashMap;
 
 /// Maps legacy Discord CSS token names to the modern Visual Refresh `dc-tokens` names Gravecord queries.
 /// Only applied when the target modern token was NOT explicitly set by the theme itself.
+///
+/// `--background-secondary-alt` and `--background-tertiary` do not feed `--background-base-lowest` or
+/// `--app-frame-background`, nor `--background-secondary` `--background-base-lower` or
+/// `--channel-background-default`: the official tokens (module 952007) never read them, so a theme that sets only the
+/// legacy names keeps the stock window fill under the server list and around the panels, and the stock header bar,
+/// chat and settings fills. Nor does `--interactive-hover` feed the hover colours: a hovered channel name reads
+/// `--interactive-text-hover` (`.wrapper_TNyK-N:hover .name_TNyK-N`, f4b2f93f) and nothing reads the legacy name.
+/// Nothing reads `--background-modifier-accent` either: the borders of the frame and its panels stay
+/// `--app-frame-border`, `--border-subtle` and `--border-faint` unless a theme sets those.
 const LEGACY_TO_MODERN: &[(&str, &[&str])] = &[
     (
         "--background-primary",
@@ -16,30 +25,9 @@ const LEGACY_TO_MODERN: &[(&str, &[&str])] = &[
             "--bg-base-primary",
         ],
     ),
-    (
-        "--background-secondary",
-        &[
-            "--background-base-lower",
-            "--channel-background-default",
-            "--bg-base-secondary",
-        ],
-    ),
-    (
-        "--background-secondary-alt",
-        &[
-            "--background-secondary-alt",
-            "--background-base-lowest",
-            "--app-frame-background",
-        ],
-    ),
-    (
-        "--background-tertiary",
-        &[
-            "--background-base-lowest",
-            "--app-frame-background",
-            "--bg-base-tertiary",
-        ],
-    ),
+    ("--background-secondary", &["--bg-base-secondary"]),
+    ("--background-secondary-alt", &["--background-secondary-alt"]),
+    ("--background-tertiary", &["--bg-base-tertiary"]),
     (
         "--background-floating",
         &[
@@ -64,10 +52,6 @@ const LEGACY_TO_MODERN: &[(&str, &[&str])] = &[
     (
         "--background-modifier-selected",
         &["--background-mod-strong", "--background-mod-normal"],
-    ),
-    (
-        "--background-modifier-accent",
-        &["--border-subtle", "--border-faint", "--app-frame-border"],
     ),
     (
         "--channeltextarea-background",
@@ -105,14 +89,6 @@ const LEGACY_TO_MODERN: &[(&str, &[&str])] = &[
             "--interactive-text-default",
             "--interactive-icon-default",
             "--icon-default",
-        ],
-    ),
-    (
-        "--interactive-hover",
-        &[
-            "--interactive-text-hover",
-            "--interactive-icon-hover",
-            "--icon-strong",
         ],
     ),
     (
@@ -245,6 +221,8 @@ pub fn expand_aliases(tokens: &mut HashMap<String, u32>) {
         ("--interactive-text-default", &["--channels-default", "--icon-default"]),
         ("--interactive-text-hover", &["--interactive-icon-hover"]),
         ("--interactive-text-active", &["--interactive-icon-active"]),
+        ("--badge-background-default", &["--badge-primary-background"]),
+        ("--badge-text-default", &["--badge-primary-text"]),
     ];
 
     let after_legacy = tokens.clone();
@@ -293,9 +271,57 @@ mod tests {
         expand_aliases(&mut map);
 
         assert_eq!(map.get("--background-base-low"), Some(&0x1e1e_2eff));
-        assert_eq!(map.get("--background-base-lower"), Some(&0x1818_25ff));
+        assert_eq!(map.get("--bg-base-secondary"), Some(&0x1818_25ff));
         assert_eq!(map.get("--chat-background-default"), Some(&0x1111_1bff));
         assert_eq!(map.get("--brand-500"), Some(&0xcba6_f7ff));
         assert!(map.contains_key("--control-primary-background-hover"));
+    }
+
+    #[test]
+    fn legacy_interactive_hover_leaves_the_hover_colours_alone() {
+        let mut map = HashMap::new();
+        map.insert("--interactive-hover".to_owned(), 0xdcdd_deff);
+
+        expand_aliases(&mut map);
+
+        assert_eq!(map.get("--interactive-text-hover"), None);
+        assert_eq!(map.get("--interactive-icon-hover"), None);
+        assert_eq!(map.get("--icon-strong"), None);
+    }
+
+    #[test]
+    fn legacy_modifier_accent_leaves_the_borders_alone() {
+        let mut map = HashMap::new();
+        map.insert("--background-modifier-accent".to_owned(), 0xffff_ff0f);
+
+        expand_aliases(&mut map);
+
+        assert_eq!(map.get("--app-frame-border"), None);
+        assert_eq!(map.get("--border-subtle"), None);
+        assert_eq!(map.get("--border-faint"), None);
+    }
+
+    #[test]
+    fn legacy_tertiary_and_secondary_alt_leave_the_window_fill_alone() {
+        let mut map = HashMap::new();
+        map.insert("--background-secondary-alt".to_owned(), 0x1619_21ff);
+        map.insert("--background-tertiary".to_owned(), 0x1619_21ff);
+
+        expand_aliases(&mut map);
+
+        assert_eq!(map.get("--background-base-lowest"), None);
+        assert_eq!(map.get("--app-frame-background"), None);
+        assert_eq!(map.get("--bg-base-tertiary"), Some(&0x1619_21ff));
+    }
+
+    #[test]
+    fn legacy_secondary_leaves_the_header_and_channel_fill_alone() {
+        let mut map = HashMap::new();
+        map.insert("--background-secondary".to_owned(), 0x2f31_36ff);
+
+        expand_aliases(&mut map);
+
+        assert_eq!(map.get("--background-base-lower"), None);
+        assert_eq!(map.get("--channel-background-default"), None);
     }
 }

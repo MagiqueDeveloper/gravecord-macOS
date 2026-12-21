@@ -65,17 +65,6 @@ fn round_button(
         ))
 }
 
-/// A dot of the thought bubble leading from the avatar to the status bubble.
-fn thought_dot(left: f32, top: f32, size: f32, palette: &dm_profile::Palette) -> Div {
-    div()
-        .absolute()
-        .left(px(left))
-        .top(px(top))
-        .size(px(size))
-        .rounded_full()
-        .bg(palette.token("--background-surface-highest"))
-}
-
 /// Composite `overlay` over `base` when the gradient is painted without stacking translucent layers.
 fn blend(base: Rgba, overlay: Rgba) -> Rgba {
     profile_theme::blend_over(base, overlay)
@@ -122,6 +111,11 @@ impl Root {
     ) -> AnyElement {
         let palette = self.profile_editor_palette();
         self.profile_editor_sync_field_styles(&palette, cx);
+        let light_theme = palette.theme.map_or(
+            matches!(super::super::theme(), super::super::Theme::Light),
+            |t| t.light(),
+        );
+        let stage_banner = self.profile_editor_preview_banner();
         let geometry = self
             .profile_editor
             .as_ref()
@@ -150,6 +144,16 @@ impl Root {
         let inner_bl = (stage_bl - 1.).max(0.);
         let side_border = if geometry.content_border > 0. { 1. } else { 0. };
         let edge_border = if geometry.tall { 1. } else { 0. };
+        let banner_backdrop = stage_banner.map(|image| {
+            super::super::full_profile::modal_banner_backdrop(
+                image,
+                &palette,
+                light_theme,
+                inner_tl,
+                inner_tr,
+                "profile-editor-banner-backdrop",
+            )
+        });
         let mut stage = div()
             // Measured over the borders this element draws itself.
             .probe(
@@ -183,6 +187,7 @@ impl Root {
             .when(geometry.tall, |this| this.border_t_1().border_b_1())
             .border_color(color("--border-normal"))
             .children(palette.modal_backdrop_rounded(inner_tl, inner_tr, inner_br, inner_bl))
+            .children(banner_backdrop)
             .child(columns);
         if let Some(bar) = self.profile_editor_bar(cx) {
             stage = stage.child(bar);
@@ -203,14 +208,17 @@ impl Root {
         let default = palette.token("--text-default");
         let placeholder = palette.token("--input-placeholder-text-default");
         let (name, pronouns, bio) = (open.name.clone(), open.pronouns.clone(), open.bio.clone());
+        // The empty name field's placeholder is its preview name (the global name or the username), upright at
+        // `opacity: .7` (`placeholderDisplayName_ogDlWQ`).
+        let name_preview = Rgba {
+            a: strong.a * 0.7,
+            ..strong
+        };
         name.update(cx, |editor, _| {
-            editor.set_style(super::profile_field_style(
-                24.,
-                32.,
-                600.,
-                strong.into(),
-                placeholder.into(),
-            ));
+            editor.set_style(crate::editor::EditorStyle {
+                placeholder_italic: false,
+                ..super::profile_field_style(24., 32., 600., strong.into(), name_preview.into())
+            });
         });
         pronouns.update(cx, |editor, _| {
             editor.set_style(super::profile_field_style(
@@ -232,8 +240,31 @@ impl Root {
         });
     }
 
-    /// The theme colours the preview paints (`useProfileThemeValues`, module 927071 `u3`): the try-it-out choice in
-    /// the Nitro preview, else the pending or saved colours of a profile that may use them.
+    /// The banner picture the preview shows (card header and stage backdrop): the Nitro preset in
+    /// try-it-out mode, else the pending upload, else the saved (or inherited main) banner.
+    pub(super) fn profile_editor_preview_banner(&mut self) -> Option<std::sync::Arc<gpui::Image>> {
+        let nitro = self
+            .profile_editor
+            .as_ref()
+            .is_some_and(|open| open.mode == Mode::Nitro);
+        nitro
+            .then(|| self.profile_editor_preset_banner())
+            .flatten()
+            .or_else(|| {
+                self.profile_editor
+                    .as_ref()
+                    .and_then(|open| open.banner_image.clone())
+            })
+            .or_else(|| {
+                (!nitro)
+                    .then(|| self.profile_editor_saved_banner())
+                    .flatten()
+            })
+    }
+
+    /// The theme colours the preview paints (`useProfileThemeValues`, module 927071 `u3` + 527212
+    /// `getPreviewThemeColors`): the try-it-out choice in the Nitro preview, else the pending,
+    /// saved, or inherited main-profile colours of a profile that may use them.
     pub(super) fn profile_editor_theme(&self) -> Option<[u32; 2]> {
         let open = self.profile_editor.as_ref()?;
         if open.mode == Mode::Nitro {
@@ -242,10 +273,7 @@ impl Root {
         if !self.profile_editor_premium() {
             return None;
         }
-        match open.pending.theme_colors {
-            Some(pending) => pending,
-            None => open.saved.theme_colors,
-        }
+        open.preview_theme_colors()
     }
 
     fn profile_editor_card(
@@ -258,29 +286,15 @@ impl Root {
             .profile_editor
             .as_ref()
             .is_some_and(|open| open.mode == Mode::Nitro);
-        let banner_image = nitro
-            .then(|| self.profile_editor_preset_banner())
-            .flatten()
-            .or_else(|| {
-                self.profile_editor
-                    .as_ref()
-                    .and_then(|open| open.banner_image.clone())
-            })
-            .or_else(|| {
-                (!nitro)
-                    .then(|| self.profile_editor_saved_banner())
-                    .flatten()
-            });
+        let banner_image = self.profile_editor_preview_banner();
         let palette = self.profile_editor_palette();
         let upsell = self.profile_editor_upsell_shown();
-        let is_main_profile = self
-            .profile_editor
-            .as_ref()
-            .is_some_and(|open| open.guild.is_none());
+        let open_guild_early = self.profile_editor.as_ref().and_then(|open| open.guild);
+        let is_main_profile = open_guild_early.is_none();
         let badge_pill = if nitro {
             None
         } else {
-            self.badge_pill("profile-editor", user.id, &palette, cx)
+            self.badge_pill_in("profile-editor", user.id, open_guild_early, &palette, cx)
         };
         let badge_edit_trigger = (!nitro && is_main_profile).then(|| {
             let hover_bg = palette.pill_background(true);
@@ -306,7 +320,7 @@ impl Root {
                     if let Some(open) = this.profile_editor.as_mut() {
                         open.badge_customize_open = !open.badge_customize_open;
                         open.avatar_menu_open = false;
-                        open.banner_color = None;
+                        open.color_picker = None;
                         open.tag_select_open = false;
                     }
                     cx.notify();
@@ -342,8 +356,8 @@ impl Root {
         let frame = equipped.profile_frame;
         let prompt = open.prompt;
         let (name, pronouns, bio) = (open.name.clone(), open.pronouns.clone(), open.bio.clone());
-        let username = user.username.clone();
-        let since = dm_profile::member_since(user.id);
+        let preview_pronouns = open.preview_pronouns().to_owned();
+        let preview_bio = open.preview_bio().to_owned();
         let width = geometry.profile_width;
         let pad = geometry.card_padding();
         let avatar_size = geometry.avatar_size();
@@ -445,6 +459,25 @@ impl Root {
         } else {
             crate::ui::member_avatars::Size::Modal
         };
+        let avatar_menu_open = !guild_upsell && open.avatar_menu_open;
+        let avatar_group = if guild_upsell {
+            "profile-editor-avatar-upsell"
+        } else {
+            "profile-editor-avatar-actions-group"
+        };
+        let avatar_opts = crate::ui::member_avatars::AvatarOptions {
+            guild: open_guild,
+            status: &self.stores.status,
+            size: avatar_kind,
+            probe: false,
+            hovered: true,
+            only_animate_decoration_on_hover: false,
+            typing: false,
+            avatar_override: custom_avatar,
+            decoration_override: Some(user.avatar_decoration.as_deref()),
+            speaking_ring: None,
+            tile_scope: "pedit-preview",
+        };
         let avatar = div()
             .absolute()
             .left(px(avatar_x))
@@ -453,41 +486,30 @@ impl Root {
             // The banner is a sibling behind the top half of the avatar. Stopping a
             // click on release is too late for its hover overlay and press handlers.
             .block_mouse_except_scroll()
-            .child(self.decorated_avatar_custom(
+            .child(self.decorated_avatar_with_veil(
                 user,
-                crate::ui::member_avatars::AvatarOptions {
-                    guild: open_guild,
-                    status: &self.stores.status,
-                    size: avatar_kind,
-                    probe: false,
-                    hovered: true,
-                    only_animate_decoration_on_hover: false,
-                    typing: false,
-                    avatar_override: custom_avatar,
-                    decoration_override: Some(user.avatar_decoration.as_deref()),
-                    speaking_ring: None,
-                    tile_scope: "pedit-preview",
-                },
+                avatar_opts,
+                avatar_group,
+                avatar_menu_open,
                 cx,
             ));
         // `E` of module 641318 + module 531835 (`overlay_zNeEEq`, `overlayIcon_zNeEEq`): on a server profile without
-        // Nitro the avatar is a button for `onUpsellClick` (module 63473) and reveals a circular `--opacity-black-40`
-        // veil with the 20px white NitroWheel on hover.
+        // Nitro the avatar is a button for `onUpsellClick` (module 63473); the masked `--opacity-black-40` veil sits
+        // inside `decorated_avatar_with_veil` below the decoration and status dot, and the 20px white NitroWheel sits
+        // centered above.
         let avatar = if guild_upsell {
             avatar
                 .id("profile-editor-avatar-upsell")
-                .group("profile-editor-avatar-upsell")
+                .group(avatar_group)
                 .cursor_pointer()
                 .child(
                     div()
                         .absolute()
-                        .left_0()
-                        .top_0()
-                        .size(px(avatar_size))
-                        .rounded_full()
-                        .bg(color("--opacity-black-40"))
+                        .left(px((avatar_size - 20.) / 2.))
+                        .top(px((avatar_size - 20.) / 2.))
+                        .size(px(20.))
                         .opacity(0.)
-                        .group_hover("profile-editor-avatar-upsell", |s| s.opacity(1.))
+                        .group_hover(avatar_group, |s| s.opacity(1.))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -503,269 +525,414 @@ impl Root {
                 }))
                 .into_any_element()
         } else {
-            let menu_open = open.avatar_menu_open;
+            let menu_open = avatar_menu_open;
+            let btn_offset = (avatar_size - 32.) / 2.;
+            let avatar_edit_btn = self
+                .overlay_secondary_pencil_button(
+                    "profile-editor-avatar-edit-button",
+                    dc_intl::t("YAgq3W"),
+                )
+                .left(px(btn_offset))
+                .top(px(btn_offset))
+                .when(!menu_open, |s| {
+                    s.opacity(0.).group_hover(avatar_group, |s| s.opacity(1.))
+                });
+            let avatar_menu = menu_open.then(|| {
+                let avatar_drop = self.profile_editor_avatar_affordance();
+                let deco_drop = self.profile_editor_decoration_affordance();
+                let mut labels: Vec<&str> = vec![dc_intl::t("4OynCD"), dc_intl::t("HykynS")];
+                if let Some(reset) = avatar_drop {
+                    labels.push(dc_intl::t(if reset { "TDjKDm" } else { "twB3fz" }));
+                }
+                if let Some(reset) = deco_drop {
+                    labels.push(dc_intl::t(if reset { "2u5yu0" } else { "9rx5GO" }));
+                }
+                let mut rows: Vec<AnyElement> = vec![
+                    self.profile_editor_menu_row(
+                        "change-avatar",
+                        dc_intl::t("4OynCD"),
+                        false,
+                        |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(open) = this.profile_editor.as_mut() {
+                                open.avatar_menu_open = false;
+                            }
+                            this.profile_editor_pick_image(super::upload::Target::Avatar, cx);
+                        },
+                        cx,
+                    ),
+                    self.profile_editor_menu_row(
+                        "change-decoration",
+                        dc_intl::t("HykynS"),
+                        false,
+                        |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(open) = this.profile_editor.as_mut() {
+                                open.avatar_menu_open = false;
+                            }
+                            this.profile_editor_pick(super::Kind::Decoration, cx);
+                        },
+                        cx,
+                    ),
+                ];
+                if let Some(reset) = avatar_drop {
+                    let (id, key) = if reset {
+                        ("reset-avatar", "TDjKDm")
+                    } else {
+                        ("remove-avatar", "twB3fz")
+                    };
+                    rows.push(self.profile_editor_menu_row(
+                        id,
+                        dc_intl::t(key),
+                        true,
+                        |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(open) = this.profile_editor.as_mut() {
+                                open.avatar_menu_open = false;
+                            }
+                            this.profile_editor_drop_avatar(cx);
+                        },
+                        cx,
+                    ));
+                }
+                if let Some(reset) = deco_drop {
+                    let (id, key) = if reset {
+                        ("reset-decoration", "2u5yu0")
+                    } else {
+                        ("remove-decoration", "9rx5GO")
+                    };
+                    rows.push(self.profile_editor_menu_row(
+                        id,
+                        dc_intl::t(key),
+                        true,
+                        |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(open) = this.profile_editor.as_mut() {
+                                open.avatar_menu_open = false;
+                            }
+                            this.profile_editor_drop_decoration(cx);
+                        },
+                        cx,
+                    ));
+                }
+                // `927071` `uY` / `uz` in `nE.Y` (`265872`: `position: "right", align: "top", spacing: 8`)
+                // anchored on the 32x32 centered edit button (`btn_offset + 32 + 8`, `btn_offset`).
+                let menu = self
+                    .profile_editor_menu_box(
+                        "avatar-edit-context",
+                        dc_intl::t("YAgq3W"),
+                        &labels,
+                        window,
+                    )
+                    .on_mouse_down_out(cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
+                        // `265872` `clickTrap: false`: close and let the press reach whatever was clicked.
+                        if let Some(open) = this.profile_editor.as_mut() {
+                            open.avatar_menu_open = false;
+                            open.avatar_menu_dismissed_down = true;
+                        }
+                        let entity = cx.entity().downgrade();
+                        cx.defer(move |cx| {
+                            let _ = entity.update(cx, |this, _| {
+                                if let Some(open) = this.profile_editor.as_mut() {
+                                    open.avatar_menu_dismissed_down = false;
+                                }
+                            });
+                        });
+                        cx.notify();
+                    }))
+                    .children(rows);
+                div().absolute().left_0().top_0().child(
+                    gpui::deferred(
+                        gpui::anchored()
+                            .anchor(gpui::Anchor::TopLeft)
+                            .offset(gpui::point(px(btn_offset + 32. + 8.), px(btn_offset)))
+                            .snap_to_window_with_margin(px(8.))
+                            .child(menu),
+                    )
+                    .with_priority(3),
+                )
+            });
             avatar
                 .id("profile-editor-avatar-actions-trigger")
-                .group("profile-editor-avatar-actions-group")
+                .group(avatar_group)
                 .cursor_pointer()
-                .child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top_0()
-                        .size(px(avatar_size))
-                        .rounded_full()
-                        .bg(color("--opacity-black-40"))
-                        .opacity(0.)
-                        .group_hover("profile-editor-avatar-actions-group", |s| s.opacity(1.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            gpui::svg()
-                                .path("icons/clips_pencil.svg")
-                                .size(px(20.))
-                                .text_color(rgba(0xffffffff)),
-                        ),
+                .child(avatar_edit_btn)
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(open) = this.profile_editor.as_mut() {
+                            open.banner_menu_dismissed_down = false;
+                            if std::mem::take(&mut open.avatar_menu_dismissed_down) {
+                                return;
+                            }
+                            open.banner_menu_open = false;
+                            open.avatar_menu_open = true;
+                        }
+                        cx.notify();
+                    }),
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
                     cx.stop_propagation();
-                    if let Some(open) = this.profile_editor.as_mut() {
-                        open.banner_menu_open = false;
-                        open.avatar_menu_open = !open.avatar_menu_open;
+                    if matches!(event, gpui::ClickEvent::Keyboard(_)) {
+                        if let Some(open) = this.profile_editor.as_mut() {
+                            open.banner_menu_open = false;
+                            open.avatar_menu_open = !open.avatar_menu_open;
+                        }
+                        cx.notify();
                     }
-                    cx.notify();
                 }))
-                .when(menu_open, |el| {
-                    let el = el.child(self.anchor_probe("profile-editor-avatar-actions-trigger"));
-                    // `B` of module 641318 in a `Popout` (module 265872: `position` right, `align` top, `spacing` 8):
-                    // deferred so that the card's fields draw under it and cannot take its clicks.
-                    el.child(
-                        div().absolute().left(px(0.)).top(px(0.)).child(
-                            gpui::deferred(
-                                gpui::anchored()
-                                    .anchor(gpui::Anchor::TopLeft)
-                                    .offset(gpui::point(px(avatar_size + stroke + 8.), px(-stroke)))
-                                    .snap_to_window_with_margin(px(8.))
-                                    .child(
-                                        div()
-                                            .id("profile-editor-avatar-actions-menu")
-                                            .aria_label(dc_intl::t("ldIeAd"))
-                                            .occlude()
-                                            .w(px(188.))
-                                            .p(px(6.))
-                                            .rounded(px(8.))
-                                            .border_1()
-                                            .border_color(color("--border-subtle"))
-                                            .bg(color("--background-surface-higher"))
-                                            .shadow(vec![gpui::BoxShadow {
-                                                color: gpui::hsla(0., 0., 0., 0.28),
-                                                offset: gpui::point(px(0.), px(8.)),
-                                                blur_radius: px(16.),
-                                                spread_radius: px(0.),
-                                                inset: false,
-                                            }])
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(2.))
-                                            .on_mouse_down_out(cx.listener(
-                                                |this, event: &gpui::MouseDownEvent, _, cx| {
-                                                    // The trigger itself toggles on release.
-                                                    if this
-                                                        .tip_anchors
-                                                        .borrow()
-                                                        .get(
-                                                            "profile-editor-avatar-actions-trigger",
-                                                        )
-                                                        .is_some_and(|at| {
-                                                            at.contains(&event.position)
-                                                        })
-                                                    {
-                                                        return;
-                                                    }
-                                                    if let Some(open) = this.profile_editor.as_mut()
-                                                    {
-                                                        open.avatar_menu_open = false;
-                                                        cx.stop_propagation();
-                                                        cx.notify();
-                                                    }
-                                                },
-                                            ))
-                                            .on_click(|_, _, cx| cx.stop_propagation())
-                                            .child(
-                                                div()
-                                                    .id("profile-editor-menu-change-avatar")
-                                                    .px(px(10.))
-                                                    .py(px(8.))
-                                                    .rounded(px(4.))
-                                                    .cursor_pointer()
-                                                    .hover(|s| {
-                                                        s.bg(color("--background-mod-subtle"))
-                                                    })
-                                                    .text_size(px(14.))
-                                                    .text_color(color("--text-strong"))
-                                                    .child(dc_intl::t("4OynCD"))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        if let Some(open) =
-                                                            this.profile_editor.as_mut()
-                                                        {
-                                                            open.avatar_menu_open = false;
-                                                        }
-                                                        this.profile_editor_pick_image(
-                                                            super::upload::Target::Avatar,
-                                                            cx,
-                                                        );
-                                                    })),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("profile-editor-menu-change-decoration")
-                                                    .px(px(10.))
-                                                    .py(px(8.))
-                                                    .rounded(px(4.))
-                                                    .cursor_pointer()
-                                                    .hover(|s| {
-                                                        s.bg(color("--background-mod-subtle"))
-                                                    })
-                                                    .text_size(px(14.))
-                                                    .text_color(color("--text-strong"))
-                                                    .child(dc_intl::t("BVcYCx"))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        if let Some(open) =
-                                                            this.profile_editor.as_mut()
-                                                        {
-                                                            open.avatar_menu_open = false;
-                                                        }
-                                                        this.profile_editor_pick(
-                                                            super::Kind::Decoration,
-                                                            cx,
-                                                        );
-                                                    })),
-                                            ),
-                                    ),
-                            )
-                            .with_priority(3),
-                        ),
-                    )
-                })
+                .children(avatar_menu)
                 .into_any_element()
         };
-        // The status bubble (`e0.A` with the prompt of module 645507): grows automatically when text wraps inside `bubble_width`.
-        let bubble_width = (width - bubble_left - 20.).clamp(120., 180.);
-        // A custom status already set shows in the bubble; without one it is the add button with the prompt, and
-        // either opens the "Set your status" modal over the editor (`eR` of module 680581).
-        let custom = self
-            .stores
-            .status_state()
-            .and_then(|state| state.custom)
-            .filter(|custom| {
-                !custom.text.is_empty() || custom.emoji_id != 0 || !custom.emoji_name.is_empty()
-            });
-        let custom_is_empty = custom.is_none();
-        let bubble_emoji = custom.as_ref().and_then(|custom| {
-            let id = (custom.emoji_id != 0).then(|| custom.emoji_id.to_string());
-            (!custom.emoji_name.is_empty() || id.is_some())
-                .then(|| {
-                    self.status_emoji(
-                        id.as_deref(),
-                        Some(custom.emoji_name.as_str()),
-                        false,
-                        16.,
-                        cx,
-                    )
-                })
-                .flatten()
-        });
-        let bubble = div()
-            .id("profile-editor-status-bubble")
-            .absolute()
-            .left(px(bubble_left))
-            .top(px(132.))
-            .w(px(bubble_width))
-            .min_h(px(36.))
-            .py(px(9.))
-            .bg(palette.token("--background-surface-highest"))
-            .px(px(12.))
-            .rounded(px(16.))
-            .flex()
-            .items_center()
-            .gap(px(4.))
-            .cursor_pointer()
-            .when(custom.is_none(), |this| {
-                this.child(
-                    gpui::svg()
-                        .path("icons/status_add.svg")
-                        .size(px(16.))
-                        .text_color(palette.token("--icon-subtle")),
-                )
-            })
-            .children(bubble_emoji.map(|art| div().flex_none().child(art)))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .text_size(px(14.))
-                    .line_height(px(18.))
-                    .map(|this| match &custom {
-                        Some(custom) => this
-                            .text_color(palette.token("--text-default"))
-                            .child(custom.text.clone()),
-                        None => this
-                            .italic()
-                            .text_color(palette.token("--text-muted"))
-                            .child(dc_intl::tr(prompt)),
-                    }),
-            )
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.open_custom_status_with(custom_is_empty.then_some(prompt), window, cx);
-            }));
+        // Official `e0.A` (`680581.js`, `82171` `.container_rmCN9_` / `.outer_rmCN9_`): hugs text from 42px up to
+        // 181px (clamped to `width - bubble_left - 16px`), with 10px/20px dots, border, shadow, hover and two-line clamp.
+        let bubble = self.status_bubble_at_with(
+            user.id,
+            open_guild,
+            &palette,
+            super::super::full_profile::StatusBubbleOptions {
+                parity: "profile-editor-status-bubble",
+                probe_id: Some("profile-editor-status-bubble"),
+                left: bubble_left,
+                top: 132.,
+                max_width: (width - bubble_left - 16.).clamp(42., 181.),
+                prompt: Some(prompt),
+                click_to_edit: true,
+                select: None,
+            },
+            window,
+            cx,
+        );
 
         // 927071 uses the styled text as an in-place editor's preview.
         // Its focus handle must be present even before the input is drawn.
         use gpui::Focusable as _;
         let name_focus = name.read(cx).focus_handle(cx);
-        let name_row = if user.display_name_styles.is_some() && !name_focus.is_focused(window) {
-            let text = name.read(cx).text().trim();
-            let preview = if text.is_empty() {
-                if open_guild.is_some() {
-                    user.display_name()
-                } else {
-                    &user.username
-                }
+        let name_focused = name_focus.is_focused(window);
+        // `canChangeDisplayName` (module 957383 `uR`): a disabled field shows the name and takes no edits; once the
+        // server's permissions are known it also carries the lock (`displayNameTrailing`) and the helper line (`S`).
+        let name_access = self.profile_editor_name_allowed(open_guild);
+        let name_disabled = name_access != Some(true);
+        let name_locked = name_access == Some(false);
+        let name_text = name.read(cx).text().trim().to_owned();
+        let name_previewed = name_disabled
+            || !name_focused && (user.display_name_styles.is_some() || name_text.is_empty());
+        let name_row = if name_previewed {
+            // `previewValue`: what the field holds, else the global name for a server nickname and the username for
+            // the main name.
+            let preview = if !name_text.is_empty() {
+                name_text
+            } else if open_guild.is_some() {
+                user.display_name().to_owned()
             } else {
-                text
+                user.username.clone()
             };
             div()
                 .id("profile-editor-styled-name")
                 .h(px(32.))
-                .track_focus(&name_focus)
-                .cursor_text()
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    crate::editor::Editor::focus_on_padding(&name, cx),
-                )
+                .flex()
+                .items_center()
+                .when(!name_disabled, |this| {
+                    this.track_focus(&name_focus).cursor_text().on_mouse_down(
+                        gpui::MouseButton::Left,
+                        crate::editor::Editor::focus_on_padding(&name, cx),
+                    )
+                })
                 .text_size(px(24.))
                 .line_height(px(32.))
                 .font_weight(FontWeight(600.))
                 .text_color(palette.token("--text-strong"))
                 .child(name_styles::name(
                     "profile-editor-name",
-                    preview.to_owned(),
+                    preview,
                     user.display_name_styles.as_deref(),
                     name_styles::Display::Animated,
                 ))
+                // `permissionLockIcon_ogDlWQ`: a 20px LockIcon in `--icon-subtle`, 4px after the name and 2px up.
+                .when(name_locked, |this| {
+                    this.child(
+                        div()
+                            .debug_selector(|| "profile-editor-name-lock".into())
+                            .ml(px(4.))
+                            .mt(px(-2.))
+                            .flex()
+                            .items_center()
+                            .child(tinted_icon(
+                                "access_lock",
+                                20.,
+                                palette.token("--icon-subtle"),
+                            )),
+                    )
+                })
         } else {
+            // The field is as wide as what it holds (`hugContents_CJLDJI`), with room for the caret.
+            let width = name.read(cx).hugged_width(window).ceil() + px(2.);
             div()
                 .id("profile-editor-name-field")
+                .w(width)
+                .max_w_full()
                 .min_w(px(0.))
                 .h(px(32.))
                 .overflow_hidden()
                 .child(name)
         };
+        // The field's box (`container_CJLDJI` in `container_IEutSJ`) reaches 7px past the text on either side and 1px
+        // above and below, with `--radius-sm`. Hovered it fills with `--input-background-default` inside a 1px
+        // `--border-strong` outline; focused, the outline is 2px `--input-border-active`. A disabled field and its
+        // helper line are at half opacity, with no box (`[data-disabled=true]`).
+        let field_fill = palette.token("--input-background-default");
+        let field_outline = if name_focused {
+            palette.token("--input-border-active")
+        } else {
+            palette.token("--border-strong")
+        };
+        let name_field = div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .mx(px(-7.))
+            .when(name_disabled, |this| this.opacity(0.5))
+            .child(
+                div()
+                    .id("profile-editor-name-box")
+                    .debug_selector(|| "profile-editor-name-box".into())
+                    .group("profile-editor-name-box")
+                    .relative()
+                    .max_w_full()
+                    .px(px(7.))
+                    .my(px(-1.))
+                    .py(px(1.))
+                    .rounded(px(8.))
+                    .when(name_disabled, |this| this.cursor_not_allowed())
+                    .when(!name_disabled, |this| {
+                        let outline = div()
+                            .absolute()
+                            .inset_0()
+                            .rounded(px(8.))
+                            .border_color(gpui::transparent_black());
+                        this.child(if name_focused {
+                            outline
+                                .bg(field_fill)
+                                .border_2()
+                                .border_color(field_outline)
+                        } else {
+                            outline
+                                .border_1()
+                                .group_hover("profile-editor-name-box", |style| {
+                                    style.bg(field_fill).border_color(field_outline)
+                                })
+                        })
+                    })
+                    .child(name_row),
+            )
+            // "You don't have permission to change your nickname in this server." under the field, in
+            // body-xs/normal `--text-subtle`.
+            .when(name_locked, |this| {
+                this.child(
+                    tinted_text(
+                        dc_intl::t("gzjxQi"),
+                        12.,
+                        16.,
+                        400.,
+                        palette.token("--text-subtle"),
+                    )
+                    .debug_selector(|| "profile-editor-name-helper".into()),
+                )
+            });
         // `usernameAndPronounsRow_C2XpHA.hasPronouns_C2XpHA` (6px apart, wrapping 4px apart): the handle, `dotSpacer`
-        // (4px, 1px aside), the pronouns field that hugs its text (`hugContents_CJLDJI`: 5px of padding, `-5px`
-        // margin), the server tag select (`uP`) and the badges (`eW.A`).
-        let pronouns_width = pronouns.read(cx).hugged_width(window).ceil();
+        // (4px, 1px aside), the pronouns field (`uf` of 927071: displays inherited/pending/saved preview when blurred,
+        // and edits only this profile's own pronouns when focused), the server tag select (`uP`) and the badges (`eW.A`).
+        let pronouns_focus = pronouns.read(cx).focus_handle(cx);
+        let pronouns_editing = !nitro && pronouns_focus.is_focused(window);
+        let pronouns_slot: AnyElement = if pronouns_editing {
+            let pronouns_width = pronouns.read(cx).hugged_width(window).ceil();
+            div()
+                .w(pronouns_width + px(10.))
+                .max_w_full()
+                .min_w(px(0.))
+                .mx(px(-5.))
+                .px(px(5.))
+                .child(div().w_full().min_w(px(0.)).overflow_hidden().child(pronouns))
+                .into_any_element()
+        } else if nitro {
+            if preview_pronouns.is_empty() {
+                div().into_any_element()
+            } else {
+                tinted_text(
+                    preview_pronouns.clone(),
+                    14.,
+                    18.,
+                    400.,
+                    palette.token("--text-default"),
+                )
+                .into_any_element()
+            }
+        } else {
+            let pronouns_placeholder = dc_intl::t(if open_guild.is_some() {
+                "AXiE0i"
+            } else {
+                "76Aqhl"
+            });
+            let shown = if preview_pronouns.is_empty() {
+                tinted_text(
+                    pronouns_placeholder,
+                    14.,
+                    18.,
+                    400.,
+                    palette.token("--input-placeholder-text-default"),
+                )
+                .italic()
+            } else {
+                tinted_text(
+                    preview_pronouns.clone(),
+                    14.,
+                    18.,
+                    400.,
+                    palette.token("--text-default"),
+                )
+            };
+            div()
+                .id("profile-editor-pronouns-preview")
+                .track_focus(&pronouns_focus)
+                .cursor_text()
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    crate::editor::Editor::focus_on_padding(&pronouns, cx),
+                )
+                .child(shown)
+                .into_any_element()
+        };
+        let show_pronouns_dot = !nitro || !preview_pronouns.is_empty();
+        // Module 927071 `uL` / `uR` (465829 `v`): `DiscordTag` (297413, `forceUsername: true`) inside
+        // `usernameAndPronounsRow_C2XpHA` (`user-select: text`), obeying Streamer Mode's `hidePersonalInformation`.
+        let (shown_username, username_concealed) = self.profile_username(user);
+        let username_el = self.streamer_tip(
+            format!("profile-editor-username-streamer-{}", user.id),
+            username_concealed,
+            self.profile_selectable(
+                (user.id, crate::inline::PROFILE_EDITOR),
+                crate::inline::PROFILE_USERNAME,
+                shown_username.clone(),
+                tinted_text(
+                    shown_username,
+                    14.,
+                    18.,
+                    400.,
+                    palette.token("--text-strong"),
+                ),
+                cx,
+            )
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if this.profile_editor_inline_focused(window, cx) {
+                        window.blur(cx);
+                    }
+                }),
+            ),
+            cx,
+        );
         let handle_row = div()
             .flex()
             .flex_wrap()
@@ -773,30 +940,18 @@ impl Root {
             .gap_x(px(6.))
             .gap_y(px(4.))
             .when(!nitro, |this| this.min_h(px(24.)).mt(px(3.)))
-            .child(tinted_text(
-                username,
-                14.,
-                18.,
-                400.,
-                palette.token("--text-strong"),
-            ))
-            .child(
-                div()
-                    .size(px(4.))
-                    .mx(px(1.))
-                    .flex_none()
-                    .rounded_full()
-                    .bg(palette.token("--text-default")),
-            )
-            .child(
-                div()
-                    .w(pronouns_width + px(10.))
-                    .max_w_full()
-                    .min_w(px(0.))
-                    .mx(px(-5.))
-                    .px(px(5.))
-                    .child(div().w_full().min_w(px(0.)).overflow_hidden().child(pronouns)),
-            )
+            .child(username_el)
+            .when(show_pronouns_dot, |row| {
+                row.child(
+                    div()
+                        .size(px(4.))
+                        .mx(px(1.))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(palette.token("--text-default")),
+                )
+                .child(pronouns_slot)
+            })
             .children(server_tag)
             .children(badge_pill)
             .children(badge_edit_trigger);
@@ -948,60 +1103,157 @@ impl Root {
                         ),
                 )
         });
+        // 927071 `tS` + `tC` + `tA`: heading is "Server Bio" (`jVai8N`) with Nitro wheel icon (`5AFxuK`) when
+        // editing a server profile with Nitro, else "Bio" (`ZzAR2Y`). Preview mode renders markdown with links
+        // (`self.bio(...)`), falling back to inherited main bio on server profiles; focusing opens the inline editor
+        // on THIS profile's own bio only. Without Nitro on a server profile, inherited bio renders read-only muted.
         let bio_section = if !nitro {
-            // 927071 `tA`/`tx`: over the cap the field takes `hasError_IEutSJ` (the error background and a 2px
-            // inset outline, `--radius-sm` corners) and `previewError_IEutSJ` sits under it: the 16px error
-            // icon in `--icon-feedback-critical` and the message in `body-xs/normal`, 4px apart, 4px below.
-            let bio_error = self.profile_editor_bio_error(cx);
-            let field = div()
-                .relative()
-                .ml(px(-7.))
-                .px(px(7.))
-                .rounded(px(8.))
-                .when(bio_error.is_some(), |field| {
-                    field
-                        .bg(palette.token("--input-background-error-default"))
-                        .child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .rounded(px(8.))
-                                .border_2()
-                                .border_color(palette.token("--input-border-error-default")),
-                        )
+            let is_server_bio = open_guild.is_some() && premium;
+            let locked_server_bio = open_guild.is_some() && !premium;
+            let bio_heading = {
+                let heading = tinted_text(
+                    dc_intl::t(if is_server_bio { "jVai8N" } else { "ZzAR2Y" }),
+                    12.,
+                    16.,
+                    500.,
+                    palette.token("--text-subtle"),
+                );
+                if is_server_bio {
+                    let nitro_mark = self.with_tip(
+                        "profile-editor-server-bio-nitro-tip",
+                        super::super::tooltip::Tip::text(
+                            dc_intl::t("5AFxuK"),
+                            super::super::tooltip::Side::Top,
+                        ),
+                        div()
+                            .id("profile-editor-server-bio-nitro")
+                            .flex()
+                            .items_center()
+                            .child(tinted_icon(
+                                "settings_nitro",
+                                14.,
+                                palette.token("--text-subtle"),
+                            )),
+                        cx,
+                    );
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(heading)
+                        .child(nitro_mark)
+                } else {
+                    div().child(heading)
+                }
+            };
+            if locked_server_bio {
+                (!preview_bio.is_empty()).then(|| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(bio_heading)
+                        .child(self.bio(
+                            &preview_bio,
+                            palette.token("--text-muted").into(),
+                            None,
+                            cx,
+                        ))
+                        .into_any_element()
                 })
-                .child(bio);
-            let error_row = bio_error.map(|message| {
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(px(4.))
-                    .pt(px(4.))
-                    .child(tinted_icon(
-                        "shop_circle_error",
-                        16.,
-                        palette.token("--icon-feedback-critical"),
-                    ))
-                    .child(
+            } else {
+                // 927071 `tA`/`tx`: over the cap the field takes `hasError_IEutSJ` (the error background and a 2px
+                // inset outline, `--radius-sm` corners) and `previewError_IEutSJ` sits under it: the 16px error
+                // icon in `--icon-feedback-critical` and the message in `body-xs/normal`, 4px apart, 4px below.
+                let bio_error = self.profile_editor_bio_error(cx);
+                let bio_focus = bio.read(cx).focus_handle(cx);
+                let bio_editing = bio_focus.is_focused(window);
+                let bio_content: AnyElement = if bio_editing {
+                    div().child(bio).into_any_element()
+                } else {
+                    let bio_placeholder = if open_guild.is_some() {
+                        dc_intl::t("yPJ9xr")
+                    } else {
+                        dc_intl::tr("Share a fun fact about yourself")
+                    };
+                    let inner: AnyElement = if preview_bio.is_empty() {
                         tinted_text(
-                            message,
-                            12.,
-                            16.,
+                            bio_placeholder,
+                            14.,
+                            18.,
                             400.,
-                            palette.token("--text-feedback-critical"),
+                            palette.token("--input-placeholder-text-default"),
                         )
-                        .flex_1(),
-                    )
-            });
-            Some(
-                section(dc_intl::tr("Bio"), &palette)
-                    .child(field)
-                    .children(error_row)
-                    .into_any_element(),
-            )
+                        .italic()
+                        .into_any_element()
+                    } else {
+                        self.bio(&preview_bio, palette.token("--text-default").into(), None, cx)
+                            .into_any_element()
+                    };
+                    let bio_target = bio.clone();
+                    div()
+                        .id("profile-editor-bio-preview")
+                        .track_focus(&bio_focus)
+                        .cursor_text()
+                        .on_click(move |_, window, cx| {
+                            window.focus(&bio_target.read(cx).focus_handle(cx), cx);
+                        })
+                        .child(inner)
+                        .into_any_element()
+                };
+                let field = div()
+                    .relative()
+                    .ml(px(-7.))
+                    .px(px(7.))
+                    .rounded(px(8.))
+                    .when(bio_error.is_some(), |field| {
+                        field
+                            .bg(palette.token("--input-background-error-default"))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .rounded(px(8.))
+                                    .border_2()
+                                    .border_color(palette.token("--input-border-error-default")),
+                            )
+                    })
+                    .child(bio_content);
+                let error_row = bio_error.map(|message| {
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(px(4.))
+                        .pt(px(4.))
+                        .child(tinted_icon(
+                            "shop_circle_error",
+                            16.,
+                            palette.token("--icon-feedback-critical"),
+                        ))
+                        .child(
+                            tinted_text(
+                                message,
+                                12.,
+                                16.,
+                                400.,
+                                palette.token("--text-feedback-critical"),
+                            )
+                            .flex_1(),
+                        )
+                });
+                Some(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(bio_heading)
+                        .child(field)
+                        .children(error_row)
+                        .into_any_element(),
+                )
+            }
         } else {
             // Module 442228 in 641318 Nitro preview: clamped bio with View Full Bio disabled.
-            let preview_bio = bio.read(cx).text().to_owned();
             let me_id = self.stores.current_user.as_ref().map_or(0, |u| u.id);
             let strong = palette.token("--text-strong").into();
             self.clamped_bio_with_opts(
@@ -1013,11 +1265,36 @@ impl Root {
                     hide_personal_info: self.streamer_hides_personal(),
                     view_full_bio_disabled: true,
                     close_popout: false,
+                    surface: None,
                 },
                 cx,
             )
             .map(|el| section(dc_intl::tr("Bio"), &palette).child(el).into_any_element())
         };
+        let member_since_el = self.full_profile_member_since(
+            user.id,
+            open_guild,
+            palette.token("--text-strong").into(),
+            palette.token("--text-default").into(),
+            palette.token("--text-subtle").into(),
+            cx,
+        );
+        let roles_section = (!nitro).then(|| {
+            open_guild.and_then(|guild| {
+                self.profile_role_chips_with_palette(
+                    guild,
+                    user.id,
+                    palette.token("--text-default").into(),
+                    &palette,
+                )
+                .map(|chips| {
+                    section(dc_intl::t("LPJmL/"), &palette)
+                        .parity("profile-editor-roles")
+                        .gap(px(4.))
+                        .child(chips)
+                })
+            })
+        }).flatten();
         let connections = (!nitro).then(|| {
             let muted = palette.token("--text-muted");
             let profile_body = self.fetched.get(&format!("profile:{}", user.id)).cloned();
@@ -1025,6 +1302,7 @@ impl Root {
                 user.id,
                 profile_body.as_ref(),
                 &palette,
+                None,
                 cx,
             );
             // Module 927071: existing connected accounts, then the button that opens Add Connection (`tQ`).
@@ -1062,19 +1340,14 @@ impl Root {
                     .flex()
                     .flex_col()
                     .gap(px(4.))
-                    .child(name_row)
+                    .child(name_field)
                     .child(handle_row),
             )
             .child(div().mt(px(if nitro { 2. } else { 4. })).child(buttons))
             .children(upsell_card)
             .children(bio_section)
-            .child(section(dc_intl::tr("Member Since"), &palette).child(tinted_text(
-                since,
-                14.,
-                18.,
-                400.,
-                palette.token("--text-default"),
-            )))
+            .child(section(dc_intl::tr("Member Since"), &palette).child(member_since_el))
+            .children(roles_section)
             .children(connections)
             .child(
                 section(dc_intl::tr("Note (only visible to you)"), &palette).child(
@@ -1118,9 +1391,7 @@ impl Root {
                     .child(banner_fill)
                     .child(avatar_ring)
                     .child(avatar)
-                    .child(thought_dot(bubble_left, 121., 8., &palette))
-                    .child(thought_dot(bubble_left + 16., 131., 14., &palette))
-                    .child(bubble),
+                    .children(bubble),
             )
             .child(body);
         // The frame of module 744808 as the modal draws it on its left card (`profileFrame: tl`, the pending choice
@@ -1261,10 +1532,10 @@ impl Root {
         if tag.is_none() && !any_tag_server {
             return None;
         }
-        let tag_guild_id = tag.map(|tag| tag.guild_id);
         let placeholder = tag.is_none();
-        let editable = open.guild.is_none();
-        let expanded = open.tag_select_open && editable;
+        // Module 927071 `uL` / `uP`: Server Tag is always an interactive dropdown in edit mode,
+        // on server profiles as well as the main profile.
+        let expanded = open.tag_select_open;
         let text_default = palette.token("--text-default");
         let text_placeholder = palette.token("--input-placeholder-text-default");
         let content = match tag {
@@ -1289,7 +1560,7 @@ impl Root {
         };
         let pill_hover = palette.pill_background(true);
         // `selectButtonPill_C3qxaU`: 24 high, 8px radius, 8px in (6px for the placeholder) and 6px at the end.
-        let mut pill = div()
+        let pill = div()
             .id("profile-editor-server-tag")
             .relative()
             .h(px(24.))
@@ -1299,57 +1570,35 @@ impl Root {
             .border_1()
             .border_color(palette.token("--border-muted"))
             .bg(palette.pill_background(expanded))
-            .when(editable, |this| {
-                this.hover(move |style| style.bg(pill_hover))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let search = this
-                            .profile_editor
-                            .as_ref()
-                            .map(|open| open.tag_search.clone());
-                        if let Some(search) = search {
-                            search.update(cx, |editor, _| editor.set_text(""));
-                        }
-                        if let Some(open) = this.profile_editor.as_mut() {
-                            open.tag_select_open = !open.tag_select_open;
-                        }
-                        this.profile_editor_request_tag_art();
-                        cx.notify();
-                    }))
-            })
-            .when(!editable && tag_guild_id.is_some(), |this| {
-                let guild = tag_guild_id.expect("checked");
-                this.hover(move |style| style.bg(pill_hover))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let anchor = this
-                            .tip_anchors
-                            .borrow()
-                            .get("profile-editor-server-tag")
-                            .copied();
-                        if let Some(anchor) = anchor {
-                            this.open_guild_tag_popout(guild, anchor, cx);
-                        }
-                    }))
-            })
+            .hover(move |style| style.bg(pill_hover))
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                let search = this
+                    .profile_editor
+                    .as_ref()
+                    .map(|open| open.tag_search.clone());
+                if let Some(search) = search {
+                    search.update(cx, |editor, _| editor.set_text(""));
+                }
+                if let Some(open) = this.profile_editor.as_mut() {
+                    open.tag_select_open = !open.tag_select_open;
+                }
+                this.profile_editor_request_tag_art();
+                cx.notify();
+            }))
             .flex()
             .items_center()
             .child(self.anchor_probe("profile-editor-server-tag"))
             .child(content)
-            .when(editable, |this| {
-                this.child(div().ml(px(2.)).child(tinted_icon(
-                    if expanded {
-                        "discover_select_chevron_up"
-                    } else {
-                        "chevron_down"
-                    },
-                    12.,
-                    text_default,
-                )))
-            });
-        if !editable {
-            pill = pill.opacity(0.8);
-        }
+            .child(div().ml(px(2.)).child(tinted_icon(
+                if expanded {
+                    "discover_select_chevron_up"
+                } else {
+                    "chevron_down"
+                },
+                12.,
+                text_default,
+            )));
         Some(pill.into_any_element())
     }
 
@@ -1359,7 +1608,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let open = self.profile_editor.as_ref()?;
-        if !open.tag_select_open || open.guild.is_some() {
+        if !open.tag_select_open {
             return None;
         }
         let search_editor = open.tag_search.clone();
@@ -1456,7 +1705,7 @@ impl Root {
                         .text_size(px(9.))
                         .text_color(color("--text-default"))
                         .child(match guild_icon {
-                            Some(image) => img(image).size(px(20.)).into_any_element(),
+                            Some(image) => img(image).size(px(20.)).rounded(px(6.)).into_any_element(),
                             None => div().child(acronym).into_any_element(),
                         });
                     let chip = div()
@@ -1562,11 +1811,16 @@ impl Root {
                     .snap_to_window_with_margin(px(8.))
                     .child(panel.on_mouse_down_out(cx.listener(
                         |this, event: &gpui::MouseDownEvent, _, cx| {
+                            if this
+                                .tip_anchors
+                                .borrow()
+                                .get("profile-editor-server-tag")
+                                .is_some_and(|at| at.contains(&event.position))
+                            {
+                                return;
+                            }
                             if let Some(open) = this.profile_editor.as_mut() {
                                 open.tag_select_open = false;
-                            }
-                            if event.button != gpui::MouseButton::Right {
-                                cx.stop_propagation();
                             }
                             cx.notify();
                         },
@@ -1628,6 +1882,7 @@ impl Root {
                             if let Some(open) = this.profile_editor.as_mut() {
                                 open.mode = Mode::Main;
                                 open.tab = Tab::Board;
+                                open.color_picker = None;
                             }
                             cx.notify();
                         })),
@@ -1728,17 +1983,19 @@ impl Root {
         let nick = guild
             .and_then(|id| self.stores.members.get(id, me.id))
             .and_then(|member| member.nick.clone());
-        let shown_name = match (guild, nick) {
-            (Some(_), Some(nick)) => nick,
-            _ => me.display_name().to_owned(),
+        // A server nickname field holds the member's own nick, or nothing.
+        let shown_name = match guild {
+            Some(_) => nick.unwrap_or_default(),
+            None => me.display_name().to_owned(),
         };
         if let Some(open) = self.profile_editor.as_mut() {
             open.pending = super::save::Pending::new(open.guild);
             open.avatar_image = None;
             open.banner_image = None;
+            open.avatar_menu_open = false;
             open.banner_menu_open = false;
             open.picker = None;
-            open.banner_color = None;
+            open.color_picker = None;
             open.tag_select_open = false;
             open.badge_customize_open = false;
             open.game_picker = None;
@@ -1748,6 +2005,7 @@ impl Root {
             open.error = None;
             open.bio_edit = super::InlineEdit::default();
             open.name_edit = super::InlineEdit::default();
+            open.pronouns_edit = super::InlineEdit::default();
             let (name, pronouns, bio) =
                 (open.name.clone(), open.pronouns.clone(), open.bio.clone());
             let (saved_pronouns, saved_bio) = (open.saved.pronouns.clone(), open.saved.bio.clone());
@@ -1832,5 +2090,1199 @@ mod tests {
         let light = ProfileTheme::new((0xffffff, 0xffffff), None, Theme::Darker, false);
         assert!(light.light());
         assert_eq!(blend(light.primary, light.overlay), rgba(0xffffffff));
+    }
+
+    #[cfg(feature = "capture")]
+    fn with_editor_window(
+        f: impl FnOnce(gpui::Entity<crate::ui::Root>, gpui::VisualTestContext) + Send + 'static,
+    ) {
+        std::thread::Builder::new()
+            .stack_size(128 << 20)
+            .spawn(move || {
+                let mut cx = gpui::TestAppContext::single();
+                let (requests, _queue) = crate::net::request_channel();
+                let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+                let window = cx.open_window(
+                    gpui::size(gpui::px(1280.), gpui::px(720.)),
+                    |_, cx| crate::ui::Root::new(requests, updates, cx),
+                );
+                let root = window.entity(&cx).unwrap();
+                let mut vcx = gpui::VisualTestContext::from_window(window.into(), &cx);
+                root.update(&mut vcx, |root, cx| {
+                    root.stores.dispatch(
+                        "READY",
+                        &serde_json::json!({
+                            "user": {
+                                "id": "42",
+                                "username": "tester",
+                                "global_name": "Tester",
+                                "premium_type": 2
+                            },
+                            "guilds": [],
+                            "private_channels": [],
+                            "user_settings_proto": ""
+                        }),
+                    );
+                    root.stores.status = "dnd".to_owned();
+                    root.open_profile_editor(cx);
+                    // Provide a solid white PNG so avatar composition paints synchronously in tests.
+                    let pixels = image::RgbaImage::from_pixel(
+                        120,
+                        120,
+                        image::Rgba([255, 255, 255, 255]),
+                    );
+                    let mut bytes = std::io::Cursor::new(Vec::new());
+                    pixels
+                        .write_to(&mut bytes, image::ImageFormat::Png)
+                        .unwrap();
+                    let img = std::sync::Arc::new(gpui::Image::from_bytes(
+                        gpui::ImageFormat::Png,
+                        bytes.into_inner(),
+                    ));
+                    if let Some(open) = root.profile_editor.as_mut() {
+                        open.avatar_image = Some(img);
+                    }
+                    cx.notify();
+                });
+                vcx.run_until_parked();
+                f(root, vcx);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[cfg(feature = "capture")]
+    #[test]
+    fn banner_and_avatar_menus_switch_in_one_click_and_own_trigger_closes() {
+        with_editor_window(|root, mut vcx| {
+        let (banner_pt, banner_pencil_pt, avatar_center_pt, avatar_top_pt, name_pt) =
+            root.read_with(&vcx, |root, _| {
+                let g = root.profile_editor.as_ref().unwrap().geometry;
+                let card_left = g.left + g.panel_width + g.padding;
+                let card_top = g.top + g.content_top();
+                let avatar_left = card_left + g.avatar_left();
+                let avatar_top = card_top + (140. - g.avatar_size() / 2.);
+                (
+                    gpui::point(gpui::px(card_left + 260.), gpui::px(card_top + 40.)),
+                    gpui::point(gpui::px(card_left + g.profile_width - 24.), gpui::px(card_top + 24.)),
+                    gpui::point(
+                        gpui::px(avatar_left + g.avatar_size() / 2.),
+                        gpui::px(avatar_top + g.avatar_size() / 2.),
+                    ),
+                    gpui::point(
+                        gpui::px(avatar_left + g.avatar_size() / 2.),
+                        gpui::px(avatar_top + 20.),
+                    ),
+                    gpui::point(gpui::px(card_left + 60.), gpui::px(card_top + 240.)),
+                )
+            });
+
+        // 1. Open banner menu, then click avatar once -> banner closes, avatar opens.
+        root.update(&mut vcx, |root, cx| {
+            root.profile_editor_open_banner_actions(cx);
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            root.read_with(&vcx, |r, _| {
+                let o = r.profile_editor.as_ref().unwrap();
+                (o.banner_menu_open, o.avatar_menu_open)
+            }),
+            (true, false)
+        );
+
+        vcx.simulate_click(avatar_center_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(
+            root.read_with(&vcx, |r, _| {
+                let o = r.profile_editor.as_ref().unwrap();
+                (o.banner_menu_open, o.avatar_menu_open)
+            }),
+            (false, true),
+            "clicking avatar while banner menu is open should switch menus in one click"
+        );
+
+        // 2. With avatar menu open, click banner once -> avatar closes, banner opens.
+        vcx.simulate_click(banner_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(
+            root.read_with(&vcx, |r, _| {
+                let o = r.profile_editor.as_ref().unwrap();
+                (o.banner_menu_open, o.avatar_menu_open)
+            }),
+            (true, false),
+            "clicking banner while avatar menu is open should switch menus in one click"
+        );
+
+        // 3. Clicking banner's own pencil trigger closes banner menu and does not reopen it.
+        vcx.simulate_click(banner_pencil_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(
+            !root.read_with(&vcx, |r, _| r.profile_editor.as_ref().unwrap().banner_menu_open),
+            "clicking banner pencil trigger while open should close without reopening"
+        );
+
+        // 4. Open banner menu, click top half of avatar (overlapping banner) -> switches in one click.
+        vcx.simulate_click(banner_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(root.read_with(&vcx, |r, _| r.profile_editor.as_ref().unwrap().banner_menu_open));
+        vcx.simulate_click(avatar_top_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(
+            root.read_with(&vcx, |r, _| {
+                let o = r.profile_editor.as_ref().unwrap();
+                (o.banner_menu_open, o.avatar_menu_open)
+            }),
+            (false, true),
+            "clicking top half of avatar overlapping banner should switch menus in one click"
+        );
+
+        // 5. Clicking avatar's own trigger closes avatar menu and does not reopen it.
+        vcx.simulate_click(avatar_center_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(
+            !root.read_with(&vcx, |r, _| r.profile_editor.as_ref().unwrap().avatar_menu_open),
+            "clicking avatar trigger while open should close without reopening"
+        );
+
+        // 6. With banner menu open, clicking the display name field closes menu AND focuses field in one click.
+        vcx.simulate_click(banner_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(root.read_with(&vcx, |r, _| r.profile_editor.as_ref().unwrap().banner_menu_open));
+        vcx.simulate_click(name_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        let (banner_open, name_focused) = vcx.update(|window, cx| {
+            use gpui::Focusable as _;
+            let r = root.read(cx);
+            let o = r.profile_editor.as_ref().unwrap();
+            (o.banner_menu_open, o.name.read(cx).focus_handle(cx).is_focused(window))
+        });
+        assert!(!banner_open, "clicking name field should close banner menu");
+        assert!(name_focused, "clicking name field should focus it in the same click");
+
+        // 7. Other profile_editor popouts (server switcher) also let outside clicks through (265872 clickTrap: false).
+        root.update(&mut vcx, |root, cx| {
+            root.profile_editor.as_mut().unwrap().select_open = true;
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        vcx.simulate_click(banner_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(
+            root.read_with(&vcx, |r, _| {
+                let o = r.profile_editor.as_ref().unwrap();
+                (o.select_open, o.banner_menu_open)
+            }),
+            (false, true),
+            "clicking banner while server switcher popout is open should close switcher and open banner menu in one click"
+        );
+        });
+    }
+
+    #[cfg(feature = "capture")]
+    #[test]
+    fn status_bubble_hugs_short_and_emoji_text_and_caps_long_text() {
+        with_editor_window(|root, mut vcx| {
+        let set_status = |root: &gpui::Entity<crate::ui::Root>,
+                          vcx: &mut gpui::VisualTestContext,
+                          text: &str,
+                          emoji_name: &str| {
+            root.update(vcx, |root, cx| {
+                let custom = dc_proto::settings::CustomStatus {
+                    text: text.to_owned(),
+                    emoji_id: 0,
+                    emoji_name: emoji_name.to_owned(),
+                    expires_at_ms: 0,
+                };
+                let _ = root.stores.set_custom_status(Some(&custom), 0);
+                assert_eq!(
+                    root.resolve_custom_status_in(42, None).map(|s| s.text),
+                    Some(text.to_owned()),
+                    "custom status should be stored in settings"
+                );
+                cx.notify();
+            });
+            vcx.run_until_parked();
+            root.read_with(vcx, |root, _| {
+                root.tip_anchors
+                    .borrow()
+                    .get("profile-editor-status-bubble")
+                    .copied()
+                    .expect("status bubble laid out")
+            })
+        };
+
+        let short = set_status(&root, &mut vcx, "Nitrous", "");
+        assert!(
+            short.size.width >= gpui::px(42.) && short.size.width < gpui::px(130.),
+            "short status 'Nitrous' should hug its text, got {:?}",
+            short.size.width
+        );
+
+        let long = set_status(
+            &root,
+            &mut vcx,
+            "This is a very long custom status message that wraps onto two lines and stays capped",
+            "",
+        );
+        assert!(
+            long.size.width <= gpui::px(181.) && long.size.width > short.size.width,
+            "long status should grow up to 181px max, got {:?} (short was {:?})",
+            long.size.width,
+            short.size.width
+        );
+
+        let emoji_only = set_status(&root, &mut vcx, "", "\u{1f525}");
+        assert!(
+            emoji_only.size.width >= gpui::px(42.) && emoji_only.size.width < gpui::px(80.),
+            "emoji-only status should hug the 32px emoji, got {:?}",
+            emoji_only.size.width
+        );
+
+        let emoji_short = set_status(&root, &mut vcx, "Hi", "\u{1f525}");
+        assert!(
+            emoji_short.size.width >= gpui::px(42.) && emoji_short.size.width < gpui::px(110.),
+            "emoji + short text should hug its content, got {:?}",
+            emoji_short.size.width
+        );
+        });
+    }
+
+    #[cfg(feature = "capture")]
+    #[test]
+    fn avatar_veil_uses_masked_hover_frame_and_edit_buttons_match_official_32px_size() {
+        with_editor_window(|root, mut vcx| {
+        // Check banner edit button is 32x32 inset 8px from banner top-right (927071 uq / 514905 / 65406).
+        let (banner_bounds, banner_pencil) = root.read_with(&vcx, |root, _| {
+            let anchors = root.tip_anchors.borrow();
+            (
+                anchors.get("profile-editor-preview-banner").copied().unwrap(),
+                anchors.get("profile-editor-menu-pencil").copied().unwrap(),
+            )
+        });
+        assert_eq!(banner_pencil.size.width, gpui::px(32.));
+        assert_eq!(banner_pencil.size.height, gpui::px(32.));
+        assert_eq!(banner_bounds.right() - banner_pencil.right(), gpui::px(8.));
+        assert_eq!(banner_pencil.top() - banner_bounds.top(), gpui::px(8.));
+
+        // Open banner menu: popout sits 8px right of the 32x32 edit button, top-aligned (`927071` `uq`, `265872`).
+        root.update(&mut vcx, |root, cx| {
+            root.profile_editor_open_banner_actions(cx);
+        });
+        vcx.run_until_parked();
+        let banner_menu_inner = root.read_with(&vcx, |root, _| {
+            root.tip_anchors
+                .borrow()
+                .get("banner-edit-context")
+                .copied()
+                .expect("banner menu laid out")
+        });
+        // `anchor_probe` sits inside the 1px menu border.
+        let banner_menu_w = banner_menu_inner.size.width + gpui::px(2.);
+        assert!(
+            banner_menu_w >= gpui::px(144.) && banner_menu_w <= gpui::px(320.),
+            "banner menu width must follow flexible_M3qk4j (144..=320px), got {banner_menu_w:?}"
+        );
+        assert_eq!(
+            banner_menu_inner.left() - gpui::px(1.),
+            banner_pencil.right() + gpui::px(8.),
+            "banner menu must sit 8px right of the banner edit button"
+        );
+        assert_eq!(
+            banner_menu_inner.top() - gpui::px(1.),
+            banner_pencil.top(),
+            "banner menu must align with the top of the banner edit button"
+        );
+
+        // Open avatar menu so `.menuOpen_2IR9L0` shows the masked hover veil and centered 32x32 edit button.
+        root.update(&mut vcx, |root, cx| {
+            let open = root.profile_editor.as_mut().unwrap();
+            open.banner_menu_open = false;
+            open.avatar_menu_open = true;
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        let has_masked_veil = root.read_with(&vcx, |root, _| {
+            root.member_avatars.borrow().has_hover_frame_for_test(
+                42,
+                crate::ui::member_avatars::Size::Modal,
+                "pedit-preview",
+            )
+        });
+        assert!(
+            has_masked_veil,
+            "profile editor avatar veil must be composited inside member_avatars with status cutout"
+        );
+        let (avatar_btn, avatar_menu_inner) = root.read_with(&vcx, |root, _| {
+            let anchors = root.tip_anchors.borrow();
+            (
+                anchors
+                    .get("profile-editor-avatar-edit-button")
+                    .copied()
+                    .expect("avatar edit button laid out"),
+                anchors
+                    .get("avatar-edit-context")
+                    .copied()
+                    .expect("avatar menu laid out"),
+            )
+        });
+        assert_eq!(avatar_btn.size.width, gpui::px(32.));
+        assert_eq!(avatar_btn.size.height, gpui::px(32.));
+        let avatar_menu_w = avatar_menu_inner.size.width + gpui::px(2.);
+        assert!(
+            avatar_menu_w >= gpui::px(144.) && avatar_menu_w <= gpui::px(320.),
+            "avatar menu width must follow flexible_M3qk4j (144..=320px), got {avatar_menu_w:?}"
+        );
+        assert_eq!(
+            avatar_menu_inner.left() - gpui::px(1.),
+            avatar_btn.right() + gpui::px(8.),
+            "avatar menu must sit 8px right of the avatar edit button"
+        );
+        assert_eq!(
+            avatar_menu_inner.top() - gpui::px(1.),
+            avatar_btn.top(),
+            "avatar menu must align with the top of the avatar edit button"
+        );
+        });
+    }
+
+    #[cfg(feature = "capture")]
+    #[test]
+    fn server_profile_inherits_main_profile_fields_and_isolates_overrides() {
+        with_editor_window(|root, mut vcx| {
+            root.update(&mut vcx, |root, cx| {
+                // Seed Nitro account with a main avatar decoration and two guilds.
+                let ready_guilds = serde_json::json!({
+                    "user": {
+                        "id": "42",
+                        "username": "alice",
+                        "global_name": "Alice",
+                        "premium_type": 2,
+                        "avatar_decoration_data": { "sku_id": "9001", "asset": "a_main_deco" }
+                    },
+                    "guilds": [
+                        {
+                            "id": "100",
+                            "name": "Alpha",
+                            "features": ["GUILD_TAGS"],
+                            "profile": { "tag": "ALPH", "badge": "badge_a" },
+                            "joined_at": "2024-03-10T12:00:00.000000+00:00",
+                            "roles": [
+                                { "id": "100", "name": "@everyone", "color": 0, "position": 0 },
+                                { "id": "101", "name": "Founders", "color": 0x5865f2, "position": 2 }
+                            ],
+                            "members": [
+                                {
+                                    "user": { "id": "42", "username": "alice" },
+                                    "roles": ["101"],
+                                    "joined_at": "2024-03-10T12:00:00.000000+00:00"
+                                }
+                            ]
+                        },
+                        {
+                            "id": "200",
+                            "name": "Beta",
+                            "features": [],
+                            "joined_at": "2025-01-05T00:00:00.000000+00:00",
+                            "roles": [{ "id": "200", "name": "@everyone", "color": 0, "position": 0 }],
+                            "members": [
+                                {
+                                    "user": { "id": "42", "username": "alice" },
+                                    "roles": [],
+                                    "joined_at": "2025-01-05T00:00:00.000000+00:00"
+                                }
+                            ]
+                        }
+                    ],
+                    "user_settings_proto": ""
+                });
+                root.stores.dispatch("READY", &ready_guilds);
+                let main_profile = serde_json::json!({
+                    "user_profile": {
+                        "bio": "Hello [world](https://example.com)",
+                        "pronouns": "he",
+                        "banner": "main_banner_hash",
+                        "accent_color": 0x112233,
+                        "theme_colors": [0x220044, 0x110022]
+                    }
+                });
+                root.fetched
+                    .insert("profile:42".to_owned(), main_profile.clone());
+                root.profile_editor_apply_profile(&main_profile, true, cx);
+
+                // Switch to Guild 100 (no server overrides yet).
+                root.profile_editor_select_guild(Some(100), cx);
+                let guild_100_profile = serde_json::json!({
+                    "user_profile": main_profile["user_profile"],
+                    "guild_member_profile": null,
+                    "guild_member": {
+                        "roles": ["101"],
+                        "joined_at": "2024-03-10T12:00:00.000000+00:00"
+                    }
+                });
+                root.profile_editor_apply_profile(&guild_100_profile, true, cx);
+                cx.notify();
+            });
+            vcx.run_until_parked();
+
+            // Verify inheritance on Guild 100 without copying main values into server inputs or showing Reset.
+            root.read_with(&vcx, |root, cx| {
+                let open = root.profile_editor.as_ref().unwrap();
+                assert_eq!(open.guild, Some(100));
+                assert_eq!(root.profile_editor_theme(), Some([0x220044, 0x110022]));
+                assert!(!open.has_own_theme_colors());
+                assert_eq!(open.preview_bio(), "Hello [world](https://example.com)");
+                assert_eq!(open.bio.read(cx).text(), "");
+                assert_eq!(open.preview_pronouns(), "he");
+                assert_eq!(open.pronouns.read(cx).text(), "");
+                assert_eq!(root.profile_editor_decoration_affordance(), None);
+                assert!(!open.has_changes());
+                // Roles anchor/chip data exists for Guild 100.
+                assert!(root.stores.members.get(100, 42).is_some());
+            });
+
+            // Server Tag selector works on a server profile without dirtying guild fields.
+            root.update(&mut vcx, |root, cx| {
+                root.profile_editor.as_mut().unwrap().tag_select_open = true;
+                cx.notify();
+            });
+            vcx.run_until_parked();
+            root.update(&mut vcx, |root, cx| {
+                root.profile_editor_pick_tag(Some(100), cx);
+                let open = root.profile_editor.as_ref().unwrap();
+                assert!(!open.tag_select_open);
+                assert_eq!(open.pending.primary_guild_id, Some(Some(100)));
+                let writes = open.pending.writes(&open.saved.equipped);
+                assert_eq!(writes.len(), 1);
+                assert_eq!(writes[0].route, "/users/@me/clan");
+                // Clear tag change before switching servers.
+                root.profile_editor_pick_tag(None, cx);
+            });
+
+            // Switch to Guild 200 with its own overrides, then reset theme -> immediately previews main theme.
+            root.update(&mut vcx, |root, cx| {
+                root.profile_editor_select_guild(Some(200), cx);
+                let guild_200_profile = serde_json::json!({
+                    "user_profile": {
+                        "bio": "Hello [world](https://example.com)",
+                        "pronouns": "he",
+                        "theme_colors": [0x220044, 0x110022]
+                    },
+                    "guild_member_profile": {
+                        "guild_id": "200",
+                        "bio": "Beta bio",
+                        "pronouns": "they",
+                        "theme_colors": [0xaa0000, 0x0000aa]
+                    }
+                });
+                root.profile_editor_apply_profile(&guild_200_profile, true, cx);
+                let open = root.profile_editor.as_ref().unwrap();
+                assert_eq!(open.preview_bio(), "Beta bio");
+                assert_eq!(open.bio.read(cx).text(), "Beta bio");
+                assert_eq!(open.preview_pronouns(), "they");
+                assert_eq!(root.profile_editor_theme(), Some([0xaa0000, 0x0000aa]));
+                assert!(open.has_own_theme_colors());
+
+                root.profile_editor_drop_theme(cx);
+                let open = root.profile_editor.as_ref().unwrap();
+                assert_eq!(open.pending.theme_colors, Some(None));
+                assert_eq!(root.profile_editor_theme(), Some([0x220044, 0x110022]));
+                assert!(!open.has_own_theme_colors());
+
+                // Switching back to Guild 100 isolates Guild 200's pending edits.
+                root.profile_editor_select_guild(Some(100), cx);
+                let open = root.profile_editor.as_ref().unwrap();
+                assert_eq!(open.guild, Some(100));
+                assert_eq!(open.pending.theme_colors, None);
+                assert_eq!(open.bio.read(cx).text(), "");
+                assert_eq!(root.profile_editor_theme(), Some([0x220044, 0x110022]));
+            });
+            vcx.run_until_parked();
+        });
+    }
+
+    #[cfg(feature = "capture")]
+    #[test]
+    fn profile_theme_swatches_open_picker_and_save_on_main_and_server_profiles() {
+        use super::super::colour::{SUGGESTED, Target};
+        with_editor_window(|root, mut vcx| {
+            root.update(&mut vcx, |root, cx| {
+                let ready = serde_json::json!({
+                    "user": {
+                        "id": "42",
+                        "username": "alice",
+                        "global_name": "Alice",
+                        "premium_type": 2
+                    },
+                    "guilds": [
+                        {
+                            "id": "100",
+                            "name": "Alpha",
+                            "features": [],
+                            "joined_at": "2024-03-10T12:00:00.000000+00:00",
+                            "roles": [{ "id": "100", "name": "@everyone", "color": 0, "position": 0 }],
+                            "members": [
+                                {
+                                    "user": { "id": "42", "username": "alice" },
+                                    "roles": [],
+                                    "joined_at": "2024-03-10T12:00:00.000000+00:00"
+                                }
+                            ]
+                        }
+                    ],
+                    "user_settings_proto": ""
+                });
+                root.stores.dispatch("READY", &ready);
+                let main_profile = serde_json::json!({
+                    "user_profile": {
+                        "theme_colors": [0x220044, 0x110022]
+                    }
+                });
+                root.fetched
+                    .insert("profile:42".to_owned(), main_profile.clone());
+                root.profile_editor_apply_profile(&main_profile, true, cx);
+                cx.notify();
+            });
+            vcx.run_until_parked();
+
+            let anchor = |root: &gpui::Entity<crate::ui::Root>,
+                          vcx: &gpui::VisualTestContext,
+                          key: &str| {
+                root.read_with(vcx, |root, _| {
+                    root.tip_anchors
+                        .borrow()
+                        .get(key)
+                        .copied()
+                        .unwrap_or_else(|| panic!("missing anchor {key}"))
+                })
+            };
+
+            // 1. Main profile: click primary swatch -> opens Theme(0) picker 8px to its right.
+            let primary_box = anchor(&root, &vcx, "profile-editor-theme-primary");
+            let secondary_box = anchor(&root, &vcx, "profile-editor-theme-secondary");
+            vcx.simulate_click(primary_box.center(), gpui::Modifiers::default());
+            vcx.run_until_parked();
+            root.read_with(&vcx, |root, _| {
+                let open = root.profile_editor.as_ref().unwrap();
+                assert_eq!(
+                    open.color_picker.as_ref().map(|s| s.target),
+                    Some(Target::Theme(0)),
+                    "clicking primary theme box must open the primary colour picker"
+                );
+            });
+            let popout_box = anchor(&root, &vcx, "profile-editor-colour-popout");
+            assert_eq!(
+                popout_box.left() - gpui::px(1.),
+                primary_box.right() + gpui::px(8.),
+                "theme colour popout must open 8px right of the clicked 32px swatch"
+            );
+
+            // Pick a suggested colour for Primary and verify pending change + live preview.
+            let swatch2 = anchor(&root, &vcx, "colour-suggested-2");
+            vcx.simulate_click(swatch2.center(), gpui::Modifiers::default());
+            vcx.run_until_parked();
+            root.read_with(&vcx, |root, _| {
+                let open = root.profile_editor.as_ref().unwrap();
+                assert_eq!(
+                    open.pending.theme_colors,
+                    Some(Some([SUGGESTED[2], 0x110022]))
+                );
+                assert_eq!(root.profile_editor_theme(), Some([SUGGESTED[2], 0x110022]));
+                assert!(open.has_changes());
+            });
+
+            // 2. Click accent swatch while primary popout is open -> switches to Theme(1) in one click.
+            vcx.simulate_click(secondary_box.center(), gpui::Modifiers::default());
+            vcx.run_until_parked();
+            root.read_with(&vcx, |root, _| {
+                let open = root.profile_editor.as_ref().unwrap();
+                assert_eq!(
+                    open.color_picker.as_ref().map(|s| s.target),
+                    Some(Target::Theme(1)),
+                    "clicking accent theme box must switch to the accent colour picker"
+                );
+            });
+            let swatch4 = anchor(&root, &vcx, "colour-suggested-4");
+            vcx.simulate_click(swatch4.center(), gpui::Modifiers::default());
+            vcx.run_until_parked();
+            root.read_with(&vcx, |root, _| {
+                let open = root.profile_editor.as_ref().unwrap();
+                assert_eq!(
+                    open.pending.theme_colors,
+                    Some(Some([SUGGESTED[2], SUGGESTED[4]]))
+                );
+                let writes = open.pending.writes(&open.saved.equipped);
+                assert_eq!(writes.len(), 1);
+                assert_eq!(writes[0].method, reqwest::Method::PATCH);
+                assert_eq!(writes[0].route, "/users/@me/profile");
+                assert_eq!(
+                    writes[0].body,
+                    serde_json::json!({"theme_colors": [SUGGESTED[2], SUGGESTED[4]]})
+                );
+            });
+
+            // Clicking the active swatch toggles the popout closed.
+            vcx.simulate_click(secondary_box.center(), gpui::Modifiers::default());
+            vcx.run_until_parked();
+            root.read_with(&vcx, |root, _| {
+                assert!(
+                    root.profile_editor.as_ref().unwrap().color_picker.is_none(),
+                    "clicking active theme swatch again must toggle the popout closed"
+                );
+            });
+
+            // 3. Server profile: switch to Guild 100 (inheriting main's saved [0x220044, 0x110022]).
+            root.update(&mut vcx, |root, cx| {
+                root.profile_editor_select_guild(Some(100), cx);
+                let guild_profile = serde_json::json!({
+                    "user_profile": { "theme_colors": [0x220044, 0x110022] },
+                    "guild_member_profile": null
+                });
+                root.profile_editor_apply_profile(&guild_profile, true, cx);
+                cx.notify();
+            });
+            vcx.run_until_parked();
+
+            let srv_primary = anchor(&root, &vcx, "profile-editor-theme-primary");
+            let srv_secondary = anchor(&root, &vcx, "profile-editor-theme-secondary");
+            vcx.simulate_click(srv_primary.center(), gpui::Modifiers::default());
+            vcx.run_until_parked();
+            root.read_with(&vcx, |root, _| {
+                let open = root.profile_editor.as_ref().unwrap();
+                assert_eq!(open.guild, Some(100));
+                assert_eq!(
+                    open.color_picker.as_ref().map(|s| s.target),
+                    Some(Target::Theme(0))
+                );
+            });
+            let swatch3 = anchor(&root, &vcx, "colour-suggested-3");
+            vcx.simulate_click(swatch3.center(), gpui::Modifiers::default());
+            vcx.run_until_parked();
+            vcx.simulate_click(srv_secondary.center(), gpui::Modifiers::default());
+            vcx.run_until_parked();
+            let swatch0 = anchor(&root, &vcx, "colour-suggested-0");
+            vcx.simulate_click(swatch0.center(), gpui::Modifiers::default());
+            vcx.run_until_parked();
+            root.read_with(&vcx, |root, _| {
+                let open = root.profile_editor.as_ref().unwrap();
+                assert_eq!(
+                    open.pending.theme_colors,
+                    Some(Some([SUGGESTED[3], SUGGESTED[0]]))
+                );
+                assert!(open.has_own_theme_colors());
+                let writes = open.pending.writes(&open.saved.equipped);
+                assert_eq!(writes.len(), 1);
+                assert_eq!(writes[0].method, reqwest::Method::PATCH);
+                assert_eq!(writes[0].route, "/guilds/100/profile/@me");
+                assert_eq!(
+                    writes[0].body,
+                    serde_json::json!({"theme_colors": [SUGGESTED[3], SUGGESTED[0]]})
+                );
+            });
+
+            // Server Reset Theme clears the unsaved server override and closes the theme picker.
+            root.update(&mut vcx, |root, cx| {
+                root.profile_editor_drop_theme(cx);
+            });
+            vcx.run_until_parked();
+            root.read_with(&vcx, |root, _| {
+                let open = root.profile_editor.as_ref().unwrap();
+                assert_eq!(open.pending.theme_colors, None);
+                assert!(open.color_picker.is_none());
+                assert_eq!(root.profile_editor_theme(), Some([0x220044, 0x110022]));
+            });
+        });
+    }
+
+    #[cfg(feature = "capture")]
+    #[test]
+    fn profile_theme_swatches_no_nitro_server_locked_and_preview_nitro_edits_trying() {
+        use super::super::colour::{SUGGESTED, Target};
+        with_editor_window(|root, mut vcx| {
+            root.update(&mut vcx, |root, cx| {
+                let ready = serde_json::json!({
+                    "user": {
+                        "id": "42",
+                        "username": "freeuser",
+                        "global_name": "FreeUser",
+                        "premium_type": 0
+                    },
+                    "guilds": [
+                        {
+                            "id": "100",
+                            "name": "Alpha",
+                            "features": [],
+                            "joined_at": "2024-03-10T12:00:00.000000+00:00",
+                            "roles": [{ "id": "100", "name": "@everyone", "color": 0, "position": 0 }],
+                            "members": [
+                                {
+                                    "user": { "id": "42", "username": "freeuser" },
+                                    "roles": [],
+                                    "joined_at": "2024-03-10T12:00:00.000000+00:00"
+                                }
+                            ]
+                        }
+                    ],
+                    "user_settings_proto": ""
+                });
+                root.stores.dispatch("READY", &ready);
+                // Enter Preview Nitro try-it-out mode from the main profile.
+                if let Some(open) = root.profile_editor.as_mut() {
+                    open.mode = super::super::Mode::Nitro;
+                    open.tab = super::super::Tab::Activity;
+                    open.trying.set_preset(0);
+                }
+                cx.notify();
+            });
+            vcx.run_until_parked();
+
+            let anchor = |root: &gpui::Entity<crate::ui::Root>,
+                          vcx: &gpui::VisualTestContext,
+                          key: &str| {
+                root.read_with(vcx, |root, _| {
+                    root.tip_anchors
+                        .borrow()
+                        .get(key)
+                        .copied()
+                        .unwrap_or_else(|| panic!("missing anchor {key}"))
+                })
+            };
+
+            // 1. In Preview Nitro (Mode::Nitro), clicking primary and accent boxes opens the picker and
+            // updates `trying` without creating any saveable pending changes.
+            let try_primary = anchor(&root, &vcx, "profile-editor-theme-primary");
+            let try_secondary = anchor(&root, &vcx, "profile-editor-theme-secondary");
+            vcx.simulate_click(try_primary.center(), gpui::Modifiers::default());
+            vcx.run_until_parked();
+            root.read_with(&vcx, |root, _| {
+                let open = root.profile_editor.as_ref().unwrap();
+                assert_eq!(
+                    open.color_picker.as_ref().map(|s| s.target),
+                    Some(Target::Theme(0))
+                );
+            });
+            let swatch2 = anchor(&root, &vcx, "colour-suggested-2");
+            vcx.simulate_click(swatch2.center(), gpui::Modifiers::default());
+            vcx.run_until_parked();
+            vcx.simulate_click(try_secondary.center(), gpui::Modifiers::default());
+            vcx.run_until_parked();
+            let swatch4 = anchor(&root, &vcx, "colour-suggested-4");
+            vcx.simulate_click(swatch4.center(), gpui::Modifiers::default());
+            vcx.run_until_parked();
+            root.read_with(&vcx, |root, _| {
+                let open = root.profile_editor.as_ref().unwrap();
+                assert_eq!(open.trying.theme_colors(), [SUGGESTED[2], SUGGESTED[4]]);
+                assert_eq!(root.profile_editor_theme(), Some([SUGGESTED[2], SUGGESTED[4]]));
+                assert_eq!(open.pending.theme_colors, None);
+                assert!(!open.has_changes());
+            });
+
+            // 2. On a Server Profile without Nitro, Theme & Banner is locked (module 927071 lC disabled):
+            // clicking the swatches does not open the picker or set pending changes.
+            root.update(&mut vcx, |root, cx| {
+                if let Some(open) = root.profile_editor.as_mut() {
+                    open.mode = super::super::Mode::Main;
+                    open.tab = super::super::Tab::Board;
+                    open.color_picker = None;
+                }
+                root.profile_editor_select_guild(Some(100), cx);
+                cx.notify();
+            });
+            vcx.run_until_parked();
+
+            let locked_primary = anchor(&root, &vcx, "profile-editor-theme-primary");
+            let locked_secondary = anchor(&root, &vcx, "profile-editor-theme-secondary");
+            vcx.simulate_click(locked_primary.center(), gpui::Modifiers::default());
+            vcx.run_until_parked();
+            vcx.simulate_click(locked_secondary.center(), gpui::Modifiers::default());
+            vcx.run_until_parked();
+            root.update(&mut vcx, |root, cx| {
+                // Direct call is also guarded on Mode::Main without Nitro.
+                root.profile_editor_open_theme_color(0, cx);
+                let open = root.profile_editor.as_ref().unwrap();
+                assert!(open.color_picker.is_none());
+                assert_eq!(open.pending.theme_colors, None);
+                assert!(!open.has_changes());
+            });
+        });
+    }
+
+    /// The name field of a server profile (module 957383 `uR`) holds only the server nickname: it starts empty with the
+    /// global name as its preview, and whatever is typed, even the global name, becomes the nickname. Without Change
+    /// Nickname or Manage Nicknames it takes no edits and carries the lock and the helper line.
+    #[cfg(feature = "capture")]
+    #[test]
+    fn a_server_nickname_starts_empty_and_needs_the_nickname_permission() {
+        with_editor_window(|root, mut vcx| {
+            root.update(&mut vcx, |root, cx| {
+                let nickname = dc_state::permissions::CHANGE_NICKNAME.to_string();
+                for (id, everyone) in [("700", nickname.as_str()), ("800", "1024")] {
+                    root.stores.dispatch(
+                        "GUILD_CREATE",
+                        &serde_json::json!({
+                            "id": id, "name": "Server", "owner_id": "1", "channels": [],
+                            "roles": [{"id": id, "name": "@everyone", "position": 0, "permissions": everyone}],
+                            "members": [{"user": {"id": "42", "username": "tester"}, "roles": []}]
+                        }),
+                    );
+                }
+                root.profile_editor_select_guild(Some(700), cx);
+                cx.notify();
+            });
+            vcx.run_until_parked();
+            let name = |root: &gpui::Entity<crate::ui::Root>, vcx: &mut gpui::VisualTestContext| {
+                root.read_with(vcx, |root, cx| {
+                    let open = root.profile_editor.as_ref().unwrap();
+                    (
+                        open.name.read(cx).text().to_owned(),
+                        open.pending.nickname.clone(),
+                    )
+                })
+            };
+            assert_eq!(name(&root, &mut vcx), (String::new(), None));
+            assert!(vcx.debug_bounds("profile-editor-name-lock").is_none());
+            assert!(vcx.debug_bounds("profile-editor-name-helper").is_none());
+
+            let field = vcx
+                .debug_bounds("profile-editor-name-box")
+                .expect("the name field");
+            vcx.simulate_click(field.center(), gpui::Modifiers::default());
+            vcx.run_until_parked();
+            vcx.simulate_input("Tester");
+            vcx.run_until_parked();
+            assert_eq!(
+                name(&root, &mut vcx),
+                ("Tester".to_owned(), Some(Some("Tester".to_owned())))
+            );
+            vcx.update(|window, cx| window.blur(cx));
+
+            root.update(&mut vcx, |root, cx| {
+                root.profile_editor_select_guild(Some(800), cx);
+                cx.notify();
+            });
+            vcx.run_until_parked();
+            assert!(vcx.debug_bounds("profile-editor-name-lock").is_some());
+            assert!(vcx.debug_bounds("profile-editor-name-helper").is_some());
+            let field = vcx
+                .debug_bounds("profile-editor-name-box")
+                .expect("the name field");
+            vcx.simulate_click(field.center(), gpui::Modifiers::default());
+            vcx.run_until_parked();
+            vcx.simulate_input("Nope");
+            vcx.run_until_parked();
+            assert_eq!(name(&root, &mut vcx), (String::new(), None));
+            let focused = vcx.update(|window, cx| {
+                use gpui::Focusable as _;
+                let root = root.read(cx);
+                let open = root.profile_editor.as_ref().unwrap();
+                open.name.read(cx).focus_handle(cx).is_focused(window)
+            });
+            assert!(!focused, "a disabled name field does not take focus");
+        });
+    }
+
+    /// A server whose members were never loaded opens the field empty; the profile reply's member brings the
+    /// nickname into it, so an edit starts from it instead of clearing it.
+    #[cfg(feature = "capture")]
+    #[test]
+    fn the_profile_reply_fills_a_server_nickname_the_editor_did_not_know() {
+        with_editor_window(|root, mut vcx| {
+            root.update(&mut vcx, |root, cx| {
+                let nickname = dc_state::permissions::CHANGE_NICKNAME.to_string();
+                root.stores.dispatch(
+                    "GUILD_CREATE",
+                    &serde_json::json!({
+                        "id": "700", "name": "Server", "owner_id": "1", "channels": [], "members": [],
+                        "roles": [{"id": "700", "name": "@everyone", "position": 0, "permissions": nickname}],
+                    }),
+                );
+                root.profile_editor_select_guild(Some(700), cx);
+                cx.notify();
+            });
+            vcx.run_until_parked();
+            let name = |root: &gpui::Entity<crate::ui::Root>, vcx: &mut gpui::VisualTestContext| {
+                root.read_with(vcx, |root, cx| {
+                    let open = root.profile_editor.as_ref().unwrap();
+                    (
+                        open.name.read(cx).text().to_owned(),
+                        open.pending.nickname.clone(),
+                    )
+                })
+            };
+            assert_eq!(name(&root, &mut vcx), (String::new(), None));
+            root.update(&mut vcx, |root, cx| {
+                let user = serde_json::json!({"id": "42", "username": "tester"});
+                root.profile_editor_apply_profile(
+                    &serde_json::json!({
+                        "user": user,
+                        "guild_member": {"user": user, "nick": "Nick", "roles": []},
+                    }),
+                    false,
+                    cx,
+                );
+            });
+            vcx.run_until_parked();
+            assert_eq!(name(&root, &mut vcx), ("Nick".to_owned(), None));
+        });
+    }
+
+    #[cfg(feature = "capture")]
+    #[test]
+    fn the_decoration_tile_stays_hovered_with_the_pointer_on_its_remove_button() {
+        with_editor_window(|root, mut vcx| {
+            root.update(&mut vcx, |root, cx| {
+                if let Some(me) = root.stores.current_user.as_mut() {
+                    me.avatar_decoration = dc_state::collectibles::AvatarDecoration::from_value(
+                        &serde_json::json!({"asset": "a_test", "sku_id": "1"}),
+                    )
+                    .map(Box::new);
+                }
+                cx.notify();
+            });
+            vcx.run_until_parked();
+            let button = vcx
+                .debug_bounds("profile-editor-decoration-delete-button")
+                .expect("the decoration's remove button is drawn");
+            vcx.simulate_mouse_move(button.center(), None, gpui::Modifiers::none());
+            vcx.run_until_parked();
+            root.read_with(&vcx, |root, _| {
+                assert!(root.avatar_hovered("profile-editor-tile-decoration"));
+            });
+        });
+    }
+
+    #[cfg(feature = "capture")]
+    fn drag_editor_username(
+        root: &gpui::Entity<crate::ui::Root>,
+        user_id: u64,
+        vcx: &mut gpui::VisualTestContext,
+    ) -> (gpui::Bounds<gpui::Pixels>, String) {
+        let bounds = root.read_with(vcx, |root, _| {
+            root.selection
+                .borrow()
+                .drawn_bounds(crate::inline::profile_block(
+                    user_id,
+                    crate::inline::PROFILE_EDITOR,
+                    crate::inline::PROFILE_USERNAME,
+                ))
+                .expect("profile editor username drawn")
+        });
+        let start = gpui::point(bounds.left() + gpui::px(1.), bounds.center().y);
+        let end = gpui::point(bounds.right() - gpui::px(1.), bounds.center().y);
+        vcx.simulate_mouse_move(start, None, gpui::Modifiers::none());
+        vcx.simulate_mouse_down(start, gpui::MouseButton::Left, gpui::Modifiers::none());
+        vcx.simulate_mouse_move(end, Some(gpui::MouseButton::Left), gpui::Modifiers::none());
+        vcx.simulate_mouse_up(end, gpui::MouseButton::Left, gpui::Modifiers::none());
+        vcx.run_until_parked();
+        let selected = root.read_with(vcx, |root, _| root.selected_text());
+        (bounds, selected)
+    }
+
+    #[cfg(feature = "capture")]
+    #[test]
+    fn main_profile_username_can_be_highlighted_copied_and_right_clicked() {
+        with_editor_window(|root, mut vcx| {
+            let (bounds, selected) = drag_editor_username(&root, 42, &mut vcx);
+            assert_eq!(selected, "tester");
+            vcx.simulate_keystrokes("ctrl-c");
+            assert_eq!(
+                vcx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some("tester"),
+                "Ctrl+C must copy the highlighted username from the Main Profile preview"
+            );
+
+            // Right-clicking the highlighted username opens Text Actions with the selection.
+            let at = gpui::point(bounds.left() + gpui::px(6.), bounds.center().y);
+            vcx.simulate_mouse_move(at, None, gpui::Modifiers::none());
+            vcx.simulate_mouse_down(at, gpui::MouseButton::Right, gpui::Modifiers::none());
+            vcx.simulate_mouse_up(at, gpui::MouseButton::Right, gpui::Modifiers::none());
+            vcx.run_until_parked();
+            root.read_with(&vcx, |root, _| {
+                let open = root.context.open.as_ref().expect("text actions menu opened");
+                assert!(matches!(open.target, crate::ui::context_menu::Target::TextSelection));
+                assert_eq!(root.context.text_selection_target.as_deref(), Some("tester"));
+            });
+
+            // Closing the editor clears the selection so stale text cannot be copied afterward.
+            root.update(&mut vcx, |root, cx| root.close_profile_editor(cx));
+            vcx.run_until_parked();
+            root.read_with(&vcx, |root, _| {
+                assert_eq!(root.selected_text(), "");
+                assert!(root.selection.borrow().anchor().is_none());
+            });
+        });
+    }
+
+    #[cfg(feature = "capture")]
+    #[test]
+    fn profile_editor_username_respects_streamer_mode_privacy() {
+        const USER: u64 = 990_042;
+        with_editor_window(|root, mut vcx| {
+            crate::notifications::set_switch("streaming_enable_streamer_mode", true, Some(USER));
+            crate::notifications::set_switch(
+                "streamer_mode_hide_personal_information",
+                true,
+                Some(USER),
+            );
+            root.update(&mut vcx, |root, cx| {
+                root.stores.dispatch(
+                    "READY",
+                    &serde_json::json!({
+                        "user": {
+                            "id": USER.to_string(),
+                            "username": "passive_platypus_28347",
+                            "discriminator": "0",
+                            "global_name": "CC",
+                            "premium_type": 2
+                        },
+                        "guilds": [],
+                        "private_channels": [],
+                        "user_settings_proto": ""
+                    }),
+                );
+                root.open_profile_editor(cx);
+                cx.notify();
+            });
+            vcx.run_until_parked();
+
+            let (_, selected) = drag_editor_username(&root, USER, &mut vcx);
+            assert_eq!(selected, "p\u{2026}");
+            vcx.simulate_keystrokes("ctrl-c");
+            assert_eq!(
+                vcx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some("p\u{2026}"),
+                "Streamer Mode with Hide Personal Information must conceal the copied username"
+            );
+
+            crate::notifications::set_switch("streaming_enable_streamer_mode", false, Some(USER));
+            crate::notifications::set_switch(
+                "streamer_mode_hide_personal_information",
+                false,
+                Some(USER),
+            );
+        });
+    }
+
+    #[cfg(feature = "capture")]
+    #[test]
+    fn profile_editor_username_selection_preserves_editable_fields_and_server_profiles() {
+        with_editor_window(|root, mut vcx| {
+            root.update(&mut vcx, |root, cx| {
+                let nickname = dc_state::permissions::CHANGE_NICKNAME.to_string();
+                root.stores.dispatch(
+                    "GUILD_CREATE",
+                    &serde_json::json!({
+                        "id": "700", "name": "Server", "owner_id": "1", "channels": [],
+                        "members": [{"user": {"id": "42", "username": "tester"}, "nick": "ServerNick", "roles": []}],
+                        "roles": [{"id": "700", "name": "@everyone", "position": 0, "permissions": nickname}],
+                    }),
+                );
+                cx.notify();
+            });
+            vcx.run_until_parked();
+
+            // Focusing an editable field (display name) still edits and copies its own selection.
+            vcx.update(|window, cx| {
+                use gpui::Focusable as _;
+                let name = root.read(cx).profile_editor.as_ref().unwrap().name.clone();
+                let focus = name.read(cx).focus_handle(cx);
+                window.focus(&focus, cx);
+                name.update(cx, |editor, _| {
+                    editor.set_text("EditedName");
+                });
+            });
+            vcx.run_until_parked();
+            vcx.simulate_keystrokes("ctrl-a");
+            vcx.simulate_keystrokes("ctrl-c");
+            assert_eq!(
+                vcx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some("EditedName"),
+                "Ctrl+C in a focused inline field must copy that field's selection"
+            );
+
+            // Committing the inline edit blurs the window; highlighting and copying the username must still work.
+            vcx.simulate_keystrokes("enter");
+            vcx.run_until_parked();
+            let (_, selected) = drag_editor_username(&root, 42, &mut vcx);
+            assert_eq!(selected, "tester");
+            vcx.simulate_keystrokes("ctrl-c");
+            assert_eq!(
+                vcx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some("tester"),
+                "Ctrl+C must still copy the username after an inline editor blurs the window"
+            );
+
+            // Keyboard-focusing bio clears the username selection so bio keeps its own Ctrl+C routing.
+            vcx.update(|window, cx| {
+                use gpui::Focusable as _;
+                let bio = root.read(cx).profile_editor.as_ref().unwrap().bio.clone();
+                let focus = bio.read(cx).focus_handle(cx);
+                window.focus(&focus, cx);
+                bio.update(cx, |editor, _| {
+                    editor.set_text("My bio text");
+                });
+            });
+            vcx.run_until_parked();
+            root.read_with(&vcx, |root, _| {
+                assert_eq!(root.selected_text(), "");
+            });
+            vcx.simulate_keystrokes("ctrl-a");
+            vcx.simulate_keystrokes("ctrl-c");
+            assert_eq!(
+                vcx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some("My bio text"),
+                "focusing bio must clear the preview username selection so Ctrl+C copies bio text"
+            );
+
+            // Dragging the username while bio is focused blurs bio and copies the username.
+            let (_, selected) = drag_editor_username(&root, 42, &mut vcx);
+            assert_eq!(selected, "tester");
+            assert!(
+                !vcx.update(|window, cx| root.read(cx).profile_editor_inline_focused(window, cx)),
+                "dragging the username must blur the previously focused inline editor"
+            );
+            vcx.simulate_keystrokes("ctrl-c");
+            assert_eq!(
+                vcx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some("tester"),
+                "Ctrl+C must copy the username dragged while an inline editor was focused"
+            );
+
+            // Switching to a Server Profile clears the stale selection,
+            // and the Server Profile preview also supports highlighting and copying the username.
+            root.update(&mut vcx, |root, cx| {
+                root.profile_editor_select_guild(Some(700), cx);
+                cx.notify();
+            });
+            vcx.run_until_parked();
+            root.read_with(&vcx, |root, _| {
+                assert_eq!(root.selected_text(), "");
+                let open = root.profile_editor.as_ref().unwrap();
+                assert_eq!(open.guild, Some(700));
+            });
+
+            let (_, server_selected) = drag_editor_username(&root, 42, &mut vcx);
+            assert_eq!(server_selected, "tester");
+            vcx.simulate_keystrokes("ctrl-c");
+            assert_eq!(
+                vcx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some("tester"),
+                "Server Profile preview must also support highlighting and copying own username"
+            );
+        });
     }
 }

@@ -296,6 +296,7 @@ impl Root {
         crate::sounds::prefetch_call_sounds();
         self.open_call(guild, channel);
         super::voice_panel::rtc_debug::on_voice_channel_select(Some(channel), cx);
+        self.voice_channel_selected(channel);
         if let Some(sound) = super::voice_sounds::connect_start_sound(
             self.rtc_join_sounds(),
             self.room(guild, channel),
@@ -305,7 +306,7 @@ impl Root {
         self.send_voice_state(guild, Some(channel));
         self.video_call_started(cx);
         self.sync_ptt_hook();
-        self.vv.invite_dismissed = false;
+        self.vv.invite_suggestions.clear();
         if show {
             self.show_call_channel(guild, channel, cx);
         }
@@ -372,6 +373,7 @@ impl Root {
         let controls = call.controls.rejoin();
         call.controls.disconnect();
         self.speaking.clear();
+        self.vv.invite_suggestions.on_disconnect_for_reconnect();
         let server = self.stores.voice_server.take();
         self.open_call_with(call.guild, call.channel, controls);
         if let Some(restarted) = self.call.as_mut() {
@@ -392,6 +394,7 @@ impl Root {
         }
         self.video_call_started(cx);
         self.sync_ptt_hook();
+        self.sync_qos();
         cx.notify();
     }
 
@@ -544,6 +547,12 @@ impl Root {
             ever_multi: true,
             used_background: false,
         });
+        self.vv.invite_suggestions.on_connected(
+            channel,
+            true,
+            std::time::Instant::now(),
+            super::motion::reduced(),
+        );
     }
 
     /// A guild call opens the voice channel (preserving persisted full-view chat when returning from sidebar);
@@ -631,7 +640,7 @@ impl Root {
 
     /// Ends the call here; `tell` sends the voice state that leaves the channel.
     #[track_caller]
-    fn end_voice(&mut self, tell: bool, cx: &mut Context<Self>) {
+    pub(super) fn end_voice(&mut self, tell: bool, cx: &mut Context<Self>) {
         // Which path ended the call: a stream that dropped with it was otherwise unexplained in the log.
         if self.call.is_some() {
             info!(at = %std::panic::Location::caller(), tell, "voice call ended");
@@ -643,6 +652,9 @@ impl Root {
         self.leave_activity_on_call_end(cx);
         // Out of voice, Voice Activity is allowed again (`wA` with no channel).
         self.vad = super::vad_permission::VadState::default();
+        // Who speaks is known from the voice connection only: the `Disconnected` of the one ending here no longer
+        // reaches `on_voice_event` once the call is gone, so a ring lit at the end would stay on in the channel list.
+        self.speaking.clear();
         let had_call = self.call.is_some();
         if let Some(call) = self.call.take() {
             if call.connected
@@ -658,6 +670,7 @@ impl Root {
             }
             self.voice_call_ended();
         }
+        self.sync_qos();
         self.video_stop_frames();
         self.video_release(cx);
         self.clear_go_live_thumbnails(cx);
@@ -668,6 +681,7 @@ impl Root {
         // The layout chosen in a call is that call's: the next one starts with its chat, its people and the grid.
         self.dmc.no_chat = false;
         self.vv.members_hidden = false;
+        self.vv.invite_suggestions.clear();
         self.call_controls_moved();
         self.vv.focus.tile = None;
         // The popped-out window and what was dragged belong to the call, whether or not the main window draws.
@@ -839,6 +853,12 @@ impl Root {
                     )
                 {
                     crate::sounds::play_event(sound);
+                }
+                if let Some(call) = &self.call
+                    && call.guild != 0
+                {
+                    let ch = call.channel;
+                    self.voice_invite_on_connected(ch, first_connect, cx);
                 }
                 self.voice_connection_started(cx);
                 self.rtc_step();
@@ -1034,6 +1054,7 @@ impl Root {
         if sync_idle {
             self.sync_dm_call_idle_timer(cx);
         }
+        self.sync_qos();
         cx.notify();
     }
 
@@ -1116,6 +1137,7 @@ impl Root {
         call.rtc_state = dc_voice::RtcState::Disconnected;
         self.stores.voice_server = None;
         self.speaking.clear();
+        self.sync_qos();
         cx.notify();
     }
 
@@ -1319,11 +1341,13 @@ impl Root {
                 .cursor_pointer()
                 .hover(|style| style.bg(color("--interactive-background-hover")))
         };
+        let density = self.ui_density();
+        let action_h = density.voice_action_button_height();
         let wide_box = |id: &'static str| {
             div()
                 .id(id)
                 .w_full()
-                .h(px(32.))
+                .h(px(action_h))
                 .rounded(px(8.))
                 .border_1()
                 .border_color(color("--control-secondary-border-default"))
@@ -1336,7 +1360,7 @@ impl Root {
             div()
                 .id(id)
                 .w_full()
-                .h(px(32.))
+                .h(px(action_h))
                 .rounded(px(8.))
                 .border_1()
                 .border_color(gpui::rgba(0x00854520))
@@ -1673,6 +1697,10 @@ impl Root {
         let whos_watching = own_stream
             .as_ref()
             .and_then(|info| self.whos_watching_panel(&info.viewer_ids, cx));
+        // Not in the pinned client: CallTimer (`plugin_hooks/call_timer.rs`). Keep the official
+        // 32px connection row height (`.connection_9U6LUN` in 593586) unless the plugin adds its line.
+        let call_timer = self.call_timer_connection();
+        let has_call_timer = call_timer.is_some();
         Some(
             div()
                 .flex()
@@ -1683,7 +1711,7 @@ impl Root {
                     div()
                         // `wrapper_9U6LUN`: a pixel into the panel's border on the left.
                         .ml(px(-1.))
-                        .p(px(12.))
+                        .p(px(density.panels_padding()))
                         .flex()
                         .flex_col()
                         .gap(px(12.))
@@ -1691,7 +1719,8 @@ impl Root {
                         .border_color(color("--background-mod-subtle"))
                         .child(
                             div()
-                                .h(px(32.))
+                                .when(!has_call_timer, |d| d.h(px(32.)))
+                                .when(has_call_timer, |d| d.min_h(px(32.)))
                                 .flex()
                                 .items_center()
                                 .child(ping)
@@ -1792,7 +1821,7 @@ impl Root {
                                                 }),
                                         )
                                         // Not in the pinned client: CallTimer (`plugin_hooks/call_timer.rs`).
-                                        .children(self.call_timer_connection()),
+                                        .children(call_timer),
                                 )
                                 .child(
                                     div()
@@ -1809,7 +1838,7 @@ impl Root {
                         .children((!stage).then(|| {
                             div()
                                 .flex()
-                                .gap(px(8.))
+                                .gap(px(density.space_xs()))
                                 .child(div().flex_1().child(camera))
                                 .child(div().flex_1().child(screen))
                                 .child(div().flex_1().child(activity))
@@ -1878,7 +1907,9 @@ impl Root {
                             .size(px(24.))
                             .rounded(px(6.))
                             .overflow_hidden()
-                            .children(picture.map(|picture| img(picture).size(px(24.)))),
+                            .children(
+                                picture.map(|picture| img(picture).size(px(24.)).rounded(px(6.))),
+                            ),
                     )
                     .child(
                         div()
@@ -1921,16 +1952,6 @@ impl Root {
             .collect()
     }
 
-    /// Members in a voice channel, under its row: 24px avatar and name. A green ring marks who speaks.
-    pub(super) fn voice_members(
-        &self,
-        guild: Id,
-        channel: Id,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        self.voice_members_filtered(guild, channel, false, false, cx)
-    }
-
     /// The voice user list of module 588224, under the sidebar row or (`popout`) in the call header's Participants
     /// popout (module 195007), where the scroller's own padding replaces the row's indent.
     pub(super) fn voice_members_in(
@@ -1971,6 +1992,7 @@ impl Root {
             .filter(|state| state.suppress || state.request_to_speak_timestamp.is_some())
             .count();
         if audience > 0 {
+            let space_xs = self.ui_density().space_xs();
             let label = stage_listening_label(audience);
             out.push(
                 div()
@@ -1978,10 +2000,10 @@ impl Root {
                         "stage-audience-{channel}"
                     )))
                     .flex_none()
-                    .ml(px(36.))
+                    .ml(px(28. + space_xs))
                     .mr(px(9.))
-                    .pl(px(8.))
-                    .pr(px(8.))
+                    .pl(px(space_xs))
+                    .pr(px(space_xs))
                     .mt(px(4.))
                     .h(px(24.))
                     .flex()
@@ -2215,6 +2237,52 @@ impl Root {
         is_stage: bool,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        let members = self.sorted_voice_members(guild, channel, is_stage);
+        self.voice_member_elements(guild, channel, members, popout, is_stage, cx)
+    }
+
+    /// The sidebar's voice user rows of a voice channel (module 588224), each `VOICE_MEMBER_ROW_H` high. With `near`,
+    /// the span of the channel list to build measured from the first row's top, the rows outside it are left out: an
+    /// empty box of their height stands for those before it and another for those after, as the list does for its far
+    /// channels (`sidebar_window`). Returns the rows and the height of all of them.
+    pub(super) fn voice_member_rows(
+        &self,
+        guild: Id,
+        channel: Id,
+        near: Option<(f32, f32)>,
+        cx: &mut Context<Self>,
+    ) -> (Vec<AnyElement>, f32) {
+        let mut members = self.sorted_voice_members(guild, channel, false);
+        let total = members.len();
+        let (first, last) = near.map_or((0, total), |(from, to)| {
+            voice_member_rows_in(from, to, total)
+        });
+        members.truncate(last);
+        let shown = members.split_off(first);
+        let gap = |rows: usize| {
+            (rows > 0).then(|| {
+                div()
+                    .flex_none()
+                    .h(px(VOICE_MEMBER_ROW_H * rows as f32))
+                    .into_any_element()
+            })
+        };
+        let mut rows = Vec::with_capacity(shown.len() + 2);
+        rows.extend(gap(first));
+        rows.extend(self.voice_member_elements(guild, channel, shown, false, false, cx));
+        rows.extend(gap(total - last));
+        (rows, VOICE_MEMBER_ROW_H * total as f32)
+    }
+
+    fn voice_member_elements(
+        &self,
+        guild: Id,
+        channel: Id,
+        members: Vec<&dc_state::VoiceState>,
+        popout: bool,
+        is_stage: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         const MEMBER_FLAG_IS_GUEST: u64 = 1 << 4;
         const ACTIVITY_FLAG_EMBEDDED: u64 = 1 << 8;
         let prefix = if popout {
@@ -2225,7 +2293,6 @@ impl Root {
         let scope = (guild != 0).then_some(guild);
         let me = self.stores.current_user.as_ref().map(|u| u.id);
         let channel_activities = self.activities.in_channel(channel);
-        let members = self.sorted_voice_members(guild, channel, is_stage);
         members
             .into_iter()
             .map(|state| {
@@ -2482,16 +2549,16 @@ impl Root {
                 }
                 right_icons.extend(buttons_right);
                 let brightens_on_hover = role_look.is_none() && !speaking && !row_selected;
+                let space_xs = self.ui_density().space_xs();
                 div()
                     .id(gpui::SharedString::from(format!("{prefix}-{member}")))
                     .group(row_group.clone())
                     .when_some(drag_payload, |row, drag| {
                         row.on_drag(drag, |drag, _, _, cx| Root::voice_drag_ghost(drag, cx))
                     })
-                    // Official `.list_6Du7S1` (`padding-inline-start: 36px`) + `.content_YUoOxm` (`padding: 4px 8px`,
-                    // `border-radius: var(--radius-sm)` = 8px): avatar starts at 44px directly under channel name,
-                    // hover pill starts at 36px cleanly after the 20px speaker icon.
-                    .ml(px(if popout { 0. } else { 36. }))
+                    // Official `.list_6Du7S1` (`padding-inline-start: calc(28px + var(--space-xs))`) +
+                    // `.content_YUoOxm` (`padding-inline: var(--space-xs)`, `border-radius: var(--radius-sm)` = 8px).
+                    .ml(px(if popout { 0. } else { 28. + space_xs }))
                     .mr(px(if popout { 0. } else { 9. }))
                     .when(self_other_client, |row| row.opacity(0.5))
                     .when(self_connecting, |row| row.opacity(0.6))
@@ -2582,9 +2649,9 @@ impl Root {
                         .inset_0()
                     })
                     .flex_none()
-                    .h(px(32.))
-                    .pl(px(if popout { 0. } else { 8. }))
-                    .pr(px(if popout { 0. } else { 8. }))
+                    .h(px(VOICE_MEMBER_ROW_H))
+                    .pl(px(if popout { 0. } else { space_xs }))
+                    .pr(px(if popout { 0. } else { space_xs }))
                     .flex()
                     .items_center()
                     .gap(px(8.))
@@ -2643,6 +2710,7 @@ impl Root {
                                         "{prefix}-tag-{channel}-{member}"
                                     )))
                                     .flex_none()
+                                    .parity("voice-member-tag")
                                     .ml(px(4.))
                                     .h(px(18.))
                                     .px(px(4.))
@@ -2684,10 +2752,15 @@ impl Root {
                             )
                             .into_any_element(),
                         };
+                        // `.container_kQORUk` (10e6ac2b444f0ee4): one clipped line in which the username
+                        // (`usernameContainer`, `max-width: 100%`) never gives up width to the chiplet after it, so
+                        // a narrow row cuts the name only once the chiplet is already out of view.
                         // Stateful `.id(...)` keeps GPUI's `hover_state.group` cached during `request_layout` so
                         // `text_color` actually transitions to `--interactive-text-hover` when hovered.
                         let name_line = div()
                             .min_w(px(0.))
+                            .overflow_hidden()
+                            .parity("voice-member-name-line")
                             .flex()
                             .items_center()
                             .child(
@@ -2695,7 +2768,9 @@ impl Root {
                                     .id(gpui::SharedString::from(format!(
                                         "{prefix}-name-{channel}-{member}"
                                     )))
-                                    .min_w(px(0.))
+                                    .flex_shrink_0()
+                                    .parity("voice-member-name")
+                                    .max_w_full()
                                     .truncate()
                                     .text_size(px(14.))
                                     .line_height(px(18.))
@@ -2753,6 +2828,17 @@ impl Root {
             })
             .collect()
     }
+}
+
+/// The height of a voice user row (`.content_YUoOxm`).
+pub(super) const VOICE_MEMBER_ROW_H: f32 = 32.;
+
+/// The rows of a list of `total` rows `VOICE_MEMBER_ROW_H` high that meet the span `from..to` (measured from the first
+/// row's top): the first of them and the one after the last.
+pub(super) fn voice_member_rows_in(from: f32, to: f32, total: usize) -> (usize, usize) {
+    let first = (from / VOICE_MEMBER_ROW_H).floor().clamp(0., total as f32) as usize;
+    let last = (to / VOICE_MEMBER_ROW_H).floor() + 1.;
+    (first, last.clamp(first as f32, total as f32) as usize)
 }
 
 fn stage_listening_label(audience: usize) -> String {
@@ -2973,4 +3059,232 @@ fn should_show_speaking_ring(
         return false;
     }
     true
+}
+
+#[cfg(test)]
+mod member_rows_tests {
+    use super::voice_member_rows_in;
+
+    #[test]
+    fn the_rows_built_are_those_that_meet_the_span() {
+        // Rows 0 to 3 meet the first 100px (row 3 covers 96 to 128).
+        assert_eq!(voice_member_rows_in(-100., 100., 300), (0, 4));
+        assert_eq!(voice_member_rows_in(320., 640., 300), (10, 21));
+        // A span past the last row or before the first builds none of them.
+        assert_eq!(voice_member_rows_in(10_000., 20_000., 300), (300, 300));
+        assert_eq!(voice_member_rows_in(-5_000., -4_000., 300), (0, 0));
+        assert_eq!(voice_member_rows_in(0., 50_000., 300), (0, 300));
+        assert_eq!(voice_member_rows_in(0., 100., 0), (0, 0));
+    }
+}
+
+/// A server with a crowded voice channel: its channel list and its call.
+#[cfg(all(test, feature = "capture"))]
+mod crowded_voice_tests {
+    use crate::net::request_channel;
+    use crate::ui::Root;
+    use dc_state::{Id, permissions};
+    use gpui::{Entity, TestAppContext, VisualTestContext};
+    use serde_json::json;
+
+    const ME: Id = 1;
+    const GUILD: Id = 100;
+    const TEXT: Id = 10;
+    const VOICE: Id = 20;
+    const PEOPLE: u64 = 300;
+    const FIRST: Id = 1000;
+
+    fn window_test(test: fn(&mut TestAppContext)) {
+        std::thread::Builder::new()
+            .stack_size(128 << 20)
+            .spawn(move || {
+                let mut app = TestAppContext::single();
+                test(&mut app);
+                app.run_until_parked();
+                app.update(|cx| cx.quit());
+                app.run_until_parked();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn crowded(cx: &mut TestAppContext) -> (Entity<Root>, &mut VisualTestContext) {
+        let (requests, _queue) = request_channel();
+        let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+        let (root, cx) = cx.add_window_view(|_, cx| Root::new(requests, updates, cx));
+        let everyone = (permissions::VIEW_CHANNEL | permissions::CONNECT).to_string();
+        root.update(cx, |root, cx| {
+            root.stores.dispatch(
+                "READY",
+                &json!({
+                    "user": {"id": ME.to_string(), "username": "me"},
+                    "guilds": [{
+                        "id": GUILD.to_string(),
+                        "properties": {"name": "crowd", "owner_id": "2"},
+                        "roles": [{"id": GUILD.to_string(), "name": "@everyone", "permissions": everyone}],
+                        "channels": [
+                            {"id": TEXT.to_string(), "type": 0, "name": "general", "position": 0},
+                            {"id": VOICE.to_string(), "type": 2, "name": "General", "position": 1},
+                        ],
+                    }],
+                    "private_channels": [],
+                }),
+            );
+            for person in 0..PEOPLE {
+                let id = (FIRST + person).to_string();
+                root.stores.dispatch(
+                    "VOICE_STATE_UPDATE",
+                    &json!({
+                        "guild_id": GUILD.to_string(), "channel_id": VOICE.to_string(), "user_id": id,
+                        "session_id": format!("s{person}"), "self_mute": person.is_multiple_of(3),
+                        "member": {"user": {"id": id, "username": format!("p{person:03}")}, "roles": []},
+                    }),
+                );
+            }
+            root.guild = Some(GUILD);
+            root.channel = Some(TEXT);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        (root, cx)
+    }
+
+    /// The voice user rows the last frame built.
+    fn built(root: &Entity<Root>, cx: &mut VisualTestContext) -> Vec<Id> {
+        root.update(cx, |root, cx| {
+            root.tip_anchors.borrow_mut().clear();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        root.read_with(cx, |root, _| {
+            let mut ids: Vec<Id> = root
+                .tip_anchors
+                .borrow()
+                .keys()
+                .filter_map(|key| key.strip_prefix("voice-member-")?.parse().ok())
+                .collect();
+            ids.sort_unstable();
+            ids
+        })
+    }
+
+    /// A 300-person channel builds the rows near the view, not all of them, and the boxes standing for the rest keep
+    /// the list as high as its bookkeeping says.
+    #[test]
+    fn only_the_voice_users_near_the_view_are_built() {
+        window_test(|cx| {
+            let (root, cx) = crowded(cx);
+            // The first frames of a server build every row, until one of them was measured.
+            for _ in 0..3 {
+                root.update(cx, |_, cx| cx.notify());
+                cx.run_until_parked();
+            }
+            let rows = built(&root, cx);
+            assert!(rows.contains(&FIRST), "the first person is in view: {rows:?}");
+            assert!(
+                !rows.contains(&(FIRST + PEOPLE - 1)),
+                "the last of {PEOPLE} people is far below the view"
+            );
+            assert!(
+                !rows.is_empty() && rows.len() < 150,
+                "{} of {PEOPLE} rows built",
+                rows.len()
+            );
+            assert!(
+                !root.read_with(cx, |root, _| root.sidebar_window.get().is_off()),
+                "the list's height follows its bookkeeping"
+            );
+        });
+    }
+
+    /// Leaving voice puts out the speaking rings of the people left in the channel: nothing tells us who speaks
+    /// there once our connection is gone.
+    #[test]
+    fn leaving_voice_puts_out_the_speaking_rings_of_the_channel() {
+        window_test(|cx| {
+            let (root, cx) = crowded(cx);
+            root.update(cx, |root, cx| {
+                root.speaking.insert(FIRST);
+                root.end_voice(true, cx);
+            });
+            assert!(root.read_with(cx, |root, _| root.speaking.is_empty()));
+        });
+    }
+
+    /// In a call of 300 people the grid builds the tiles of the rows that reach into the view, not all 300.
+    #[test]
+    fn only_the_call_tiles_in_view_are_built() {
+        window_test(|cx| {
+            let (root, cx) = crowded(cx);
+            root.update(cx, |root, cx| {
+                root.open_call(GUILD, VOICE);
+                root.channel = Some(VOICE);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let tiles = (FIRST..FIRST + PEOPLE)
+                .filter(|id| {
+                    let selector = Box::leak(format!("vtile-{id}").into_boxed_str());
+                    cx.debug_bounds(selector).is_some()
+                })
+                .count();
+            assert!(tiles > 0 && tiles < 60, "{tiles} of {PEOPLE} tiles built");
+        });
+    }
+
+    /// A camera tile below the view is not drawn, and the wait for its first picture ends with it.
+    #[test]
+    fn the_tiles_out_of_view_stop_waiting_for_a_picture() {
+        window_test(|cx| {
+            let (root, cx) = crowded(cx);
+            let now = std::time::Instant::now();
+            root.update(cx, |root, cx| {
+                for id in FIRST..FIRST + PEOPLE {
+                    root.video_ready.borrow_mut().observe(id, true, now);
+                }
+                root.open_call(GUILD, VOICE);
+                root.channel = Some(VOICE);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let waiting = root.update(cx, |root, _| {
+                let mut ready = root.video_ready.borrow_mut();
+                (FIRST..FIRST + PEOPLE)
+                    .filter(|id| !ready.observe(*id, true, now).1)
+                    .count()
+            });
+            assert_eq!(waiting, 0, "{waiting} of {PEOPLE} still wait");
+        });
+    }
+
+    /// A camera that reached its error and went off loses the error, whether its tile is drawn or not, so turning
+    /// it on again starts a fresh wait.
+    #[test]
+    fn a_camera_turned_off_below_the_view_drops_its_error() {
+        window_test(|cx| {
+            let (root, cx) = crowded(cx);
+            let start = std::time::Instant::now();
+            let late = start + std::time::Duration::from_secs(25);
+            root.update(cx, |root, cx| {
+                let mut ready = root.video_ready.borrow_mut();
+                for id in FIRST..FIRST + PEOPLE {
+                    ready.observe(id, true, start);
+                    assert!(ready.observe(id, true, late).0);
+                }
+                drop(ready);
+                root.open_call(GUILD, VOICE);
+                root.channel = Some(VOICE);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let failed = root.update(cx, |root, _| {
+                let mut ready = root.video_ready.borrow_mut();
+                (FIRST..FIRST + PEOPLE)
+                    .filter(|id| ready.observe(*id, true, late).0)
+                    .count()
+            });
+            assert_eq!(failed, 0, "{failed} of {PEOPLE} cameras that are off still show the error");
+        });
+    }
 }

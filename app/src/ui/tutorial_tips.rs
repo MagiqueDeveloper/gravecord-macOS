@@ -807,7 +807,7 @@ impl Root {
                 first_voice,
                 VOICE_PLACE,
                 if self.voice_row_has_line(channel) {
-                    50.
+                    50. + self.name_line_extra()
                 } else {
                     34. + self.name_line_extra()
                 },

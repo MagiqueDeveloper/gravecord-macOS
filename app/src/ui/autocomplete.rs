@@ -3,15 +3,19 @@
 //! rows and sizes are from `design/dom/channel/autocomplete-*-darker-cozy.json`.
 
 use super::{Root, avatar_source, color, icon, picker, status_dot_sized};
+use crate::editor::Editor;
 use crate::net::Request;
 use dc_state::autocomplete::{self as ac, ChannelHit, Global, HitKind, Kind, Trigger};
 use dc_state::{Channel, Id, User, permissions};
 use dc_tokens::emoji_data::EMOJIS;
 use gpui::{
-    AnyElement, Context, FontWeight, IntoElement, MouseButton, ScrollHandle, Window, div, img,
-    prelude::*, px, relative,
+    AnyElement, App, Bounds, Context, Element, Entity, EntityId, Focusable, FontWeight,
+    GlobalElementId, InspectorElementId, IntoElement, LayoutId, MouseButton, Pixels, Point,
+    ScrollHandle, Size, Window, canvas, deferred, div, img, point, prelude::*, px, relative,
 };
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 /// `useRequestMembers`: the wait before asking the gateway, and how long an answer stays good.
@@ -19,6 +23,84 @@ const REQUEST_DELAY: Duration = Duration::from_millis(200);
 const REQUEST_TTL: Duration = Duration::from_secs(60);
 /// Emoji the list shows at most (`MAX_EMOJI_RESULTS` when stickers are off).
 const EMOJI_LIMIT: usize = 50;
+/// `spacing: 8` of `ReferencePositionLayer` in module 133746 (`alwaysUseLayer: true`).
+const POPOUT_GAP: f32 = 8.;
+/// Margin kept inside the window when nudging or flipping (`nudgeAlignIntoViewport`, module 133746).
+const POPOUT_MARGIN: f32 = 8.;
+/// `.autocompletePopout_rg6La1` (`116815.74cb4903a839930c.css`, module 940169): `min-width: 430px; max-width: 800px`.
+const POPOUT_MIN_WIDTH: f32 = 430.;
+const POPOUT_MAX_WIDTH: f32 = 800.;
+/// `small: true` on `oU.EDIT` (module 355622): `ei = W.autocomplete?.small ? 200 : ...` (module 133746).
+const POPOUT_SMALL_MAX_HEIGHT: f32 = 200.;
+
+/// Which text field an autocomplete list belongs to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Owner {
+    Composer,
+    /// Inline message edit box (main chat, thread side panel, or popped-out call chat).
+    Edit {
+        message: Id,
+        channel: Option<Id>,
+        editor: Entity<Editor>,
+    },
+    /// Inbox scheduled-message inline edit box (`EditBox::Scheduled`, `91624.Nr` / `oU.EDIT` in module 713024).
+    Scheduled {
+        id: Id,
+        channel: Option<Id>,
+        editor: Entity<Editor>,
+    },
+}
+
+impl Owner {
+    pub(super) fn is_composer(&self) -> bool {
+        matches!(self, Self::Composer)
+    }
+
+    pub(super) fn is_edit(&self) -> bool {
+        matches!(self, Self::Edit { .. })
+    }
+
+    pub(super) fn is_scheduled(&self) -> bool {
+        matches!(self, Self::Scheduled { .. })
+    }
+
+    fn matches_editor(&self, editor: &Entity<Editor>) -> bool {
+        match self {
+            Self::Composer => false,
+            Self::Edit { editor: own, .. } | Self::Scheduled { editor: own, .. } => own == editor,
+        }
+    }
+
+    fn editor(&self, root: &Root) -> Entity<Editor> {
+        match self {
+            Self::Composer => root.composer.clone(),
+            Self::Edit { editor, .. } | Self::Scheduled { editor, .. } => editor.clone(),
+        }
+    }
+
+    fn entity_id(&self, root: &Root) -> EntityId {
+        match self {
+            Self::Composer => root.composer.entity_id(),
+            Self::Edit { editor, .. } | Self::Scheduled { editor, .. } => editor.entity_id(),
+        }
+    }
+
+    fn channel(&self, root: &Root) -> Option<Id> {
+        match self {
+            Self::Composer => root.channel,
+            Self::Edit { channel, .. } | Self::Scheduled { channel, .. } => *channel,
+        }
+    }
+
+    fn guild(&self, root: &Root) -> Option<Id> {
+        match self {
+            Self::Composer => root.guild,
+            Self::Edit { channel, .. } | Self::Scheduled { channel, .. } => {
+                channel.and_then(|id| root.guild_of_channel(id))
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(super) enum Entry {
@@ -65,6 +147,7 @@ impl Entry {
 }
 
 pub(super) struct Open {
+    pub owner: Owner,
     pub trigger: Trigger,
     pub entries: Vec<Entry>,
     pub selected: usize,
@@ -74,10 +157,12 @@ pub(super) struct Open {
 #[derive(Default)]
 pub(super) struct State {
     pub open: Option<Open>,
-    /// Escape hides the list until the text changes: the text it was hidden at.
-    pub(super) hidden: Option<String>,
-    /// The text and caret the list was last built for.
-    signature: Option<(String, usize)>,
+    /// The field that last drove autocomplete (so `GUILD_MEMBERS_CHUNK` refreshes the owner, not always the composer).
+    owner: Option<Owner>,
+    /// Escape hides the list until the text changes: the field and text it was hidden at.
+    pub(super) hidden: Option<(EntityId, String)>,
+    /// The field, text and caret the list was last built for.
+    signature: Option<(EntityId, String, usize)>,
     /// `guild:query` (or `ids:...`) to when op 8 was asked, so a repeat inside a minute is skipped.
     searches: HashMap<String, Instant>,
     scheduled: Option<String>,
@@ -187,18 +272,70 @@ fn lines(open: &Open) -> Vec<Line> {
 }
 
 impl Root {
-    /// Rebuilds the list for the word before the caret. Called whenever the composer changes.
+    /// Rebuilds the list for the word before the caret. Called from the composer's observer (`force == false`) and
+    /// after `GUILD_MEMBERS_CHUNK` (`force == true`, where it refreshes whichever field owns the list).
     pub(super) fn refresh_autocomplete(&mut self, force: bool, cx: &mut Context<Self>) {
+        let owner = if force {
+            self.active_autocomplete_owner()
+        } else {
+            Owner::Composer
+        };
+        self.refresh_autocomplete_for(owner, force, cx);
+    }
+
+    /// Which field owns autocomplete right now, if its editor is still open; else the composer.
+    fn active_autocomplete_owner(&self) -> Owner {
+        let candidate = self
+            .autocomplete
+            .open
+            .as_ref()
+            .map(|open| &open.owner)
+            .or(self.autocomplete.owner.as_ref());
+        match candidate {
+            Some(owner @ Owner::Edit { message, editor, .. })
+                if self
+                    .editing
+                    .as_ref()
+                    .is_some_and(|(id, current)| id == message && current == editor) =>
+            {
+                owner.clone()
+            }
+            Some(owner @ Owner::Scheduled { id, editor, .. })
+                if self
+                    .schedule
+                    .edit
+                    .as_ref()
+                    .is_some_and(|edit| edit.id == *id && &edit.field == editor && !edit.saving) =>
+            {
+                owner.clone()
+            }
+            _ => Owner::Composer,
+        }
+    }
+
+    /// Rebuilds the list for the word before the caret in `owner` (the composer or an edit box).
+    pub(super) fn refresh_autocomplete_for(
+        &mut self,
+        owner: Owner,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
         if force {
             // A forced refresh follows new members (`GUILD_MEMBERS_CHUNK`), applied before the data revision moves.
             *self.autocomplete.candidates.borrow_mut() = None;
         }
+        let editor = owner.editor(self);
+        let editor_id = editor.entity_id();
         let (text, caret) = {
-            let composer = self.composer.read(cx);
-            (composer.text().to_owned(), composer.collapsed_caret())
+            let field = editor.read(cx);
+            (field.text().to_owned(), field.collapsed_caret())
         };
+        let guild_id = owner.guild(self);
+        let channel_id = owner.channel(self);
         // The sticker rows need the pack list, which is otherwise fetched when the picker's tab opens.
-        if self.pref_on("chat_stickers_autocomplete", false)
+        // Module 355622 `oU.EDIT` has no stickers.
+        if owner.is_composer()
+            && self.pref_on("chat_stickers_autocomplete", false)
             && !self.stores.stickers.has_loaded_packs()
             && self.requested.insert(super::stickers::PACKS_KEY.to_owned())
         {
@@ -207,77 +344,106 @@ impl Root {
                 route: super::stickers::PACKS_ROUTE.to_owned(),
             });
         }
-        let signature = caret.map(|caret| (text.clone(), caret));
+        let signature = caret.map(|caret| (editor_id, text.clone(), caret));
         if !force && signature == self.autocomplete.signature {
             return;
         }
         self.autocomplete.signature = signature;
-        if self.slash_convert(&text, cx) {
-            return;
+        self.autocomplete.owner = Some(owner.clone());
+        if owner.is_composer() {
+            if self.slash_convert(&text, cx) {
+                return;
+            }
+            if self.slash.pending.is_some() {
+                self.request_slash_autocomplete(cx);
+            }
         }
-        if self.slash.pending.is_some() {
-            self.request_slash_autocomplete(cx);
-        }
-        if self.autocomplete.hidden.as_ref() != Some(&text) {
+        if self
+            .autocomplete
+            .hidden
+            .as_ref()
+            .is_none_or(|(hidden_id, hidden_text)| *hidden_id != editor_id || *hidden_text != text)
+        {
             self.autocomplete.hidden = None;
         }
         let trigger = match (caret, &self.autocomplete.hidden) {
-            (Some(caret), None) => ac::detect(&text, caret, self.guild.is_none())
-                // Not in the pinned client: BetterPlusReacts (`plugin_hooks/better_plus_reacts.rs`).
-                .or_else(|| super::plugin_hooks::better_plus_reacts_trigger(&text, caret)),
+            (Some(caret), None) if owner.is_composer() => {
+                ac::detect(&text, caret, guild_id.is_none())
+                    // Not in the pinned client: BetterPlusReacts (`plugin_hooks/better_plus_reacts.rs`).
+                    .or_else(|| super::plugin_hooks::better_plus_reacts_trigger(&text, caret))
+            }
+            (Some(caret), None) => ac::detect(&text, caret, guild_id.is_none())
+                // Module 355622 `oU.EDIT`: no `commands`, no `autocomplete.addReactionShortcut`.
+                .filter(|trigger| !matches!(trigger.kind, Kind::Command | Kind::Reaction)),
             _ => None,
         };
-        // `/` has its own list, with its own rail and rows.
-        let slash_query = trigger
-            .as_ref()
-            .filter(|trigger| trigger.kind == Kind::Command)
-            .map(|trigger| trigger.query.clone());
-        let trigger = trigger.filter(|trigger| trigger.kind != Kind::Command);
-        self.refresh_slash(slash_query.as_deref(), cx);
+        let trigger = if owner.is_composer() {
+            // `/` has its own list, with its own rail and rows.
+            let slash_query = trigger
+                .as_ref()
+                .filter(|trigger| trigger.kind == Kind::Command)
+                .map(|_| text[1..].to_lowercase());
+            self.refresh_slash(slash_query.as_deref(), cx);
+            trigger.filter(|trigger| trigger.kind != Kind::Command)
+        } else {
+            trigger
+        };
         let previous = self.autocomplete.open.take();
+        let prev_owner = previous.as_ref().map(|open| open.owner.clone());
         self.autocomplete.query = trigger
             .as_ref()
             .filter(|trigger| trigger.kind == Kind::Mention)
             .map(|trigger| trigger.query.clone());
         let Some(trigger) = trigger else {
-            if previous.is_some() {
-                self.redraw_composer(cx);
+            if let Some(prev_owner) = prev_owner {
+                self.redraw_autocomplete_owner(&prev_owner, cx);
             }
             return;
         };
         let entries = match trigger.kind {
-            Kind::Mention => self.mention_entries(&trigger.query),
-            Kind::Channel => self.channel_entries(&trigger.query, false),
-            Kind::VoiceChannel => self.channel_entries(&trigger.query, true),
-            Kind::Emoji => self.emoji_entries(&trigger.query, true),
-            Kind::Reaction => self.reaction_entries(&trigger.query),
-            Kind::Command => Vec::new(),
+            Kind::Mention => self.mention_entries_for(guild_id, channel_id, &trigger.query),
+            Kind::Channel => self.channel_entries_for(guild_id, &trigger.query, false),
+            Kind::VoiceChannel => self.channel_entries_for(guild_id, &trigger.query, true),
+            Kind::Emoji => {
+                self.emoji_entries_for(guild_id, channel_id, &trigger.query, owner.is_composer())
+            }
+            Kind::Reaction if owner.is_composer() => {
+                self.reaction_entries_for(guild_id, channel_id, &trigger.query)
+            }
+            Kind::Reaction | Kind::Command => Vec::new(),
         };
         self.request_autocomplete_images(&entries);
         if trigger.kind == Kind::Mention {
-            self.schedule_member_search(&trigger.query, cx);
+            self.schedule_member_search_for(guild_id, channel_id, &trigger.query, cx);
         }
         if entries.is_empty() {
-            if previous.is_some() {
-                self.redraw_composer(cx);
+            if let Some(prev_owner) = prev_owner {
+                self.redraw_autocomplete_owner(&prev_owner, cx);
             }
             return;
         }
         let (selected, scroll) = match previous {
             Some(open)
-                if open.trigger.kind == trigger.kind && open.trigger.query == trigger.query =>
+                if open.owner == owner
+                    && open.trigger.kind == trigger.kind
+                    && open.trigger.query == trigger.query =>
             {
                 (open.selected.min(entries.len() - 1), open.scroll)
             }
             _ => (0, ScrollHandle::new()),
         };
+        let redraw_prev = prev_owner.filter(|prev| *prev != owner);
         self.autocomplete.open = Some(Open {
+            owner: owner.clone(),
             trigger,
             entries,
             selected,
             scroll,
         });
-        self.redraw_composer(cx);
+        if let Some(prev) = redraw_prev {
+            self.redraw_autocomplete_owner(&prev, cx);
+        }
+        self.redraw_autocomplete_owner(&owner, cx);
     }
 
     /// Redraws the composer, where the suggestion lists are drawn, and only what contains it. A notify of the main
@@ -286,13 +452,107 @@ impl Root {
         super::regions::wake_views(cx, &[self.composer.entity_id()]);
     }
 
+    /// Redraws only the region or view that holds `owner`'s text field, leaving sibling regions cached.
+    fn redraw_autocomplete_owner(&self, owner: &Owner, cx: &mut Context<Self>) {
+        super::regions::wake_views(cx, &[owner.entity_id(self)]);
+    }
+
+    /// Clears all open autocomplete state (without waking a view; callers already redrawing use this).
+    pub(super) fn clear_autocomplete_state(&mut self) {
+        self.autocomplete.open = None;
+        self.autocomplete.owner = None;
+        self.autocomplete.hidden = None;
+        self.autocomplete.signature = None;
+        self.autocomplete.query = None;
+    }
+
+    /// Closes autocomplete if it belongs to a chat message edit box (`Owner::Edit`).
+    pub(super) fn clear_edit_autocomplete(&mut self) {
+        let owned = self
+            .autocomplete
+            .open
+            .as_ref()
+            .is_some_and(|open| open.owner.is_edit())
+            || self
+                .autocomplete
+                .owner
+                .as_ref()
+                .is_some_and(Owner::is_edit);
+        if owned {
+            self.clear_autocomplete_state();
+        }
+    }
+
+    /// Closes autocomplete if it belongs to a scheduled message edit box (`Owner::Scheduled`).
+    pub(super) fn clear_scheduled_autocomplete(&mut self) {
+        let owned = self
+            .autocomplete
+            .open
+            .as_ref()
+            .is_some_and(|open| open.owner.is_scheduled())
+            || self
+                .autocomplete
+                .owner
+                .as_ref()
+                .is_some_and(Owner::is_scheduled);
+        if owned {
+            self.clear_autocomplete_state();
+        }
+    }
+
+    /// Closes autocomplete when `editor` loses focus (module 31498 `shouldShow`: requires `focused`).
+    pub(super) fn close_autocomplete_for_editor(
+        &mut self,
+        editor: &Entity<Editor>,
+        cx: &mut Context<Self>,
+    ) {
+        let was_open = self
+            .autocomplete
+            .open
+            .as_ref()
+            .is_some_and(|open| open.owner.matches_editor(editor));
+        let was_owner = self
+            .autocomplete
+            .owner
+            .as_ref()
+            .is_some_and(|owner| owner.matches_editor(editor));
+        if was_open || was_owner {
+            self.clear_autocomplete_state();
+            if was_open {
+                super::regions::wake_views(cx, &[editor.entity_id()]);
+            }
+        }
+    }
+
+    /// Closes any non-composer autocomplete when focus moves back to the composer.
+    pub(super) fn close_stale_edit_autocomplete_on_composer_focus(&mut self, cx: &mut Context<Self>) {
+        if let Some(open) = self.autocomplete.open.as_ref()
+            && !open.owner.is_composer()
+        {
+            let owner = open.owner.clone();
+            self.clear_autocomplete_state();
+            self.redraw_autocomplete_owner(&owner, cx);
+        }
+    }
+
     /// The channel `@` and `#` are about: the current one, or a thread's parent.
     pub(super) fn autocomplete_channel(&self) -> Option<Channel> {
-        if let Some(channel) = self.current_channel() {
+        self.autocomplete_channel_for(self.guild, self.channel)
+    }
+
+    /// The channel `@` and `#` are about for `(guild_id, channel_id)`: the channel itself, or a thread's parent.
+    fn autocomplete_channel_for(
+        &self,
+        guild_id: Option<Id>,
+        channel_id: Option<Id>,
+    ) -> Option<Channel> {
+        let channel_id = channel_id?;
+        let guild = guild_id.and_then(|id| self.stores.guild(id))?;
+        if let Some(channel) = guild.channels.iter().find(|c| c.id == channel_id) {
             return Some(channel.clone());
         }
-        let thread = self.current_thread()?;
-        self.current_guild()?
+        let thread = guild.threads.iter().find(|t| t.id == channel_id)?;
+        guild
             .channels
             .iter()
             .find(|channel| channel.id == thread.parent_id)
@@ -303,29 +563,35 @@ impl Root {
     /// the guild, the channel or the plugin settings: copying every member on each keystroke stalled typing in
     /// large servers.
     pub(super) fn mention_candidates(&self) -> Candidates {
+        self.mention_candidates_for(self.guild, self.channel)
+    }
+
+    fn mention_candidates_for(&self, guild_id: Option<Id>, channel_id: Option<Id>) -> Candidates {
         let scope = super::plugin_hooks::universal_mention::scope();
         let key = CandidatesKey {
             revision: self.data_revision,
             plugins: crate::plugins::revision(),
             scope,
-            guild: self.guild,
-            channel: self.channel,
+            guild: guild_id,
+            channel: channel_id,
         };
         if let Some(list) = cached_candidates(&self.autocomplete.candidates, key) {
             return list;
         }
-        let list = Candidates::new(self.build_mention_candidates(scope));
+        let list = Candidates::new(self.build_mention_candidates_for(guild_id, channel_id, scope));
         *self.autocomplete.candidates.borrow_mut() = Some((key, list.clone()));
         list
     }
 
-    fn build_mention_candidates(
+    fn build_mention_candidates_for(
         &self,
+        guild_id: Option<Id>,
+        channel_id: Option<Id>,
         scope: super::plugin_hooks::universal_mention::MentionScope,
     ) -> Vec<(User, Option<String>)> {
         let mut out: Vec<(User, Option<String>)> = Vec::new();
-        if let Some(guild) = self.current_guild() {
-            let channel = self.autocomplete_channel();
+        if let Some(guild) = guild_id.and_then(|id| self.stores.guild(id)) {
+            let channel = self.autocomplete_channel_for(guild_id, channel_id);
             for member in self.stores.members.of(guild.id) {
                 if member.pending && !scope.bypass_channel_access {
                     continue;
@@ -338,7 +604,12 @@ impl Root {
                 }
                 out.push((member.user.clone(), member.nick.clone()));
             }
-        } else if let Some(dm) = self.current_dm() {
+        } else if let Some(dm) = channel_id.and_then(|id| {
+            self.stores
+                .private_channels
+                .iter()
+                .find(|dm| dm.id == id)
+        }) {
             // `queryChannelUsers` in a DM or group DM: each recipient is ranked by the friend nickname given to
             // them (`RelationshipStore.getNickname`) as well as by their own names.
             for id in &dm.recipients {
@@ -361,14 +632,18 @@ impl Root {
         out
     }
 
-    fn mention_entries(&self, query: &str) -> Vec<Entry> {
-        let candidates = self.mention_candidates();
+    fn mention_entries_for(
+        &self,
+        guild_id: Option<Id>,
+        channel_id: Option<Id>,
+        query: &str,
+    ) -> Vec<Entry> {
+        let guild = guild_id.and_then(|id| self.stores.guild(id));
+        let candidates = self.mention_candidates_for(guild_id, channel_id);
         let users: Vec<usize> = if query.is_empty() {
             // `getRecentlyTalkedUsers`: authors of the channel's messages, newest first.
             let mut picked: Vec<usize> = Vec::new();
-            if let Some(messages) = self
-                .channel
-                .and_then(|channel| self.stores.messages.get(&channel))
+            if let Some(messages) = channel_id.and_then(|channel| self.stores.messages.get(&channel))
             {
                 for message in messages.iter().rev() {
                     if picked.len() >= ac::LIMIT {
@@ -398,38 +673,37 @@ impl Root {
                 .collect()
         };
         let everyone = self
-            .autocomplete_channel()
+            .autocomplete_channel_for(guild_id, channel_id)
             .is_some_and(|channel| self.can_in_channel(&channel, ac::MENTION_EVERYONE));
         let rules = ac::MentionRules {
             everyone,
-            private: self.guild.is_none(),
+            private: guild_id.is_none(),
         };
-        let found = ac::mention_results(query, users, self.current_guild(), rules);
+        let found = ac::mention_results(query, users, guild, rules);
         let mut entries = Vec::new();
         for index in found.users {
             let (user, nick) = &candidates[index];
             let name = self
                 .smyn_first_name(
                     user,
-                    self.guild,
+                    guild_id,
                     super::plugin_hooks::show_me_your_name::Place::SearchAutocomplete,
                 )
                 .unwrap_or_else(|| {
                     // In a server the candidate's name is the server nickname; in a DM it is already the friend
                     // nickname, and the row looks the friend nickname up for anyone else the list holds.
-                    let (server_nick, friend_nick) = match self.guild {
+                    let (server_nick, friend_nick) = match guild_id {
                         Some(_) => (nick.as_deref(), None),
                         None => (None, nick.as_deref().or(self.nickname_for(user.id))),
                     };
-                    ac::user_row_name(user, server_nick, friend_nick, self.guild.is_some())
+                    ac::user_row_name(user, server_nick, friend_nick, guild_id.is_some())
                 });
             entries.push(Entry::User {
                 user: user.clone(),
                 name,
             });
         }
-        let roles: Vec<Entry> = self
-            .current_guild()
+        let roles: Vec<Entry> = guild
             .map(|guild| {
                 found
                     .roles
@@ -460,8 +734,8 @@ impl Root {
         entries
     }
 
-    fn channel_entries(&self, query: &str, voice: bool) -> Vec<Entry> {
-        let Some(guild) = self.current_guild() else {
+    fn channel_entries_for(&self, guild_id: Option<Id>, query: &str, voice: bool) -> Vec<Entry> {
+        let Some(guild) = guild_id.and_then(|id| self.stores.guild(id)) else {
             return Vec::new();
         };
         let hits = ac::channel_results(
@@ -487,19 +761,30 @@ impl Root {
     /// `REACTIONS` of module 496533: with `addReactionShortcut` (the chat input), and Add Reactions here or a DM, the
     /// emoji for the query (`queryEmojiResults` with the reaction intention, at most 50, no stickers); an empty query
     /// finds none.
-    fn reaction_entries(&self, query: &str) -> Vec<Entry> {
-        let allowed = self.guild.is_none()
+    fn reaction_entries_for(
+        &self,
+        guild_id: Option<Id>,
+        channel_id: Option<Id>,
+        query: &str,
+    ) -> Vec<Entry> {
+        let allowed = guild_id.is_none()
             || self
-                .autocomplete_channel()
+                .autocomplete_channel_for(guild_id, channel_id)
                 .as_ref()
                 .is_some_and(|channel| self.can_in_channel(channel, permissions::ADD_REACTIONS));
         if !allowed || query.is_empty() {
             return Vec::new();
         }
-        self.emoji_entries(query, false)
+        self.emoji_entries_for(guild_id, channel_id, query, false)
     }
 
-    fn emoji_entries(&self, query: &str, stickers: bool) -> Vec<Entry> {
+    fn emoji_entries_for(
+        &self,
+        guild_id: Option<Id>,
+        channel_id: Option<Id>,
+        query: &str,
+        stickers: bool,
+    ) -> Vec<Entry> {
         let now = picker::now_ms();
         let scores = self.emoji_frecency().scores(now);
         let tone = self.skin_tone();
@@ -537,9 +822,9 @@ impl Root {
         }
         // Custom emoji: this server's, and every other server's with Nitro + USE_EXTERNAL_EMOJIS.
         let tier = self.account_premium();
-        let channel_allows_external = self.guild.is_none()
+        let channel_allows_external = guild_id.is_none()
             || self
-                .autocomplete_channel()
+                .autocomplete_channel_for(guild_id, channel_id)
                 .as_ref()
                 .is_none_or(|ch| self.can_in_channel(ch, permissions::USE_EXTERNAL_EMOJIS));
         // FakeNitro's emoji bypass lets the `CHAT` intention past the external, premium and animated checks of
@@ -549,11 +834,11 @@ impl Root {
             || (tier.has(dc_state::premium::Feature::EmojisEverywhere) && channel_allows_external);
         let can_animated = fake_nitro || tier.has(dc_state::premium::Feature::AnimatedEmojis);
         for guild in &self.stores.guilds {
-            if Some(guild.id) != self.guild && !can_external {
+            if Some(guild.id) != guild_id && !can_external {
                 continue;
             }
             // Not in the pinned client: NoServerEmojis' `shouldSkip` (`plugin_hooks.rs`).
-            if super::plugin_hooks::no_server_emojis_skip(guild.id, self.guild) {
+            if super::plugin_hooks::no_server_emojis_skip(guild.id, guild_id) {
                 continue;
             }
             for emoji in guild.emojis.iter().filter(|emoji| emoji.available) {
@@ -716,17 +1001,23 @@ impl Root {
     /// `useRequestMembers`: a query the loaded members may not cover goes to the gateway after 200 ms, once a minute
     /// per query; an empty query asks for the people who wrote in the channel instead. Answers arrive as
     /// `GUILD_MEMBERS_CHUNK` and refresh the list.
-    fn schedule_member_search(&mut self, query: &str, cx: &mut Context<Self>) {
-        let Some(guild) = self.guild else {
+    fn schedule_member_search_for(
+        &mut self,
+        guild_id: Option<Id>,
+        channel_id: Option<Id>,
+        query: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(guild) = guild_id else {
             return;
         };
         let (key, user_ids) = if query.is_empty() {
-            let ids = self.unknown_authors(guild);
+            let ids = self.unknown_authors_in(guild, channel_id);
             if ids.is_empty() {
                 return;
             }
             (
-                format!("{guild}:ids:{}", self.channel.unwrap_or_default()),
+                format!("{guild}:ids:{}", channel_id.unwrap_or_default()),
                 ids,
             )
         } else {
@@ -762,11 +1053,10 @@ impl Root {
         .detach();
     }
 
-    /// Authors of the channel's loaded messages whose member this session has not seen.
-    fn unknown_authors(&self, guild: Id) -> Vec<u64> {
+    /// Authors of `channel_id`'s loaded messages whose member this session has not seen.
+    fn unknown_authors_in(&self, guild: Id, channel_id: Option<Id>) -> Vec<u64> {
         let mut ids: Vec<u64> = Vec::new();
-        for message in self
-            .channel
+        for message in channel_id
             .and_then(|channel| self.stores.messages.get(&channel))
             .into_iter()
             .flatten()
@@ -781,39 +1071,54 @@ impl Root {
         ids
     }
 
-    /// Up, Down, Tab, Enter and Escape while the list is open. True when the key was used.
+    /// Up, Down, Tab, Enter and Escape while the list is open for the focused field. True when the key was used.
     pub(super) fn autocomplete_key(
         &mut self,
         keys: &gpui::Keystroke,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(open) = self.autocomplete.open.as_mut() else {
+        let Some((owner, count, selected)) = self
+            .autocomplete
+            .open
+            .as_ref()
+            .map(|open| (open.owner.clone(), open.entries.len(), open.selected))
+        else {
             return false;
         };
+        if owner.is_composer() && self.composer_disabled() {
+            return false;
+        }
+        let editor = owner.editor(self);
+        if !editor.read(cx).focus_handle(cx).is_focused(window) {
+            return false;
+        }
         let plain = !(keys.modifiers.control || keys.modifiers.alt || keys.modifiers.platform);
-        let count = open.entries.len();
         match keys.key.as_str() {
             "up" if plain && !keys.modifiers.shift => {
-                open.selected = (open.selected + count - 1) % count;
+                if let Some(open) = self.autocomplete.open.as_mut() {
+                    open.selected = (open.selected + count - 1) % count;
+                }
                 self.scroll_autocomplete_to_selection();
             }
             "down" if plain && !keys.modifiers.shift => {
-                open.selected = (open.selected + 1) % count;
+                if let Some(open) = self.autocomplete.open.as_mut() {
+                    open.selected = (open.selected + 1) % count;
+                }
                 self.scroll_autocomplete_to_selection();
             }
             "tab" | "enter" if plain && !keys.modifiers.shift => {
-                let selected = open.selected;
                 self.accept_autocomplete(selected, window, cx);
                 return true;
             }
             "escape" if plain => {
-                self.autocomplete.hidden = Some(self.composer.read(cx).text().to_owned());
+                let text = editor.read(cx).text().to_owned();
+                self.autocomplete.hidden = Some((editor.entity_id(), text));
                 self.autocomplete.open = None;
             }
             _ => return false,
         }
-        cx.notify();
+        self.redraw_autocomplete_owner(&owner, cx);
         true
     }
 
@@ -829,7 +1134,7 @@ impl Root {
         }
     }
 
-    /// Puts the row's markup where the word was, with a space after it, and keeps typing in the composer.
+    /// Puts the row's markup where the word was, with a space after it, and keeps typing in the owning field.
     pub(super) fn accept_autocomplete(
         &mut self,
         index: usize,
@@ -842,7 +1147,11 @@ impl Root {
         let Some(entry) = open.entries.get(index) else {
             return;
         };
-        if let Entry::Sticker { sticker, .. } = entry {
+        let owner = open.owner;
+        let editor = owner.editor(self);
+        if owner.is_composer()
+            && let Entry::Sticker { sticker, .. } = entry
+        {
             // `sendSticker` after `insertText("")`: the typed `:word` goes, the sticker is sent or staged.
             let id = sticker.id;
             let Trigger { start, end, .. } = open.trigger;
@@ -850,13 +1159,14 @@ impl Root {
                 composer.replace_range(start..end, "", cx);
             });
             self.choose_sticker(id, false, cx);
-            let focus = gpui::Focusable::focus_handle(self.composer.read(cx), cx);
+            let focus = self.composer.read(cx).focus_handle(cx);
             window.focus(&focus, cx);
             cx.notify();
             return;
         }
         // `REACTIONS.onSelect`: `sendMessage("+:name:")`, which the send path's reaction rule takes.
-        if open.trigger.kind == Kind::Reaction
+        if owner.is_composer()
+            && open.trigger.kind == Kind::Reaction
             && let Entry::Emoji { name, .. } = entry
         {
             // The typed pluses go with it: one in the pinned client, more with BetterPlusReacts.
@@ -871,23 +1181,22 @@ impl Root {
                 .count()
                 .max(1);
             let content = format!("{}:{name}:", "+".repeat(pluses));
-            self.composer
-                .update(cx, |composer, _| composer.set_text(""));
+            self.composer.update(cx, |composer, _| composer.clear_sent());
             self.last_typing_sent = None;
             self.send_typed(content, cx);
-            let focus = gpui::Focusable::focus_handle(self.composer.read(cx), cx);
+            let focus = self.composer.read(cx).focus_handle(cx);
             window.focus(&focus, cx);
             cx.notify();
             return;
         }
         let insert = format!("{} ", entry.markup());
         let Trigger { start, end, .. } = open.trigger;
-        self.composer.update(cx, |composer, cx| {
-            composer.replace_range(start..end, &insert, cx);
+        editor.update(cx, |field, cx| {
+            field.replace_range(start..end, &insert, cx);
         });
-        let focus = gpui::Focusable::focus_handle(self.composer.read(cx), cx);
+        let focus = editor.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
-        cx.notify();
+        self.redraw_autocomplete_owner(&owner, cx);
     }
 
     fn autocomplete_row(
@@ -1032,7 +1341,8 @@ impl Root {
                     && open.selected != index
                 {
                     open.selected = index;
-                    cx.notify();
+                    let owner = open.owner.clone();
+                    this.redraw_autocomplete_owner(&owner, cx);
                 }
             }))
             .on_mouse_down(
@@ -1089,9 +1399,14 @@ impl Root {
             .into_any_element()
     }
 
-    /// The popup, placed 8px above the composer and spanning it.
-    pub(super) fn autocomplete_popup(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let open = self.autocomplete.open.as_ref()?;
+    /// Builds the popup card shared by both the attached composer popup and the floating edit-box layer.
+    fn autocomplete_card(
+        &self,
+        open: &Open,
+        max_height: f32,
+        popout: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
         let children: Vec<AnyElement> = lines(open)
             .into_iter()
             .map(|line| match line {
@@ -1120,49 +1435,131 @@ impl Root {
                 }
             })
             .collect();
+        // `.autocomplete_rg6La1` (`116815.74cb4903a839930c.css`): `border-radius: 5px; overflow: hidden;`
+        // with `--shadow-border` and `--shadow-high`.
+        let card = div()
+            .id("autocomplete")
+            .debug_selector(|| "autocomplete-popup".into())
+            .occlude()
+            .overflow_hidden()
+            .rounded(px(5.))
+            .bg(color("--background-surface-high"))
+            .when_some(
+                super::theme_interactions::Popup::Autocomplete.surface(),
+                |panel, surface| surface.paint(panel),
+            )
+            .shadow(vec![
+                super::shadow_border(),
+                gpui::BoxShadow {
+                    color: gpui::hsla(0., 0., 0., 0.24),
+                    offset: gpui::point(px(0.), px(12.)),
+                    blur_radius: px(24.),
+                    spread_radius: px(0.),
+                    inset: false,
+                },
+            ]);
+        if popout {
+            // `.autocompletePopout_rg6La1` (`min-width: 430px; max-width: 800px`), `.autocompleteInner_rg6La1`
+            // (`padding-bottom: 0`), `.scroller_rg6La1` (`padding-bottom: 8px`).
+            let avail_w = (self.viewport.0 - 2. * POPOUT_MARGIN).max(200.);
+            let min_w = POPOUT_MIN_WIDTH.min(avail_w);
+            let max_w = POPOUT_MAX_WIDTH.min(avail_w);
+            card.min_w(px(min_w)).max_w(px(max_w)).child(
+                div()
+                    .id("autocomplete-scroll")
+                    .pb(px(8.))
+                    .max_h(px(max_height))
+                    .overflow_y_scroll()
+                    .track_scroll(&open.scroll)
+                    .children(children),
+            )
+        } else {
+            card.pb(px(8.)).pr(px(8.)).child(
+                div()
+                    .id("autocomplete-scroll")
+                    .max_h(px(max_height))
+                    .overflow_y_scroll()
+                    .track_scroll(&open.scroll)
+                    .children(children),
+            )
+        }
+    }
+
+    /// The composer's attached popup, placed 8px above the composer and spanning it.
+    pub(super) fn autocomplete_popup(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let open = self.autocomplete.open.as_ref()?;
+        if !open.owner.is_composer() {
+            return None;
+        }
         Some(
-            div()
-                .id("autocomplete")
+            self.autocomplete_card(open, 490., false, cx)
                 .absolute()
                 .left(px(8.))
                 .right(px(16.))
                 .bottom(relative(1.))
                 .mb(px(8.))
-                .occlude()
-                .rounded(px(5.))
-                .bg(color("--background-surface-high"))
-                .when_some(
-                    super::theme_interactions::Popup::Autocomplete.surface(),
-                    |panel, surface| surface.paint(panel),
-                )
-                .shadow(vec![
-                    gpui::BoxShadow {
-                        color: gpui::hsla(0., 0., 1., 0.08),
-                        offset: gpui::point(px(0.), px(0.)),
-                        blur_radius: px(0.),
-                        spread_radius: px(1.),
-                        inset: false,
-                    },
-                    gpui::BoxShadow {
-                        color: gpui::hsla(0., 0., 0., 0.24),
-                        offset: gpui::point(px(0.), px(12.)),
-                        blur_radius: px(24.),
-                        spread_radius: px(0.),
-                        inset: false,
-                    },
-                ])
-                .pb(px(8.))
-                .pr(px(8.))
-                .child(
-                    div()
-                        .id("autocomplete-scroll")
-                        .max_h(px(490.))
-                        .overflow_y_scroll()
-                        .track_scroll(&open.scroll)
-                        .children(children),
-                )
                 .into_any_element(),
         )
+    }
+
+    /// The edit box's floating suggestion list (module 355622 `oU.EDIT`: `alwaysUseLayer: true, small: true`;
+    /// module 133746: `position: "top", align: "left", spacing: 8, autoInvert: true, nudgeAlignIntoViewport: true`,
+    /// `maxHeight: 200`). Returns a bounds probe for the edit box and the deferred layer above the message list.
+    pub(super) fn edit_autocomplete_layer(
+        &self,
+        editor: &Entity<Editor>,
+        cx: &mut Context<Self>,
+    ) -> Option<(AnyElement, AnyElement)> {
+        let open = self.autocomplete.open.as_ref()?;
+        if !open.owner.matches_editor(editor) {
+            return None;
+        }
+        // `ei` in module 133746: `small: true` caps at 200px, further clamped to viewport space.
+        let max_h = if self.viewport.1 > 0. {
+            POPOUT_SMALL_MAX_HEIGHT.min((self.viewport.1 - 120. - 58.).max(80.))
+        } else {
+            POPOUT_SMALL_MAX_HEIGHT
+        };
+        let card = self.autocomplete_card(open, max_h, true, cx);
+        let bounds_cell = Rc::new(Cell::new(Bounds::default()));
+        let bounds_write = bounds_cell.clone();
+        let probe = canvas(
+            move |bounds, _, _| {
+                bounds_write.set(bounds);
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+        .into_any_element();
+        let layer = deferred(EditPopupAnchor {
+            target: bounds_cell,
+            child: card.into_any_element(),
+        })
+        .with_priority(4)
+        .into_any_element();
+        Some((probe, layer))
+    }
+
+    #[cfg(feature = "capture")]
+    pub(crate) fn autocomplete_debug_state(&self) -> String {
+        match self.autocomplete.open.as_ref() {
+            None => "autocomplete: closed".to_owned(),
+            Some(open) => {
+                let owner = match &open.owner {
+                    Owner::Composer => "composer",
+                    Owner::Edit { .. } => "edit",
+                    Owner::Scheduled { .. } => "scheduled",
+                };
+                format!(
+                    "autocomplete: owner={owner} kind={:?} query={:?} count={} selected={}",
+                    open.trigger.kind,
+                    open.trigger.query,
+                    open.entries.len(),
+                    open.selected
+                )
+            }
+        }
     }
 
     /// Module 717020 (`LegacyChatInputExplanationModal`): 480px modal opened from legacy `/`
@@ -1329,6 +1726,120 @@ impl Root {
     }
 }
 
+/// Positions the floating edit-box autocomplete card above `target` (`spacing: 8`, `align: "left"`), flipping
+/// below when the top overflows and below fits better (`autoInvert: true`), then clamping into `viewport`
+/// (`nudgeAlignIntoViewport: true`, module 133746).
+fn edit_popup_origin(
+    target: Bounds<Pixels>,
+    popup_size: Size<Pixels>,
+    viewport: Size<Pixels>,
+) -> Point<Pixels> {
+    let gap = px(POPOUT_GAP);
+    let margin = px(POPOUT_MARGIN);
+    let above_y = target.origin.y - gap - popup_size.height;
+    let below_y = target.bottom() + gap;
+    let overflow_for = |y: Pixels| {
+        (margin - y).max(px(0.)) + (y + popup_size.height - (viewport.height - margin)).max(px(0.))
+    };
+    let mut y = if overflow_for(below_y) < overflow_for(above_y) {
+        below_y
+    } else {
+        above_y
+    };
+    if y + popup_size.height > viewport.height - margin {
+        y = viewport.height - margin - popup_size.height;
+    }
+    if y < margin {
+        y = margin;
+    }
+    let mut x = target.origin.x;
+    if x + popup_size.width > viewport.width - margin {
+        x = viewport.width - margin - popup_size.width;
+    }
+    if x < margin {
+        x = margin;
+    }
+    point(x, y)
+}
+
+/// Deferred anchor that reads the edit box's freshly prepainted window bounds in the same frame so the floating
+/// suggestion list tracks scrolling with zero lag and is never clipped by the scrolling message list.
+struct EditPopupAnchor {
+    target: Rc<Cell<Bounds<Pixels>>>,
+    child: AnyElement,
+}
+
+impl Element for EditPopupAnchor {
+    type RequestLayoutState = LayoutId;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, LayoutId) {
+        let child_layout_id = self.child.request_layout(window, cx);
+        let style = gpui::Style {
+            position: gpui::Position::Absolute,
+            display: gpui::Display::Flex,
+            ..gpui::Style::default()
+        };
+        let layout_id = window.request_layout(style, [child_layout_id], cx);
+        (layout_id, child_layout_id)
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        child_layout_id: &mut LayoutId,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let popup_size = window.layout_bounds(*child_layout_id).size;
+        let target = self.target.get();
+        let viewport = window.viewport_size();
+        let desired = edit_popup_origin(target, popup_size, viewport);
+        let offset = desired - bounds.origin;
+        let offset = point(offset.x.round(), offset.y.round());
+        window.with_element_offset(offset, |window| {
+            self.child.prepaint(window, cx);
+        });
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut LayoutId,
+        _prepaint: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
+}
+
+impl IntoElement for EditPopupAnchor {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1374,6 +1885,7 @@ mod tests {
 
     fn open(entries: Vec<Entry>, query: &str) -> Open {
         Open {
+            owner: Owner::Composer,
             trigger: Trigger {
                 kind: Kind::Mention,
                 query: query.to_owned(),
@@ -1493,5 +2005,931 @@ mod tests {
         assert_eq!(dc_intl::t("VdzwlA"), "Turn It Off");
         assert!(dc_intl::has_key("ZtUieE"));
         assert!(dc_intl::has_key("8a0P0y"));
+    }
+
+    #[cfg(feature = "capture")]
+    mod edit_autocomplete_tests {
+        use super::*;
+        use crate::net::{Request, RequestQueue, request_channel};
+        use dc_state::{Guild, Message};
+        use gpui::{Entity, Focusable, KeyDownEvent, Keystroke, PlatformInput, VisualTestContext};
+        use serde_json::json;
+
+        const ME: Id = 10;
+        const OTHER: Id = 11;
+        const GUILD: Id = 100;
+        const CHAN: Id = 200;
+        const MSG: Id = 300;
+
+        fn make_guild(id: Id, chan_id: Id, chan_name: &str) -> Guild {
+            Guild::from_value(&json!({
+                "id": id.to_string(),
+                "name": "Test Server",
+                "owner_id": ME.to_string(),
+                "channels": [
+                    {"id": chan_id.to_string(), "type": 0, "name": chan_name},
+                    {"id": (chan_id + 1).to_string(), "type": 2, "name": "voice-room"}
+                ],
+                "roles": [{"id": id.to_string(), "name": "@everyone", "permissions": "3072"}]
+            }))
+            .unwrap()
+        }
+
+        fn make_message(id: Id, channel: Id, author: Id, username: &str, content: &str) -> Message {
+            Message::from_value(&json!({
+                "id": id.to_string(),
+                "channel_id": channel.to_string(),
+                "content": content,
+                "timestamp": "2026-01-01T00:00:00Z",
+                "author": {"id": author.to_string(), "username": username},
+                "attachments": [],
+                "embeds": [],
+                "mentions": [],
+                "mention_roles": []
+            }))
+            .unwrap()
+        }
+
+        fn setup(cx: &mut gpui::TestAppContext) -> (Entity<Root>, RequestQueue, &mut VisualTestContext) {
+            let (requests, queue) = request_channel();
+            let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+            let (root, cx) = cx.add_window_view(|_, cx| Root::new(requests, updates, cx));
+            root.update(cx, |root, cx| {
+                root.stores.current_user = Some(User {
+                    id: ME,
+                    username: "me".to_owned(),
+                    ..User::default()
+                });
+                root.stores.guilds = vec![make_guild(GUILD, CHAN, "general")];
+                root.stores.messages.insert(
+                    CHAN,
+                    vec![
+                        make_message(MSG, CHAN, ME, "me", "hello"),
+                        make_message(MSG + 1, CHAN, OTHER, "alice", "hey"),
+                    ],
+                );
+                root.guild = Some(GUILD);
+                root.channel = Some(CHAN);
+                root.rebuild_rows();
+                cx.notify();
+            });
+            cx.run_until_parked();
+            (root, queue, cx)
+        }
+
+        fn drain(queue: &mut RequestQueue) -> Vec<Request> {
+            std::iter::from_fn(|| queue.try_recv()).collect()
+        }
+
+        fn press(cx: &mut VisualTestContext, stroke: &'static str) {
+            let keystroke = Keystroke::parse(stroke).unwrap();
+            cx.update(|window, cx| {
+                window.dispatch_event(
+                    PlatformInput::KeyDown(KeyDownEvent {
+                        keystroke,
+                        is_held: false,
+                        prefer_character_input: false,
+                    }),
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+        }
+
+        fn with_app(
+            f: impl FnOnce(Entity<Root>, RequestQueue, &mut VisualTestContext) + Send + 'static,
+        ) {
+            std::thread::Builder::new()
+                .stack_size(64 << 20)
+                .spawn(move || {
+                    let mut app = gpui::TestAppContext::single();
+                    let (root, queue, cx) = setup(&mut app);
+                    f(root, queue, cx);
+                })
+                .expect("spawn test thread")
+                .join()
+                .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+        }
+
+        #[test]
+        fn edit_box_sob_opens_emoji_list_and_enter_accepts_without_saving_or_touching_composer() {
+            with_app(|root, mut queue, cx| {
+                let composer = root.read_with(cx, |root, _| root.composer.clone());
+                composer.update(cx, |ed, cx| ed.insert("draft", cx));
+                cx.run_until_parked();
+                root.update_in(cx, |root, window, cx| {
+                    root.begin_edit(MSG, "hello", window, cx);
+                });
+                cx.run_until_parked();
+                drain(&mut queue);
+
+                let edit_editor =
+                    root.read_with(cx, |root, _| root.editing.as_ref().unwrap().1.clone());
+                edit_editor.update(cx, |editor, cx| editor.insert(" :sob", cx));
+                cx.run_until_parked();
+
+                root.read_with(cx, |root, cx| {
+                    let open = root
+                        .autocomplete
+                        .open
+                        .as_ref()
+                        .expect("typing :sob in edit box should open autocomplete");
+                    assert_eq!(open.trigger.kind, Kind::Emoji);
+                    assert!(
+                        open.entries.iter().any(
+                            |entry| matches!(entry, Entry::Emoji { name, .. } if name == "sob")
+                        ),
+                        "expected :sob: emoji entry"
+                    );
+                    assert_eq!(root.composer.read(cx).text(), "draft");
+                });
+                assert!(
+                    !drain(&mut queue)
+                        .iter()
+                        .any(|req| matches!(req, Request::Typing { .. })),
+                    "typing in edit box must not send a typing notice"
+                );
+
+                // Enter accepts the selected emoji row and must NOT save/submit the edit.
+                press(cx, "enter");
+
+                let sent = drain(&mut queue);
+                assert!(
+                    !sent.iter().any(|req| matches!(req, Request::Edit { .. })),
+                    "Enter with autocomplete open must not send Request::Edit"
+                );
+                root.read_with(cx, |root, cx| {
+                    assert!(
+                        root.editing.is_some(),
+                        "edit must stay open after Enter accept"
+                    );
+                    assert!(root.autocomplete.open.is_none(), "list closes after accept");
+                    assert_eq!(root.composer.read(cx).text(), "draft");
+                });
+                let edited_text = edit_editor.read_with(cx, |ed, _| ed.text().to_owned());
+                assert!(
+                    edited_text.starts_with("hello ")
+                        && !edited_text.contains(":sob")
+                        && edited_text.ends_with(' '),
+                    "expected emoji markup + trailing space in edit box, got {edited_text:?}"
+                );
+                let still_focused = cx.update(|window, cx| {
+                    edit_editor.read(cx).focus_handle(cx).is_focused(window)
+                });
+                assert!(
+                    still_focused,
+                    "focus must stay in the edit box after accept"
+                );
+
+                // Now with no list open, Enter saves the edit as usual.
+                press(cx, "enter");
+                let sent = drain(&mut queue);
+                assert!(
+                    sent.iter().any(|req| matches!(
+                        req,
+                        Request::Edit {
+                            channel: CHAN,
+                            message: MSG,
+                            ..
+                        }
+                    )),
+                    "Enter with no list open should send Request::Edit"
+                );
+                root.read_with(cx, |root, _| {
+                    assert!(root.editing.is_none(), "saving ends the edit");
+                });
+            });
+        }
+
+        #[test]
+        fn edit_box_escape_closes_list_first_then_cancels_edit() {
+            with_app(|root, _queue, cx| {
+                root.update_in(cx, |root, window, cx| {
+                    root.begin_edit(MSG, "hello", window, cx);
+                });
+                cx.run_until_parked();
+
+                let edit_editor =
+                    root.read_with(cx, |root, _| root.editing.as_ref().unwrap().1.clone());
+                edit_editor.update(cx, |editor, cx| editor.insert(" :sob", cx));
+                cx.run_until_parked();
+
+                root.read_with(cx, |root, _| {
+                    assert!(root.autocomplete.open.is_some());
+                });
+
+                // First Escape closes the autocomplete list only; edit box stays open.
+                press(cx, "escape");
+                root.read_with(cx, |root, _| {
+                    assert!(root.autocomplete.open.is_none(), "first Escape closes list");
+                    assert!(root.editing.is_some(), "first Escape keeps edit open");
+                });
+
+                // Second Escape cancels the edit.
+                press(cx, "escape");
+                root.read_with(cx, |root, _| {
+                    assert!(root.editing.is_none(), "second Escape cancels edit");
+                });
+            });
+        }
+
+        #[test]
+        fn edit_box_rejects_commands_reactions_and_stickers() {
+            with_app(|root, _queue, cx| {
+                root.update_in(cx, |root, window, cx| {
+                    root.setting_choices.insert(
+                        "chat_stickers_autocomplete",
+                        crate::ui::settings::Choice::On(true),
+                    );
+                    root.stores.stickers.set_packs(&json!({
+                        "sticker_packs": [{
+                            "id": "900",
+                            "name": "Pack",
+                            "stickers": [{
+                                "id": "901",
+                                "pack_id": "900",
+                                "name": "sobbing",
+                                "tags": "sob",
+                                "format_type": 1,
+                                "type": 1,
+                                "available": true
+                            }]
+                        }]
+                    }));
+                    root.begin_edit(MSG, "", window, cx);
+                });
+                cx.run_until_parked();
+
+                let edit_editor =
+                    root.read_with(cx, |root, _| root.editing.as_ref().unwrap().1.clone());
+                // `/` commands must not open anything in edit box.
+                edit_editor.update(cx, |editor, cx| editor.insert("/gif", cx));
+                cx.run_until_parked();
+                root.read_with(cx, |root, _| {
+                    assert!(root.autocomplete.open.is_none());
+                    assert!(root.slash.list.is_none());
+                });
+
+                // `+:` reaction shortcut must not open anything in edit box.
+                edit_editor.update(cx, |editor, cx| {
+                    editor.set_text("");
+                    editor.insert("+:sob", cx);
+                });
+                cx.run_until_parked();
+                root.read_with(cx, |root, _| {
+                    assert!(root.autocomplete.open.is_none());
+                });
+
+                // `:sob` opens emoji list with NO sticker entries even when sticker autocomplete is enabled.
+                edit_editor.update(cx, |editor, cx| {
+                    editor.set_text("");
+                    editor.insert(":sob", cx);
+                });
+                cx.run_until_parked();
+                root.read_with(cx, |root, _| {
+                    let open = root
+                        .autocomplete
+                        .open
+                        .as_ref()
+                        .expect("expected emoji autocomplete in edit box");
+                    assert!(
+                        !open
+                            .entries
+                            .iter()
+                            .any(|entry| matches!(entry, Entry::Sticker { .. })),
+                        "edit box autocomplete must not offer stickers"
+                    );
+                });
+            });
+        }
+
+        #[test]
+        fn edit_box_cancel_closes_list_and_composer_still_works() {
+            with_app(|root, _queue, cx| {
+                root.update_in(cx, |root, window, cx| {
+                    root.begin_edit(MSG, "hello", window, cx);
+                });
+                cx.run_until_parked();
+
+                let edit_editor =
+                    root.read_with(cx, |root, _| root.editing.as_ref().unwrap().1.clone());
+                edit_editor.update(cx, |editor, cx| editor.insert(" :sob", cx));
+                cx.run_until_parked();
+                root.read_with(cx, |root, _| {
+                    assert!(root.autocomplete.open.is_some());
+                });
+
+                // Cancelling edit closes the list.
+                root.update_in(cx, |root, window, cx| {
+                    root.end_edit(window, cx);
+                });
+                cx.run_until_parked();
+                root.read_with(cx, |root, _| {
+                    assert!(root.editing.is_none());
+                    assert!(root.autocomplete.open.is_none(), "cancel must close edit list");
+                });
+
+                // Composer autocomplete still works as before.
+                let composer = root.read_with(cx, |root, _| root.composer.clone());
+                cx.update(|window, cx| {
+                    window.focus(&composer.read(cx).focus_handle(cx), cx);
+                });
+                composer.update(cx, |editor, cx| editor.insert(":sob", cx));
+                cx.run_until_parked();
+                root.read_with(cx, |root, _| {
+                    let open = root
+                        .autocomplete
+                        .open
+                        .as_ref()
+                        .expect("composer :sob should open autocomplete");
+                    assert_eq!(open.trigger.kind, Kind::Emoji);
+                });
+                press(cx, "tab");
+                let text = composer.read_with(cx, |ed, _| ed.text().to_owned());
+                assert!(
+                    !text.contains(":sob") && text.ends_with(' '),
+                    "composer Tab accept should insert emoji + space, got {text:?}"
+                );
+            });
+        }
+
+        #[test]
+        fn edit_box_up_down_and_click_accept_keep_focus() {
+            with_app(|root, mut queue, cx| {
+                root.update_in(cx, |root, window, cx| {
+                    root.begin_edit(MSG, "hello", window, cx);
+                });
+                cx.run_until_parked();
+                drain(&mut queue);
+
+                let edit_editor =
+                    root.read_with(cx, |root, _| root.editing.as_ref().unwrap().1.clone());
+                edit_editor.update(cx, |editor, cx| editor.insert(" :so", cx));
+                cx.run_until_parked();
+
+                let count = root.read_with(cx, |root, _| {
+                    let open = root.autocomplete.open.as_ref().expect("list open for :so");
+                    assert_eq!(open.selected, 0);
+                    assert!(open.entries.len() >= 2, "need multiple matches for :so");
+                    open.entries.len()
+                });
+
+                press(cx, "down");
+                root.read_with(cx, |root, _| {
+                    assert_eq!(root.autocomplete.open.as_ref().unwrap().selected, 1);
+                });
+
+                press(cx, "up");
+                root.read_with(cx, |root, _| {
+                    assert_eq!(root.autocomplete.open.as_ref().unwrap().selected, 0);
+                });
+
+                // Wrapping up goes to last entry.
+                press(cx, "up");
+                root.read_with(cx, |root, _| {
+                    assert_eq!(
+                        root.autocomplete.open.as_ref().unwrap().selected,
+                        count - 1
+                    );
+                });
+
+                // Clicking row 1 accepts it directly and keeps focus in edit box without saving.
+                let expected = root.read_with(cx, |root, _| {
+                    root.autocomplete.open.as_ref().unwrap().entries[1].markup()
+                });
+                root.update_in(cx, |root, window, cx| {
+                    root.accept_autocomplete(1, window, cx);
+                });
+                cx.run_until_parked();
+                assert!(
+                    !drain(&mut queue)
+                        .iter()
+                        .any(|req| matches!(req, Request::Edit { .. })),
+                    "row click must not save edit"
+                );
+                let text = edit_editor.read_with(cx, |ed, _| ed.text().to_owned());
+                assert_eq!(text, format!("hello {expected} "));
+                let focused = cx.update(|window, cx| {
+                    edit_editor.read(cx).focus_handle(cx).is_focused(window)
+                });
+                assert!(focused, "focus must remain in edit box after row click");
+            });
+        }
+
+        #[test]
+        fn edit_box_lifecycle_events_and_composer_focus_close_list() {
+            with_app(|root, _queue, cx| {
+                // 1. Focusing composer while edit is open must not leave a stale edit list.
+                root.update_in(cx, |root, window, cx| {
+                    root.begin_edit(MSG, "hello", window, cx);
+                });
+                cx.run_until_parked();
+                let edit1 = root.read_with(cx, |root, _| root.editing.as_ref().unwrap().1.clone());
+                edit1.update(cx, |ed, cx| ed.insert(" :sob", cx));
+                cx.run_until_parked();
+                root.read_with(cx, |root, _| assert!(root.autocomplete.open.is_some()));
+
+                let composer = root.read_with(cx, |root, _| root.composer.clone());
+                cx.update(|window, cx| {
+                    window.focus(&composer.read(cx).focus_handle(cx), cx);
+                });
+                cx.run_until_parked();
+                root.read_with(cx, |root, _| {
+                    assert!(
+                        root.autocomplete.open.is_none(),
+                        "focusing composer must close stale edit autocomplete"
+                    );
+                });
+
+                // 2. Starting another edit closes the previous list.
+                root.update_in(cx, |root, window, cx| {
+                    root.begin_edit(MSG, "hello", window, cx);
+                });
+                cx.run_until_parked();
+                let edit2 = root.read_with(cx, |root, _| root.editing.as_ref().unwrap().1.clone());
+                edit2.update(cx, |ed, cx| ed.insert(" :sob", cx));
+                cx.run_until_parked();
+                root.read_with(cx, |root, _| assert!(root.autocomplete.open.is_some()));
+
+                root.update_in(cx, |root, window, cx| {
+                    root.begin_edit(MSG + 1, "other", window, cx);
+                });
+                cx.run_until_parked();
+                root.read_with(cx, |root, _| {
+                    assert!(
+                        root.autocomplete.open.is_none(),
+                        "starting another edit must close previous list"
+                    );
+                });
+
+                // 3. MESSAGE_DELETE of the edited message ends edit and closes list.
+                let edit3 = root.read_with(cx, |root, _| root.editing.as_ref().unwrap().1.clone());
+                edit3.update(cx, |ed, cx| ed.insert(" :sob", cx));
+                cx.run_until_parked();
+                root.read_with(cx, |root, _| assert!(root.autocomplete.open.is_some()));
+
+                root.update(cx, |root, cx| {
+                    root.apply_update(
+                        crate::net::Update::Dispatch {
+                            name: "MESSAGE_DELETE".to_owned(),
+                            data: json!({
+                                "id": (MSG + 1).to_string(),
+                                "channel_id": CHAN.to_string(),
+                            }),
+                        },
+                        cx,
+                    );
+                });
+                cx.run_until_parked();
+                root.read_with(cx, |root, _| {
+                    assert!(root.editing.is_none(), "deleted message ends edit");
+                    assert!(
+                        root.autocomplete.open.is_none(),
+                        "deleted message closes edit autocomplete"
+                    );
+                });
+
+                // 4. Channel switch closes the list and keeps the unfinished edit.
+                root.update_in(cx, |root, window, cx| {
+                    root.begin_edit(MSG, "hello", window, cx);
+                });
+                cx.run_until_parked();
+                let edit4 = root.read_with(cx, |root, _| root.editing.as_ref().unwrap().1.clone());
+                edit4.update(cx, |ed, cx| ed.insert(" :sob", cx));
+                cx.run_until_parked();
+                root.read_with(cx, |root, _| assert!(root.autocomplete.open.is_some()));
+
+                root.update(cx, |root, _| {
+                    root.select(GUILD, Some(CHAN + 1));
+                });
+                cx.run_until_parked();
+                root.read_with(cx, |root, _| {
+                    let (id, editor) = root.editing.as_ref().expect("the edit is kept");
+                    assert_eq!(*id, MSG);
+                    assert_eq!(editor, &edit4);
+                    assert!(
+                        root.autocomplete.open.is_none(),
+                        "channel switch closes edit autocomplete"
+                    );
+                });
+                edit4.read_with(cx, |editor, _| assert_eq!(editor.text(), "hello :sob"));
+            });
+        }
+
+        #[test]
+        fn guild_members_chunk_refreshes_owning_edit_box() {
+            with_app(|root, _queue, cx| {
+                root.update_in(cx, |root, window, cx| {
+                    root.begin_edit(MSG, "hi ", window, cx);
+                });
+                cx.run_until_parked();
+                let edit = root.read_with(cx, |root, _| root.editing.as_ref().unwrap().1.clone());
+                edit.update(cx, |ed, cx| ed.insert("@zeph", cx));
+                cx.run_until_parked();
+                // Nobody named zeph yet.
+                root.read_with(cx, |root, _| {
+                    assert!(root.autocomplete.open.is_none());
+                });
+
+                // A GUILD_MEMBERS_CHUNK brings in user "zephyr".
+                root.update(cx, |root, cx| {
+                    root.apply_update(
+                        crate::net::Update::Dispatch {
+                            name: "GUILD_MEMBERS_CHUNK".to_owned(),
+                            data: json!({
+                                "guild_id": GUILD.to_string(),
+                                "members": [{
+                                    "user": {
+                                        "id": "555",
+                                        "username": "zephyr",
+                                        "discriminator": "0"
+                                    },
+                                    "roles": []
+                                }]
+                            }),
+                        },
+                        cx,
+                    );
+                });
+                cx.run_until_parked();
+                root.read_with(cx, |root, _| {
+                    let open = root
+                        .autocomplete
+                        .open
+                        .as_ref()
+                        .expect("GUILD_MEMBERS_CHUNK should refresh the owning edit box");
+                    assert!(open.owner.is_edit());
+                    assert!(
+                        open.entries
+                            .iter()
+                            .any(|e| matches!(e, Entry::User { user, .. } if user.id == 555)),
+                        "expected newly arrived member in edit autocomplete"
+                    );
+                });
+            });
+        }
+
+        #[test]
+        fn edit_in_thread_side_and_call_popout_scopes_mentions_and_channels() {
+            with_app(|root, mut queue, cx| {
+                const THREAD_ID: Id = 400;
+                const THREAD_MSG: Id = 401;
+                const THREAD_USER: Id = 42;
+                const CALL_GUILD: Id = 700;
+                const CALL_CHAN: Id = 701;
+                const CALL_MSG: Id = 702;
+                const CALL_USER: Id = 77;
+
+                root.update(cx, |root, cx| {
+                    root.stores.guilds[0].threads.push(dc_state::Thread {
+                        id: THREAD_ID,
+                        parent_id: CHAN,
+                        name: "side-thread".to_owned(),
+                        ..dc_state::Thread::default()
+                    });
+                    root.stores.members.dispatch(
+                        "GUILD_MEMBERS_CHUNK",
+                        &json!({
+                            "guild_id": GUILD.to_string(),
+                            "members": [
+                                {"user": {"id": OTHER.to_string(), "username": "alice", "discriminator": "0"}, "roles": []},
+                                {"user": {"id": THREAD_USER.to_string(), "username": "threader", "discriminator": "0"}, "roles": []}
+                            ]
+                        }),
+                    );
+                    root.stores.messages.insert(
+                        THREAD_ID,
+                        vec![
+                            make_message(THREAD_MSG, THREAD_ID, ME, "me", "in thread"),
+                            make_message(THREAD_MSG + 1, THREAD_ID, THREAD_USER, "threader", "hi"),
+                        ],
+                    );
+                    root.open_thread_side(THREAD_ID, cx);
+
+                    // Second guild for call popout chat.
+                    let call_guild = make_guild(CALL_GUILD, CALL_CHAN, "call-room");
+                    root.stores.guilds.push(call_guild);
+                    root.stores.members.dispatch(
+                        "GUILD_MEMBERS_CHUNK",
+                        &json!({
+                            "guild_id": CALL_GUILD.to_string(),
+                            "members": [
+                                {"user": {"id": CALL_USER.to_string(), "username": "caller", "discriminator": "0"}, "roles": []}
+                            ]
+                        }),
+                    );
+                    root.stores.messages.insert(
+                        CALL_CHAN,
+                        vec![make_message(CALL_MSG, CALL_CHAN, ME, "me", "in call")],
+                    );
+                });
+                cx.run_until_parked();
+
+                // 1. Editing a message in the thread side panel scopes `@` (empty query -> recently talked) to the thread.
+                root.update_in(cx, |root, window, cx| {
+                    root.begin_edit(THREAD_MSG, "in thread", window, cx);
+                });
+                cx.run_until_parked();
+                let thread_edit =
+                    root.read_with(cx, |root, _| root.editing.as_ref().unwrap().1.clone());
+                thread_edit.update(cx, |ed, cx| ed.insert(" @", cx));
+                cx.run_until_parked();
+                root.read_with(cx, |root, _| {
+                    let open = root
+                        .autocomplete
+                        .open
+                        .as_ref()
+                        .expect("thread edit @ should open autocomplete");
+                    let user_ids: Vec<Id> = open
+                        .entries
+                        .iter()
+                        .filter_map(|e| match e {
+                            Entry::User { user, .. } => Some(user.id),
+                            _ => None,
+                        })
+                        .collect();
+                    assert!(
+                        user_ids.contains(&THREAD_USER),
+                        "expected thread author in @ list, got {user_ids:?}"
+                    );
+                    assert!(
+                        !user_ids.contains(&OTHER),
+                        "main channel author must not appear as recently talked in thread @ list, got {user_ids:?}"
+                    );
+                });
+
+                // 2. Editing a message in the call popout chat scopes `#` and `@` to the call's guild/channel.
+                #[cfg(feature = "capture")]
+                {
+                    let weak = root.downgrade();
+                    let popout = cx.update(|_, cx| {
+                        cx.open_window(Default::default(), move |_, cx| {
+                            cx.new(|cx| crate::ui::call_popout::Popout::new_for_test(weak, cx))
+                        })
+                        .unwrap()
+                    });
+                    root.update(cx, |root, cx| {
+                        root.fake_guild_call(CALL_GUILD, CALL_CHAN);
+                        root.vv.chat_open.insert(CALL_CHAN);
+                        root.vv.popout = Some(popout);
+                        root.popout_chat_body(CALL_GUILD, CALL_CHAN, 450., cx);
+                    });
+                    let popout_win = gpui::AnyWindowHandle::from(popout);
+                    popout_win
+                        .update(cx, |_, window, cx| {
+                            window.activate_window();
+                            root.update(cx, |root, cx| {
+                                root.begin_edit(CALL_MSG, "in call", window, cx);
+                            });
+                        })
+                        .unwrap();
+                    cx.run_until_parked();
+                    drain(&mut queue);
+
+                    let call_edit =
+                        root.read_with(cx, |root, _| root.editing.as_ref().unwrap().1.clone());
+                    call_edit.update(cx, |ed, cx| ed.insert(" #call", cx));
+                    cx.run_until_parked();
+                    root.read_with(cx, |root, _| {
+                        let open = root
+                            .autocomplete
+                            .open
+                            .as_ref()
+                            .expect("call popout edit #call should open autocomplete");
+                        assert!(
+                            open.entries.iter().any(|e| matches!(
+                                e,
+                                Entry::Channel { hit, .. } if hit.id == CALL_CHAN && hit.name == "call-room"
+                            )),
+                            "expected call guild channel in popout edit # autocomplete"
+                        );
+                    });
+                    // Enter in popout window accepts the channel mention without sending Request::Edit.
+                    popout_win
+                        .update(cx, |_, window, cx| {
+                            window.dispatch_event(
+                                PlatformInput::KeyDown(KeyDownEvent {
+                                    keystroke: Keystroke::parse("enter").unwrap(),
+                                    is_held: false,
+                                    prefer_character_input: false,
+                                }),
+                                cx,
+                            );
+                        })
+                        .unwrap();
+                    cx.run_until_parked();
+                    assert!(
+                        !drain(&mut queue)
+                            .iter()
+                            .any(|req| matches!(req, Request::Edit { .. })),
+                        "Enter in popout edit with autocomplete open must not save edit"
+                    );
+                    assert_eq!(
+                        call_edit.read_with(cx, |ed, _| ed.text().to_owned()),
+                        format!("in call <#{CALL_CHAN}> ")
+                    );
+
+                    // First Escape in popout closes autocomplete only; second Escape cancels edit.
+                    call_edit.update(cx, |ed, cx| ed.insert(":sob", cx));
+                    cx.run_until_parked();
+                    root.read_with(cx, |root, _| assert!(root.autocomplete.open.is_some()));
+                    popout_win
+                        .update(cx, |_, window, cx| {
+                            window.dispatch_event(
+                                PlatformInput::KeyDown(KeyDownEvent {
+                                    keystroke: Keystroke::parse("escape").unwrap(),
+                                    is_held: false,
+                                    prefer_character_input: false,
+                                }),
+                                cx,
+                            );
+                        })
+                        .unwrap();
+                    cx.run_until_parked();
+                    root.read_with(cx, |root, _| {
+                        assert!(root.autocomplete.open.is_none());
+                        assert!(root.editing.is_some());
+                    });
+                    popout_win
+                        .update(cx, |_, window, cx| {
+                            window.dispatch_event(
+                                PlatformInput::KeyDown(KeyDownEvent {
+                                    keystroke: Keystroke::parse("escape").unwrap(),
+                                    is_held: false,
+                                    prefer_character_input: false,
+                                }),
+                                cx,
+                            );
+                        })
+                        .unwrap();
+                    cx.run_until_parked();
+                    root.read_with(cx, |root, _| {
+                        assert!(root.editing.is_none());
+                    });
+                }
+                let _ = &mut queue;
+            });
+        }
+
+        #[test]
+        fn edit_box_scheduled_message_in_inbox_opens_accepts_and_escapes() {
+            with_app(|root, mut queue, cx| {
+                const SCHED_ID: Id = 999;
+                const SCHED_GUILD: Id = 800;
+                const SCHED_CHAN: Id = 801;
+
+                root.update(cx, |root, _| {
+                    root.stores
+                        .guilds
+                        .push(make_guild(SCHED_GUILD, SCHED_CHAN, "sched-room"));
+                    let item = dc_state::scheduled_message::ScheduledMessageSend::from_value(
+                        &json!({
+                            "scheduled_message_id": SCHED_ID.to_string(),
+                            "user_id": ME.to_string(),
+                            "send_at_timestamp": "2027-01-01T12:00:00Z",
+                            "state": 1,
+                            "create_args": {
+                                "channel_id": SCHED_CHAN.to_string(),
+                                "content": "later",
+                                "flags": 0
+                            },
+                            "attachment_uploads": [],
+                            "message_preview": {
+                                "id": SCHED_ID.to_string(),
+                                "channel_id": SCHED_CHAN.to_string(),
+                                "content": "later",
+                                "author": {"id": ME.to_string(), "username": "me"}
+                            }
+                        }),
+                    )
+                    .unwrap();
+                    root.stores.scheduled_messages.put(item);
+                    root.inbox = Some(crate::ui::inbox::InboxTab::Scheduled);
+                });
+                root.update_in(cx, |root, window, cx| {
+                    root.edit_scheduled_text(SCHED_ID, window, cx);
+                });
+                cx.run_until_parked();
+                drain(&mut queue);
+
+                let sched_edit = root.read_with(cx, |root, _| {
+                    root.schedule.edit.as_ref().unwrap().field.clone()
+                });
+                // `#sched` resolves against the scheduled message's guild, not the main channel's guild.
+                sched_edit.update(cx, |ed, cx| ed.insert(" #sched", cx));
+                cx.run_until_parked();
+                root.read_with(cx, |root, _| {
+                    let open = root
+                        .autocomplete
+                        .open
+                        .as_ref()
+                        .expect("scheduled edit #sched should open autocomplete");
+                    assert!(open.owner.is_scheduled());
+                    assert!(open.entries.iter().any(|e| matches!(
+                        e,
+                        Entry::Channel { hit, .. } if hit.id == SCHED_CHAN
+                    )));
+                });
+
+                // Enter accepts without issuing a PATCH.
+                press(cx, "enter");
+                assert!(drain(&mut queue).is_empty(), "accept must not PATCH");
+                assert_eq!(
+                    sched_edit.read_with(cx, |ed, _| ed.text().to_owned()),
+                    format!("later <#{SCHED_CHAN}> ")
+                );
+                root.read_with(cx, |root, _| {
+                    assert!(root.schedule.edit.is_some());
+                });
+
+                // Type `:sob`, first Escape closes list only, second Escape closes scheduled edit (keeping Inbox open).
+                sched_edit.update(cx, |ed, cx| ed.insert(":sob", cx));
+                cx.run_until_parked();
+                root.read_with(cx, |root, _| assert!(root.autocomplete.open.is_some()));
+
+                press(cx, "escape");
+                root.read_with(cx, |root, _| {
+                    assert!(root.autocomplete.open.is_none());
+                    assert!(root.schedule.edit.is_some());
+                    assert!(root.inbox.is_some());
+                });
+
+                press(cx, "escape");
+                root.read_with(cx, |root, _| {
+                    assert!(root.schedule.edit.is_none());
+                    assert!(root.inbox.is_some());
+                });
+            });
+        }
+
+        #[test]
+        fn edit_popup_origin_places_above_flips_below_nudges_and_follows_scroll() {
+            let viewport = gpui::size(px(1200.), px(700.));
+            let popup = gpui::size(px(430.), px(200.));
+            // Room above: sits 8px above target, left-aligned.
+            let mid = Bounds::new(point(px(300.), px(400.)), gpui::size(px(600.), px(58.)));
+            assert_eq!(
+                edit_popup_origin(mid, popup, viewport),
+                point(px(300.), px(192.))
+            );
+
+            // Scrolled up by 100px: popup follows by 100px.
+            let scrolled = Bounds::new(point(px(300.), px(300.)), gpui::size(px(600.), px(58.)));
+            assert_eq!(
+                edit_popup_origin(scrolled, popup, viewport),
+                point(px(300.), px(92.))
+            );
+
+            // Near top with no room above: flips 8px below the box.
+            let near_top = Bounds::new(point(px(300.), px(60.)), gpui::size(px(600.), px(58.)));
+            assert_eq!(
+                edit_popup_origin(near_top, popup, viewport),
+                point(px(300.), px(126.))
+            );
+
+            // Near right edge (e.g. thread side panel): nudges left inside 8px viewport margin.
+            let right_edge = Bounds::new(point(px(900.), px(400.)), gpui::size(px(280.), px(58.)));
+            assert_eq!(
+                edit_popup_origin(right_edge, popup, viewport),
+                point(px(762.), px(192.))
+            );
+        }
+
+        #[test]
+        fn edit_box_keystroke_wakes_only_its_region_not_root_observers() {
+            with_app(|root, _queue, cx| {
+                root.update_in(cx, |root, window, cx| {
+                    root.begin_edit(MSG, "hello ", window, cx);
+                });
+                cx.run_until_parked();
+
+                let root_notified = Rc::new(Cell::new(0usize));
+                let counter = root_notified.clone();
+                let _sub = cx.update(|_, cx| {
+                    cx.observe(&root, move |_, _| counter.set(counter.get() + 1))
+                });
+
+                let edit = root.read_with(cx, |root, _| root.editing.as_ref().unwrap().1.clone());
+                edit.update(cx, |ed, cx| ed.insert(":sob", cx));
+                cx.run_until_parked();
+
+                root.read_with(cx, |root, _| {
+                    assert!(root.autocomplete.open.is_some());
+                });
+                assert_eq!(
+                    root_notified.get(),
+                    0,
+                    "typing in edit box with autocomplete open must not notify Root (which would redraw every region)"
+                );
+
+                // Moving selection with Down also must not notify Root.
+                press(cx, "down");
+                assert_eq!(
+                    root_notified.get(),
+                    0,
+                    "moving autocomplete selection must not notify Root"
+                );
+            });
+        }
     }
 }

@@ -29,6 +29,110 @@ pub(super) enum Surface {
     Modal,
 }
 
+/// Configuration for a profile overlay card stack (module `80330`, stylesheet `242187`).
+pub(super) struct ProfileCardStack {
+    pub id_prefix: SharedString,
+    pub back_debug_selector: &'static str,
+    pub light_profile: bool,
+    pub card_background: gpui::Rgba,
+    pub card_hover: gpui::Rgba,
+    pub overlay_edge: Option<gpui::Rgba>,
+}
+
+/// `--shadow-low` resolved in the profile's own theme class (`.theme-light` 8% black, dark themes
+/// 14%), with GPUI's blur halved to match CSS's Gaussian sigma = blur / 2 (`4px` -> `2px`).
+fn stack_shadow_low(light_profile: bool) -> gpui::BoxShadow {
+    let mut shadow = super::shadow_low_in(light_profile);
+    shadow.blur_radius = px(shadow.blur_radius.as_f32() * 0.5);
+    shadow
+}
+
+/// Wraps the front card of a profile overlay stack (`.container_M2WrKU` / `.hasMultipleCards_M2WrKU`,
+/// module `80330`, stylesheet `242187`).
+///
+/// CSS never paints an outer drop shadow inside the element's border box, whereas GPUI paints drop
+/// shadows under the entire element. For translucent (themed) overlays, the shadow is cast by a
+/// stand-in clipped to the 8px strip below the front card so it never darkens the card interior.
+pub(super) fn profile_card_stack(
+    card: gpui::Stateful<gpui::Div>,
+    spec: ProfileCardStack,
+    on_expand: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    let low = stack_shadow_low(spec.light_profile);
+    let see_through = spec.card_background.a < 1.;
+    let group = spec.id_prefix;
+    let strip_id = SharedString::from(format!("{group}-strip"));
+    let back_id = SharedString::from(format!("{group}-back"));
+    let shadow_id = SharedString::from(format!("{group}-shadow"));
+    let back_debug_selector = spec.back_debug_selector;
+    let card_hover = spec.card_hover;
+
+    div()
+        .relative()
+        .pb(px(8.))
+        .group(group.clone())
+        .child(
+            // `.backgroundCardContainer_M2WrKU` (`242187`): 8px resting peek inset 8px from each
+            // side; on hover grows to 12px and shifts up 2px to stay flush with the lifted card.
+            div()
+                .id(strip_id)
+                .absolute()
+                .left(px(8.))
+                .right(px(8.))
+                .bottom(px(0.))
+                .h(px(8.))
+                .overflow_hidden()
+                .group_hover(group.clone(), |s| s.bottom(px(-2.)).h(px(12.)))
+                .child(
+                    // `.backgroundCard_M2WrKU` (`242187`) inside `Overlay` (`253781`): 24px box
+                    // shifted up 16px at rest (12px on hover), rounded 8px, with the light edge.
+                    div()
+                        .id(back_id)
+                        .debug_selector(move || back_debug_selector.to_owned())
+                        .mt(px(-16.))
+                        .h(px(24.))
+                        .rounded(px(8.))
+                        .bg(spec.card_background)
+                        .when_some(spec.overlay_edge, |back, edge| {
+                            back.border_1().border_color(edge)
+                        })
+                        .group_hover(group.clone(), |s| s.mt(px(-12.)))
+                        .hover(move |s| s.bg(card_hover)),
+                )
+                .cursor_pointer()
+                .on_click(on_expand),
+        )
+        .when(see_through, |stack| {
+            stack.child(
+                div()
+                    .id(shadow_id)
+                    .absolute()
+                    .left(px(0.))
+                    .right(px(0.))
+                    .bottom(px(0.))
+                    .h(px(8.))
+                    .overflow_hidden()
+                    .group_hover(group.clone(), |s| s.bottom(px(2.)))
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(0.))
+                            .right(px(0.))
+                            .bottom(px(8.))
+                            .h(px(24.))
+                            .rounded(px(8.))
+                            .shadow(vec![low.clone()]),
+                    ),
+            )
+        })
+        .child(
+            card.relative()
+                .group_hover(group, |s| s.top(px(-2.)))
+                .when(!see_through, |card| card.shadow(vec![low])),
+        )
+        .into_any_element()
+}
+
 fn component(value: &str) -> String {
     use std::fmt::Write;
     let mut encoded = String::new();
@@ -708,6 +812,7 @@ impl Root {
             let item_key = format!("presence-app:{id}");
             self.public_application_answered(&item_key, &single_body);
             self.fetched.insert(item_key, single_body);
+            self.app_widget_record_answered(&id);
         }
         self.live_fetch_rev = self.live_fetch_rev.wrapping_add(1);
         cx.notify();
@@ -808,7 +913,12 @@ pub(super) fn stream_preview_popout(
                 .w_full()
                 .h(px(142.))
                 .bg(color("--background-base-lowest"))
-                .children(thumb.map(|im| img(im).size_full().object_fit(gpui::ObjectFit::Cover)))
+                .children(thumb.map(|im| {
+                    img(im)
+                        .size_full()
+                        .when(hide_tip, |el| el.rounded_b(px(11.)))
+                        .object_fit(gpui::ObjectFit::Cover)
+                }))
                 .child(
                     div()
                         .absolute()
@@ -836,6 +946,11 @@ pub(super) fn stream_preview_popout(
             )
         })
         .into_any_element()
+}
+
+enum ActivitySource<'a> {
+    Presence(Option<&'a [(usize, bool)]>),
+    Direct(&'a Value),
 }
 
 impl Root {
@@ -868,7 +983,40 @@ impl Root {
         pick: Option<&[(usize, bool)]>,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        self.live_activity_cards_inner(user, surface, strong, subtle, pick, None, cx)
+        self.live_activity_cards_inner(
+            user,
+            surface,
+            strong,
+            subtle,
+            ActivitySource::Presence(pick),
+            None,
+            cx,
+        )
+    }
+
+    /// Renders a single explicit activity (such as the overlay Activity widget's `SelfPresenceStore ?? LocalActivityStore`
+    /// lookup, module 907357 `ty`), bypassing `card_presence` and visible-index mapping so custom statuses and
+    /// invisible/unshared sessions still draw the activity card.
+    pub(in crate::ui) fn live_activity_card_for(
+        &self,
+        user: Id,
+        activity: &Value,
+        surface: Surface,
+        strong: Hsla,
+        subtle: Hsla,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        self.live_activity_cards_inner(
+            user,
+            surface,
+            strong,
+            subtle,
+            ActivitySource::Direct(activity),
+            None,
+            cx,
+        )
+        .into_iter()
+        .next()
     }
 
     /// Like [`live_activity_cards_picked`], tagging nested popovers (such as Play -> Store options) with the
@@ -884,7 +1032,15 @@ impl Root {
         pick: Option<&[(usize, bool)]>,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        self.live_activity_cards_inner(user, surface, strong, subtle, pick, Some(hover_key), cx)
+        self.live_activity_cards_inner(
+            user,
+            surface,
+            strong,
+            subtle,
+            ActivitySource::Presence(pick),
+            Some(hover_key),
+            cx,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -894,7 +1050,7 @@ impl Root {
         surface: Surface,
         strong: Hsla,
         subtle: Hsla,
-        pick: Option<&[(usize, bool)]>,
+        source: ActivitySource<'_>,
         hover_owner: Option<SharedString>,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
@@ -902,8 +1058,14 @@ impl Root {
         if self.is_blocked(user) || self.stores.is_ignored(user) {
             return Vec::new();
         }
-        let Some(presence) = card_presence(&self.stores.presence, user) else {
-            return Vec::new();
+        let (pick, activities, bare_direct) = match source {
+            ActivitySource::Presence(pick) => {
+                let Some(presence) = card_presence(&self.stores.presence, user) else {
+                    return Vec::new();
+                };
+                (pick, presence.visible_activities(), false)
+            }
+            ActivitySource::Direct(activity) => (None, vec![activity], true),
         };
         let bot = self.stores.users.get(&user).is_some_and(|u| u.bot);
         let guild = if surface == Surface::Popout
@@ -939,22 +1101,34 @@ impl Root {
             .theme
             .as_ref()
             .map_or_else(super::theme, |theme| theme.tokens);
+        let light_profile = profile_theme == dc_tokens::Theme::Light;
         let card_background = palette.token("--user-profile-overlay-background");
+        // `253781`: `.theme-light :where(.overlay_P1YEjQ) { border: 1px solid var(--border-muted) }`.
+        let overlay_edge = (!super::settings::client_theme::high_contrast_enabled()
+            && light_profile)
+            .then(|| palette.token("--border-muted"));
+        let card_border = if super::settings::client_theme::high_contrast_enabled() {
+            // `747400`: `.high-contrast-mode .card_Bu4Al8 { border: 1px solid var(--border-strong) }`.
+            Some(palette.token("--border-strong"))
+        } else {
+            overlay_edge
+        };
         let now = chrono::Utc::now().timestamp_millis();
-        let activities = presence.visible_activities();
-        let stacked = pick.is_none() && !large && activities.len() > 1;
+        let stacked = !bare_direct && pick.is_none() && !large && activities.len() > 1;
         activities
             .into_iter()
             .enumerate()
             .filter(|(index, _)| {
-                pick.map_or(large || *index == 0, |pick| {
-                    pick.iter().any(|(shown, _)| shown == index)
-                })
+                bare_direct
+                    || pick.map_or(large || *index == 0, |pick| {
+                        pick.iter().any(|(shown, _)| shown == index)
+                    })
             })
             .map(|(index, activity)| {
-                let bare = pick.is_some_and(|pick| {
-                    pick.iter().any(|(shown, buttons)| *shown == index && !buttons)
-                });
+                let bare = bare_direct
+                    || pick.is_some_and(|pick| {
+                        pick.iter().any(|(shown, buttons)| *shown == index && !buttons)
+                    });
                 let app_id = field(activity, "application_id");
                 let game_record = app_id.and_then(|id| self.game_record(id));
                 let application = app_id
@@ -1757,10 +1931,19 @@ impl Root {
                     .id(SharedString::from(format!(
                         "live-activity-{user}-{index}-{large}"
                     )))
-                    .when(index == 0, |this| this.parity("live-activity-card"))
+                    .debug_selector(move || format!("live-activity-card-{index}"))
+                    .when(index == 0, |this| {
+                        this.parity_with_border(
+                            "live-activity-card",
+                            if card_border.is_some() { 1. } else { 0. },
+                        )
+                    })
                     .overflow_hidden()
                     .p(px(if large { 12. } else { 8. }))
                     .rounded(px(if large { 12. } else { 8. }))
+                    .when_some(card_border, |card, edge| {
+                        card.border_1().border_color(edge)
+                    })
                     .bg(card_background)
                     .when(!large && !bot, |card| {
                         card.cursor_pointer()
@@ -1967,43 +2150,33 @@ impl Root {
                             .child(actions)
                     }));
                 if stacked {
-                    div()
-                        .relative()
-                        .pb(px(8.))
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("activity-stack-{user}")))
-                                .absolute()
-                                .left(px(8.))
-                                .right(px(8.))
-                                .bottom(px(0.))
-                                .h(px(8.))
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .mt(px(-16.))
-                                        .h(px(24.))
-                                        .rounded(px(8.))
-                                        .bg(card_background),
-                                )
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.profile = None;
-                                    this.open_full_profile_tab(
-                                        user,
-                                        super::full_profile::Tab::Activity,
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        )
-                        // `.hasMultipleCards .firstCardContainer .card` (stylesheet 242187): `--shadow-low`.
-                        .child(
-                            card.relative()
-                                .occlude()
-                                .shadow(vec![super::hover_bar::popover_shadow(0.)]),
-                        )
-                        .into_any_element()
+                    let surface_tag = match surface {
+                        Surface::Popout => "popout",
+                        Surface::Sidebar => "sidebar",
+                        Surface::Modal => "modal",
+                    };
+                    profile_card_stack(
+                        card,
+                        ProfileCardStack {
+                            id_prefix: SharedString::from(format!(
+                                "activity-stack-{surface_tag}-{user}"
+                            )),
+                            back_debug_selector: "activity-stack-back",
+                            light_profile,
+                            card_background,
+                            card_hover,
+                            overlay_edge,
+                        },
+                        cx.listener(move |this, _, window, cx| {
+                            this.profile = None;
+                            this.open_full_profile_tab(
+                                user,
+                                super::full_profile::Tab::Activity,
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
                 } else {
                     card.into_any_element()
                 }
@@ -2763,5 +2936,329 @@ mod tests {
         assert_eq!(unpacked[0].1, json!([{"id": "10", "name": "Alpha"}]));
         assert_eq!(unpacked[1].1, json!([]));
         assert_eq!(unpacked[2].1, json!([{"id": 30, "name": "Gamma"}]));
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod capture_tests {
+    use super::super::Root;
+    use gpui::{
+        AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div, px,
+    };
+    use serde_json::json;
+
+    struct ProfileHost {
+        root: Entity<Root>,
+    }
+
+    impl Render for ProfileHost {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let layer = self
+                .root
+                .update(cx, |root, cx| root.profile_layer(window, cx));
+            div().size_full().children(layer)
+        }
+    }
+
+    struct ThemeGuard(dc_tokens::Theme);
+
+    impl Drop for ThemeGuard {
+        fn drop(&mut self) {
+            crate::ui::set_theme(self.0);
+        }
+    }
+
+    #[test]
+    fn a_light_profile_stack_edges_both_cards_and_keeps_its_shadow_out_of_the_first() {
+        std::thread::Builder::new()
+            .stack_size(128 << 20)
+            .spawn(|| {
+                let _restore = ThemeGuard(crate::ui::theme());
+                let mut app = gpui::TestAppContext::single();
+                let (requests, _queue) = crate::net::request_channel();
+                let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+                let root = app.new(|cx| Root::new(requests, updates, cx));
+                const OTHER: dc_state::Id = 7002;
+                crate::ui::set_theme(dc_tokens::Theme::Darker);
+                let anchor =
+                    gpui::Bounds::new(gpui::point(px(40.), px(40.)), gpui::size(px(8.), px(8.)));
+                root.update(&mut app, |root, cx| {
+                    root.stores.users.insert(
+                        OTHER,
+                        dc_state::User {
+                            id: OTHER,
+                            username: "other".into(),
+                            ..Default::default()
+                        },
+                    );
+                    root.fetched.insert(
+                        format!("profile:{OTHER}"),
+                        json!({
+                            "premium_type": 2,
+                            "user_profile": {"theme_colors": [0xffffff, 0xe8e8f0]}
+                        }),
+                    );
+                    root.stores.presence.dispatch(
+                        "PRESENCE_UPDATE",
+                        &json!({
+                            "user": {"id": OTHER.to_string()},
+                            "status": "online",
+                            "activities": [
+                                {"type": 0, "name": "Game"},
+                                {"type": 3, "name": "Show", "details": "Episode"}
+                            ]
+                        }),
+                    );
+                    root.open_profile(OTHER, anchor, false, cx);
+                });
+                let shown = root.clone();
+                let (_host, cx) = app.add_window_view(|_, cx| {
+                    cx.observe(&shown, |_, _, cx| cx.notify()).detach();
+                    ProfileHost { root: shown }
+                });
+                cx.run_until_parked();
+                let card = cx.debug_bounds("live-activity-card-0").expect("first card");
+                let back = cx.debug_bounds("activity-stack-back").expect("back card");
+                let (quads, shadows, scale) = cx.update(|window, _| {
+                    (
+                        window.painted_quads(),
+                        window.painted_shadows(),
+                        window.scale_factor(),
+                    )
+                });
+                let s = |v: gpui::Pixels| v.as_f32() * scale;
+                let centre = gpui::point(
+                    gpui::ScaledPixels(s(card.center().x)),
+                    gpui::ScaledPixels(s(card.center().y)),
+                );
+                let card_wide: Vec<_> = shadows
+                    .iter()
+                    .filter(|sh| (sh.bounds.size.width.0 - s(card.size.width)).abs() < 1.)
+                    .collect();
+                assert_eq!(card_wide.len(), 1, "the stack casts exactly one shadow");
+                let low = card_wide[0];
+                // 1. `--shadow-low` of the profile's light theme (8% black, CSS blur 4px -> GPUI σ 2px).
+                assert!((low.color.a - 0.08).abs() < 0.005, "{:?}", low.color);
+                assert!(
+                    (low.blur_radius.0 - s(px(2.))).abs() < 0.01,
+                    "expected CSS-matched sigma 2px, got {:?}",
+                    low.blur_radius
+                );
+                // 2. Shadow cannot paint inside the see-through card.
+                assert!(
+                    !low.content_mask.bounds.contains(&centre),
+                    "shadow under the first card"
+                );
+                // 3. Both overlays carry the light 1px `--border-muted` edge.
+                let edged = |b: gpui::Bounds<gpui::Pixels>| {
+                    quads.iter().any(|q| {
+                        (q.bounds.size.width.0 - s(b.size.width)).abs() < 1.
+                            && (q.bounds.size.height.0 - s(b.size.height)).abs() < 1.
+                            && (q.border_widths.bottom.0 - scale).abs() < 0.01
+                    })
+                };
+                assert!(edged(card), "front card edge");
+                assert!(edged(back), "back card edge");
+
+                // 4. Hovering the stack lifts the front card 2px and keeps the shadow out of it.
+                let rest_top = card.origin.y;
+                let rest_back_bottom = back.bottom();
+                cx.simulate_mouse_move(card.center(), None, gpui::Modifiers::none());
+                cx.run_until_parked();
+                let lifted = cx.debug_bounds("live-activity-card-0").expect("lifted card");
+                let lifted_back = cx.debug_bounds("activity-stack-back").expect("lifted back");
+                assert!(
+                    (lifted.origin.y.as_f32() - (rest_top.as_f32() - 2.)).abs() < 0.5,
+                    "expected 2px hover lift: rest={rest_top:?} lifted={:?}",
+                    lifted.origin.y
+                );
+                assert!(
+                    (lifted_back.bottom().as_f32() - (rest_back_bottom.as_f32() + 2.)).abs() < 0.5,
+                    "expected back card to expand 2px downward on hover: rest={rest_back_bottom:?} lifted={:?}",
+                    lifted_back.bottom()
+                );
+                let lifted_shadows = cx.update(|window, _| window.painted_shadows());
+                let lifted_centre = gpui::point(
+                    gpui::ScaledPixels(s(lifted.center().x)),
+                    gpui::ScaledPixels(s(lifted.center().y)),
+                );
+                let lifted_low = lifted_shadows
+                    .iter()
+                    .find(|sh| (sh.bounds.size.width.0 - s(lifted.size.width)).abs() < 1.)
+                    .expect("lifted stack shadow");
+                assert!(
+                    !lifted_low.content_mask.bounds.contains(&lifted_centre),
+                    "shadow under the lifted first card"
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn a_dark_profile_stack_keeps_its_unbordered_dark_shadow() {
+        std::thread::Builder::new()
+            .stack_size(128 << 20)
+            .spawn(|| {
+                let _restore = ThemeGuard(crate::ui::theme());
+                let mut app = gpui::TestAppContext::single();
+                let (requests, _queue) = crate::net::request_channel();
+                let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+                let root = app.new(|cx| Root::new(requests, updates, cx));
+                const OTHER: dc_state::Id = 7003;
+                crate::ui::set_theme(dc_tokens::Theme::Darker);
+                let anchor =
+                    gpui::Bounds::new(gpui::point(px(40.), px(40.)), gpui::size(px(8.), px(8.)));
+                root.update(&mut app, |root, cx| {
+                    root.stores.users.insert(
+                        OTHER,
+                        dc_state::User {
+                            id: OTHER,
+                            username: "dark-other".into(),
+                            ..Default::default()
+                        },
+                    );
+                    root.fetched.insert(
+                        format!("profile:{OTHER}"),
+                        json!({"user": {"id": OTHER.to_string()}}),
+                    );
+                    root.stores.presence.dispatch(
+                        "PRESENCE_UPDATE",
+                        &json!({
+                            "user": {"id": OTHER.to_string()},
+                            "status": "online",
+                            "activities": [
+                                {"type": 0, "name": "Game"},
+                                {"type": 3, "name": "Show", "details": "Episode"}
+                            ]
+                        }),
+                    );
+                    root.open_profile(OTHER, anchor, false, cx);
+                });
+                let shown = root.clone();
+                let (_host, cx) = app.add_window_view(|_, cx| {
+                    cx.observe(&shown, |_, _, cx| cx.notify()).detach();
+                    ProfileHost { root: shown }
+                });
+                cx.run_until_parked();
+                let card = cx.debug_bounds("live-activity-card-0").expect("first card");
+                let back = cx.debug_bounds("activity-stack-back").expect("back card");
+                let (quads, shadows, scale) = cx.update(|window, _| {
+                    (
+                        window.painted_quads(),
+                        window.painted_shadows(),
+                        window.scale_factor(),
+                    )
+                });
+                let s = |v: gpui::Pixels| v.as_f32() * scale;
+                let card_wide: Vec<_> = shadows
+                    .iter()
+                    .filter(|sh| (sh.bounds.size.width.0 - s(card.size.width)).abs() < 1.)
+                    .collect();
+                assert_eq!(card_wide.len(), 1);
+                let low = card_wide[0];
+                assert!((low.color.a - 0.14).abs() < 0.005, "{:?}", low.color);
+                assert!((low.blur_radius.0 - s(px(2.))).abs() < 0.01);
+                let edged = |b: gpui::Bounds<gpui::Pixels>| {
+                    quads.iter().any(|q| {
+                        (q.bounds.size.width.0 - s(b.size.width)).abs() < 1.
+                            && (q.bounds.size.height.0 - s(b.size.height)).abs() < 1.
+                            && q.border_widths.bottom.0 > 0.
+                    })
+                };
+                assert!(!edged(card), "dark front card should not have a light edge");
+                assert!(!edged(back), "dark back card should not have a light edge");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn a_light_profile_game_collection_stack_uses_the_same_shadow_clip_and_edges() {
+        std::thread::Builder::new()
+            .stack_size(128 << 20)
+            .spawn(|| {
+                let _restore = ThemeGuard(crate::ui::theme());
+                let mut app = gpui::TestAppContext::single();
+                let (requests, _queue) = crate::net::request_channel();
+                let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+                let root = app.new(|cx| Root::new(requests, updates, cx));
+                const OTHER: dc_state::Id = 7004;
+                crate::ui::set_theme(dc_tokens::Theme::Darker);
+                let anchor =
+                    gpui::Bounds::new(gpui::point(px(40.), px(40.)), gpui::size(px(8.), px(8.)));
+                root.update(&mut app, |root, cx| {
+                    root.stores.users.insert(
+                        OTHER,
+                        dc_state::User {
+                            id: OTHER,
+                            username: "gamer".into(),
+                            ..Default::default()
+                        },
+                    );
+                    root.fetched.insert(
+                        format!("profile:{OTHER}"),
+                        json!({
+                            "premium_type": 2,
+                            "user_profile": {"theme_colors": [0xffffff, 0xe8e8f0]},
+                            "widgets": [
+                                {"data": {"type": "current_games", "games": [{"game_id": "101"}]}},
+                                {"data": {"type": "personal"}}
+                            ]
+                        }),
+                    );
+                    root.open_profile(OTHER, anchor, false, cx);
+                });
+                let shown = root.clone();
+                let (_host, cx) = app.add_window_view(|_, cx| {
+                    cx.observe(&shown, |_, _, cx| cx.notify()).detach();
+                    ProfileHost { root: shown }
+                });
+                cx.run_until_parked();
+                let card = cx
+                    .debug_bounds("dm-profile-game-collection-card")
+                    .expect("game collection card");
+                let back = cx
+                    .debug_bounds("dm-profile-game-collection-back")
+                    .expect("game collection back card");
+                let (quads, shadows, scale) = cx.update(|window, _| {
+                    (
+                        window.painted_quads(),
+                        window.painted_shadows(),
+                        window.scale_factor(),
+                    )
+                });
+                let s = |v: gpui::Pixels| v.as_f32() * scale;
+                let centre = gpui::point(
+                    gpui::ScaledPixels(s(card.center().x)),
+                    gpui::ScaledPixels(s(card.center().y)),
+                );
+                let card_wide: Vec<_> = shadows
+                    .iter()
+                    .filter(|sh| (sh.bounds.size.width.0 - s(card.size.width)).abs() < 1.)
+                    .collect();
+                assert_eq!(card_wide.len(), 1, "game collection stack casts one shadow");
+                let low = card_wide[0];
+                assert!((low.color.a - 0.08).abs() < 0.005, "{:?}", low.color);
+                assert!((low.blur_radius.0 - s(px(2.))).abs() < 0.01);
+                assert!(
+                    !low.content_mask.bounds.contains(&centre),
+                    "shadow under the game collection card"
+                );
+                let edged = |b: gpui::Bounds<gpui::Pixels>| {
+                    quads.iter().any(|q| {
+                        (q.bounds.size.width.0 - s(b.size.width)).abs() < 1.
+                            && (q.bounds.size.height.0 - s(b.size.height)).abs() < 1.
+                            && (q.border_widths.bottom.0 - scale).abs() < 0.01
+                    })
+                };
+                assert!(edged(card), "game collection front card edge");
+                assert!(edged(back), "game collection back card edge");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

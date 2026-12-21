@@ -6,7 +6,7 @@
 //! bytes they need; the store never holds more than the file (at most [`crate::video_vod::MAX_VIDEO_BYTES`]) and the
 //! end piece (at most [`MAX_TAIL`]).
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -20,8 +20,11 @@ pub(crate) const MAX_TAIL: usize = 16 * 1024 * 1024;
 const TAIL_LEAD: usize = dc_voice::sound::STREAM_READ_AHEAD;
 /// How long a fetch may wait for its answer or for the next piece of the body before it fails.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-/// How often a waiting reader looks at its cancel flag.
-const WAIT_SLICE: Duration = Duration::from_millis(25);
+/// How often a waiting reader looks at its cancel flag when not explicitly woken via [`Source::wake`].
+const WAIT_SLICE: Duration = Duration::from_millis(250);
+/// Forward seeks within this distance of the active download cursor keep the existing stream rather than opening a
+/// new ranged request.
+const SEEK_RETARGET_THRESHOLD: usize = 256 * 1024;
 
 /// A top-level box of an MP4 file: its type, where it starts, and its whole length with the header (`None`: it runs to
 /// the end of the file).
@@ -139,19 +142,77 @@ pub(crate) fn tail_range(place: MoovPlace, total: Option<usize>) -> Option<(usiz
 /// The sample index of a file, once it can be read.
 pub(crate) enum Index {
     /// The file's head as a small file of its own: its `ftyp` box, an empty `mdat` box when the media data comes
-    /// first, and its `moov` box. The file is `total` bytes; samples are read from the [`Source`] as they arrive.
-    Moov { header: Vec<u8>, total: usize },
-    /// Metadata before WebM's first cluster. Frames follow in file order.
-    Webm { header: Vec<u8>, total: usize },
+    /// first, and its `moov` box. The file is `total` bytes when known; samples are read from the [`Source`] as they
+    /// arrive.
+    Moov { header: Vec<u8>, total: Option<usize> },
+    /// Metadata before WebM/Matroska's first cluster. Frames follow in file order.
+    Webm { header: Vec<u8>, total: Option<usize> },
     /// The whole file, including containers that need a complete index.
     Whole(Arc<Vec<u8>>),
 }
 
+fn insert_interval(have: &mut Vec<(usize, usize)>, start: usize, end: usize) {
+    if start >= end {
+        return;
+    }
+    let mut s = start;
+    let mut e = end;
+    let mut out = Vec::with_capacity(have.len() + 1);
+    let mut inserted = false;
+    for &(hs, he) in have.iter() {
+        if he < s {
+            out.push((hs, he));
+        } else if e < hs {
+            if !inserted {
+                out.push((s, e));
+                inserted = true;
+            }
+            out.push((hs, he));
+        } else {
+            s = s.min(hs);
+            e = e.max(he);
+        }
+    }
+    if !inserted {
+        out.push((s, e));
+    }
+    *have = out;
+}
+
+fn next_gap(have: &[(usize, usize)], from: usize, total: usize) -> Option<(usize, usize)> {
+    let find_from = |start: usize| -> Option<(usize, usize)> {
+        let mut cursor = start;
+        for &(hs, he) in have {
+            if he <= cursor {
+                continue;
+            }
+            if hs > cursor {
+                return Some((cursor, hs.min(total) - 1));
+            }
+            cursor = he;
+            if cursor >= total {
+                return None;
+            }
+        }
+        (cursor < total).then(|| (cursor, total - 1))
+    };
+    find_from(from).or_else(|| (from > 0).then(|| find_from(0)).flatten())
+}
+
 #[derive(Default)]
 struct State {
-    /// The file from its first byte, as far as it has come. Grown in place while it is fetched; shared only once it is
-    /// complete.
+    /// The file bytes. Grown sequentially while no forward range-seek has occurred; replaced by a zeroed buffer of
+    /// `total` bytes on the first forward range-seek so disjoint ranges write in place without exceeding the file's
+    /// size. Shared only once complete.
     front: Arc<Vec<u8>>,
+    /// Sorted, merged `[start, end)` intervals of `front` that have actually been downloaded.
+    have: Vec<(usize, usize)>,
+    /// True once `front` was resized to `total` for a disjoint forward range-seek.
+    sparse: bool,
+    /// Where the active HTTP stream is currently writing.
+    active_cursor: usize,
+    /// Pending byte offset requested by a forward seek past the downloaded edge.
+    seek_target: Option<usize>,
     /// The end piece fetched apart: where it starts in the file, and its bytes so far.
     tail: Option<(usize, Vec<u8>)>,
     tail_asked: bool,
@@ -164,13 +225,62 @@ struct State {
     closed: bool,
     /// When the first byte of the front came in.
     first_byte: Option<std::time::Instant>,
+    /// Counts [`Source::wake`] calls, so a reader that checked its cancel flag before a wake still sees it.
+    woken: u64,
 }
 
 impl State {
-    /// Whether `offset..offset + len` is in, and where: in the front, or at `start` of the tail.
+    /// Length of the contiguous prefix starting at byte 0.
+    fn prefix_len(&self) -> usize {
+        if self.complete {
+            return self.front.len();
+        }
+        if !self.sparse {
+            return self.front.len();
+        }
+        self.have
+            .first()
+            .filter(|(start, _)| *start == 0)
+            .map_or(0, |(_, end)| *end)
+    }
+
+    fn total_received(&self) -> usize {
+        if self.complete {
+            return self.front.len();
+        }
+        if !self.sparse {
+            return self.front.len();
+        }
+        self.have.iter().map(|(s, e)| e - s).sum()
+    }
+
+    fn is_fully_covered(&self) -> bool {
+        if self.complete {
+            return true;
+        }
+        match self.total {
+            Some(total) => {
+                if !self.sparse {
+                    self.front.len() >= total
+                } else {
+                    total == 0 || self.have.as_slice() == [(0, total)]
+                }
+            }
+            None => !self.sparse,
+        }
+    }
+
+    /// Whether `offset..offset + len` is in, and where: in the downloaded intervals of `front`, or in `tail`.
     fn has(&self, offset: usize, len: usize) -> bool {
         let end = offset.saturating_add(len);
-        if end <= self.front.len() {
+        if self.complete {
+            return end <= self.front.len();
+        }
+        if !self.sparse {
+            if end <= self.front.len() {
+                return true;
+            }
+        } else if self.have.iter().any(|&(s, e)| s <= offset && end <= e) {
             return true;
         }
         self.tail
@@ -180,7 +290,13 @@ impl State {
 
     fn slice(&self, offset: usize, len: usize) -> Option<&[u8]> {
         let end = offset.checked_add(len)?;
-        if let Some(bytes) = self.front.get(offset..end) {
+        if self.complete || !self.sparse {
+            if let Some(bytes) = self.front.get(offset..end) {
+                return Some(bytes);
+            }
+        } else if self.have.iter().any(|&(s, e)| s <= offset && end <= e)
+            && let Some(bytes) = self.front.get(offset..end)
+        {
             return Some(bytes);
         }
         let (start, bytes) = self.tail.as_ref()?;
@@ -189,7 +305,14 @@ impl State {
 
     /// The bytes in from `offset` on, up to the next gap.
     fn run_from(&self, offset: usize) -> &[u8] {
-        if let Some(bytes) = self.front.get(offset..)
+        if self.complete || !self.sparse {
+            if let Some(bytes) = self.front.get(offset..)
+                && !bytes.is_empty()
+            {
+                return bytes;
+            }
+        } else if let Some(&(_, end)) = self.have.iter().find(|&&(s, e)| s <= offset && offset < e)
+            && let Some(bytes) = self.front.get(offset..end)
             && !bytes.is_empty()
         {
             return bytes;
@@ -209,11 +332,12 @@ impl State {
 
     /// The head file of [`Index::Moov`] for the `moov` box at `offset..offset + len`.
     fn header(&self, offset: usize, len: usize, media_first: bool) -> Option<Vec<u8>> {
-        let ftyp = top_boxes(&self.front, 0, self.total)
+        let prefix = &self.front[..self.prefix_len()];
+        let ftyp = top_boxes(prefix, 0, self.total)
             .into_iter()
             .next()
             .filter(|top| &top.kind == b"ftyp")?;
-        let ftyp = self.front.get(..ftyp.len?)?;
+        let ftyp = prefix.get(..ftyp.len?)?;
         let moov = self.slice(offset, len)?;
         let mut header = Vec::with_capacity(ftyp.len() + 8 + moov.len());
         header.extend_from_slice(ftyp);
@@ -234,25 +358,26 @@ impl State {
             // All of it is here: the track reads straight from the file.
             return whole();
         }
-        if let Some(total) = self.total
-            && let Some(end) = crate::video_container::webm_header_end(&self.front)
-        {
+        let prefix = &self.front[..self.prefix_len()];
+        if let Some(end) = crate::video_container::webm_header_end(prefix) {
             return Some(Ok(Index::Webm {
-                header: self.front[..end].to_vec(),
-                total,
+                header: prefix[..end].to_vec(),
+                total: self.total,
             }));
         }
 
-        match moov_place(&self.front, self.total) {
+        match moov_place(prefix, self.total) {
             MoovPlace::At { offset, len } => {
-                let total = self.total.unwrap_or(self.front.len());
-                let media_first = top_boxes(&self.front, 0, self.total)
+                let media_first = top_boxes(prefix, 0, self.total)
                     .iter()
                     .take_while(|top| top.offset < offset)
                     .any(|top| &top.kind == b"mdat");
                 if self.has(offset, len) {
                     let header = self.header(offset, len, media_first)?;
-                    return Some(Ok(Index::Moov { header, total }));
+                    return Some(Ok(Index::Moov {
+                        header,
+                        total: self.total,
+                    }));
                 }
                 whole()
             }
@@ -267,7 +392,7 @@ impl State {
                             && self.has(top.offset, len)
                         {
                             let header = self.header(top.offset, len, true)?;
-                            let total = self.total.unwrap_or(start + bytes.len());
+                            let total = self.total.or(Some(start + bytes.len()));
                             return Some(Ok(Index::Moov { header, total }));
                         }
                     }
@@ -283,11 +408,13 @@ impl State {
 pub(crate) struct Source {
     state: Mutex<State>,
     grew: Condvar,
+    seek_notify: tokio::sync::Notify,
     // The view may sample these while a decoder is waiting, converting a
     // packet or testing for cancellation. Never take the byte buffer lock
     // from the player lock. Only publish the Arc once the last byte is in.
     received: AtomicUsize,
     expected: AtomicUsize,
+    sparse_flag: AtomicBool,
     completed: OnceLock<(std::time::Instant, Arc<Vec<u8>>)>,
 }
 
@@ -307,10 +434,12 @@ impl Source {
             let _ = completed.set((std::time::Instant::now(), Arc::clone(&state.front)));
         }
         Arc::new(Self {
-            received: AtomicUsize::new(state.front.len()),
+            received: AtomicUsize::new(state.total_received()),
             expected: AtomicUsize::new(state.total.unwrap_or(0)),
+            sparse_flag: AtomicBool::new(state.sparse),
             state: Mutex::new(state),
             grew: Condvar::new(),
+            seek_notify: tokio::sync::Notify::new(),
             completed,
         })
     }
@@ -318,8 +447,10 @@ impl Source {
     /// A file already in memory.
     pub(crate) fn complete(bytes: Arc<Vec<u8>>) -> Arc<Self> {
         let total = bytes.len();
+        let have = if total > 0 { vec![(0, total)] } else { Vec::new() };
         Self::with_state(State {
             front: bytes,
+            have,
             total: Some(total),
             complete: true,
             first_byte: Some(std::time::Instant::now()),
@@ -332,12 +463,115 @@ impl Source {
         Self::with_state(State::default())
     }
 
+    /// Wakes every waiting reader immediately, so it checks its cancel flag again (after a seek or a shutdown). Never
+    /// call it with the player lock held.
+    pub(crate) fn wake(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.woken = state.woken.wrapping_add(1);
+        }
+        self.grew.notify_all();
+    }
+
     /// Stops the fetches and wakes every reader.
     pub(crate) fn close(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.closed = true;
         }
+        self.seek_notify.notify_one();
         self.grew.notify_all();
+    }
+
+    /// Redirects a Range-capable download to `offset` when those bytes are not in yet and lie well ahead of the
+    /// active download cursor, without allocating beyond the file size.
+    pub(crate) fn prioritize(&self, offset: usize) {
+        let notify = if let Ok(mut state) = self.state.lock() {
+            if !state.ranges || state.complete || state.closed {
+                false
+            } else if let Some(total) = state.total
+                && offset < total
+                && !state.has(offset, 1)
+                && !(offset >= state.active_cursor
+                    && offset - state.active_cursor < SEEK_RETARGET_THRESHOLD)
+            {
+                state.seek_target = Some(offset);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if notify {
+            self.seek_notify.notify_one();
+        }
+    }
+
+    /// [`Self::prioritize`] for the first byte of `offset..offset + len` that is not in yet: a read waiting on
+    /// those bytes needs that one next, though the bytes before it may be in.
+    pub(crate) fn prioritize_missing(&self, offset: usize, len: usize) {
+        let missing = self.state.lock().ok().and_then(|state| {
+            let run = state.run_from(offset).len();
+            (run < len).then_some(offset + run)
+        });
+        if let Some(missing) = missing {
+            self.prioritize(missing);
+        }
+    }
+
+    pub(crate) fn is_sparse(&self) -> bool {
+        self.sparse_flag.load(Ordering::Relaxed)
+    }
+
+    /// Sorted `[start, end)` byte intervals currently downloaded in the file buffer (excluding the disjoint moov tail).
+    pub(crate) fn downloaded_ranges(&self) -> Vec<(usize, usize)> {
+        if let Some((_, bytes)) = self.completed.get() {
+            return if bytes.is_empty() {
+                Vec::new()
+            } else {
+                vec![(0, bytes.len())]
+            };
+        }
+        let Ok(state) = self.state.lock() else {
+            return Vec::new();
+        };
+        if state.complete || !state.sparse {
+            let len = state.front.len();
+            if len == 0 {
+                Vec::new()
+            } else {
+                vec![(0, len)]
+            }
+        } else {
+            state.have.clone()
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.state.lock().map_or(true, |state| state.closed)
+    }
+
+    fn should_interrupt(&self) -> bool {
+        self.state
+            .lock()
+            .map_or(true, |state| state.closed || state.seek_target.is_some())
+    }
+
+    async fn wait_seek_or_close(&self) {
+        while !self.should_interrupt() {
+            self.seek_notify.notified().await;
+        }
+    }
+
+    fn next_range(&self) -> Option<(usize, usize)> {
+        let mut state = self.state.lock().ok()?;
+        if state.closed || state.complete || state.failed.is_some() {
+            return None;
+        }
+        let total = state.total?;
+        let from = state.seek_target.take().unwrap_or(0);
+        let range = next_gap(&state.have, from, total)?;
+        state.active_cursor = range.0;
+        Some(range)
     }
 
     pub(crate) fn total(&self) -> Option<usize> {
@@ -364,8 +598,9 @@ impl Source {
     /// before the media data (so opening the sound never waits for the media data's end), else the whole file.
     pub(crate) fn demux_len(&self) -> Option<usize> {
         let state = self.state.lock().ok()?;
+        let prefix = &state.front[..state.prefix_len()];
         if !state.complete
-            && let MoovPlace::At { offset, len } = moov_place(&state.front, state.total)
+            && let MoovPlace::At { offset, len } = moov_place(prefix, state.total)
         {
             return Some(offset + len);
         }
@@ -402,7 +637,8 @@ impl Source {
         let poisoned = || ReadError::Failed("video source lock poisoned".to_owned());
         // Ready data wins over cancellation. On a miss recheck the bytes
         // after calling out, so an arrival during cancellation cannot be lost.
-        let mut checked = false;
+        // A wake that came after the cancel check checks it again.
+        let mut checked = None;
         loop {
             let state = self.state.lock().map_err(|_| poisoned())?;
             if let Some(result) = ready(&state) {
@@ -414,12 +650,13 @@ impl Source {
             if state.closed {
                 return Err(ReadError::Cancelled);
             }
-            if !checked {
+            if checked != Some(state.woken) {
+                let woken = state.woken;
                 drop(state);
                 if cancel() {
                     return Err(ReadError::Cancelled);
                 }
-                checked = true;
+                checked = Some(woken);
                 continue;
             }
             drop(
@@ -427,7 +664,7 @@ impl Source {
                     .wait_timeout(state, WAIT_SLICE)
                     .map_err(|_| poisoned())?,
             );
-            checked = false;
+            checked = None;
         }
     }
 
@@ -448,8 +685,17 @@ impl Source {
         mut inspect: impl FnMut(&[u8], bool) -> Option<T>,
     ) -> Result<T, ReadError> {
         self.wait_for(cancel, |state| {
-            inspect(&state.front, state.complete).map(Ok)
+            let prefix = &state.front[..state.prefix_len()];
+            inspect(prefix, state.complete).map(Ok)
         })
+    }
+
+    /// Non-blocking inspection of the currently downloaded contiguous prefix (for updating the buffered-bar index
+    /// while the decode ring is full without waiting on the network).
+    pub(crate) fn scan_front_now<T>(&self, inspect: impl FnOnce(&[u8], bool) -> T) -> Option<T> {
+        let state = self.state.lock().ok()?;
+        let prefix = &state.front[..state.prefix_len()];
+        Some(inspect(prefix, state.complete))
     }
 
     /// Runs `read` on the file's bytes `offset..offset + len` once they are in.
@@ -532,11 +778,16 @@ impl Source {
             state.failed = Some("video buffer shared while it is fetched".to_owned());
             return (false, None);
         };
+        let start = front.len();
         front.extend_from_slice(piece);
-        self.received.store(front.len(), Ordering::Relaxed);
+        let end = front.len();
+        insert_interval(&mut state.have, start, end);
+        state.active_cursor = end;
+        self.received.store(state.total_received(), Ordering::Relaxed);
         let mut tail = None;
         if !state.tail_asked && state.ranges {
-            let place = moov_place(&state.front, state.total);
+            let prefix = &state.front[..state.prefix_len()];
+            let place = moov_place(prefix, state.total);
             if place != MoovPlace::Unknown {
                 state.tail_asked = true;
                 tail = tail_range(place, state.total);
@@ -550,14 +801,104 @@ impl Source {
         (true, tail)
     }
 
+    fn range_head(&self, head: &dc_http::download::Head, from: usize) -> bool {
+        let Ok(state) = self.state.lock() else {
+            return false;
+        };
+        head.partial && head.start as usize == from && !state.closed && !state.complete
+    }
+
+    /// Stops asking for ranges: where the in-order rest starts (the end of the downloaded start) and the file's
+    /// length, or `None` when nothing is left to fetch.
+    fn stop_ranges(&self) -> Option<(usize, usize)> {
+        let mut state = self.state.lock().ok()?;
+        state.ranges = false;
+        state.seek_target = None;
+        if state.closed || state.complete || state.failed.is_some() {
+            return None;
+        }
+        let from = state.prefix_len();
+        state.active_cursor = from;
+        Some((from, state.total?))
+    }
+
+    /// The answer to the in-order rest from `from`: where its body starts in the file, for a 206 from `from` or the
+    /// whole file (200); `None` drops it.
+    fn resume_head(&self, head: &dc_http::download::Head, from: usize) -> Option<usize> {
+        let state = self.state.lock().ok()?;
+        if state.closed || state.complete {
+            return None;
+        }
+        let start = usize::try_from(head.start).ok()?;
+        ((head.partial && start == from) || (!head.partial && start == 0)).then_some(start)
+    }
+
+    fn range_piece(&self, offset: usize, piece: &[u8]) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        if state.closed || state.complete {
+            return false;
+        }
+        let Some(total) = state.total else {
+            return false;
+        };
+        let Some(end) = offset.checked_add(piece.len()) else {
+            return false;
+        };
+        if end > total {
+            return false;
+        }
+        let became_sparse = {
+            let was_sparse = state.sparse;
+            let Some(front) = Arc::get_mut(&mut state.front) else {
+                state.failed = Some("video buffer shared while it is fetched".to_owned());
+                return false;
+            };
+            if !was_sparse && offset == front.len() {
+                front.extend_from_slice(piece);
+                false
+            } else {
+                if !was_sparse {
+                    // A zeroed allocation leaves the pages not written yet uncommitted, where filling the reserved
+                    // room with zeros would touch the whole file's size at once.
+                    let mut whole = vec![0u8; total];
+                    let kept = front.len().min(total);
+                    whole[..kept].copy_from_slice(&front[..kept]);
+                    *front = whole;
+                }
+                front[offset..end].copy_from_slice(piece);
+                !was_sparse
+            }
+        };
+        if became_sparse {
+            state.sparse = true;
+            self.sparse_flag.store(true, Ordering::Release);
+        }
+        insert_interval(&mut state.have, offset, end);
+        state.active_cursor = end;
+        self.received.store(state.total_received(), Ordering::Relaxed);
+        drop(state);
+        self.grew.notify_all();
+        true
+    }
+
     fn front_done(&self, result: Result<(), String>) {
         if let Ok(mut state) = self.state.lock() {
             match result {
                 Ok(()) if state.closed => {}
                 Ok(()) => {
-                    if state.total.is_none_or(|total| state.front.len() >= total) {
-                        state.total = Some(state.front.len());
+                    if state.is_fully_covered() {
+                        let len = state.front.len();
+                        state.total = Some(len);
                         state.complete = true;
+                        state.sparse = false;
+                        self.sparse_flag.store(false, Ordering::Release);
+                        if len > 0 {
+                            state.have = vec![(0, len)];
+                        }
+                        self.received.store(len, Ordering::Relaxed);
+                        self.expected.store(len, Ordering::Relaxed);
                         let _ = self
                             .completed
                             .set((std::time::Instant::now(), Arc::clone(&state.front)));
@@ -708,7 +1049,8 @@ pub(crate) fn fetch(url: &str, source: &Arc<Source>, max: usize) -> Result<(), S
     if url.is_empty() {
         return Err("empty video URL".to_owned());
     }
-    if !url.starts_with("https://") {
+    let local_test = cfg!(test) && url.starts_with("http://127.0.0.1:");
+    if !url.starts_with("https://") && !local_test {
         return Err("refusing non-HTTPS video URL".to_owned());
     }
     let runtime = runtime().ok_or("no HTTP runtime")?;
@@ -723,7 +1065,7 @@ pub(crate) fn fetch(url: &str, source: &Arc<Source>, max: usize) -> Result<(), S
 
 async fn front(url: &str, source: &Arc<Source>, max: usize) -> Result<(), String> {
     let mut tails = Vec::new();
-    let streamed = dc_http::download::stream(
+    let initial = dc_http::download::stream(
         url,
         fetch_options(max),
         Some((0, None)),
@@ -740,13 +1082,94 @@ async fn front(url: &str, source: &Arc<Source>, max: usize) -> Result<(), String
             }
             more
         },
-    )
-    .await
-    .map_err(failure_text);
+    );
+    let interrupted = tokio::select! {
+        res = initial => {
+            if let Err(err) = res {
+                for tail in tails {
+                    tail.abort();
+                }
+                return Err(failure_text(err));
+            }
+            false
+        }
+        () = source.wait_seek_or_close() => true,
+    };
+    let mut result = Ok(());
+    if interrupted {
+        let mut refused = false;
+        while !source.is_closed() {
+            let Some((from, to)) = source.next_range() else {
+                break;
+            };
+            let mut cursor = from;
+            let expected_len = to + 1 - from;
+            let ranged = dc_http::download::stream(
+                url,
+                fetch_options(expected_len),
+                Some((from as u64, Some(to as u64))),
+                IDLE_TIMEOUT,
+                |head| source.range_head(head, from),
+                |piece| {
+                    let ok = source.range_piece(cursor, piece);
+                    cursor += piece.len();
+                    ok
+                },
+            );
+            tokio::select! {
+                res = ranged => {
+                    if res.is_err() || (cursor <= to && !source.is_closed()) {
+                        refused = true;
+                        break;
+                    }
+                }
+                () = source.wait_seek_or_close() => {}
+            }
+        }
+        if refused {
+            // A range that failed, or was answered with the whole file: the rest comes in order.
+            tokio::select! {
+                res = in_order(url, source) => result = res,
+                () = source.wait_seek_or_close() => {}
+            }
+        }
+    }
     for tail in tails {
         tail.abort();
     }
-    streamed
+    result
+}
+
+/// After a range failed: stops asking for ranges and fetches the rest of the file in order from the end of its
+/// downloaded start, keeping only what is past it when the server answers with the whole file.
+async fn in_order(url: &str, source: &Arc<Source>) -> Result<(), String> {
+    let Some((from, total)) = source.stop_ranges() else {
+        return Ok(());
+    };
+    // Where the next piece of the body goes in the file (`usize::MAX` until the answer is known to be usable).
+    let at = AtomicUsize::new(usize::MAX);
+    dc_http::download::stream(
+        url,
+        fetch_options(total),
+        Some((from as u64, None)),
+        IDLE_TIMEOUT,
+        |head| {
+            let start = source.resume_head(head, from);
+            at.store(start.unwrap_or(usize::MAX), Ordering::Relaxed);
+            start.is_some()
+        },
+        |piece| {
+            let offset = at.load(Ordering::Relaxed);
+            if offset == usize::MAX {
+                return false;
+            }
+            at.store(offset + piece.len(), Ordering::Relaxed);
+            let skip = from.saturating_sub(offset).min(piece.len());
+            skip == piece.len() || source.range_piece(offset + skip, &piece[skip..])
+        },
+    )
+    .await
+    .map_err(failure_text)
 }
 
 async fn end_piece(url: &str, source: &Arc<Source>, from: usize, to: usize) {
@@ -975,7 +1398,7 @@ mod tests {
                 panic!("missing WebM header")
             };
             assert_eq!(header, &file[..end]);
-            assert_eq!(total, file.len());
+            assert_eq!(total, Some(file.len()));
             assert!(source.whole().is_none());
             // A cancelled seek can inspect playback state while a new packet is missing.
             let read = source.scan_front(
@@ -1026,7 +1449,7 @@ mod tests {
                 assert_eq!(header[..24], bytes[..24]);
                 assert_eq!(&header[24..32], &[0, 0, 0, 8, b'm', b'd', b'a', b't']);
                 assert_eq!(header[32..], bytes[moov_at..moov_at + moov_len]);
-                assert_eq!(total, bytes.len());
+                assert_eq!(total, Some(bytes.len()));
             }
             _ => panic!("the index is in the end piece"),
         }
@@ -1213,5 +1636,82 @@ mod tests {
             source.read(50, 10, &|| false, |_| ()),
             Err(ReadError::Failed("video download ended early".to_owned()))
         );
+    }
+
+    #[test]
+    fn a_wake_between_the_cancel_check_and_the_wait_is_not_lost() {
+        let source = Source::pending();
+        // A seek lands just after the reader found nothing to cancel: its flag and its wake both come before the
+        // reader waits.
+        let sought = AtomicBool::new(false);
+        let cancel = || {
+            let before = sought.swap(true, Ordering::SeqCst);
+            if !before {
+                source.wake();
+            }
+            before
+        };
+        let began = std::time::Instant::now();
+        assert_eq!(source.read(0, 10, &cancel, |_| ()), Err(ReadError::Cancelled));
+        assert!(
+            began.elapsed() < WAIT_SLICE / 2,
+            "the reader slept through the wake: {:?}",
+            began.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_read_asks_for_its_first_missing_byte() {
+        let bytes: Vec<u8> = (0..=255u8).cycle().take(2_000_000).collect();
+        let source = Source::pending();
+        assert!(source.front_head(&ranged_head(bytes.len()), bytes.len()));
+        source.front_piece(&bytes[..100_000]);
+        source.prioritize(1_000_000);
+        assert_eq!(source.next_range(), Some((1_000_000, 1_999_999)));
+        assert!(source.range_piece(1_000_000, &bytes[1_000_000..1_100_000]));
+        source.prioritize(500_000);
+        assert_eq!(source.next_range(), Some((500_000, 999_999)));
+        assert!(source.range_piece(500_000, &bytes[500_000..600_000]));
+        // A sample across the end of what the first seek fetched: the download goes on from its first missing
+        // byte, not from its start (which is in) or the earliest gap.
+        source.prioritize_missing(1_099_000, 2_000);
+        assert_eq!(source.next_range(), Some((1_100_000, 1_999_999)));
+        // One whose bytes are in asks for nothing.
+        source.prioritize_missing(10_000, 2_000);
+        assert_eq!(source.state.lock().unwrap().seek_target, None);
+    }
+
+    #[test]
+    fn sparse_range_writes_fill_gaps_in_place_without_exceeding_file_size() {
+        let bytes: Vec<u8> = (0..=255u8).cycle().take(1_000_000).collect();
+        let source = Source::pending();
+        assert!(source.front_head(&ranged_head(bytes.len()), bytes.len()));
+        source.front_piece(&bytes[..100_000]);
+        assert!(!source.is_sparse());
+        assert_eq!(source.downloaded_ranges(), vec![(0, 100_000)]);
+
+        // Seeking forward past the threshold marks a seek target and computes the ranged gap.
+        source.prioritize(700_000);
+        assert_eq!(source.next_range(), Some((700_000, 999_999)));
+        assert!(source.range_piece(700_000, &bytes[700_000..]));
+        assert!(source.is_sparse());
+        assert_eq!(
+            source.downloaded_ranges(),
+            vec![(0, 100_000), (700_000, 1_000_000)]
+        );
+        // Memory stays bounded by the file size: written directly into `front`.
+        assert_eq!(source.state.lock().unwrap().front.len(), bytes.len());
+        assert!(source.state.lock().unwrap().front.capacity() <= bytes.len());
+        assert_eq!(
+            source.read(750_000, 32, &|| false, <[u8]>::to_vec),
+            Ok(bytes[750_000..750_032].to_vec())
+        );
+
+        // Next gap fills only the missing middle without re-fetching 700_000..1_000_000.
+        assert_eq!(source.next_range(), Some((100_000, 699_999)));
+        assert!(source.range_piece(100_000, &bytes[100_000..700_000]));
+        assert_eq!(source.next_range(), None);
+        source.front_done(Ok(()));
+        assert_eq!(source.whole().as_deref(), Some(&bytes));
     }
 }

@@ -262,7 +262,7 @@ impl Root {
             Action::JumpToFirstUnread => self.jump_to_first_unread(),
             Action::CreateGuild => self.open_add_server(window, cx),
             Action::UploadFile => {
-                if self.composer_reachable() {
+                if self.composer_reachable() && self.can_pick_files() {
                     self.pick_files(cx);
                 }
             }
@@ -712,7 +712,7 @@ impl Root {
 
     /// `MARK_SERVER_READ` (module 795737): nothing when the server has nothing unread; then the chat jumps to the
     /// newest message.
-    fn mark_server_read(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn mark_server_read(&mut self, cx: &mut Context<Self>) {
         let Some(guild) = self.guild else {
             return;
         };
@@ -724,8 +724,9 @@ impl Root {
         }
         // One bulk request per hundred channels, not one ack per channel (module 567035 through BULK_ACK).
         let reads = self.guild_unread_reads(guild);
+        // `BULK_ACK` acks each channel locally (module 218461), which takes the open channel's NEW line away when it
+        // was among them (`mark_read_bulk`); an open channel that was already read keeps its line.
         self.mark_read_bulk(&reads, cx);
-        self.unread_from = None;
         self.list.scroll_to_end();
         cx.notify();
     }

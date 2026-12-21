@@ -71,6 +71,16 @@ pub(crate) struct Popout {
     focus: gpui::FocusHandle,
 }
 
+#[cfg(all(test, feature = "capture"))]
+impl Popout {
+    pub(super) fn new_for_test(root: WeakEntity<Root>, cx: &mut Context<Self>) -> Self {
+        Self {
+            root,
+            focus: cx.focus_handle(),
+        }
+    }
+}
+
 /// `onBeforeUnload` of module 140539: intercept closing the popped-out call window while an embedded Activity of this
 /// session runs in the call's channel, unless `disableEmbeddedActivityPopOutAlert` is set.
 pub(super) fn should_confirm_popout_close(
@@ -99,13 +109,14 @@ impl Render for Popout {
         // when this window drew it last time, however often the main window was drawn in between. Counted against
         // the main window's draws instead, an open menu here was taken for a new one and faded in again (it blinked).
         let view = cx.entity_id();
-        let (body, modal, menus, tips, read_only) = self
+        let (body, modal, menus, tips, read_only, edit_focus) = self
             .root
             .upgrade()
             .map(|root| {
                 super::image_cache::start(cx);
                 root.update(cx, |root, cx| {
                     root.note_popout_layers(cx);
+                    root.composer_voids_frame(cx);
                     super::motion::begin_view(view);
                     let body = root.call_popout_body(width, height, active, cx);
                     // A read-only composer takes no focus (`canFocus: false`): one that had it when the permission
@@ -116,12 +127,17 @@ impl Render for Popout {
                         .map(|view| view.composer.read(cx))
                         .filter(|composer| composer.is_disabled())
                         .map(|composer| gpui::Focusable::focus_handle(composer, cx));
+                    // A newly opened inline edit box has focus before its first paint enters this view's dispatch tree.
+                    let edit_focus = root
+                        .editing
+                        .as_ref()
+                        .map(|(_, editor)| gpui::Focusable::focus_handle(editor.read(cx), cx));
                     let modal = root.popout_voice_alert_modal(cx);
                     let menus = root.popout_menus(window, width, height, cx);
                     root.flush_image_demands(cx);
                     let tips = root.tip_layer_in(id, false);
                     super::motion::leave_view();
-                    (body, modal, menus, tips, read_only)
+                    (body, modal, menus, tips, read_only, edit_focus)
                 })
             })
             .unwrap_or_default();
@@ -129,10 +145,11 @@ impl Render for Popout {
             window.focus(&self.focus, cx);
         }
         // Its document keeps the keys when nothing in it has focus (a press that blurred a control, a menu row gone).
-        if window
-            .focused(cx)
-            .is_none_or(|handle| !self.focus.contains_focused(window, cx) && handle != self.focus)
-        {
+        if window.focused(cx).is_none_or(|handle| {
+            !self.focus.contains_focused(window, cx)
+                && handle != self.focus
+                && edit_focus.as_ref() != Some(&handle)
+        }) {
             window.focus(&self.focus, cx);
         }
         let root_esc = self.root.clone();
@@ -172,14 +189,23 @@ impl Render for Popout {
                 .size_0(),
             )
             .capture_key_down(move |event: &gpui::KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" {
+                if event.keystroke.key == "escape" && window.is_fullscreen() && !event.is_held {
                     // Full Screen here is the element fullscreen of this window's document (module 540462,
                     // `currentDocument`): the browser takes Escape to leave it before anything in the page.
-                    if window.is_fullscreen() && !event.is_held {
-                        window.toggle_fullscreen();
-                        cx.stop_propagation();
-                        return;
-                    }
+                    window.toggle_fullscreen();
+                    cx.stop_propagation();
+                    return;
+                }
+                let handled = root_esc
+                    .update(cx, |root, cx| {
+                        root.autocomplete_key(&event.keystroke, window, cx)
+                    })
+                    .unwrap_or(false);
+                if handled {
+                    cx.stop_propagation();
+                    return;
+                }
+                if event.keystroke.key == "escape" {
                     let _ = root_esc.update(cx, |root, cx| {
                         // A tile's menu or a call bar menu in this window closes on its own Escape (module 165862).
                         if root.vv.menu.take().is_some() {
@@ -271,7 +297,7 @@ impl Root {
             });
             let composer = view.composer.clone();
             if edits_here {
-                self.editing = None;
+                self.clear_editing();
             } else if let Some(view) = self
                 .popout_chat
                 .as_mut()
@@ -894,6 +920,12 @@ mod root_tests {
         root.read_with(cx, |root, _| {
             assert_eq!(root.menu_guild(THEIRS), Some(CALL_GUILD));
             assert!(root.saved_flags(THEIRS).delete_other);
+        });
+
+        // The sends above acked the channel at their own ids (module 218461 `eZ`), which are newer than the ids
+        // below: the channel goes back to read up to the message replied to.
+        root.update(cx, |root, _| {
+            root.stores.read_states.ack_local(VOICE, THEIRS, false);
         });
 
         use dc_state::message_window::{FetchSpec, Jump};

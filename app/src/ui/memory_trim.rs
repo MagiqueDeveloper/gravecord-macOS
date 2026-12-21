@@ -818,7 +818,9 @@ impl Root {
             && self.shop.modal.is_none()
             && self.shop.checkout.is_none()
             && self.shop.fiat_checkout.is_none()
-            && self.shop_product_embed_preview.is_none();
+            && self.shop_product_embed_preview.is_none()
+            && self.profile_editor.is_none()
+            && self.full_profile.is_none();
         let drop_shop_json = (can_drop_shop && pressure)
             || elapsed_off_route(&SHOP_LEFT_AT, !can_drop_shop, now, CATALOG_JSON_IDLE);
         let drop_discover_json = (!discover_open && pressure)
@@ -828,9 +830,15 @@ impl Root {
             if !self.shop.products.is_empty() {
                 keep_skus.extend(self.shop.wishlist.iter().cloned());
                 for (key, value) in &self.fetched {
-                    if key.starts_with("profile-wishlist:") {
+                    if key.starts_with("profile-wishlist:") || key == "pedit:wishlist" {
                         for (sku, _) in super::dm_profile::wishlist_entries(value) {
                             keep_skus.insert(sku);
+                        }
+                    } else if key == "pedit:gifts" {
+                        for sku in value["skus"].as_array().into_iter().flatten() {
+                            if let Some(id) = sku["id"].as_str() {
+                                keep_skus.insert(id.to_owned());
+                            }
                         }
                     }
                 }

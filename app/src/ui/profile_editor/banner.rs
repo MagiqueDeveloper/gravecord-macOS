@@ -70,12 +70,12 @@ impl Open {
                 .pending
                 .profile_effect
                 .unwrap_or(self.saved.equipped.profile_effect)
-                .or(self.saved.inherited.profile_effect),
+                .or(self.saved.inherited.equipped.profile_effect),
             profile_frame: self
                 .pending
                 .profile_frame
                 .unwrap_or(self.saved.equipped.profile_frame)
-                .or(self.saved.inherited.profile_frame),
+                .or(self.saved.inherited.equipped.profile_frame),
         }
     }
 }
@@ -303,8 +303,134 @@ impl Root {
         })
     }
 
+    /// `t8.K` (`408278` -> `657718` `S`, `65406` `.button_F7qvhY.sm_F7qvhY.overlay-secondary_F7qvhY`,
+    /// `22231` `PencilIcon`, `27989` `T["sm"] = "xs"` = 16px): 32x32 rounded-sm (8px) button with 1px
+    /// border and 16px pencil, shared by `927071` `uq` (banner, `514905` `.editButton_Pi_vdk`) and
+    /// `uY` (avatar, `884362` `.editButton_2IR9L0`). Outer wrapper carries the probe so border-box is 32x32.
+    pub(super) fn overlay_secondary_pencil_button(
+        &self,
+        id: &'static str,
+        aria_label: &'static str,
+    ) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id(id)
+            .aria_label(aria_label)
+            .absolute()
+            .size(px(32.))
+            .child(self.anchor_probe(id))
+            .child(
+                div()
+                    .id(gpui::SharedString::from(format!("{id}-face")))
+                    .size_full()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(color("--control-overlay-secondary-border-default"))
+                    .bg(color("--control-overlay-secondary-background-default"))
+                    .hover(|style| {
+                        style
+                            .bg(color("--control-overlay-secondary-background-hover"))
+                            .border_color(color("--control-overlay-secondary-border-hover"))
+                    })
+                    .active(|style| {
+                        style
+                            .bg(color("--control-overlay-secondary-background-active"))
+                            .border_color(color("--control-overlay-secondary-border-active"))
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(
+                        "clips_pencil",
+                        16.,
+                        "--control-overlay-secondary-text-default",
+                    )),
+            )
+    }
+
+    /// Official `oX.W` (`165862`, `476662` `.menu_M3qk4j.flexible_M3qk4j` / `.scroller_M3qk4j`):
+    /// 144..=320px width hugging its widest row, 8px padding, 8px radius, 1px menu border,
+    /// `--background-surface-higher` + theme surface, `shadow_high`, 0px row gap.
+    pub(super) fn profile_editor_menu_box(
+        &self,
+        id: &'static str,
+        aria_label: &'static str,
+        labels: &[&str],
+        window: &gpui::Window,
+    ) -> gpui::Stateful<gpui::Div> {
+        let widest = labels
+            .iter()
+            .map(|label| crate::ui::menu::menu_label_width(window, label) + 16.)
+            .fold(0.0_f32, f32::max);
+        let width = crate::ui::menu::flexible_width(widest);
+        div()
+            .id(id)
+            .aria_label(aria_label)
+            .occlude()
+            .w(px(width))
+            .p(px(8.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(color(crate::ui::settings::client_theme::menu_border()))
+            .bg(color("--background-surface-higher"))
+            .when_some(
+                crate::ui::theme_interactions::Popup::Menu.surface(),
+                |menu, surface| surface.paint(menu),
+            )
+            .shadow(vec![crate::ui::shadow_high()])
+            .flex()
+            .flex_col()
+            .child(self.anchor_probe(id))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
+    }
+
+    /// Official `oK.Dr` (`477782`, `476662` `.item_M3qk4j`, `736541` `body-sm/medium_RAOoio`):
+    /// `min-height: 32px`, `padding: 8px`, `border-radius: 2px` -> `4px` on hover/active, 14/18px 500.
+    pub(super) fn profile_editor_menu_row(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        danger: bool,
+        on_click: impl Fn(&mut Self, &gpui::ClickEvent, &mut gpui::Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let hover_bg = if danger {
+            "--background-feedback-mod-critical"
+        } else {
+            "--interactive-background-hover"
+        };
+        let active_bg = if danger {
+            "--background-feedback-mod-critical"
+        } else {
+            "--background-mod-subtle"
+        };
+        let row = div()
+            .id(id)
+            .min_h(px(32.))
+            .p(px(8.))
+            .flex()
+            .items_center()
+            .rounded(px(2.))
+            .cursor_pointer()
+            .text_size(px(14.))
+            .line_height(px(18.))
+            .font_weight(FontWeight(500.))
+            .text_color(color(if danger {
+                "--text-feedback-critical"
+            } else {
+                "--text-strong"
+            }))
+            .hover(move |style| style.bg(color(hover_bg)).rounded(px(4.)))
+            .active(move |style| style.bg(color(active_bg)).rounded(px(4.)))
+            .child(div().flex_1().min_w(px(0.)).truncate().child(label))
+            .on_click(cx.listener(on_click));
+        self.menu_stop(row, id, color(hover_bg), cx)
+            .into_any_element()
+    }
+
     pub(super) fn profile_editor_banner_actions(
         &self,
+        window: &gpui::Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let open = self.profile_editor.as_ref()?;
@@ -316,66 +442,50 @@ impl Root {
             &open.pending,
             &open.saved.equipped,
             self.profile_editor_banner_affordance(),
-            &open.saved.inherited,
+            &open.saved.inherited.equipped,
         );
         if items.is_empty() {
             return None;
         }
-        let at = self
-            .tip_anchors
-            .borrow()
-            .get("profile-editor-preview-banner")
-            .copied()?;
-        // The pencil is inset 8px from the edge, and its popout sits 8px
-        // to the right, top-aligned. Snap only when the window is narrow.
-        let origin = gpui::point(at.right(), at.top() + px(8.));
-        let menu = div()
-            .id("banner-edit-context")
-            .aria_label(dc_intl::t("FzU73A"))
-            .occlude()
-            .w(px(222.))
-            .p(px(8.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(color("--border-subtle"))
-            .bg(color("--background-surface-higher"))
-            .shadow_md()
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .on_click(|_, _, cx| cx.stop_propagation())
+        // `927071` `uq` -> `nE.Y` (`265872`): `position: "right", align: "top", spacing: 8` on the 32x32 edit button.
+        let anchors = self.tip_anchors.borrow();
+        let origin = if let Some(btn) = anchors.get("profile-editor-menu-pencil").copied() {
+            gpui::point(btn.right() + px(8.), btn.top())
+        } else {
+            let at = anchors.get("profile-editor-preview-banner").copied()?;
+            gpui::point(at.right(), at.top() + px(8.))
+        };
+        drop(anchors);
+        let labels: Vec<&str> = items.iter().map(|item| item.label()).collect();
+        let menu = self
+            .profile_editor_menu_box("banner-edit-context", dc_intl::t("FzU73A"), &labels, window)
             .on_mouse_down_out(cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
+                // `265872` `clickTrap: false`: close and let the press reach whatever was clicked.
                 if let Some(open) = this.profile_editor.as_mut() {
                     open.banner_menu_open = false;
+                    open.banner_menu_dismissed_down = true;
                 }
-                cx.stop_propagation();
+                let entity = cx.entity().downgrade();
+                cx.defer(move |cx| {
+                    let _ = entity.update(cx, |this, _| {
+                        if let Some(open) = this.profile_editor.as_mut() {
+                            open.banner_menu_dismissed_down = false;
+                        }
+                    });
+                });
                 cx.notify();
             }))
             .children(items.into_iter().map(|item| {
-                let row = div()
-                    .id(item.id())
-                    .px(px(8.))
-                    .min_h(px(32.))
-                    .py(px(6.))
-                    .flex()
-                    .items_center()
-                    .rounded(px(4.))
-                    .cursor_pointer()
-                    .text_size(px(14.))
-                    .line_height(px(20.))
-                    .font_weight(FontWeight(500.))
-                    .text_color(color(if item.danger() {
-                        "--text-feedback-critical"
-                    } else {
-                        "--text-default"
-                    }))
-                    .hover(|style| style.bg(color("--background-mod-subtle")))
-                    .child(item.label())
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                self.profile_editor_menu_row(
+                    item.id(),
+                    item.label(),
+                    item.danger(),
+                    move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.banner_action(item, cx);
-                    }));
-                self.menu_stop(row, item.id(), color("--background-mod-subtle"), cx)
+                    },
+                    cx,
+                )
             }));
         Some(
             gpui::deferred(
@@ -400,24 +510,10 @@ impl Root {
         let opened = self.profile_editor_banner_menu_open();
         const TRIGGER: &str = "profile-editor-banner-actions";
         let group = "profile-editor-preview-banner-group";
-        let pencil = div()
-            .id("profile-editor-menu-pencil")
-            .aria_label(dc_intl::t("FzU73A"))
-            .absolute()
+        let pencil = self
+            .overlay_secondary_pencil_button("profile-editor-menu-pencil", dc_intl::t("FzU73A"))
             .right(px(8.))
-            .top(px(8.))
-            .size(px(28.))
-            .rounded_full()
-            .bg(color("--control-overlay-secondary-background-default"))
-            .hover(|style| style.bg(color("--control-overlay-secondary-background-hover")))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(icon(
-                "clips_pencil",
-                16.,
-                "--control-overlay-secondary-text-default",
-            ));
+            .top(px(8.));
         crate::ui::keyboard::ring_when_focused(tile)
             .track_focus(&self.stop(TRIGGER, cx).tab_index(0).tab_stop(true))
             .aria_label(dc_intl::t("FzU73A"))
@@ -426,6 +522,7 @@ impl Root {
                 div()
                     .absolute()
                     .inset_0()
+                    .rounded_t(px(16.))
                     .bg(color("--opacity-black-40"))
                     .when(!opened, |s| {
                         s.opacity(0.).group_hover(group, |s| s.opacity(1.))
@@ -438,6 +535,12 @@ impl Root {
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
                     cx.stop_propagation();
+                    if let Some(open) = this.profile_editor.as_mut() {
+                        open.avatar_menu_dismissed_down = false;
+                        if std::mem::take(&mut open.banner_menu_dismissed_down) {
+                            return;
+                        }
+                    }
                     window.focus(&this.stop(TRIGGER, cx), cx);
                     this.profile_editor_open_banner_actions(cx);
                 }),
@@ -446,6 +549,12 @@ impl Root {
                 MouseButton::Right,
                 cx.listener(|this, _, window, cx| {
                     cx.stop_propagation();
+                    if let Some(open) = this.profile_editor.as_mut() {
+                        open.avatar_menu_dismissed_down = false;
+                        if std::mem::take(&mut open.banner_menu_dismissed_down) {
+                            return;
+                        }
+                    }
                     window.focus(&this.stop(TRIGGER, cx), cx);
                     this.profile_editor_open_banner_actions(cx);
                 }),

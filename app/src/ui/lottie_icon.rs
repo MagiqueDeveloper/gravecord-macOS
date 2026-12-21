@@ -615,14 +615,28 @@ fn hide_empty_trims(layer: &mut serde_json::Map<String, serde_json::Value>) {
     }
 }
 
-fn load(anim: Anim) -> Option<Art> {
-    let mut json: serde_json::Value = serde_json::from_str(anim.json()).ok()?;
+/// The overlay "joined voice" waving hand animation (module 155147, rendered by module 604121 in module 502812 `eI`):
+/// 30 fps, 150 frames (`ip = 0`, `op = 150`), looping, full colour (yellow hand, gold crease lines, blue wave arcs).
+const OVERLAY_WAVE_JSON: &str = include_str!("../../assets/lottie/overlay/wave.json");
+pub(crate) const OVERLAY_WAVE_FPS: f64 = 30.;
+pub(crate) const OVERLAY_WAVE_FRAMES: u32 = 150;
+/// Most rendered waving-hand frames kept in the atlas while a joined box is out.
+const WAVE_IMAGE_LIMIT: usize = 48;
+
+/// Looping frame index for the overlay waving hand at `elapsed_ms` since the box appeared.
+pub(crate) fn overlay_wave_frame(elapsed_ms: f64) -> u32 {
+    let raw = 0.001 + elapsed_ms.max(0.) * OVERLAY_WAVE_FPS / 1000.;
+    (raw.floor() as u32) % OVERLAY_WAVE_FRAMES
+}
+
+fn load_json(raw: &str, min_out_point: Option<u32>) -> Option<Art> {
+    let mut json: serde_json::Value = serde_json::from_str(raw).ok()?;
     for_rasterlottie(&mut json);
     // lottie-web draws any frame it is sent, the file's out point included (a reduced-motion `play` rests on
     // `start + duration`, which is the out point of the soundboard and disconnect files); rasterlottie draws nothing
     // from the out point on. Each layer still keeps its own in and out points.
-    let last = anim.markers().iter().map(|marker| marker.end()).max()?;
-    if let Some(out) = json.get("op").and_then(serde_json::Value::as_f64)
+    if let Some(last) = min_out_point
+        && let Some(out) = json.get("op").and_then(serde_json::Value::as_f64)
         && out <= f64::from(last)
     {
         json["op"] = serde_json::Value::from(last + 1);
@@ -647,6 +661,61 @@ fn load(anim: Anim) -> Option<Art> {
         #[cfg(test)]
         fps,
     })
+}
+
+fn load(anim: Anim) -> Option<Art> {
+    let last = anim.markers().iter().map(|marker| marker.end()).max()?;
+    load_json(anim.json(), Some(last))
+}
+
+fn load_overlay_wave() -> Option<Art> {
+    load_json(OVERLAY_WAVE_JSON, None)
+}
+
+/// Full-colour frame `frame` of `art`, `side` pixels on the longer side, centred inside a `side x side`
+/// straight-alpha BGRA `RenderImage` so aspect ratio (`xMidYMid meet`) and 1:1 device-pixel sharpness are preserved.
+fn render_color_square(art: &Art, frame: u32, side: u32) -> Option<Arc<RenderImage>> {
+    let scale = side as f32 / art.width.max(art.height) as f32;
+    let rendered = art
+        .prepared
+        .render_frame(frame as f32, RenderConfig::new(Rgba8::TRANSPARENT, scale))
+        .ok()?;
+    let side_usize = side as usize;
+    let mut pixels = vec![0u8; side_usize * side_usize * 4];
+    let x_off = (side.saturating_sub(rendered.width) / 2) as usize;
+    let y_off = (side.saturating_sub(rendered.height) / 2) as usize;
+    let copy_w = (rendered.width as usize).min(side_usize.saturating_sub(x_off));
+    let copy_h = (rendered.height as usize).min(side_usize.saturating_sub(y_off));
+    let src_stride = rendered.width as usize * 4;
+    for row in 0..copy_h {
+        let src_row = &rendered.pixels[row * src_stride..row * src_stride + copy_w * 4];
+        let dst_start = ((y_off + row) * side_usize + x_off) * 4;
+        let dst_row = &mut pixels[dst_start..dst_start + copy_w * 4];
+        for (src, dst) in src_row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst_row.as_chunks_mut::<4>().0)
+        {
+            let a = u16::from(src[3]);
+            if a == 0 {
+                continue;
+            }
+            let (r, g, b) = if a == 255 {
+                (src[0], src[1], src[2])
+            } else {
+                let un = |c: u8| ((u16::from(c) * 255 + a / 2) / a).min(255) as u8;
+                (un(src[0]), un(src[1]), un(src[2]))
+            };
+            dst[0] = b;
+            dst[1] = g;
+            dst[2] = r;
+            dst[3] = a as u8;
+        }
+    }
+    let buffer = image::RgbaImage::from_raw(side, side, pixels)
+        .unwrap_or_else(|| image::RgbaImage::new(side.max(1), side.max(1)));
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
 }
 
 /// Frame `frame` of `art`, `side` pixels on the longer side, as its coverage (one byte a pixel).
@@ -748,6 +817,11 @@ struct Store {
     arts: HashMap<Anim, CachedArt>,
     masks: HashMap<MaskKey, Mask>,
     images: HashMap<ImageKey, (Arc<RenderImage>, u64, std::time::Instant)>,
+    /// Shared prepared AST and rendered frames for the overlay waving hand; empty whenever no joined box is out.
+    wave_art: Option<CachedArt>,
+    wave_frames: HashMap<(u32, u32), (Arc<RenderImage>, u64, std::time::Instant)>,
+    #[cfg(test)]
+    wave_prepares: u64,
     /// Evicted images, released from the atlas at the next draw or deferred trim.
     retired: Vec<Arc<RenderImage>>,
     tick: u64,
@@ -836,6 +910,22 @@ impl Store {
                 || resting.contains(&(anim, frame))
                 || now.saturating_duration_since(mask.last_used) < FRAME_IDLE
         });
+        if self.wave_art.as_ref().is_some_and(|cached| {
+            now.saturating_duration_since(cached.last_used) >= ART_IDLE
+        }) {
+            self.wave_art = None;
+        }
+        let retired = &mut self.retired;
+        self.wave_frames.retain(|_, (image, _, last_used)| {
+            let keep = now.saturating_duration_since(*last_used) < FRAME_IDLE;
+            if !keep {
+                retired.push(image.clone());
+            }
+            keep
+        });
+        if self.wave_frames.is_empty() && self.wave_frames.capacity() > 0 {
+            self.wave_frames = HashMap::new();
+        }
         self.shrink_sparse();
         std::mem::take(&mut self.retired)
     }
@@ -855,8 +945,73 @@ impl Store {
         });
         self.masks
             .retain(|&(anim, _, frame), _| playing.contains(&anim) || resting.contains(&(anim, frame)));
+        self.wave_art = None;
+        for (_, (image, _, _)) in self.wave_frames.drain() {
+            self.retired.push(image);
+        }
+        if self.wave_frames.capacity() > 0 {
+            self.wave_frames = HashMap::new();
+        }
         self.shrink_sparse();
         std::mem::take(&mut self.retired)
+    }
+
+    /// Drops the overlay waving hand's prepared AST and every rendered frame immediately when no joined box is out.
+    fn release_wave(&mut self) -> Vec<Arc<RenderImage>> {
+        if self.wave_art.is_none() && self.wave_frames.is_empty() {
+            return Vec::new();
+        }
+        self.wave_art = None;
+        for (_, (image, _, _)) in self.wave_frames.drain() {
+            self.retired.push(image);
+        }
+        if self.wave_frames.capacity() > 0 {
+            self.wave_frames = HashMap::new();
+        }
+        std::mem::take(&mut self.retired)
+    }
+
+    /// Renders (or fetches from cache) frame `frame` of the overlay waving hand at `side x side` device pixels.
+    fn wave_image(&mut self, frame: u32, side: u32) -> Option<Arc<RenderImage>> {
+        let frame = frame % OVERLAY_WAVE_FRAMES;
+        self.tick += 1;
+        let tick = self.tick;
+        let now = std::time::Instant::now();
+        let key = (side, frame);
+        if let Some((image, used, last_used)) = self.wave_frames.get_mut(&key) {
+            *used = tick;
+            *last_used = now;
+            return Some(image.clone());
+        }
+        let cached = self.wave_art.get_or_insert_with(|| {
+            #[cfg(test)]
+            {
+                self.wave_prepares += 1;
+            }
+            CachedArt {
+                art: load_overlay_wave(),
+                last_used: now,
+            }
+        });
+        cached.last_used = now;
+        let art = cached.art.as_ref()?;
+        let image = render_color_square(art, frame, side)?;
+        self.render_us += now.elapsed().as_micros() as u64;
+        self.rendered += 1;
+        self.wave_frames.insert(key, (image.clone(), tick, now));
+        while self.wave_frames.len() > WAVE_IMAGE_LIMIT {
+            let oldest = self
+                .wave_frames
+                .iter()
+                .filter(|(other, _)| **other != key)
+                .min_by_key(|(_, (_, used, _))| *used)
+                .map(|(k, _)| *k);
+            match oldest.and_then(|oldest| self.wave_frames.remove(&oldest)) {
+                Some((image, _, _)) => self.retired.push(image),
+                None => break,
+            }
+        }
+        Some(image)
     }
 
     /// The player of `id`, mounted on first use.
@@ -964,6 +1119,38 @@ pub(crate) fn release_unused(cx: &mut gpui::App) {
     drop_retired(retired, cx);
 }
 
+/// Releases the overlay waving hand's prepared AST and cached frames once no joined box is visible.
+pub(crate) fn release_overlay_wave(cx: &mut gpui::App) {
+    let retired = with(|store| store.release_wave());
+    drop_retired(retired, cx);
+}
+
+/// Draws frame `frame` of the overlay "joined voice" waving hand (`animation_ieJ4Sq`, module 155147) at `size`
+/// logical pixels, using the window's scale factor for 1:1 sharp device pixels. Drives no main-window frames.
+pub(crate) fn overlay_wave(frame: u32, size: f32) -> AnyElement {
+    gpui::canvas(
+        |_, _, _| {},
+        move |bounds, (), window, cx| {
+            let side = ((size * window.scale_factor()).round() as u32).max(1);
+            let (image, retired) = with(|store| {
+                (
+                    store.wave_image(frame, side),
+                    std::mem::take(&mut store.retired),
+                )
+            });
+            for old in retired {
+                cx.drop_image(old, Some(window));
+            }
+            if let Some(image) = image {
+                let _ = window.paint_image(bounds, bounds, Corners::default(), image, 0, false);
+            }
+        },
+    )
+    .size(px(size))
+    .flex_none()
+    .into_any_element()
+}
+
 fn tint_bytes(tint: Rgba) -> [u8; 4] {
     [
         channel(tint.r),
@@ -971,6 +1158,18 @@ fn tint_bytes(tint: Rgba) -> [u8; 4] {
         channel(tint.b),
         channel(tint.a),
     ]
+}
+
+#[cfg(all(test, feature = "capture"))]
+pub(crate) fn cached_tints(anim: Anim) -> Vec<[u8; 4]> {
+    with(|store| {
+        store
+            .images
+            .keys()
+            .filter(|(kind, _, _, _, _)| *kind == anim)
+            .map(|(_, _, _, tint, _)| *tint)
+            .collect()
+    })
 }
 
 /// Draws the icon `id` (any stable name of one button, e.g. `"tray-mic"`): `anim` at `size` logical pixels in
@@ -1695,5 +1894,125 @@ mod tests {
                 .contains_key(&(Anim::Microphone, 20, 5, [255; 4], false))
         );
         assert!(!store.masks.contains_key(&(Anim::Microphone, 20, 5)));
+    }
+
+    #[test]
+    fn overlay_wave_draws_every_layer_and_colour_across_scales() {
+        // Raw JSON without `for_rasterlottie` has Bodymovin `"s": true` on Layer 12 (`pulse_top 2`), which
+        // rasterlottie fails to prepare as a split position; `for_rasterlottie` normalizes it to `"s": 1`.
+        let raw_anim = Animation::from_json_str(OVERLAY_WAVE_JSON).expect("raw json parses");
+        assert!(
+            Renderer::default().prepare_owned(raw_anim).is_err(),
+            "raw 155147 without for_rasterlottie must reject Layer 12 split position"
+        );
+
+        let art = load_overlay_wave().expect("wave.json loads through for_rasterlottie");
+        assert_eq!((art.width, art.height), (310, 300));
+        assert_eq!(art.in_point, 0);
+        assert_eq!(art.fps, OVERLAY_WAVE_FPS);
+
+        // Module 155147 colours (converted to straight-alpha BGRA):
+        // yellow hand #FFD836 -> RGB (255, 216, 54)
+        // gold crease #FFB713 -> RGB (255, 183, 19)
+        // blue pulse  #7BA2FF -> RGB (123, 162, 255)
+        let close = |a: u8, b: u8| a.abs_diff(b) <= 18;
+        let is_yellow = |px: &[u8]| px[3] > 200 && close(px[2], 255) && close(px[1], 216) && close(px[0], 54);
+        let is_gold = |px: &[u8]| px[3] > 200 && close(px[2], 255) && close(px[1], 183) && close(px[0], 19);
+        let is_blue = |px: &[u8]| px[3] > 180 && close(px[2], 123) && close(px[1], 162) && close(px[0], 255);
+
+        // Scales 1 (24 px), 1.5 (36 px), and 2 (48 px): exact square device dimensions and sharp colours.
+        for side in [24u32, 36, 48] {
+            let img = render_color_square(&art, 0, side).expect("renders frame 0");
+            let size = img.size(0);
+            assert_eq!((size.width.0 as u32, size.height.0 as u32), (side, side));
+            let bytes = img.as_bytes(0).expect("frame bytes");
+            assert_eq!(bytes.len(), (side * side * 4) as usize);
+            // Corners are transparent.
+            assert_eq!(bytes[3], 0, "top-left transparent at {side}px");
+            assert_eq!(bytes[bytes.len() - 1], 0, "bottom-right transparent at {side}px");
+
+            let mut yellow = 0usize;
+            let mut gold = 0usize;
+            let mut blue_top = 0usize;
+            let mut blue_bot = 0usize;
+            for y in 0..side {
+                for x in 0..side {
+                    let off = ((y * side + x) * 4) as usize;
+                    let px = &bytes[off..off + 4];
+                    if is_yellow(px) {
+                        yellow += 1;
+                    }
+                    if is_gold(px) {
+                        gold += 1;
+                    }
+                    if is_blue(px) {
+                        if y < side / 2 && x >= side / 2 {
+                            blue_top += 1;
+                        }
+                        if y >= side / 2 && x < side / 2 {
+                            blue_bot += 1;
+                        }
+                    }
+                }
+            }
+            assert!(yellow > 0, "yellow palm/fingers missing at {side}px");
+            assert!(gold > 0, "gold shadow/creases missing at {side}px");
+            assert!(
+                blue_top > 0,
+                "Layer 12 pulse_top blue arc missing at {side}px"
+            );
+            assert!(
+                blue_bot > 0,
+                "Layer 13 pulse_bot blue arc missing at {side}px"
+            );
+        }
+
+        // Frame 22: hand rotated (+35 deg) and both pulse layers have opacity 0 (frames 12..84).
+        let f0 = render_color_square(&art, 0, 48).expect("f0");
+        let f22 = render_color_square(&art, 22, 48).expect("f22");
+        let f100 = render_color_square(&art, 100, 48).expect("f100");
+        assert_ne!(f0.as_bytes(0), f22.as_bytes(0), "hand animates between frame 0 and 22");
+        let blue_count = |img: &Arc<RenderImage>| {
+            img.as_bytes(0)
+                .unwrap()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| is_blue(px.as_slice()))
+                .count()
+        };
+        assert_eq!(blue_count(&f22), 0, "pulse arcs fade out at frame 22");
+        assert!(blue_count(&f100) > 0, "pulse arcs return after frame 95");
+    }
+
+    #[test]
+    fn overlay_wave_timing_loops_shares_ast_and_releases_when_idle() {
+        assert_eq!(overlay_wave_frame(0.), 0);
+        assert_eq!(overlay_wave_frame(33.4), 1);
+        assert_eq!(overlay_wave_frame(1000.), 30);
+        assert_eq!(overlay_wave_frame(4999.), 149);
+        assert_eq!(overlay_wave_frame(5000.), 0);
+        assert_eq!(overlay_wave_frame(5500.), 15);
+
+        let mut store = Store::default();
+        assert!(store.wave_art.is_none());
+        assert!(store.wave_frames.is_empty());
+        assert_eq!(store.wave_prepares, 0);
+
+        // Multiple joiners at once share one prepared animation and identical rendered frames.
+        let a = store.wave_image(0, 24).expect("frame 0 at 1x");
+        let b = store.wave_image(0, 24).expect("shared frame 0 at 1x");
+        let c = store.wave_image(12, 48).expect("frame 12 at 2x");
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(!Arc::ptr_eq(&a, &c));
+        assert_eq!(store.wave_prepares, 1);
+        assert_eq!(store.wave_frames.len(), 2);
+
+        // When no joined box is out, releasing drops both the prepared AST and all cached frames.
+        let retired = store.release_wave();
+        assert_eq!(retired.len(), 2);
+        assert!(store.wave_art.is_none());
+        assert!(store.wave_frames.is_empty());
+        assert!(store.release_wave().is_empty());
     }
 }

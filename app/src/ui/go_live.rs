@@ -518,6 +518,140 @@ pub(super) fn settings_for(
     None
 }
 
+/// Bigram Dice similarity (`72978.js`), used by the Devices tab (`742527.js` `eL`) to auto-match a capture card's
+/// audio input endpoint to the selected video capture device.
+pub(super) fn dice_similarity(left: &str, right: &str) -> f64 {
+    let a: Vec<char> = left.to_lowercase().chars().collect();
+    let b: Vec<char> = right.to_lowercase().chars().collect();
+    if a.len() < 2 || b.len() < 2 {
+        return 0.0;
+    }
+    let mut counts: HashMap<(char, char), usize> = HashMap::new();
+    for pair in a.windows(2) {
+        *counts.entry((pair[0], pair[1])).or_insert(0) += 1;
+    }
+    let mut overlap = 0usize;
+    for pair in b.windows(2) {
+        if let Some(count) = counts.get_mut(&(pair[0], pair[1]))
+            && *count > 0
+        {
+            *count -= 1;
+            overlap += 1;
+        }
+    }
+    (2 * overlap) as f64 / ((a.len() - 1) + (b.len() - 1)) as f64
+}
+
+/// Picks the best matching audio input device for a capture device (`eL` `set_selected_source` of module 742527):
+/// highest Dice bigram similarity when positive, otherwise `fallback`.
+pub(super) fn match_audio_device(
+    device_name: &str,
+    input_devices: &[String],
+    fallback: Option<&str>,
+) -> Option<String> {
+    let best = input_devices
+        .iter()
+        .map(|candidate| (candidate, dice_similarity(device_name, candidate)))
+        .filter(|(_, score)| *score > 0.0)
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+        .map(|(candidate, _)| candidate.clone());
+    best.or_else(|| {
+        fallback
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .or_else(|| input_devices.first().cloned())
+    })
+}
+
+/// Whether `active_camera` (from `Controls::active_camera_device`, where `Some("")` means the default first camera)
+/// refers to the same hardware device as `target_device_id`.
+pub(super) fn same_camera_device(
+    active_camera: Option<&str>,
+    target_device_id: &str,
+    devices: &[dc_media::camera::CameraDevice],
+) -> bool {
+    let Some(active) = active_camera else {
+        return false;
+    };
+    if active.is_empty() {
+        devices
+            .first()
+            .is_some_and(|first| first.id == target_device_id)
+    } else {
+        active == target_device_id
+    }
+}
+
+/// Official Devices-tab start choice (`eL` of module 742527 + `startStreamWithSource` of module 474834):
+/// Screenshare becomes Gaming and Source resolution becomes 720p.
+pub(super) fn devices_start_choice(prefs: &Prefs, account: Account) -> (Preset, Resolution, u32) {
+    let mut normalized = *prefs;
+    if normalized.preset == Preset::Documents {
+        normalized.preset = Preset::Video;
+    }
+    if normalized.resolution == Resolution::Source {
+        normalized.resolution = Resolution::P720;
+    }
+    let (preset, resolution, fps) = normalized.start_choice(account);
+    if resolution == Resolution::Source {
+        (Preset::Video, Resolution::P720, fps.max(30))
+    } else {
+        (preset, resolution, fps)
+    }
+}
+
+/// Capture settings for a capture device: the wanted pair (normalizing `Resolution::Source` to 720p as module 742527
+/// does for Devices), else the nearest lower offered pair.
+pub(super) fn device_settings_for(
+    device_id: &str,
+    resolution: Resolution,
+    fps: u32,
+) -> Option<(dc_media::camera::DeviceStreamSettings, Resolution, u32)> {
+    if device_id.is_empty() {
+        return None;
+    }
+    let resolution = if resolution == Resolution::Source {
+        Resolution::P720
+    } else {
+        resolution
+    };
+    if let Some(settings) =
+        dc_media::camera::DeviceStreamSettings::new(device_id.to_owned(), resolution, fps).or_else(
+            || {
+                super::plugin_hooks::limitless_resolutions().and_then(|_| {
+                    dc_media::camera::DeviceStreamSettings::unlocked(
+                        device_id.to_owned(),
+                        resolution,
+                        fps,
+                    )
+                })
+            },
+        )
+    {
+        return Some((settings, resolution, fps));
+    }
+    let mut order = vec![
+        Resolution::P1440,
+        Resolution::P1080,
+        Resolution::P720,
+        Resolution::P480,
+    ];
+    order.retain(|r| r.height() <= resolution.height());
+    for candidate in order {
+        for rate in screen::offered_frame_rates(candidate) {
+            if rate > fps {
+                continue;
+            }
+            if let Some(settings) =
+                dc_media::camera::DeviceStreamSettings::new(device_id.to_owned(), candidate, rate)
+            {
+                return Some((settings, candidate, rate));
+            }
+        }
+    }
+    None
+}
+
 /// `eA` renames the native screen names: "Entire screen" and "Screen N".
 fn screen_name(name: &str) -> String {
     if name == "Entire screen" {
@@ -560,6 +694,7 @@ impl Tab {
 pub(super) enum Sub {
     Resolution,
     FrameRate,
+    AudioDevice,
     Advanced,
 }
 
@@ -598,17 +733,158 @@ pub(super) fn thumb_order(
     order
 }
 
+/// One detected running game passed into [`prepare_picker_sources`] so the Go Live picker matches official
+/// `fetchSources` + `e5` ordering (module 742527) and clearly distinguishes launchers from games.
+#[cfg(any(test, all(windows, not(feature = "capture"))))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PickerGame {
+    pub pid: u32,
+    pub name: String,
+    pub is_launcher: bool,
+    pub window_handle: Option<u64>,
+}
+
+/// Appends `" (Launcher)"` to a launcher window's picker label when it is not already named as one.
+#[cfg(any(test, all(windows, not(feature = "capture"))))]
+fn launcher_label(name: &str) -> String {
+    if name.to_ascii_lowercase().contains("launcher") {
+        name.to_owned()
+    } else {
+        format!("{name} (Launcher)")
+    }
+}
+
+/// Merges missing detected non-launcher game windows into `sources`, distinguishes launcher windows from real game
+/// windows, and orders window cards like official `e5` (module 742527): visible game first, other running games next,
+/// ordinary windows next, and launchers below real games. Displays stay first in their original order.
+#[cfg(any(test, all(windows, not(feature = "capture"))))]
+pub(super) fn prepare_picker_sources(
+    sources: Vec<Source>,
+    window_pids: &HashMap<u64, u32>,
+    running_games: &[PickerGame],
+    visible_game_pid: Option<u32>,
+    mut fallback_source: impl FnMut(u64, &str) -> Option<Source>,
+) -> Vec<Source> {
+    let mut displays = Vec::new();
+    let mut windows = Vec::new();
+    for source in sources {
+        match source.id {
+            SourceId::Display(_) => displays.push(source),
+            SourceId::Window(_) => windows.push(source),
+        }
+    }
+
+    let mut effective_pids = window_pids.clone();
+    let mut present_hwnds: HashSet<u64> = windows
+        .iter()
+        .filter_map(|source| match source.id {
+            SourceId::Window(hwnd) => Some(hwnd),
+            SourceId::Display(_) => None,
+        })
+        .collect();
+
+    // Official `fetchSources` (`eA` in module 742527): ensure every running non-launcher game with a window handle
+    // appears in `windowSources` even when OS window enumeration omitted a minimized/hidden fullscreen window.
+    for game in running_games {
+        if game.is_launcher {
+            continue;
+        }
+        let Some(hwnd) = game.window_handle else {
+            continue;
+        };
+        effective_pids.entry(hwnd).or_insert(game.pid);
+        if present_hwnds.contains(&hwnd) {
+            continue;
+        }
+        if let Some(source) = fallback_source(hwnd, &game.name) {
+            present_hwnds.insert(hwnd);
+            windows.push(source);
+        }
+    }
+
+    let match_game = |hwnd: u64| -> Option<&PickerGame> {
+        let pid = effective_pids.get(&hwnd).copied();
+        running_games
+            .iter()
+            .find(|game| game.window_handle == Some(hwnd))
+            .or_else(|| pid.and_then(|pid| running_games.iter().find(|game| game.pid == pid)))
+    };
+
+    for source in &mut windows {
+        if let SourceId::Window(hwnd) = source.id
+            && let Some(game) = match_game(hwnd)
+            && game.is_launcher
+        {
+            source.name = launcher_label(&source.name);
+        }
+    }
+
+    windows.sort_by_key(|source| match source.id {
+        SourceId::Display(_) => 0u8,
+        SourceId::Window(hwnd) => match match_game(hwnd) {
+            Some(game) if !game.is_launcher && visible_game_pid == Some(game.pid) => 0,
+            Some(game) if !game.is_launcher => 1,
+            None => 2,
+            Some(_) => 3,
+        },
+    });
+
+    displays.extend(windows);
+    displays
+}
+
+/// Resolves a picked window against detected running games (`startStreamWithSource`, module 474834): when a picked
+/// window belongs to a detected game eligible for application following, returns its [`StreamDirector`] and the
+/// resolved target window (which redirects a launcher pick to the running game window when one exists).
+#[cfg(any(test, all(windows, not(feature = "capture"))))]
+pub(super) fn resolve_picked_window_share(
+    source_id: SourceId,
+    picked_pid: Option<u32>,
+    apps: &[dc_state::running_games::StreamApp],
+) -> Option<(
+    dc_state::running_games::StreamDirector,
+    dc_state::running_games::StreamApp,
+)> {
+    let SourceId::Window(hwnd) = source_id else {
+        return None;
+    };
+    let matched = apps
+        .iter()
+        .find(|app| app.window_handle == Some(hwnd))
+        .or_else(|| picked_pid.and_then(|pid| apps.iter().find(|app| app.pid == pid)))?;
+    if !dc_state::running_games::should_follow_game(matched.application_id.as_deref()) {
+        return None;
+    }
+    dc_state::running_games::StreamDirector::begin(apps, matched.pid)
+}
+
 /// The last listing, kept between opens so the picker paints at once: sources, thumbnails and icons.
 #[derive(Default)]
 struct Listing {
     sources: Vec<Source>,
+    #[cfg(all(windows, not(feature = "capture")))]
+    window_pids: HashMap<u64, u32>,
+    #[cfg(all(windows, not(feature = "capture")))]
+    stream_apps: Vec<dc_state::running_games::StreamApp>,
     thumbs: HashMap<SourceId, Arc<RenderImage>>,
     icons: HashMap<SourceId, Arc<RenderImage>>,
     devices: Vec<dc_media::camera::CameraDevice>,
+    input_devices: Vec<String>,
     /// The applications playing sound: executable, name and icon.
     audio_apps: Vec<AudioApp>,
     /// A first list arrived in this run of the client.
     fetched: bool,
+}
+
+struct ListedSources {
+    sources: Vec<Source>,
+    error: Option<dc_media::Error>,
+    #[cfg(all(windows, not(feature = "capture")))]
+    window_pids: HashMap<u64, u32>,
+    #[cfg(all(windows, not(feature = "capture")))]
+    stream_apps: Vec<dc_state::running_games::StreamApp>,
+    devices: Vec<dc_media::camera::CameraDevice>,
+    input_devices: Vec<String>,
 }
 
 thread_local! {
@@ -619,6 +895,14 @@ thread_local! {
     /// The Stream Audio modal of a running stream: its sound choice, and the open it belongs to.
     static AUDIO_MODAL: RefCell<Option<(u64, screen::AudioSelection)>> = const { RefCell::new(None) };
 }
+
+/// Capture-only fake capture devices and audio inputs injected by tests/inert scripts (empty by default).
+/// Shared across threads so `go_live_refresh`'s background worker observes the same injected list.
+#[cfg(feature = "capture")]
+static FAKE_DEVICES: std::sync::Mutex<Vec<dc_media::camera::CameraDevice>> =
+    std::sync::Mutex::new(Vec::new());
+#[cfg(feature = "capture")]
+static FAKE_INPUT_DEVICES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 /// Where the Go Live modal is, on a platform whose desktop picks the source ([`screen::DESKTOP_PICKS`]).
 #[derive(Clone, Debug, Default)]
@@ -658,6 +942,7 @@ pub(super) struct State {
     pub tab: Tab,
     pub prefs: Prefs,
     pub selected_device: Option<String>,
+    pub selected_audio_device: Option<String>,
     pub hover: Option<usize>,
     pub options: bool,
     pub sub: Option<Sub>,
@@ -703,6 +988,7 @@ impl State {
             tab: Tab::Applications,
             prefs: Prefs::load().for_modal(account),
             selected_device: None,
+            selected_audio_device: default_audio_source(),
             hover: None,
             options: false,
             sub: None,
@@ -997,10 +1283,61 @@ fn list_devices() -> Vec<dc_media::camera::CameraDevice> {
     dc_voice::camera_devices()
 }
 
-/// Capture runs list no camera.
+/// Capture runs list no real camera; tests or inert capture scripts can inject fake devices.
 #[cfg(feature = "capture")]
 fn list_devices() -> Vec<dc_media::camera::CameraDevice> {
-    Vec::new()
+    FAKE_DEVICES
+        .lock()
+        .map(|devices| devices.clone())
+        .unwrap_or_default()
+}
+
+#[cfg(not(feature = "capture"))]
+fn list_input_devices() -> Vec<String> {
+    dc_voice::input_devices()
+}
+
+/// Capture runs never enumerate real audio input devices unless injected by a test or inert script.
+#[cfg(feature = "capture")]
+fn list_input_devices() -> Vec<String> {
+    FAKE_INPUT_DEVICES
+        .lock()
+        .map(|devices| devices.clone())
+        .unwrap_or_default()
+}
+
+/// Updates the selected capture device card and matches its audio input device.
+/// Clicking an already-selected card preserves any manual Audio Device override;
+/// switching to a different card falls back to `default_audio` (official module 742527 `maxBy`),
+/// never to the previously selected device's audio.
+fn select_device_card(
+    selected_device: &mut Option<String>,
+    selected_audio_device: &mut Option<String>,
+    device_id: &str,
+    device_name: &str,
+    inputs: &[String],
+    default_audio: Option<&str>,
+) {
+    if selected_device.as_deref() == Some(device_id) {
+        return;
+    }
+    *selected_device = Some(device_id.to_owned());
+    *selected_audio_device = match_audio_device(device_name, inputs, default_audio);
+}
+
+#[cfg(not(feature = "capture"))]
+fn default_audio_source() -> Option<String> {
+    dc_voice::prefs()
+        .input_device()
+        .or_else(dc_voice::default_input_device)
+}
+
+#[cfg(feature = "capture")]
+fn default_audio_source() -> Option<String> {
+    FAKE_INPUT_DEVICES
+        .lock()
+        .ok()
+        .and_then(|devices| devices.first().cloned())
 }
 
 /// A 16px blurple disc standing in for a window's icon.
@@ -1374,44 +1711,109 @@ impl Root {
                 let known: HashSet<SourceId> =
                     LISTING.with(|listing| listing.borrow().icons.keys().copied().collect());
                 let known_audio = known_audio_icons();
-                let chosen = this
+                let (chosen, running_games, visible_game_pid) = this
                     .update(cx, |root, _| {
-                        root.go_live
+                        let chosen = root
+                            .go_live
                             .as_ref()
                             .map(|state| state.audio.apps.clone())
-                            .unwrap_or_default()
+                            .unwrap_or_default();
+                        let running = root.detect.store.running_games().to_vec();
+                        let visible = root
+                            .detect
+                            .store
+                            .visible_game()
+                            .filter(|game| !game.is_launcher)
+                            .and_then(|game| game.pid);
+                        (chosen, running, visible)
                     })
                     .unwrap_or_default();
                 let started = Instant::now();
-                let (sources, icons, devices, audio_apps) = cx
+                let (listed, icons, audio_apps) = cx
                     .background_executor()
                     .spawn(async move {
-                        let sources = list_sources();
-                        let icons: Vec<(SourceId, Arc<RenderImage>)> = sources
-                            .as_deref()
-                            .unwrap_or_default()
+                        let (raw_sources, error) = match list_sources() {
+                            Ok(sources) => (sources, None),
+                            Err(error) => (Vec::new(), Some(error)),
+                        };
+                        #[cfg(all(windows, not(feature = "capture")))]
+                        let listed = {
+                            let mut window_pids: HashMap<u64, u32> = raw_sources
+                                .iter()
+                                .filter_map(|source| match source.id {
+                                    SourceId::Window(hwnd) => {
+                                        dc_detect::window_pid(hwnd).map(|pid| (hwnd, pid))
+                                    }
+                                    SourceId::Display(_) => None,
+                                })
+                                .collect();
+                            let stream_apps: Vec<dc_state::running_games::StreamApp> =
+                                running_games
+                                    .iter()
+                                    .filter_map(|game| {
+                                        let hwnd = game.pid.and_then(dc_detect::main_window);
+                                        dc_state::running_games::StreamApp::from_game(game, hwnd)
+                                    })
+                                    .collect();
+                            let picker_games: Vec<PickerGame> = stream_apps
+                                .iter()
+                                .map(|app| PickerGame {
+                                    pid: app.pid,
+                                    name: app.name.clone(),
+                                    is_launcher: app.is_launcher,
+                                    window_handle: app.window_handle,
+                                })
+                                .collect();
+                            let sources = prepare_picker_sources(
+                                raw_sources,
+                                &window_pids,
+                                &picker_games,
+                                visible_game_pid,
+                                screen::window_source_fallback,
+                            );
+                            for app in &stream_apps {
+                                if let Some(hwnd) = app.window_handle {
+                                    window_pids.entry(hwnd).or_insert(app.pid);
+                                }
+                            }
+                            ListedSources {
+                                sources,
+                                error,
+                                window_pids,
+                                stream_apps,
+                                devices: list_devices(),
+                                input_devices: list_input_devices(),
+                            }
+                        };
+                        #[cfg(not(all(windows, not(feature = "capture"))))]
+                        let listed = {
+                            let _ = (&running_games, visible_game_pid);
+                            ListedSources {
+                                sources: raw_sources,
+                                error,
+                                devices: list_devices(),
+                                input_devices: list_input_devices(),
+                            }
+                        };
+                        let icons: Vec<(SourceId, Arc<RenderImage>)> = listed
+                            .sources
                             .iter()
                             .filter(|source| !known.contains(&source.id))
                             .filter_map(|source| {
                                 Some((source.id, source.icon.as_ref().and_then(render_image)?))
                             })
                             .collect();
-                        (
-                            sources,
-                            icons,
-                            list_devices(),
-                            list_audio_apps(known_audio, chosen),
-                        )
+                        (listed, icons, list_audio_apps(known_audio, chosen))
                     })
                     .await;
                 debug!(
                     "go live: round {round}: {} sources listed in {} ms, {} ms after the picker opened",
-                    sources.as_ref().map_or(0, Vec::len),
+                    listed.sources.len(),
                     started.elapsed().as_millis(),
                     opened.elapsed().as_millis()
                 );
                 let Ok(Some(tab)) = this.update(cx, |root, cx| {
-                    root.go_live_listed(generation, sources, icons, devices, audio_apps, cx)
+                    root.go_live_listed(generation, listed, icons, audio_apps, cx)
                 }) else {
                     return;
                 };
@@ -1462,9 +1864,8 @@ impl Root {
     fn go_live_listed(
         &mut self,
         generation: u64,
-        sources: dc_media::Result<Vec<Source>>,
+        listed: ListedSources,
         icons: Vec<(SourceId, Arc<RenderImage>)>,
-        devices: Vec<dc_media::camera::CameraDevice>,
         audio_apps: Vec<AudioApp>,
         cx: &mut Context<Self>,
     ) -> Option<Tab> {
@@ -1483,10 +1884,16 @@ impl Root {
             }
             return None;
         }
-        let (sources, error) = match sources {
-            Ok(sources) => (sources, None),
-            Err(error) => (Vec::new(), Some(error)),
-        };
+        let ListedSources {
+            sources,
+            error,
+            #[cfg(all(windows, not(feature = "capture")))]
+            window_pids,
+            #[cfg(all(windows, not(feature = "capture")))]
+            stream_apps,
+            devices,
+            input_devices,
+        } = listed;
         let mut dropped = Vec::new();
         LISTING.with(|listing| {
             let mut listing = listing.borrow_mut();
@@ -1512,7 +1919,13 @@ impl Root {
                 }
             }
             listing.sources = sources;
+            #[cfg(all(windows, not(feature = "capture")))]
+            {
+                listing.window_pids = window_pids;
+                listing.stream_apps = stream_apps;
+            }
             listing.devices = devices;
+            listing.input_devices = input_devices;
             listing.fetched = true;
         });
         for image in dropped {
@@ -1599,6 +2012,52 @@ impl Root {
         let Some(state) = &self.go_live else {
             return;
         };
+        #[cfg(all(windows, not(feature = "capture")))]
+        let (source, name, director) = {
+            let mut source = source;
+            let mut name = name;
+            let mut director = None;
+            if let SourceId::Window(hwnd) = source.id {
+                let (stream_apps, listed_target) = LISTING.with(|listing| {
+                    let listing = listing.borrow();
+                    let picked_pid = listing.window_pids.get(&hwnd).copied();
+                    let resolved =
+                        resolve_picked_window_share(source.id, picked_pid, &listing.stream_apps);
+                    let target_source = resolved.as_ref().and_then(|(_, target)| {
+                        let target_hwnd = target.window_handle?;
+                        listing
+                            .sources
+                            .iter()
+                            .find(|candidate| candidate.id == SourceId::Window(target_hwnd))
+                            .cloned()
+                    });
+                    (resolved, target_source)
+                });
+                if let Some((next_director, target)) = stream_apps {
+                    if let Some(target_hwnd) = target.window_handle
+                        && target_hwnd != hwnd
+                        && let Some(resolved_source) = listed_target
+                            .or_else(|| screen::window_source_fallback(target_hwnd, &target.name))
+                    {
+                        tracing::info!(
+                            picked_hwnd = hwnd,
+                            target_hwnd,
+                            target_pid = target.pid,
+                            exe = %target.exe_name,
+                            "go live: redirected launcher pick to running game window"
+                        );
+                        source = resolved_source;
+                        if !target.name.is_empty() {
+                            name = target.name;
+                        }
+                    }
+                    director = Some(next_director);
+                }
+            }
+            (source, name, director)
+        };
+        #[cfg(not(all(windows, not(feature = "capture"))))]
+        let director = None;
         let id = source.id;
         screen::set_audio_selection(state.audio.clone());
         let account = self.stream_account();
@@ -1617,12 +2076,15 @@ impl Root {
             ..prefs
         }
         .save();
-        let icon = LISTING.with(|listing| listing.borrow().icons.get(&id).cloned());
+        let icon = LISTING
+            .with(|listing| listing.borrow().icons.get(&id).cloned())
+            .or_else(|| source.icon.as_ref().and_then(render_image));
         // Keep the accepted portal stream alive through the modal closing
         // and every quality change. Failed starts release it with Started.
         #[cfg(target_os = "linux")]
         let pick = screen::claim_pick(id);
         self.close_go_live(cx);
+        self.video.stream_director = director;
         // Change Stream: switches the running stream's capture source in place when connected.
         let focus = self.vv.focus.tile;
         self.stream_restart(
@@ -1631,9 +2093,102 @@ impl Root {
                 #[cfg(target_os = "linux")]
                 _pick: pick,
                 name,
-                info: source,
+                source: super::voice_video::StartedSource::from_screen(&source),
                 quality: (resolution_used, fps_used),
                 icon,
+            },
+            focus,
+            cx,
+        );
+    }
+
+    /// Starts (or switches to) a Go Live stream from the capture device chosen on the Devices tab
+    /// (`startStreamWithSource` of module 474834 + `setGoLiveSource` with `cameraSettings` of module 754712).
+    fn go_live_device_start(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = &self.go_live else {
+            return;
+        };
+        let Some(device_id) = state.selected_device.clone() else {
+            return;
+        };
+        let (device, devices) = LISTING.with(|listing| {
+            let listing = listing.borrow();
+            let device = listing
+                .devices
+                .iter()
+                .find(|known| known.id == device_id)
+                .cloned();
+            (device, listing.devices.clone())
+        });
+        let Some(device) = device else {
+            self.put_app_toast(
+                "That capture device is no longer available.".to_owned(),
+                false,
+                cx,
+            );
+            return;
+        };
+        // Never open the same device twice when Settings Test Video or the call camera already holds it.
+        self.camera_test_stop(cx);
+        let active_camera = self
+            .call
+            .as_ref()
+            .and_then(|call| call.controls.active_camera_device());
+        if same_camera_device(active_camera.as_deref(), &device.id, &devices) {
+            self.put_app_toast(
+                "This device is already in use as your camera. Turn off your camera or select another device."
+                    .to_owned(),
+                false,
+                cx,
+            );
+            return;
+        }
+        let Some(state) = &self.go_live else {
+            return;
+        };
+        let account = self.stream_account();
+        let prefs = state.prefs;
+        let audio_device = state
+            .selected_audio_device
+            .clone()
+            .filter(|name| !name.is_empty());
+        let (preset, resolution, fps) = devices_start_choice(&prefs, account);
+        let Some((settings, resolution_used, fps_used)) =
+            device_settings_for(&device.id, resolution, fps)
+        else {
+            self.put_app_toast(
+                "That resolution or frame rate isn't supported for this capture device.".to_owned(),
+                false,
+                cx,
+            );
+            return;
+        };
+        Prefs {
+            preset,
+            resolution: resolution_used,
+            fps: fps_used,
+            ..prefs
+        }
+        .save();
+        self.close_go_live(cx);
+        self.video.stream_director = None;
+        let focus = self.vv.focus.tile;
+        self.stream_restart(
+            dc_voice::StreamSource::Device(dc_voice::DeviceSource {
+                settings,
+                audio_device: audio_device.clone(),
+                sound: prefs.sound,
+            }),
+            super::voice_video::Started {
+                #[cfg(target_os = "linux")]
+                _pick: None,
+                name: device.name,
+                source: super::voice_video::StartedSource::Device {
+                    device_id: device.id,
+                    audio_device,
+                },
+                quality: (resolution_used, fps_used),
+                icon: None,
             },
             focus,
             cx,
@@ -1649,22 +2204,54 @@ impl Root {
             return;
         };
         let account = self.stream_account();
-        let (_, resolution, fps) = prefs.start_choice(account);
-        let Some((settings, resolution, fps)) =
-            settings_for(&started.info, resolution, fps, prefs.sound)
-        else {
-            return;
-        };
         let focus = self.vv.focus.tile;
-        self.stream_restart(
-            dc_voice::StreamSource::Screen(settings),
-            super::voice_video::Started {
-                quality: (resolution, fps),
-                ..started
-            },
-            focus,
-            cx,
-        );
+        match &started.source {
+            super::voice_video::StartedSource::Screen(..) => {
+                let Some(info) = started.source.to_screen_source() else {
+                    return;
+                };
+                let (_, resolution, fps) = prefs.start_choice(account);
+                let Some((settings, resolution, fps)) =
+                    settings_for(&info, resolution, fps, prefs.sound)
+                else {
+                    return;
+                };
+                self.stream_restart(
+                    dc_voice::StreamSource::Screen(settings),
+                    super::voice_video::Started {
+                        quality: (resolution, fps),
+                        ..started
+                    },
+                    focus,
+                    cx,
+                );
+            }
+            super::voice_video::StartedSource::Device {
+                device_id,
+                audio_device,
+            } => {
+                let (_, resolution, fps) = devices_start_choice(&prefs, account);
+                let Some((settings, resolution, fps)) =
+                    device_settings_for(device_id, resolution, fps)
+                else {
+                    return;
+                };
+                let audio_device = audio_device.clone();
+                self.stream_restart(
+                    dc_voice::StreamSource::Device(dc_voice::DeviceSource {
+                        settings,
+                        audio_device,
+                        sound: prefs.sound,
+                    }),
+                    super::voice_video::Started {
+                        quality: (resolution, fps),
+                        ..started
+                    },
+                    focus,
+                    cx,
+                );
+            }
+        }
     }
 
     /// `notifications.notifyFriendsOnGoLive` (7.2, default false).
@@ -1723,6 +2310,7 @@ impl Root {
             let selected = state.tab == tab;
             div()
                 .id(SharedString::from(format!("golive-tab-{glyph}")))
+                .debug_selector(move || format!("golive-tab-{glyph}"))
                 .when(PORTAL_PICKER, |this| this.flex_1())
                 .when(!PORTAL_PICKER, |this| this.w(px(298.)))
                 .h(px(32.))
@@ -1811,6 +2399,7 @@ impl Root {
                 .map(|(index, (id, name))| {
                     let chosen = state.selected_device.as_deref() == Some(id.as_str());
                     let id = id.clone();
+                    let device_name = name.clone();
                     self.go_live_card(
                         Card {
                             id_prefix: "device",
@@ -1826,7 +2415,17 @@ impl Root {
                         cx,
                         move |this: &mut Root, cx: &mut Context<Root>| {
                             if let Some(state) = this.go_live.as_mut() {
-                                state.selected_device = Some(id.clone());
+                                let inputs = LISTING
+                                    .with(|listing| listing.borrow().input_devices.clone());
+                                let fallback = default_audio_source();
+                                select_device_card(
+                                    &mut state.selected_device,
+                                    &mut state.selected_audio_device,
+                                    &id,
+                                    &device_name,
+                                    &inputs,
+                                    fallback.as_deref(),
+                                );
                             }
                             cx.notify();
                         },
@@ -1890,22 +2489,25 @@ impl Root {
             .text_color(color("--text-muted"));
         // `tq`: with a source chosen, the settings glyph and the preset's name lead; else the preset's word. Then
         // the resolution and the frame rate, each after a bullet, and "Stream Muted" when muted.
+        let mut has_lead = false;
         if selected_device.is_some() {
-            detail_row = detail_row
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .child(icon("voice_view_gear", 12., "--text-muted"))
-                        .child(state.prefs.preset.title()),
-                )
-                .child(bullet());
+            detail_row = detail_row.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(icon("voice_view_gear", 12., "--text-muted"))
+                    .child(state.prefs.preset.title()),
+            );
+            has_lead = true;
         } else if let Some(summary) = state.prefs.preset.summary() {
             detail_row = detail_row.child(summary);
+            has_lead = true;
+        }
+        if has_lead {
+            detail_row = detail_row.child(bullet());
         }
         detail_row = detail_row
-            .child(bullet())
             .child(resolution_text(resolution))
             .child(bullet())
             .child(format!("{fps}fps"));
@@ -1918,6 +2520,17 @@ impl Root {
                     .child(icon("vm_voice_x", 12., "--text-muted"))
                     .child(dc_intl::tr("Stream Muted")),
             );
+        }
+        // `tq` (module 742527): on Devices, show the selected audio input device after a bullet.
+        if state.tab == Tab::Devices
+            && let Some(audio_name) = state
+                .selected_audio_device
+                .as_deref()
+                .filter(|name| !name.is_empty())
+        {
+            detail_row = detail_row
+                .child(bullet())
+                .child(div().truncate().child(audio_name.to_owned()));
         }
 
         let pill_item = |label: &'static str, selected: bool, premium: bool| {
@@ -1997,6 +2610,7 @@ impl Root {
                 };
                 div()
                     .id("golive-stream")
+                    .debug_selector(|| "golive-stream".to_owned())
                     .min_w(px(100.))
                     .h(px(40.))
                     .px(px(16.))
@@ -2025,9 +2639,13 @@ impl Root {
                                     .is_some_and(|state| matches!(state.step, Step::Chosen(_)))
                                 {
                                     this.go_live_chosen_start(cx);
+                                } else if this.go_live.as_ref().is_some_and(|state| {
+                                    state.tab == Tab::Devices && state.selected_device.is_some()
+                                }) {
+                                    this.go_live_device_start(cx);
                                 } else {
                                     this.put_app_toast(
-                                        "This source can't be shared.".to_owned(),
+                                        "Select a source to share first.".to_owned(),
                                         false,
                                         cx,
                                     );
@@ -2441,6 +3059,7 @@ impl Root {
                                 this.child(
                                     gpui::img(image)
                                         .size_full()
+                                        .rounded(px(8.))
                                         .object_fit(gpui::ObjectFit::Contain),
                                 )
                             })
@@ -2907,6 +3526,7 @@ impl Root {
             .id(SharedString::from(format!(
                 "golive-card-{id_prefix}-{index}"
             )))
+            .debug_selector(move || format!("golive-card-{id_prefix}-{index}"))
             .w(px(439.))
             .flex()
             .flex_col()
@@ -3268,6 +3888,19 @@ impl Root {
             .into_any_element(),
             36.,
         ));
+        // `tC` (module 742527): on Devices, Audio Device submenu sits between Mute stream audio and Advanced.
+        if state.tab == Tab::Devices {
+            sub_at.push((rows.len(), Sub::AudioDevice));
+            rows.push((
+                sub_row(
+                    "device-audio-input",
+                    dc_intl::t("YSdHVw"),
+                    Sub::AudioDevice,
+                    cx,
+                ),
+                36.,
+            ));
+        }
         sub_at.push((rows.len(), Sub::Advanced));
         rows.push((
             sub_row("advanced-items", dc_intl::tr("Advanced"), Sub::Advanced, cx),
@@ -3384,6 +4017,35 @@ impl Root {
                             )
                             .into_any_element(),
                         );
+                    }
+                }
+                Sub::AudioDevice => {
+                    let inputs = LISTING.with(|listing| listing.borrow().input_devices.clone());
+                    if inputs.is_empty() {
+                        items.push(group_label(dc_intl::tr("No Input Devices"), tint));
+                    } else {
+                        for (index, name) in inputs.into_iter().enumerate() {
+                            let checked =
+                                state.selected_audio_device.as_deref() == Some(name.as_str());
+                            let chosen_name = name.clone();
+                            items.push(
+                                radio_row(
+                                    SharedString::from(format!("device-audio-input-{index}")),
+                                    div().truncate().child(name).into_any_element(),
+                                    None,
+                                    checked,
+                                    tint,
+                                    cx,
+                                    move |this, cx| {
+                                        if let Some(state) = this.go_live.as_mut() {
+                                            state.selected_audio_device = Some(chosen_name.clone());
+                                        }
+                                        cx.notify();
+                                    },
+                                )
+                                .into_any_element(),
+                            );
+                        }
                     }
                 }
                 Sub::Advanced => {
@@ -3547,6 +4209,83 @@ impl Root {
             ["close"] => {
                 self.close_go_live(cx);
                 "closed".to_owned()
+            }
+            ["fake-device", rest @ ..] if crate::inert::on() => {
+                let name = if rest.is_empty() {
+                    "UGREEN 25773 Capture".to_owned()
+                } else {
+                    rest.join(" ")
+                };
+                let device = dc_media::camera::CameraDevice {
+                    id: "mf:fake-capture-device".to_owned(),
+                    name: name.clone(),
+                };
+                let audio = format!("Digital Audio Interface ({name})");
+                if let Ok(mut slot) = FAKE_DEVICES.lock() {
+                    *slot = vec![device.clone()];
+                }
+                if let Ok(mut slot) = FAKE_INPUT_DEVICES.lock() {
+                    *slot = vec!["Default Microphone".to_owned(), audio.clone()];
+                }
+                LISTING.with(|listing| {
+                    let mut listing = listing.borrow_mut();
+                    listing.devices = vec![device];
+                    listing.input_devices = vec!["Default Microphone".to_owned(), audio];
+                    listing.fetched = true;
+                });
+                if let Some(state) = self.go_live.as_mut() {
+                    state.fetching = false;
+                }
+                cx.notify();
+                format!("fake capture device added: {name}")
+            }
+            ["devices-tab"] if crate::inert::on() => {
+                let account = self.stream_account();
+                let Some(state) = self.go_live.as_mut() else {
+                    return "modal closed".to_owned();
+                };
+                state.tab = Tab::Devices;
+                state.options = false;
+                state.sub = None;
+                let (preset, resolution, fps) = devices_start_choice(&state.prefs, account);
+                state.prefs.preset = preset;
+                state.prefs.resolution = resolution;
+                state.prefs.fps = fps;
+                cx.notify();
+                "tab=Devices".to_owned()
+            }
+            ["select-device", idx] if crate::inert::on() => {
+                let Ok(index) = idx.parse::<usize>() else {
+                    return "invalid index".to_owned();
+                };
+                let picked = LISTING.with(|listing| {
+                    let listing = listing.borrow();
+                    let device = listing.devices.get(index)?.clone();
+                    let audio = match_audio_device(
+                        &device.name,
+                        &listing.input_devices,
+                        default_audio_source().as_deref(),
+                    );
+                    Some((device, audio))
+                });
+                let Some((device, audio)) = picked else {
+                    return format!("no device at {index}");
+                };
+                let Some(state) = self.go_live.as_mut() else {
+                    return "modal closed".to_owned();
+                };
+                state.selected_device = Some(device.id.clone());
+                state.selected_audio_device = audio.clone();
+                cx.notify();
+                format!("selected={} audio={audio:?}", device.name)
+            }
+            ["stream-device"] if crate::inert::on() => {
+                self.go_live_device_start(cx);
+                format!(
+                    "modal_open={} stream={:?}",
+                    self.go_live.is_some(),
+                    self.own_started().map(|s| s.name.clone())
+                )
             }
             ["state"] => {
                 let account = self.stream_account();
@@ -4458,5 +5197,477 @@ mod tests {
                 "send off {count}"
             );
         }
+    }
+
+    #[test]
+    fn picker_keeps_minimized_fullscreen_game_distinguishes_launcher_and_orders_game_first() {
+        let browser = Source {
+            id: SourceId::Window(0x100),
+            name: "Browser".to_owned(),
+            width: 1280,
+            height: 720,
+            refresh_hz: 60,
+            icon: None,
+        };
+        let launcher = Source {
+            id: SourceId::Window(0x30392),
+            name: "League of Legends".to_owned(),
+            width: 1600,
+            height: 900,
+            refresh_hz: 60,
+            icon: None,
+        };
+        let display = Source {
+            id: SourceId::Display(1),
+            name: "Screen 1".to_owned(),
+            width: 2560,
+            height: 1440,
+            refresh_hz: 144,
+            icon: None,
+        };
+        // OS enumeration returned display, browser, and minimized launcher — omitting the Alt-Tabbed fullscreen game.
+        let os_sources = vec![display, browser, launcher];
+        let window_pids = HashMap::from([(0x100, 1111), (0x30392, 7892)]);
+        let running_games = vec![
+            PickerGame {
+                pid: 6328,
+                name: "League of Legends".to_owned(),
+                is_launcher: false,
+                window_handle: Some(0x220578),
+            },
+            PickerGame {
+                pid: 7892,
+                name: "League of Legends".to_owned(),
+                is_launcher: true,
+                window_handle: Some(0x30392),
+            },
+        ];
+        let prepared = prepare_picker_sources(
+            os_sources,
+            &window_pids,
+            &running_games,
+            Some(6328),
+            |hwnd, name| {
+                Some(Source {
+                    id: SourceId::Window(hwnd),
+                    name: name.to_owned(),
+                    width: 1920,
+                    height: 1080,
+                    refresh_hz: 60,
+                    icon: None,
+                })
+            },
+        );
+        let summary: Vec<(SourceId, String)> =
+            prepared.into_iter().map(|s| (s.id, s.name)).collect();
+        assert_eq!(
+            summary,
+            vec![
+                (SourceId::Display(1), "Screen 1".to_owned()),
+                (SourceId::Window(0x220578), "League of Legends".to_owned()),
+                (SourceId::Window(0x100), "Browser".to_owned()),
+                (
+                    SourceId::Window(0x30392),
+                    "League of Legends (Launcher)".to_owned()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn picking_launcher_in_picker_redirects_to_running_game_window() {
+        use dc_state::running_games::{LEAGUE_OF_LEGENDS_APP_ID, StreamApp};
+        let apps = vec![
+            StreamApp {
+                application_id: Some(LEAGUE_OF_LEGENDS_APP_ID.to_owned()),
+                name: "League of Legends".to_owned(),
+                pid: 7892,
+                pid_path: vec![500, 7892],
+                window_handle: Some(0x30392),
+                exe_name: "leagueclientux.exe".to_owned(),
+                is_launcher: true,
+            },
+            StreamApp {
+                application_id: Some(LEAGUE_OF_LEGENDS_APP_ID.to_owned()),
+                name: "League of Legends".to_owned(),
+                pid: 6328,
+                pid_path: vec![500, 6328],
+                window_handle: Some(0x220578),
+                exe_name: "league of legends.exe".to_owned(),
+                is_launcher: false,
+            },
+        ];
+        // Picking the launcher window redirects immediately to the game window.
+        let (director, target) =
+            resolve_picked_window_share(SourceId::Window(0x30392), Some(7892), &apps)
+                .expect("should resolve League share");
+        assert_eq!(target.pid, 6328);
+        assert_eq!(target.window_handle, Some(0x220578));
+        assert_eq!(director.current().pid, 6328);
+
+        // Picking an ordinary non-game window does not engage game following.
+        assert!(resolve_picked_window_share(SourceId::Window(0x9999), Some(1111), &apps).is_none());
+        // Picking a display does not engage game following.
+        assert!(resolve_picked_window_share(SourceId::Display(1), None, &apps).is_none());
+    }
+
+    #[test]
+    fn devices_presets_normalize_documents_and_source_resolution() {
+        let free = account(0);
+        let nitro = account(2);
+
+        // Switching to Devices turns Screenshare/Source into Gaming/720p (module 742527 `eL`).
+        let docs_source = Prefs {
+            preset: Preset::Documents,
+            resolution: Resolution::Source,
+            fps: 5,
+            sound: true,
+        };
+        assert_eq!(
+            devices_start_choice(&docs_source, free),
+            (Preset::Video, Resolution::P720, 30)
+        );
+        assert_eq!(
+            devices_start_choice(&docs_source, nitro),
+            (Preset::Video, Resolution::P1440, 60)
+        );
+
+        let custom_source = Prefs {
+            preset: Preset::Custom,
+            resolution: Resolution::Source,
+            fps: 30,
+            sound: true,
+        };
+        assert_eq!(
+            devices_start_choice(&custom_source, nitro),
+            (Preset::Custom, Resolution::P720, 30)
+        );
+
+        // Device capture settings map official presets and normalize Source to 720p.
+        let (s1080, res, fps) = device_settings_for("mf:card", Resolution::P1080, 60).unwrap();
+        assert_eq!((res, fps), (Resolution::P1080, 60));
+        assert_eq!((s1080.width, s1080.height, s1080.fps), (1920, 1080, 60));
+        assert_eq!(s1080.bitrate, screen::BITRATE_HIGH);
+
+        let (s_src, res, fps) = device_settings_for("mf:card", Resolution::Source, 30).unwrap();
+        assert_eq!((res, fps), (Resolution::P720, 30));
+        assert_eq!((s_src.width, s_src.height, s_src.fps), (1280, 720, 30));
+        assert_eq!(s_src.bitrate, screen::BITRATE_STANDARD);
+
+        assert!(device_settings_for("", Resolution::P720, 30).is_none());
+    }
+
+    #[test]
+    fn device_audio_matching_uses_dice_similarity_and_camera_conflict_detects_default() {
+        let inputs = vec![
+            "Microphone (Realtek Audio)".to_owned(),
+            "Digital Audio Interface (UGREEN 25773)".to_owned(),
+            "Headset Mic".to_owned(),
+        ];
+        assert_eq!(
+            match_audio_device("UGREEN 25773", &inputs, Some("Headset Mic")).as_deref(),
+            Some("Digital Audio Interface (UGREEN 25773)")
+        );
+        // Unrelated device falls back to the user's default input device.
+        assert_eq!(
+            match_audio_device("XYZ", &["AAA".to_owned()], Some("Headset Mic")).as_deref(),
+            Some("Headset Mic")
+        );
+
+        let cameras = vec![
+            dc_media::camera::CameraDevice {
+                id: "mf:cam-0".to_owned(),
+                name: "UGREEN 25773".to_owned(),
+            },
+            dc_media::camera::CameraDevice {
+                id: "mf:cam-1".to_owned(),
+                name: "Webcam".to_owned(),
+            },
+        ];
+        assert!(same_camera_device(Some("mf:cam-0"), "mf:cam-0", &cameras));
+        assert!(!same_camera_device(Some("mf:cam-1"), "mf:cam-0", &cameras));
+        // Empty string means the default (first) camera.
+        assert!(same_camera_device(Some(""), "mf:cam-0", &cameras));
+        assert!(!same_camera_device(Some(""), "mf:cam-1", &cameras));
+        assert!(!same_camera_device(None, "mf:cam-0", &cameras));
+    }
+
+    #[cfg(feature = "capture")]
+    #[test]
+    fn devices_tab_modal_flow_selects_device_closes_modal_and_starts_stream() {
+        use gpui::{Modifiers, MouseButton, Render, TestAppContext};
+
+        struct Host {
+            root: gpui::Entity<Root>,
+        }
+        impl Render for Host {
+            fn render(
+                &mut self,
+                window: &mut gpui::Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                let layer = self
+                    .root
+                    .update(cx, |root, cx| root.go_live_layer(window, cx));
+                div().size_full().relative().children(layer)
+            }
+        }
+
+        std::thread::Builder::new()
+            .stack_size(128 << 20)
+            .spawn(|| {
+                let mut app = TestAppContext::single();
+                let (requests, mut queue) = crate::net::request_channel();
+                let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+                let root = app.new(|cx| Root::new(requests, updates, cx));
+                let guild = 10;
+                let voice_chan = 20;
+                let me = 77;
+                let device = dc_media::camera::CameraDevice {
+                    id: "mf:fake-ugreen-25773".to_owned(),
+                    name: "UGREEN 25773".to_owned(),
+                };
+                let audio = "Digital Audio Interface (UGREEN 25773)".to_owned();
+                if let Ok(mut slot) = FAKE_DEVICES.lock() {
+                    *slot = vec![device.clone()];
+                }
+                if let Ok(mut slot) = FAKE_INPUT_DEVICES.lock() {
+                    *slot = vec!["Default Mic".to_owned(), audio.clone()];
+                }
+                LISTING.with(|listing| {
+                    let mut listing = listing.borrow_mut();
+                    listing.devices = vec![device.clone()];
+                    listing.input_devices = vec!["Default Mic".to_owned(), audio.clone()];
+                    listing.fetched = true;
+                });
+
+                root.update(&mut app, |root, cx| {
+                    root.stores.current_user = Some(dc_state::User {
+                        id: me,
+                        username: "tester".to_owned(),
+                        ..dc_state::User::default()
+                    });
+                    root.stores.session_id = Some("test-session".to_owned());
+                    root.stores
+                        .voice_states
+                        .entry(guild)
+                        .or_default()
+                        .push(dc_state::VoiceState {
+                            user_id: me,
+                            channel_id: voice_chan,
+                            session_id: "test-session".to_owned(),
+                            self_mute: false,
+                            self_deaf: false,
+                            mute: false,
+                            deaf: false,
+                            suppress: false,
+                            request_to_speak_timestamp: None,
+                            self_video: false,
+                            self_stream: false,
+                            discoverable: None,
+                            connected_at: None,
+                        });
+                    root.fake_guild_call(guild, voice_chan);
+                    root.open_go_live(cx);
+                    if let Some(state) = root.go_live.as_mut() {
+                        state.fetching = false;
+                    }
+                    cx.notify();
+                });
+
+                let shown = root.clone();
+                let (_host, cx) = app.add_window_view(|_, cx| {
+                    cx.observe(&shown, |_, _, cx| cx.notify()).detach();
+                    Host { root: shown }
+                });
+                cx.run_until_parked();
+
+                // Click Devices tab.
+                let tab = cx
+                    .debug_bounds("golive-tab-golive_tab_devices")
+                    .expect("Devices tab bounds");
+                cx.simulate_mouse_down(tab.center(), MouseButton::Left, Modifiers::none());
+                cx.simulate_mouse_up(tab.center(), MouseButton::Left, Modifiers::none());
+                cx.run_until_parked();
+
+                // Select the capture device card.
+                let card = cx
+                    .debug_bounds("golive-card-device-0")
+                    .expect("Device card bounds");
+                cx.simulate_mouse_down(card.center(), MouseButton::Left, Modifiers::none());
+                cx.simulate_mouse_up(card.center(), MouseButton::Left, Modifiers::none());
+                cx.run_until_parked();
+
+                root.read_with(cx, |root, _| {
+                    let state = root.go_live.as_ref().expect("modal still open");
+                    assert_eq!(state.tab, Tab::Devices);
+                    assert_eq!(state.selected_device.as_deref(), Some("mf:fake-ugreen-25773"));
+                    assert_eq!(
+                        state.selected_audio_device.as_deref(),
+                        Some("Digital Audio Interface (UGREEN 25773)")
+                    );
+                });
+
+                // If the same device is active as the call camera, Stream refuses cleanly with a clear toast.
+                root.update(cx, |root, cx| {
+                    if let Some(call) = root.call.as_ref() {
+                        call.controls.set_camera(Some("mf:fake-ugreen-25773".to_owned()));
+                    }
+                    cx.notify();
+                });
+                cx.run_until_parked();
+                let stream_btn = cx.debug_bounds("golive-stream").expect("Stream button bounds");
+                cx.simulate_mouse_down(stream_btn.center(), MouseButton::Left, Modifiers::none());
+                cx.simulate_mouse_up(stream_btn.center(), MouseButton::Left, Modifiers::none());
+                cx.run_until_parked();
+                root.read_with(cx, |root, _| {
+                    assert!(root.go_live.is_some(), "modal stays open on camera conflict");
+                    assert!(!root.own_stream_active(), "must not double-open active camera");
+                    let toast = root.app_toast.as_ref().expect("clear conflict toast");
+                    assert!(toast.message.contains("already in use as your camera"));
+                });
+
+                // Turn off the call camera and click Stream: modal closes and device stream starts.
+                root.update(cx, |root, cx| {
+                    root.app_toast = None;
+                    if let Some(call) = root.call.as_ref() {
+                        call.controls.set_camera(None);
+                    }
+                    cx.notify();
+                });
+                cx.run_until_parked();
+                let stream_btn = cx.debug_bounds("golive-stream").expect("Stream button bounds");
+                cx.simulate_mouse_down(stream_btn.center(), MouseButton::Left, Modifiers::none());
+                cx.simulate_mouse_up(stream_btn.center(), MouseButton::Left, Modifiers::none());
+                cx.run_until_parked();
+
+                root.read_with(cx, |root, _| {
+                    assert!(root.go_live.is_none(), "modal closed after starting device stream");
+                    assert!(root.app_toast.is_none(), "no error toast on valid device stream");
+                    assert!(root.own_stream_active(), "own stream state is active");
+                    let started = root.own_started().expect("started stream metadata");
+                    assert_eq!(started.name, "UGREEN 25773");
+                    assert_eq!(
+                        started.source,
+                        super::super::voice_video::StartedSource::Device {
+                            device_id: "mf:fake-ugreen-25773".to_owned(),
+                            audio_device: Some("Digital Audio Interface (UGREEN 25773)".to_owned()),
+                        }
+                    );
+                    assert_eq!(started.quality, (Resolution::P720, 30));
+                });
+
+                let mut saw_create = false;
+                while let Some(req) = queue.try_recv() {
+                    if matches!(
+                        req,
+                        crate::net::Request::StreamOp {
+                            op: dc_proto::op::Op::StreamCreate,
+                            ..
+                        }
+                    ) {
+                        saw_create = true;
+                    }
+                }
+                assert!(saw_create, "STREAM_CREATE gateway op sent");
+
+                // While our own Go Live device stream holds the camera, Test Video / preview modal
+                // must show the Go Live conflict message without opening the hardware device.
+                let fake_devices = vec![dc_media::camera::CameraDevice {
+                    id: "mf:fake-ugreen-25773".to_owned(),
+                    name: "UGREEN 25773".to_owned(),
+                }];
+                crate::storage::set(
+                    "audio.video_device",
+                    serde_json::Value::String("mf:fake-ugreen-25773".to_owned()),
+                );
+                root.update(cx, |root, cx| {
+                    root.camera_test_start_with(&fake_devices, cx);
+                });
+                cx.run_until_parked();
+                root.read_with(cx, |root, _| {
+                    let test = root
+                        .voice
+                        .camera
+                        .test
+                        .as_ref()
+                        .expect("conflict test state shown");
+                    assert_eq!(
+                        test.error.as_deref(),
+                        Some(super::super::voice_video::GO_LIVE_CAMERA_CONFLICT)
+                    );
+                });
+
+                if let Ok(mut slot) = FAKE_DEVICES.lock() {
+                    slot.clear();
+                }
+                if let Ok(mut slot) = FAKE_INPUT_DEVICES.lock() {
+                    slot.clear();
+                }
+                app.update(|cx| cx.quit());
+                app.run_until_parked();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn device_card_click_preserves_manual_audio_and_falls_back_to_default_input() {
+        let inputs = vec![
+            "Microphone (Blue Yeti)".to_owned(),
+            "Digital Audio Interface (UGREEN 25773)".to_owned(),
+            "Line In (MixAmp)".to_owned(),
+        ];
+        let default_audio = Some("Microphone (Blue Yeti)");
+        let mut selected_device: Option<String> = None;
+        let mut selected_audio: Option<String> = None;
+
+        // First click on capture card auto-matches its audio interface.
+        select_device_card(
+            &mut selected_device,
+            &mut selected_audio,
+            "mf:ugreen",
+            "UGREEN 25773",
+            &inputs,
+            default_audio,
+        );
+        assert_eq!(selected_device.as_deref(), Some("mf:ugreen"));
+        assert_eq!(
+            selected_audio.as_deref(),
+            Some("Digital Audio Interface (UGREEN 25773)")
+        );
+
+        // User manually overrides Audio Device, then clicks the already-selected card again.
+        selected_audio = Some("Line In (MixAmp)".to_owned());
+        select_device_card(
+            &mut selected_device,
+            &mut selected_audio,
+            "mf:ugreen",
+            "UGREEN 25773",
+            &inputs,
+            default_audio,
+        );
+        assert_eq!(
+            selected_audio.as_deref(),
+            Some("Line In (MixAmp)"),
+            "re-clicking the already selected device card must not overwrite manual audio choice"
+        );
+
+        // Switching to an unmatched device falls back to default input, not the previous device's audio.
+        select_device_card(
+            &mut selected_device,
+            &mut selected_audio,
+            "mf:webcam",
+            "Generic USB Video",
+            &inputs,
+            default_audio,
+        );
+        assert_eq!(selected_device.as_deref(), Some("mf:webcam"));
+        assert_eq!(
+            selected_audio.as_deref(),
+            default_audio,
+            "unmatched device card must fall back to default input device"
+        );
     }
 }

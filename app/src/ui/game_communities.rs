@@ -236,7 +236,7 @@ impl Root {
             .border_color(color("--background-surface-high"))
             .bg(color("--background-mod-normal"))
             .overflow_hidden()
-            .children(icon.map(|icon| img(icon).size_full()));
+            .children(icon.map(|icon| img(icon).size_full().rounded(px(4.))));
         // `guildNameContainer`: the badge at 16, 4px before the name.
         let badge = dc_state::Guild::from_value(&community.raw)
             .as_ref()

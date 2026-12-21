@@ -55,7 +55,7 @@ pub(in crate::ui) struct Test {
     camera: Option<Camera>,
     latest: Arc<Latest>,
     image: Option<Arc<RenderImage>>,
-    error: Option<String>,
+    pub(in crate::ui) error: Option<String>,
     _task: Task<()>,
 }
 
@@ -192,6 +192,15 @@ impl Root {
     }
 
     pub(in crate::ui) fn camera_test_start(&mut self, cx: &mut Context<Self>) {
+        let devices = dc_voice::camera_devices();
+        self.camera_test_start_with(&devices, cx);
+    }
+
+    pub(in crate::ui) fn camera_test_start_with(
+        &mut self,
+        devices: &[CameraDevice],
+        cx: &mut Context<Self>,
+    ) {
         self.camera_test_stop(cx);
         // The stored Video Background is on the engine before the camera opens.
         self.video_background_restore(cx);
@@ -201,8 +210,18 @@ impl Root {
             cx.notify();
             return;
         }
-        let devices = dc_voice::camera_devices();
-        let device = chosen(&devices);
+        let device = chosen(devices);
+        if self.own_stream_uses_camera_device(device.as_deref().unwrap_or_default(), devices) {
+            self.voice.camera.test = Some(Test {
+                camera: None,
+                latest: Arc::default(),
+                image: None,
+                error: Some(crate::ui::voice_video::GO_LIVE_CAMERA_CONFLICT.to_owned()),
+                _task: Task::ready(()),
+            });
+            cx.notify();
+            return;
+        }
         let latest: Arc<Latest> = Arc::default();
         let sink = latest.clone();
         let watched = latest.clone();
@@ -325,6 +344,7 @@ impl Root {
                     .children(image.map(|image| {
                         gpui::img(image)
                             .size_full()
+                            .rounded(px(3.))
                             .object_fit(gpui::ObjectFit::Contain)
                     }))
                     .children(message.map(|message| {
@@ -608,6 +628,7 @@ impl Root {
             .children(image.map(|image| {
                 gpui::img(image)
                     .size_full()
+                    .rounded(px(4.))
                     .object_fit(gpui::ObjectFit::Contain)
             }))
             .children(message.map(|message| {

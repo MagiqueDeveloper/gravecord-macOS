@@ -38,6 +38,11 @@ const TOP_PADDING_UNREAD: f32 = 32.;
 /// `newMessageBarBuffer`: forum posts leave room for their taller header bar above the message.
 const TOP_PADDING_UNREAD_FORUM: f32 = 64.;
 const MIDDLE_NUDGE: f32 = 8.;
+/// The top padding of a date divider row, above its line (`.divider_4TfzT5`).
+pub(super) const DATE_DIVIDER_PADDING: f32 = 25.;
+/// `getOffsetToTriggerLoading("top")` while the channel has a NEW line (`hasUnreads`): `topPlaceholderHeight - 16 - 2`,
+/// so a `before` load waits until this much of the placeholders shows above the first row.
+const UNREAD_TOP_TRIGGER_INSET: f32 = 18.;
 /// Minimum rows above the viewport top before a `before` load starts when skeleton rows precede the window.
 const BEFORE_TRIGGER_ROWS: usize = 5;
 /// Frames a jump waits for its row to be measured before it gives up.
@@ -55,6 +60,8 @@ pub(super) enum EdgeLoad {
 pub(super) struct EdgeQuery {
     pub has_more_before: bool,
     pub has_more_after: bool,
+    /// The channel has a NEW line (`hasUnreads`, an `oldestUnreadMessageId`).
+    pub has_unreads: bool,
     pub history_blocked: bool,
     pub viewport_height: f32,
     pub top_ix: usize,
@@ -118,6 +125,11 @@ pub(super) fn edge_to_load_with(query: EdgeQuery, trigger: f32) -> Option<EdgeLo
     }
     let near_before = if !query.has_more_before || query.history_blocked {
         false
+    } else if query.has_unreads {
+        query.first_real_distance_above_top.map_or(
+            first_real > 0 && query.top_ix < first_real,
+            |above| above <= -UNREAD_TOP_TRIGGER_INSET,
+        )
     } else if query
         .first_real_distance_above_top
         .is_some_and(|above| above <= trigger)
@@ -221,6 +233,31 @@ pub(super) fn resolve_anchor_message(ids: &[Id], target: Id) -> Option<Id> {
         .or_else(|| ids.last().copied())
 }
 
+/// Module 730276 `is`: the message a jump to `target` lands on, `offset` messages past it. A target the window does
+/// not hold is placed among its messages by id, and the jump lands `offset` past that place (the next message for
+/// none), else on the message before it.
+pub(super) fn jump_target_with_offset(ids: &[Id], target: Id, offset: i32) -> Option<Id> {
+    let step = |at: usize, by: i32| {
+        isize::try_from(by)
+            .ok()
+            .and_then(|by| at.checked_add_signed(by))
+    };
+    if let Some(at) = ids.iter().position(|id| *id == target) {
+        if offset == 0 {
+            return Some(target);
+        }
+        return Some(step(at, offset).and_then(|i| ids.get(i)).copied().unwrap_or(target));
+    }
+    let mut placed = ids.to_vec();
+    placed.push(target);
+    placed.sort_unstable();
+    let at = placed.iter().position(|id| *id == target)?;
+    step(at, if offset == 0 { 1 } else { offset })
+        .and_then(|i| placed.get(i))
+        .or_else(|| at.checked_sub(1).and_then(|i| placed.get(i)))
+        .copied()
+}
+
 /// Whether an initial latest-page load (`Update::Messages`) must be ignored because the channel
 /// already holds or is loading a jumped window.
 pub(super) fn should_ignore_initial_load(
@@ -235,9 +272,35 @@ pub(super) struct JumpUi {
     pending: Option<Pending>,
     flash: Option<Flash>,
     /// The channel a route with a message opens: its first page is the jump's, not the newest.
-    route: Option<(Id, Id)>,
+    pub(super) route: Option<(Id, Id)>,
     /// Post-rebuild animation frames reserved to re-check edge loading once visible rows are measured.
     edge_recheck_frames: u8,
+    /// The channel selected (or reopened by the first READY of the run) whose newest page has not landed yet: that
+    /// page is the one module 730276 `restoreScroll` lands on the NEW line, once per mounted list. A page that
+    /// reloads a channel left open (a later READY) does not.
+    opening: Option<Id>,
+    /// Where the view of the channel was when its last page failed: scrolling away from there asks again
+    /// (module 730276's scroll loading has no error test).
+    failed_at: Option<(Id, ListOffset)>,
+    /// The latest ask for each channel's first page that is still watched ([`FIRST_PAGE_WAIT`]).
+    first_page_asks: std::collections::HashMap<Id, FirstPageAsk>,
+    /// Numbers the asks, so a watch ends with the ask it was set for.
+    first_page_seq: u64,
+    /// When the 429 wait told for a channel that no ask watches yet ends (a hover's request): an ask that then waits
+    /// for that request is watched from there.
+    rate_limited_until: std::collections::HashMap<Id, std::time::Instant>,
+}
+
+/// How long a channel's first page is waited for: a load still without an answer then fails as a failed request does
+/// (the error state with Try again, and the retries of the open channel), and a reopen asks again. Not in the official
+/// client.
+pub(super) const FIRST_PAGE_WAIT: std::time::Duration = crate::net::warm_pages::WAITED_FOR;
+
+struct FirstPageAsk {
+    seq: u64,
+    /// When the request asked, or asks again after the 429 it waits out.
+    at: std::time::Instant,
+    watched: bool,
 }
 
 struct Pending {
@@ -248,6 +311,11 @@ struct Pending {
     anchored: bool,
     frames: u32,
     last_at: Option<f32>,
+    /// `scrollToNewMessages` of a channel opened with unread messages: the NEW line goes to the top padding instead
+    /// of the middle.
+    land_unread: bool,
+    /// `jumpTargetOffset`: how many messages past `message` the jump lands, applied once the page is there.
+    offset: i32,
 }
 
 #[derive(Clone, Copy)]
@@ -332,9 +400,12 @@ impl Root {
         self.jump.pending = None;
         self.jump.flash = None;
         self.jump.edge_recheck_frames = 0;
-        // Mark Unread holds a channel only while it stays open: coming back to it reads it again (module 218461,
-        // `eZ` takes the channel out of the held set when another one is selected).
-        if let Some(state) = self.stores.read_states.states.get_mut(&channel) {
+        if !same_channel {
+            self.jump.opening = None;
+        }
+        // Mark Unread holds a channel only while it stays open: coming back to it reads it again (module 218461 `eQ`
+        // takes the channel out of the held set when another one is selected, never for the same one).
+        if !same_channel && let Some(state) = self.stores.read_states.states.get_mut(&channel) {
             state.manual = false;
         }
         if let Some(window) = self.stores.windows.get_mut(&channel) {
@@ -366,6 +437,15 @@ impl Root {
         // A channel with nothing loaded draws the page kept of it (`page_shelf`) while its page is asked for: the
         // window stays stale, so the request below still goes out.
         self.paint_kept_page(channel);
+        if !same_channel
+            && !self
+                .stores
+                .windows
+                .get(&channel)
+                .is_some_and(|window| window.ready)
+        {
+            self.jump.opening = Some(channel);
+        }
         // 123363 `P` on `CHANNEL_SELECT`: a channel whose messages are loading, or loaded and kept current by the
         // gateway since this session opened (`ready`; READY makes every window stale), is not fetched again.
         if !self
@@ -377,12 +457,274 @@ impl Root {
             if let Some(window) = self.stores.windows.get_mut(&channel) {
                 window.error = false;
             }
+            // 123363 `P`: an active thread with unread messages opens on the page around its ack and lands on the
+            // message after it ("Jumping to most recent message in thread").
+            if let Some(ack) = self.unread_thread_ack(channel) {
+                self.fetch_window_spec(FetchSpec {
+                    channel,
+                    limit: self.page(),
+                    jump: Some(Jump {
+                        message_id: Some(ack),
+                        offset: Some(1),
+                        ..Jump::default()
+                    }),
+                    last_message_id: self.stores.read_states.latest.get(&channel).copied(),
+                    started_ms: now_ms(),
+                    ..FetchSpec::default()
+                });
+                return;
+            }
             super::plugin_hooks::message_fetch_timer::begin_fetch(channel);
-            let _ = self.requests.send(Request::LoadMessages { channel });
-        } else if self.channel == Some(channel) {
+            self.load_newest_page(channel);
+        } else if self.channel == Some(channel)
+            && (same_channel || !self.open_on_new_line(channel))
+        {
             // What the arriving page would have done: the newest messages are on screen, so they are read.
             self.read_current_channel();
         }
+    }
+
+    /// `Request::LoadMessages`: `channel`'s newest page, watched while the channel has none yet.
+    pub(super) fn load_newest_page(&mut self, channel: Id) {
+        let _ = self.requests.send(Request::LoadMessages { channel });
+        self.note_first_page_ask(channel);
+    }
+
+    /// After READY, the channel left open asks for its newest page again, unless that page would be set aside
+    /// ([`should_ignore_initial_load`]): asking for it would cancel the page of a jump still on its way.
+    pub(super) fn reload_newest_page(&mut self, channel: Id) {
+        if !should_ignore_initial_load(
+            &self.stores.window(channel),
+            self.message_jump_pending_for(channel),
+        ) {
+            self.load_newest_page(channel);
+        }
+    }
+
+    /// A request for `channel`'s first page went out: from the next frame on it is watched
+    /// ([`Self::watch_first_pages`]), and an earlier watch of the channel ends without effect.
+    fn note_first_page_ask(&mut self, channel: Id) {
+        // A scripted capture scene holds what it draws, as it holds off the retries; tests move the clock themselves.
+        if (crate::storage::is_capture_run() && !cfg!(test)) || !self.first_page_pending(channel) {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let waits_until = self.jump.rate_limited_until.remove(&channel);
+        self.jump.first_page_seq += 1;
+        let ask = FirstPageAsk {
+            seq: self.jump.first_page_seq,
+            at: waits_until.map_or(now, |until| until.max(now)),
+            watched: false,
+        };
+        self.jump.first_page_asks.insert(channel, ask);
+    }
+
+    /// Each frame: the first pages asked for since get their watch. One still not in [`FIRST_PAGE_WAIT`] after its ask
+    /// fails the load ([`Self::first_page_overdue`]).
+    pub(super) fn watch_first_pages(&mut self, cx: &mut Context<Self>) {
+        for (&channel, ask) in &mut self.jump.first_page_asks {
+            if ask.watched {
+                continue;
+            }
+            ask.watched = true;
+            let seq = ask.seq;
+            let wait =
+                (ask.at + FIRST_PAGE_WAIT).saturating_duration_since(std::time::Instant::now());
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                let _ = this.update(cx, |this, cx| this.first_page_overdue(channel, seq, cx));
+            })
+            .detach();
+        }
+    }
+
+    /// The request for `channel`'s first page was answered 429 and waits `wait` before it asks again, as the official
+    /// client waits a rate limit out (module 138399): the skeleton stays, and the watch starts over when it asks. A
+    /// wait told before the channel is asked for (a hover's request, which the open then waits for) is kept for its ask.
+    pub(super) fn first_page_rate_limited(
+        &mut self,
+        channel: Id,
+        wait: std::time::Duration,
+        cx: &mut Context<Self>,
+    ) {
+        let now = std::time::Instant::now();
+        let Some(ask) = self.jump.first_page_asks.get_mut(&channel) else {
+            self.jump.rate_limited_until.retain(|_, until| *until > now);
+            self.jump.rate_limited_until.insert(channel, now + wait);
+            return;
+        };
+        self.jump.first_page_seq += 1;
+        *ask = FirstPageAsk {
+            seq: self.jump.first_page_seq,
+            at: now + wait,
+            watched: false,
+        };
+        self.watch_first_pages(cx);
+    }
+
+    /// The watch of ask `seq` ran out. When no later ask replaced it and `channel` still has no page (none came, or the
+    /// one that came was set aside), the load fails as a failed request does: the error state with Try again replaces
+    /// the skeleton, the open channel's retries start, and a later open asks again.
+    fn first_page_overdue(&mut self, channel: Id, seq: u64, cx: &mut Context<Self>) {
+        if self
+            .jump
+            .first_page_asks
+            .get(&channel)
+            .is_none_or(|ask| ask.seq != seq)
+        {
+            return;
+        }
+        self.jump.first_page_asks.remove(&channel);
+        if self.first_page_pending(channel) {
+            tracing::warn!("a channel's first page did not come in time");
+            self.update(crate::net::Update::MessagesFailed { channel }, cx);
+        }
+    }
+
+    /// A first load that was a jump failed, and the channel is asked for its newest page instead (the retries, Try
+    /// again): the jump goes, as a channel select drops it, or [`should_ignore_initial_load`] sets that page aside as
+    /// one that raced the jump and the skeleton stays.
+    pub(super) fn forget_failed_jump(&mut self, channel: Id) {
+        if let Some(window) = self.stores.windows.get_mut(&channel) {
+            window.jump_target_id = None;
+            window.jumped = false;
+        }
+        if self
+            .jump
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.channel == channel)
+        {
+            self.jump.pending = None;
+        }
+    }
+
+    /// `hasTrackedUnread` and `getTrackedAckMessageId` of module 218461 for a thread: the ack of an active (not
+    /// archived) thread with unread messages.
+    fn unread_thread_ack(&self, channel: Id) -> Option<Id> {
+        let active = self.stores.guilds.iter().any(|guild| {
+            guild
+                .threads
+                .iter()
+                .any(|thread| thread.id == channel && !thread.archived)
+        });
+        if !active || !self.stores.is_unread(channel) {
+            return None;
+        }
+        self.stores.read_states.tracked_ack(channel)
+    }
+
+    /// Module 891522 `restoreScroll`: a channel opened with unread messages (`hasUnreads`), other than a voice or
+    /// stage channel, scrolls its NEW line to 32px under the top (64 in a forum post, `newMessageBarBuffer`) and stays
+    /// unread until the view reaches the bottom (module 218461 `eP`, "Not at bottom"). Returns whether it does.
+    pub(super) fn open_on_new_line(&mut self, channel: Id) -> bool {
+        if self.channel != Some(channel)
+            || self.jump.pending.is_some()
+            || self.window_detached()
+            || !self.stores.is_unread(channel)
+            || self.current_channel().is_some_and(|known| {
+                matches!(
+                    known.kind,
+                    dc_state::ChannelKind::Voice | dc_state::ChannelKind::Other(13)
+                )
+            })
+            // A forum post this account never opened is read when shown (`i && !_isJoinedThread`).
+            || (self.stores.is_forum_post(channel) && !self.stores.read_states.has_opened(channel))
+        {
+            return false;
+        }
+        if !self.hold_unread_until_bottom(channel) {
+            return false;
+        }
+        self.remember_unread_start(channel);
+        let Some(first) = self.divider_after().and_then(|line| {
+            self.stores
+                .messages
+                .get(&channel)?
+                .iter()
+                .find(|message| message.id > line)
+                .map(|message| message.id)
+        }) else {
+            self.keys.pending_live_read = None;
+            self.keys.read_waits_at = None;
+            return false;
+        };
+        self.clear_channel_notifications(channel);
+        self.view_new_channel(channel);
+        let sequence = self
+            .stores
+            .windows
+            .get(&channel)
+            .map_or(1, |window| window.jump_sequence_id);
+        self.jump.flash = None;
+        self.jump.pending = Some(Pending {
+            channel,
+            message: first,
+            flash: false,
+            sequence,
+            anchored: false,
+            frames: 0,
+            last_at: None,
+            land_unread: true,
+            offset: 0,
+        });
+        true
+    }
+
+    /// The row the NEW line is drawn in: its own row, or the date divider right above it, which it merges into.
+    fn new_line_row(&self) -> Option<usize> {
+        let line = self
+            .rows
+            .iter()
+            .position(|row| matches!(row, Row::NewDivider { .. }))?;
+        Some(
+            if line > 0 && matches!(self.rows.get(line - 1), Some(Row::Divider(_))) {
+                line - 1
+            } else {
+                line
+            },
+        )
+    }
+
+    /// How far below the top of `row` its NEW line is drawn: a date divider carrying the line draws it under its top
+    /// padding; the line's own row starts at it.
+    fn new_line_inset(&self, row: usize) -> f32 {
+        if matches!(self.rows.get(row), Some(Row::Divider(_))) {
+            DATE_DIVIDER_PADDING
+                - super::theme_layout()
+                    .and_then(|layout| layout.shell.divider_thickness)
+                    .unwrap_or(1.)
+        } else {
+            0.
+        }
+    }
+
+    /// Notes where the view of `channel` is as its page fails.
+    pub(super) fn page_failed_here(&mut self, channel: Id) {
+        self.jump.failed_at = Some((channel, self.list.logical_scroll_top()));
+    }
+
+    /// Module 383055 `tw`, the new-messages bar's click: a jump to the channel's ack that lands on the message after
+    /// it (`offset: 1`), or from the channel's start when it has none (`castChannelIdAsMessageId`).
+    pub(super) fn jump_past_ack(&mut self, ack: Id) {
+        let Some(channel) = self.channel else {
+            return;
+        };
+        let spec = FetchSpec {
+            channel,
+            limit: super::plugin_hooks::better_backreading::message_count(
+                message_window::JUMP_PAGE,
+            ),
+            jump: Some(Jump {
+                message_id: Some(if ack == 0 { channel } else { ack }),
+                offset: Some(1),
+                ..Jump::default()
+            }),
+            last_message_id: self.stores.read_states.latest.get(&channel).copied(),
+            started_ms: now_ms(),
+            ..FetchSpec::default()
+        };
+        self.fetch(spec);
     }
 
     /// Whether any jump scroll is currently waiting to land.
@@ -396,6 +738,42 @@ impl Root {
             .pending
             .as_ref()
             .is_some_and(|pending| pending.channel == channel)
+    }
+
+    /// Whether a jump to a message, not the landing on the NEW line of a channel just opened, is pending for
+    /// `channel`: its window is the jump's, so a newest page arriving behind it is not loaded.
+    pub(super) fn message_jump_pending_for(&self, channel: Id) -> bool {
+        self.jump
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.channel == channel && !pending.land_unread)
+    }
+
+    /// A send that takes the open list to its bottom ends the landing on `channel`'s NEW line, which would otherwise
+    /// go on to the top of the page once the line is gone.
+    pub(super) fn end_unread_landing(&mut self, channel: Id) {
+        if self
+            .jump
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.channel == channel && pending.land_unread)
+        {
+            self.jump.pending = None;
+        }
+    }
+
+    /// Takes the mark of the page that lands `channel` as it opens: whether this page is that one.
+    pub(super) fn take_opening(&mut self, channel: Id) -> bool {
+        if self.jump.opening != Some(channel) {
+            return false;
+        }
+        self.jump.opening = None;
+        true
+    }
+
+    /// The first READY of the run reopens `channel`: its page lands as on a channel select.
+    pub(super) fn reopen_at_first_ready(&mut self, channel: Id) {
+        self.jump.opening = Some(channel);
     }
 
     /// Called after `self.list.reset(...)` in `rebuild_rows`: if a jump is mid-flight, re-anchor it
@@ -483,6 +861,11 @@ impl Root {
         let Some(channel) = self.channel else {
             return;
         };
+        self.jump_channel_to_present(channel, limit);
+    }
+
+    /// `jumpToPresent(channel, limit)` for any channel's window, the open one or one shown beside the chat.
+    pub(super) fn jump_channel_to_present(&mut self, channel: Id, limit: u32) {
         super::unread::set_window_detached(channel, false);
         self.better_backreading_clear_channel(channel);
         let spec = FetchSpec {
@@ -503,7 +886,15 @@ impl Root {
     fn fetch(&mut self, spec: FetchSpec) {
         let channel = spec.channel;
         if self.stores.fetch_messages(&spec) {
+            // `loadStart` keeps the failure of the last page: a page asked for while the channel holds none is a first
+            // load again, with its skeleton, its watch and Try again when it fails.
+            if self.has_no_page(channel)
+                && let Some(window) = self.stores.windows.get_mut(&channel)
+            {
+                window.error = false;
+            }
             let _ = self.requests.send(Request::FetchMessages { spec });
+            self.note_first_page_ask(channel);
         } else {
             self.after_window_change(channel, None);
         }
@@ -529,10 +920,20 @@ impl Root {
         let anchor = self.scroll_anchor();
         if Some(channel) == self.channel {
             self.sync_window_scroll_state(channel);
+            self.take_opening(channel);
         }
         self.stores.messages_loaded(&spec, &page);
+        if self
+            .stores
+            .windows
+            .get(&channel)
+            .is_some_and(|window| window.has_present())
+        {
+            self.drop_read_line(channel);
+        }
         self.message_peek_on_messages_loaded(channel);
         self.reinsert_local_sends(channel);
+        self.send_pump();
         self.after_window_change(channel, Some(anchor));
         cx.notify();
     }
@@ -546,9 +947,17 @@ impl Root {
         }
         let anchor = anchor.unwrap_or_else(|| self.scroll_anchor());
         let window = self.stores.window(channel);
-        // Reading a channel acks its newest message: not while the window is somewhere else.
+        // Reading a channel acks its newest message: not while the window is somewhere else, and only with the view
+        // at the bottom (module 218461 `eP`, "Not at bottom"). A view held at a jump target or at the place it was
+        // keeps the channel unread until the bottom is reached (`finish_pending_live_read`).
         if !window.has_more_after {
-            self.read_current_channel();
+            let follows_end = window.jumped_to_present
+                || (!(window.jumped && window.jump_target_id.is_some()) && anchor.is_none());
+            if follows_end || self.read_wherever_shown(channel) {
+                self.read_current_channel();
+            } else if self.hold_unread_until_bottom(channel) {
+                self.remember_unread_start(channel);
+            }
         }
         self.rebuild_rows();
         let needs_recheck = window.has_more_before || window.has_more_after;
@@ -568,6 +977,8 @@ impl Root {
                 anchored: false,
                 frames: 0,
                 last_at: None,
+                land_unread: false,
+                offset: window.jump_target_offset,
             });
         } else if self.jump.pending.is_none() {
             self.restore_scroll_anchor(anchor);
@@ -677,8 +1088,13 @@ impl Root {
     }
 
     /// Whether the open channel list is following the bottom rather than detached or scrolled up.
+    /// A pending jump or unread landing is never at the bottom (official module 730276 publishes no
+    /// dimensions while jumping).
     pub(super) fn is_at_bottom(&self) -> bool {
         !self.window_detached()
+            && !self
+                .channel
+                .is_some_and(|channel| self.jump_pending_for(channel))
             && (self.list.logical_scroll_top().item_ix >= self.list.item_count()
                 || self.list.is_scrolled_to_end() == Some(true))
     }
@@ -737,30 +1153,50 @@ impl Root {
             self.jump.pending = Some(pending);
             return;
         }
-        let resolved = self
-            .row_of(pending.message)
-            .map(|row| (row, pending.message))
-            .or_else(|| {
-                (pending.message == pending.channel).then(|| {
-                    let row = self.first_message_row()?;
-                    let target_id = match self.rows.get(row) {
-                        Some(Row::Message { index, .. }) => self
-                            .stores
-                            .messages
-                            .get(&pending.channel)?
-                            .get(*index)
-                            .map_or(pending.message, |m| m.id),
-                        _ => pending.message,
-                    };
-                    Some((row, target_id))
-                })?
-            })
-            .or_else(|| {
-                let messages = self.stores.messages.get(&pending.channel)?;
-                let ids: Vec<Id> = messages.iter().map(|known| known.id).collect();
-                let nearest = resolve_anchor_message(&ids, pending.message)?;
-                Some((self.row_of(nearest)?, nearest))
-            });
+        if pending.offset != 0 {
+            let ids: Vec<Id> = self
+                .stores
+                .messages
+                .get(&pending.channel)
+                .map(|messages| messages.iter().map(|known| known.id).collect())
+                .unwrap_or_default();
+            if let Some(target) = jump_target_with_offset(&ids, pending.message, pending.offset) {
+                pending.message = target;
+            }
+            pending.offset = 0;
+        }
+        let resolved = if pending.land_unread {
+            // `scrollToNewMessages` scrolls to the line itself (`unreadId`), wherever the message after it is
+            // drawn, a closed fold included, and to the top of the list when there is no line.
+            Some((
+                self.new_line_row().or_else(|| self.first_message_row()).unwrap_or(0),
+                pending.message,
+            ))
+        } else {
+            self.row_of(pending.message)
+                .map(|row| (row, pending.message))
+                .or_else(|| {
+                    (pending.message == pending.channel).then(|| {
+                        let row = self.first_message_row()?;
+                        let target_id = match self.rows.get(row) {
+                            Some(Row::Message { index, .. }) => self
+                                .stores
+                                .messages
+                                .get(&pending.channel)?
+                                .get(*index)
+                                .map_or(pending.message, |m| m.id),
+                            _ => pending.message,
+                        };
+                        Some((row, target_id))
+                    })?
+                })
+                .or_else(|| {
+                    let messages = self.stores.messages.get(&pending.channel)?;
+                    let ids: Vec<Id> = messages.iter().map(|known| known.id).collect();
+                    let nearest = resolve_anchor_message(&ids, pending.message)?;
+                    Some((self.row_of(nearest)?, nearest))
+                })
+        };
         let Some((row, target_id)) = resolved else {
             return;
         };
@@ -774,7 +1210,7 @@ impl Root {
                     item_ix: row,
                     offset_in_item: px(saved_offset),
                 });
-                self.finish_jump(&pending);
+                self.finish_jump(&pending, window);
                 return;
             }
             self.list.scroll_to(ListOffset {
@@ -800,11 +1236,17 @@ impl Root {
                 } else {
                     TOP_PADDING
                 };
-                let wanted = middle_offset(
-                    f32::from(viewport.size.height),
-                    f32::from(bounds.size.height),
-                    padding,
-                );
+                // `scrollToNewMessages` puts the NEW line at the padding; `jumpToMessage` centres the message.
+                // The line itself goes to the padding, not the top of the date divider carrying it.
+                let wanted = if pending.land_unread {
+                    padding - self.new_line_inset(row)
+                } else {
+                    middle_offset(
+                        f32::from(viewport.size.height),
+                        f32::from(bounds.size.height),
+                        padding,
+                    )
+                };
                 let at = f32::from(bounds.top() - viewport.top());
                 let delta = at - wanted;
                 let clamped = pending.last_at.is_some_and(|prev| (prev - at).abs() < 0.5);
@@ -815,19 +1257,34 @@ impl Root {
                     window.request_animation_frame();
                     return;
                 }
-                self.finish_jump(&pending);
+                self.finish_jump(&pending, window);
             }
             None if pending.frames < MAX_FRAMES => {
                 self.jump.pending = Some(pending);
                 window.request_animation_frame();
             }
-            None => self.finish_jump(&pending),
+            None => self.finish_jump(&pending, window),
         }
     }
 
-    fn finish_jump(&mut self, pending: &Pending) {
+    fn finish_jump(&mut self, pending: &Pending, window: &mut Window) {
         if let Some(w) = self.stores.windows.get_mut(&pending.channel) {
             w.clear_jump();
+        }
+        // Messages that fit the view cannot be scrolled: the list is at its bottom, which reads the channel
+        // (`finish_pending_live_read`).
+        if pending.land_unread && self.list.is_scrolled_to_end().is_none() {
+            self.list.scroll_to_end();
+        }
+        // `sync_focus` ran before `pump_window` on this frame while the jump was still pending; schedule one
+        // follow-up frame when the landed view is already at its bottom so `finish_pending_live_read` can run.
+        if self
+            .keys
+            .pending_live_read
+            .is_some_and(|(_, open)| open == pending.channel)
+            && self.is_at_bottom()
+        {
+            window.request_animation_frame();
         }
         if pending.flash {
             self.jump.flash = Some(Flash {
@@ -845,7 +1302,12 @@ impl Root {
     /// for another frame; returns `false` only while waiting for freshly rebuilt rows to be measured.
     fn load_when_near_the_edge(&mut self, channel: Id) -> bool {
         let state = self.stores.window(channel);
-        if !state.ready || state.loading_more || state.error || self.list.is_scrollbar_dragging() {
+        let held_by_error = state.error
+            && self
+                .jump
+                .failed_at
+                .is_none_or(|(failed, at)| failed != channel || at == self.list.logical_scroll_top());
+        if !state.ready || state.loading_more || held_by_error || self.list.is_scrollbar_dragging() {
             return true;
         }
         let Some(messages) = self.stores.messages.get(&channel) else {
@@ -894,6 +1356,7 @@ impl Root {
             EdgeQuery {
                 has_more_before: state.has_more_before,
                 has_more_after: state.has_more_after,
+                has_unreads: self.divider_after().is_some(),
                 history_blocked,
                 viewport_height,
                 top_ix: top.item_ix,
@@ -1355,6 +1818,10 @@ fn visible_row_message_ids(rows: &[Row], messages: &[dc_state::Message]) -> Vec<
         .collect()
 }
 
+#[cfg(all(test, feature = "capture"))]
+#[path = "jump/first_page_tests.rs"]
+pub(super) mod first_page_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1424,6 +1891,7 @@ mod tests {
         EdgeQuery {
             has_more_before: true,
             has_more_after: true,
+            has_unreads: false,
             history_blocked: false,
             viewport_height: 600.,
             top_ix: 40,
@@ -1434,6 +1902,31 @@ mod tests {
             last_real_row: Some(74),
             last_real_distance_from_viewport_bottom: None,
         }
+    }
+
+    #[test]
+    fn with_a_new_line_the_top_loads_only_once_the_placeholders_show() {
+        let query = EdgeQuery {
+            has_unreads: true,
+            top_ix: 25,
+            first_real_distance_above_top: Some(-8.),
+            ..base_edge_query()
+        };
+        assert_eq!(edge_to_load(query), None);
+        assert_eq!(
+            edge_to_load(EdgeQuery {
+                first_real_distance_above_top: Some(-18.),
+                ..query
+            }),
+            Some(EdgeLoad::Before)
+        );
+        assert_eq!(
+            edge_to_load(EdgeQuery {
+                has_unreads: false,
+                ..query
+            }),
+            Some(EdgeLoad::Before)
+        );
     }
 
     #[test]
@@ -1607,6 +2100,20 @@ mod tests {
         assert_eq!(resolve_anchor_message(&ids, 5), Some(10));
         assert_eq!(resolve_anchor_message(&ids, 50), Some(40));
         assert_eq!(resolve_anchor_message(&[], 20), None);
+    }
+
+    #[test]
+    fn a_jump_with_an_offset_lands_that_many_messages_past_its_target() {
+        let ids = [10, 20, 30, 40];
+        assert_eq!(jump_target_with_offset(&ids, 20, 0), Some(20));
+        assert_eq!(jump_target_with_offset(&ids, 20, 1), Some(30));
+        assert_eq!(jump_target_with_offset(&ids, 20, -1), Some(10));
+        assert_eq!(jump_target_with_offset(&ids, 40, 1), Some(40));
+        // A target the window does not hold: the message after its place, or `offset` past it, else the one before.
+        assert_eq!(jump_target_with_offset(&ids, 25, 0), Some(30));
+        assert_eq!(jump_target_with_offset(&ids, 25, 2), Some(40));
+        assert_eq!(jump_target_with_offset(&ids, 45, 1), Some(40));
+        assert_eq!(jump_target_with_offset(&[], 20, 1), None);
     }
 
     #[test]

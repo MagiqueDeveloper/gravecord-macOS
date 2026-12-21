@@ -1,7 +1,7 @@
 //! Built-in plugins: Rust ports of Vencord and Equicord plugins. Not part of the pinned
 //! client. Each one is a switchable feature with its own settings, listed under the settings sidebar's Gravecord
 //! group (`ui/settings/mods.rs`). Every plugin is off until it is turned on, except the ones whose definition says
-//! otherwise, and the master switch on the Gravecord page turns them all off at once.
+//! otherwise, and the master switch on the Plugins page turns them all off at once.
 //!
 //! The behaviour follows the original plugins, read in `Vendicated/Vencord` (`src/plugins`) and `Equicord/Equicord`
 //! (`src/equicordplugins`), both GPL-3.0-or-later like gravecord. Each definition names the file it was read from.

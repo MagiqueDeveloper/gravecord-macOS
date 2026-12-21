@@ -98,7 +98,11 @@ impl Root {
         let user = me.map_or(json!({"id": "0", "username": ""}), |me| {
             json!({"id": me.id.to_string(), "username": me.username, "avatar": me.avatar, "global_name": me.global_name})
         });
-        let value = json!({
+        let mut interaction = json!({"id": id.to_string(), "type": 2, "name": name, "user": user});
+        if let Some(localized) = body["data"]["application_command"]["name_localized"].as_str() {
+            interaction["name_localized"] = json!(localized);
+        }
+        let mut value = json!({
             "id": id.to_string(),
             "channel_id": channel.to_string(),
             "type": 20,
@@ -106,8 +110,11 @@ impl Root {
             "timestamp": now.to_rfc3339_opts(chrono::SecondsFormat::Micros, false),
             "author": {"id": app_id, "username": app_name, "bot": true},
             "application_id": app_id,
-            "interaction": {"id": id.to_string(), "type": 2, "name": name, "user": user},
+            "interaction": interaction,
         });
+        if body.get("data").is_some_and(Value::is_object) {
+            value["interaction_data"] = body["data"].clone();
+        }
         if let Some(message) = Message::from_value(&value) {
             self.stores
                 .messages
@@ -633,6 +640,16 @@ mod tests {
         assert_eq!(links, 1);
         let (lines, _) = ephemeral_lines(Some(0), 20);
         assert!(text(&lines)[1].starts_with("An unknown error occurred"));
+        // Module 376767 `CANNOT_USE_EXTERNAL_APPS` (18): server makes user-installed app replies ephemeral.
+        let (lines, links) = ephemeral_lines(Some(18), 20);
+        assert_eq!(
+            text(&lines),
+            [
+                "Only you can see this message.",
+                "You cannot use external apps in this channel \u{2022} Dismiss"
+            ]
+        );
+        assert_eq!(links, 1);
     }
 
     #[test]

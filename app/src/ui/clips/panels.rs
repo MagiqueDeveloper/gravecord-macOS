@@ -378,6 +378,7 @@ impl Root {
             let slot = slot.children(picture.map(|picture| {
                 img(picture)
                     .size_full()
+                    .rounded(px(8.))
                     .object_fit(ObjectFit::Cover)
                     .into_any_element()
             }));

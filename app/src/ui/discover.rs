@@ -348,7 +348,7 @@ impl Root {
                     div()
                         .flex_none()
                         .size(px(40.))
-                        .rounded(px(12.))
+                        .rounded(px(super::theme_radii().rail_icon_or(12.)))
                         .bg(color(if selected {
                             "--background-brand"
                         } else {
@@ -438,15 +438,7 @@ impl Root {
             .h_full()
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .border_l_1()
-                    .border_t_1()
-                    .rounded_tl(px(12.))
-                    .border_color(color("--background-mod-subtle")),
-            )
+            .child(super::sidebar_list_edge(true, "--background-mod-subtle"))
             .child(div().flex_none().h(px(1.)))
             .child(
                 div()

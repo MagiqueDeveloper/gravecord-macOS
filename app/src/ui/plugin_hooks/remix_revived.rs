@@ -766,7 +766,7 @@ impl Root {
                         .border_1()
                         .border_color(color("--border-subtle"))
                         .cursor_crosshair()
-                        .child(img(im).size_full())
+                        .child(img(im).size_full().rounded(px(5.)))
                         .child(
                             canvas(move |rect, _, _| b_cell.set(Some(rect)), |_, _, _, _| {})
                                 .absolute()

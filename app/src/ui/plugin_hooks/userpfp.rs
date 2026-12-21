@@ -956,9 +956,12 @@ impl Root {
                 } else {
                     "--background-mod-normal"
                 }))
-                .children(
-                    image.map(|image| img(image).size_full().object_fit(gpui::ObjectFit::Cover)),
-                )
+                .children(image.map(|image| {
+                    img(image)
+                        .size_full()
+                        .rounded_full()
+                        .object_fit(gpui::ObjectFit::Cover)
+                }))
         };
         let label = |text: &'static str| {
             div()

@@ -19,6 +19,13 @@ const KEY: &str = "member-action:";
 const INVITE_KEY: &str = "ctx-invite:";
 /// Capture only: the two roles the harness makes in the fixture server (`fixture-role:coloured|plain`).
 const FIXTURE_ROLE_KEY: &str = "fixture-role:";
+/// A role given or taken from a member's menu.
+const ROLE_KEY: &str = "member-role:";
+
+/// The key of a member's role change, so its failure can be told.
+pub(super) fn role_key(guild: Id, user: Id) -> String {
+    format!("{ROLE_KEY}{guild}:{user}")
+}
 /// `maxLength` of the reason fields (modules 547166, 333179, 797472).
 const REASON_LIMIT: usize = 512;
 
@@ -85,6 +92,14 @@ pub(super) struct Dialog {
     remaining: String,
     /// Ban: the Delete Message History list is open.
     delete_open: bool,
+}
+
+#[cfg(all(test, feature = "capture"))]
+impl Dialog {
+    /// What the dialog is about: its kind, the server and the person.
+    pub(super) fn target(&self) -> (Kind, Id, Id) {
+        (self.kind, self.guild, self.user)
+    }
 }
 
 /// `kickUser`: `DELETE /guilds/:g/members/:u` with the reason in the query.
@@ -566,6 +581,13 @@ impl Root {
                 });
             }
             tracing::info!(target: "harness", "fixture role: {key} answered {}", body["ok"]);
+            return true;
+        }
+        if key.starts_with(ROLE_KEY) {
+            // Module 180798: a role change that fails says so (`fEptJP`); the box keeps following the store.
+            if body["ok"] != true {
+                self.put_critical_toast(dc_intl::t("fEptJP").to_owned(), cx);
+            }
             return true;
         }
         if !key.starts_with(KEY) {

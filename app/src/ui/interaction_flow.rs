@@ -349,9 +349,26 @@ impl Root {
                     .and_then(|id| id.parse::<Id>().ok())
                 {
                     self.invalidate_command_index(Some(guild), None, None);
-                    if self.guild == Some(guild) && self.slash.list.is_some() {
+                    if self.guild == Some(guild)
+                        && (self.slash.list.is_some() || self.slash.launcher.is_some())
+                    {
                         self.request_command_index();
                     }
+                    self.refresh_command_mentions();
+                }
+            }
+            "USER_APPLICATION_UPDATE" | "USER_APPLICATION_REMOVE" => {
+                // Module 264322 `Q`: user-installed app added, updated, or removed.
+                self.invalidate_user_command_index();
+                if self.slash.list.is_some() || self.slash.launcher.is_some() {
+                    self.request_user_command_index();
+                }
+                self.refresh_command_mentions();
+                cx.notify();
+            }
+            "CHANNEL_DELETE" => {
+                if let Some(channel) = data["id"].as_str().and_then(|id| id.parse::<Id>().ok()) {
+                    self.invalidate_command_index(None, Some(channel), None);
                 }
             }
             "APPLICATION_COMMAND_AUTOCOMPLETE_RESPONSE" => {

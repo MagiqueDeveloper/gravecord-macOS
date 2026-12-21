@@ -4768,7 +4768,7 @@ index 3741851..0f6d669 100644
                      },
                  )
 diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
-index 4e2e1a7..b3ad44d 100644
+index 4e2e1a7..b9d4e67 100644
 --- a/crates/gpui/src/window.rs
 +++ b/crates/gpui/src/window.rs
 @@ -8,8 +8,8 @@ use crate::subscription::SingleSubscriberSet;
@@ -5501,7 +5501,7 @@ index 4e2e1a7..b3ad44d 100644
 +            if !covered {
 +                return true;
 +            }
-         }
++        }
 +        false
 +    }
 +
@@ -5520,7 +5520,7 @@ index 4e2e1a7..b3ad44d 100644
 +                    }
 +                }
 +            };
-+        }
+         }
 +        feed!(&scene.quads);
 +        feed!(&scene.shadows);
 +        feed!(&scene.underlines);
@@ -5622,7 +5622,20 @@ index 4e2e1a7..b3ad44d 100644
  
          self.refresh();
  
-@@ -3205,6 +3760,13 @@ impl Window {
+@@ -3119,6 +3674,12 @@ impl Window {
+         self.rendered_frame.scene.underlines.clone()
+     }
+ 
++    /// Returns the shadows in the most recently rendered frame's scene.
++    #[cfg(any(test, feature = "test-support"))]
++    pub fn painted_shadows(&self) -> Vec<Shadow> {
++        self.rendered_frame.scene.shadows.clone()
++    }
++
+     /// Set the content size of the window.
+     pub fn resize(&mut self, size: Size<Pixels>) {
+         self.platform_window.resize(size);
+@@ -3205,6 +3766,13 @@ impl Window {
          self.active.get()
      }
  
@@ -5636,7 +5649,7 @@ index 4e2e1a7..b3ad44d 100644
      /// Returns whether this window is considered to be the window
      /// that currently owns the mouse cursor.
      /// On mac, this is equivalent to `is_window_active`.
-@@ -3222,6 +3784,9 @@ impl Window {
+@@ -3222,6 +3790,9 @@ impl Window {
  
      /// Toggle zoom on the window.
      pub fn zoom_window(&self) {
@@ -5646,7 +5659,7 @@ index 4e2e1a7..b3ad44d 100644
          self.platform_window.zoom();
      }
  
-@@ -3321,6 +3886,70 @@ impl Window {
+@@ -3321,6 +3892,70 @@ impl Window {
          self.platform_window.show_character_palette();
      }
  
@@ -5717,7 +5730,7 @@ index 4e2e1a7..b3ad44d 100644
      /// The scale factor of the display associated with the window. For example, it could
      /// return 2.0 for a "retina" display, indicating that each logical pixel should actually
      /// be rendered as two pixels on screen.
-@@ -3507,6 +4136,12 @@ impl Window {
+@@ -3507,6 +4142,12 @@ impl Window {
      }
  
      fn underline(&self, origin: Point<Pixels>, width: Pixels, style: &UnderlineStyle) -> Underline {
@@ -5730,7 +5743,7 @@ index 4e2e1a7..b3ad44d 100644
          Underline {
              order: 0,
              pad: 0,
-@@ -3683,18 +4318,28 @@ impl Window {
+@@ -3683,18 +4324,28 @@ impl Window {
          // cached paint_range indices in reuse_paint find the handler at the
          // expected position.
          if let Some(input_handler) = self.platform_window.take_input_handler() {
@@ -5766,7 +5779,7 @@ index 4e2e1a7..b3ad44d 100644
          if !cx.mode.skip_drawing() {
              self.draw_roots(cx);
              #[cfg(feature = "profiler")]
-@@ -3716,19 +4361,21 @@ impl Window {
+@@ -3716,19 +4367,21 @@ impl Window {
          // paint_range indices remain valid for reuse_paint on the next frame.
          // Search backwards to find the last Some entry, since reuse_paint may
          // have copied None slots from the previous frame. (Fixes #50456)
@@ -5796,7 +5809,7 @@ index 4e2e1a7..b3ad44d 100644
          self.apply_text_input_configuration(cx);
          let previous = mem::replace(&mut self.focused_text_input, focused_text_input);
          if previous.is_some() != focused_text_input.is_some() {
-@@ -3795,10 +4442,11 @@ impl Window {
+@@ -3795,10 +4448,11 @@ impl Window {
          // panel). `Window::focus` suppresses `refresh` while a draw is in progress, so
          // schedule another frame here to render the new focus state and dispatch the
          // resulting focus events.
@@ -5809,7 +5822,7 @@ index 4e2e1a7..b3ad44d 100644
  
          #[cfg(feature = "profiler")]
          {
-@@ -3815,6 +4463,92 @@ impl Window {
+@@ -3815,6 +4469,92 @@ impl Window {
          arena_scope.exit(&cx.element_arena)
      }
  
@@ -5902,7 +5915,7 @@ index 4e2e1a7..b3ad44d 100644
      fn record_entities_accessed(&mut self, cx: &mut App) {
          let entities = cx.entities.take_accessed();
          let handle = self.handle;
-@@ -3910,6 +4644,16 @@ impl Window {
+@@ -3910,6 +4650,16 @@ impl Window {
              self.a11y.begin_frame();
          }
  
@@ -5919,7 +5932,7 @@ index 4e2e1a7..b3ad44d 100644
          let _inspector_width: Pixels = rems(30.0).to_pixels(self.rem_size());
          let root_size = {
              #[cfg(any(feature = "inspector", debug_assertions))]
-@@ -3928,14 +4672,8 @@ impl Window {
+@@ -3928,14 +4678,8 @@ impl Window {
              }
          };
  
@@ -5935,7 +5948,7 @@ index 4e2e1a7..b3ad44d 100644
          #[cfg(feature = "profiler")]
          let prepaint_start = Instant::now();
          self.layout_engine
-@@ -3974,6 +4712,7 @@ impl Window {
+@@ -3974,6 +4718,7 @@ impl Window {
  
          self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
  
@@ -5943,7 +5956,7 @@ index 4e2e1a7..b3ad44d 100644
          // Now actually paint the elements.
          #[cfg(feature = "profiler")]
          let paint_start = Instant::now();
-@@ -3996,6 +4735,13 @@ impl Window {
+@@ -3996,6 +4741,13 @@ impl Window {
          #[cfg(any(feature = "inspector", debug_assertions))]
          self.paint_inspector_hitbox(cx);
  
@@ -5957,7 +5970,7 @@ index 4e2e1a7..b3ad44d 100644
          #[cfg(feature = "profiler")]
          self.window_profiler
              .record_draw_phases(profiler::DrawPhases {
-@@ -4202,6 +4948,10 @@ impl Window {
+@@ -4202,6 +4954,10 @@ impl Window {
  
              let paint_start = self.paint_index();
              let content_mask = deferred_draw.content_mask;
@@ -5968,7 +5981,7 @@ index 4e2e1a7..b3ad44d 100644
              if let Some(element) = deferred_draw.element.as_mut() {
                  let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
                      self.with_rendered_view(deferred_draw.current_view, |window| {
-@@ -4217,6 +4967,19 @@ impl Window {
+@@ -4217,6 +4973,19 @@ impl Window {
                  self.reuse_paint(deferred_draw.paint_range.clone());
              }
              let paint_end = self.paint_index();
@@ -5988,7 +6001,7 @@ index 4e2e1a7..b3ad44d 100644
              deferred_draw.paint_range = paint_start..paint_end;
          }
          self.next_frame.deferred_draws = deferred_draws;
-@@ -4289,6 +5052,7 @@ impl Window {
+@@ -4289,6 +5058,7 @@ impl Window {
                      prepaint_range: deferred_draw.prepaint_range.clone(),
                      paint_range: deferred_draw.paint_range.clone(),
                      accessed_entities: deferred_draw.accessed_entities.clone(),
@@ -5996,7 +6009,7 @@ index 4e2e1a7..b3ad44d 100644
                  }),
          );
      }
-@@ -4301,6 +5065,7 @@ impl Window {
+@@ -4301,6 +5071,7 @@ impl Window {
              mouse_listeners_index: self.next_frame.mouse_listeners.len(),
              input_handlers_index: self.next_frame.input_handlers.len(),
              cursor_styles_index: self.next_frame.cursor_styles.len(),
@@ -6004,7 +6017,7 @@ index 4e2e1a7..b3ad44d 100644
              accessed_element_states_index: self.next_frame.accessed_element_states.len(),
              tab_handle_index: self.next_frame.tab_stops.paint_index(),
              line_layout_index: self.text_system.layout_index(),
-@@ -4328,6 +5093,14 @@ impl Window {
+@@ -4328,6 +5099,14 @@ impl Window {
                  .iter_mut()
                  .map(|handler| handler.take()),
          );
@@ -6019,7 +6032,7 @@ index 4e2e1a7..b3ad44d 100644
          self.next_frame.mouse_listeners.extend(
              self.rendered_frame.mouse_listeners
                  [range.start.mouse_listeners_index..range.end.mouse_listeners_index]
-@@ -4416,6 +5189,9 @@ impl Window {
+@@ -4416,6 +5195,9 @@ impl Window {
      ) -> R {
          self.invalidator.debug_assert_paint_or_prepaint();
          if let Some(mask) = mask {
@@ -6029,7 +6042,7 @@ index 4e2e1a7..b3ad44d 100644
              let mask = mask.intersect(&self.content_mask());
              self.content_mask_stack.push(mask);
              let result = f(self);
-@@ -4458,7 +5234,9 @@ impl Window {
+@@ -4458,7 +5240,9 @@ impl Window {
          result
      }
  
@@ -6040,7 +6053,7 @@ index 4e2e1a7..b3ad44d 100644
          &mut self,
          opacity: Option<f32>,
          f: impl FnOnce(&mut Self) -> R,
-@@ -4772,18 +5550,210 @@ impl Window {
+@@ -4772,18 +5556,226 @@ impl Window {
              prepaint_range: PrepaintStateIndex::default()..PrepaintStateIndex::default(),
              paint_range: PaintIndex::default()..PaintIndex::default(),
              accessed_entities: FxHashSet::default(),
@@ -6055,9 +6068,9 @@ index 4e2e1a7..b3ad44d 100644
 +    /// This method should only be called as part of the paint phase of element drawing.
 +    /// Paints everything `f` paints scaled by `scale` about `origin` (a point in the current paint space), the way
 +    /// a CSS `transform: scale()` does. Every paint call made inside honours it: quads, shadows, paths, underlines,
-+    /// strikethroughs, images, SVGs, glyphs (rasterized at the scaled size, so text stays sharp) and content
-+    /// masks. Layout and hit testing are not affected. Scopes nest by composing their transforms. Only call it
-+    /// during the paint phase.
++    /// strikethroughs, images, SVGs, glyphs (rasterized at the scaled size rounded to 1/64, so text stays sharp)
++    /// and content masks. Layout and hit testing are not affected. Scopes nest by composing their transforms. Only
++    /// call it during the paint phase.
 +    pub fn with_paint_scale<R>(
 +        &mut self,
 +        scale: f32,
@@ -6184,6 +6197,22 @@ index 4e2e1a7..b3ad44d 100644
 +    #[inline]
 +    fn paint_scale_factor(&self) -> f32 {
 +        self.paint_scale_stack.last().map_or(1., |t| t.scale)
++    }
++
++    /// Steps per unit of paint scale that glyphs are rasterized at. Each frame of a scale transition has its own
++    /// scale; rounded to 1/64, the frames share a few rasters instead of each adding one per glyph to the atlas, and
++    /// a glyph is at most 1/128 off the size it is placed at.
++    const GLYPH_PAINT_SCALE_STEPS: f32 = 64.;
++
++    /// The scale factor glyphs are rasterized at: the window's, times the paint scale rounded to
++    /// [`Self::GLYPH_PAINT_SCALE_STEPS`]. Outside a paint scale it is the window's exactly.
++    fn glyph_raster_scale_factor(&self) -> f32 {
++        let scale = self.paint_scale_factor();
++        if scale == 1. {
++            return self.scale_factor();
++        }
++        let steps = Self::GLYPH_PAINT_SCALE_STEPS;
++        self.scale_factor() * (scale * steps).round().max(1.) / steps
      }
  
 -    /// Creates a new painting layer for the specified bounds. A "layer" is a batch
@@ -6256,7 +6285,7 @@ index 4e2e1a7..b3ad44d 100644
          let clipped_bounds = bounds.intersect(&content_mask.bounds);
          if !clipped_bounds.is_empty() {
              self.next_frame
-@@ -4816,9 +5786,12 @@ impl Window {
+@@ -4816,9 +5808,12 @@ impl Window {
          let scale_factor = self.scale_factor();
          let content_mask = self.snapped_content_mask();
          let opacity = self.element_opacity();
@@ -6269,7 +6298,7 @@ index 4e2e1a7..b3ad44d 100644
              if shadow.inset {
                  continue;
              }
-@@ -4838,6 +5811,55 @@ impl Window {
+@@ -4838,6 +5833,55 @@ impl Window {
          }
      }
  
@@ -6325,7 +6354,7 @@ index 4e2e1a7..b3ad44d 100644
      /// Paint the inset shadows from `shadows` into the scene at the current z-index. Should
      /// be called after the element's background so the shadow layers on top of the fill.
      /// Drop shadows are skipped; paint those with [`Self::paint_drop_shadows`] before the background.
-@@ -4852,9 +5874,12 @@ impl Window {
+@@ -4852,9 +5896,12 @@ impl Window {
          let scale_factor = self.scale_factor();
          let content_mask = self.snapped_content_mask();
          let opacity = self.element_opacity();
@@ -6338,7 +6367,7 @@ index 4e2e1a7..b3ad44d 100644
              if !shadow.inset {
                  continue;
              }
-@@ -4935,6 +5960,12 @@ impl Window {
+@@ -4935,6 +5982,12 @@ impl Window {
          self.invalidator.debug_assert_paint();
  
          let opacity = self.element_opacity();
@@ -6351,7 +6380,7 @@ index 4e2e1a7..b3ad44d 100644
          let snapped_bounds = self.snap_bounds(quad.bounds);
          let snapped_border_widths = self.snap_border_widths(quad.border_widths);
          let quad = Quad {
-@@ -5009,6 +6040,11 @@ impl Window {
+@@ -5009,6 +6062,11 @@ impl Window {
          let content_mask = self.content_mask();
          let opacity = self.element_opacity();
          path.content_mask = content_mask;
@@ -6363,7 +6392,7 @@ index 4e2e1a7..b3ad44d 100644
          let color: Background = color.into();
          path.color = color.opacity(opacity);
          self.next_frame
-@@ -5042,7 +6078,10 @@ impl Window {
+@@ -5042,7 +6100,10 @@ impl Window {
          self.invalidator.debug_assert_paint();
  
          let scale_factor = self.scale_factor();
@@ -6375,7 +6404,7 @@ index 4e2e1a7..b3ad44d 100644
          let bounds = Bounds {
              origin: origin.map(|c| ScaledPixels(round_to_device_pixel(c.0, scale_factor))),
              size: size(self.snap_stroke(width), self.snap_stroke(height)),
-@@ -5054,7 +6093,7 @@ impl Window {
+@@ -5054,7 +6115,7 @@ impl Window {
              pad: 0,
              bounds,
              content_mask: self.snapped_content_mask(),
@@ -6384,17 +6413,17 @@ index 4e2e1a7..b3ad44d 100644
              color: style.color.unwrap_or_default().opacity(opacity),
              wavy: false.into(),
          });
-@@ -5080,6 +6119,9 @@ impl Window {
+@@ -5080,6 +6141,9 @@ impl Window {
  
          let element_opacity = self.element_opacity();
          let scale_factor = self.scale_factor();
 +        let origin = self.paint_scale_point(origin);
-+        // The glyph is rasterized at the scaled size: the scale goes into the raster's scale factor.
-+        let raster_scale_factor = scale_factor * self.paint_scale_factor();
++        // The glyph is rasterized at the scaled size: the scale, rounded, goes into the raster's scale factor.
++        let raster_scale_factor = self.glyph_raster_scale_factor();
          let glyph_origin = origin.scale(scale_factor);
  
          let quantized_origin = Point::new(
-@@ -5100,7 +6142,7 @@ impl Window {
+@@ -5100,7 +6164,7 @@ impl Window {
              glyph_id,
              font_size,
              subpixel_variant,
@@ -6403,16 +6432,16 @@ index 4e2e1a7..b3ad44d 100644
              is_emoji: false,
              subpixel_rendering,
              dilation,
-@@ -5183,6 +6225,8 @@ impl Window {
+@@ -5183,6 +6247,8 @@ impl Window {
          self.invalidator.debug_assert_paint();
  
          let scale_factor = self.scale_factor();
 +        let origin = self.paint_scale_point(origin);
-+        let raster_scale_factor = scale_factor * self.paint_scale_factor();
++        let raster_scale_factor = self.glyph_raster_scale_factor();
          let glyph_origin = origin.scale(scale_factor);
          let integer_origin = glyph_origin.map(|c| ScaledPixels(round_half_toward_zero(c.0)));
          let params = RenderGlyphParams {
-@@ -5190,7 +6234,7 @@ impl Window {
+@@ -5190,7 +6256,7 @@ impl Window {
              glyph_id,
              font_size,
              subpixel_variant: Default::default(),
@@ -6421,7 +6450,7 @@ index 4e2e1a7..b3ad44d 100644
              is_emoji: true,
              subpixel_rendering: false,
              dilation: 0,
-@@ -5242,7 +6286,7 @@ impl Window {
+@@ -5242,7 +6308,7 @@ impl Window {
          self.invalidator.debug_assert_paint();
  
          let element_opacity = self.element_opacity();
@@ -6430,7 +6459,7 @@ index 4e2e1a7..b3ad44d 100644
  
          let params = RenderSvgParams {
              path,
-@@ -5311,6 +6355,9 @@ impl Window {
+@@ -5311,6 +6377,9 @@ impl Window {
      ) -> Result<()> {
          self.invalidator.debug_assert_paint();
  
@@ -6440,7 +6469,7 @@ index 4e2e1a7..b3ad44d 100644
          let visible_bounds = bounds.intersect(&image_bounds);
          if visible_bounds.size.width <= Pixels::ZERO || visible_bounds.size.height <= Pixels::ZERO {
              return Ok(());
-@@ -5319,23 +6366,78 @@ impl Window {
+@@ -5319,23 +6388,78 @@ impl Window {
              return Ok(());
          }
  
@@ -6528,7 +6557,7 @@ index 4e2e1a7..b3ad44d 100644
  
          let visible_bounds_snapped = self.snap_bounds(visible_bounds);
  
-@@ -5411,7 +6513,7 @@ impl Window {
+@@ -5411,7 +6535,7 @@ impl Window {
  
          self.invalidator.debug_assert_paint();
  
@@ -6537,7 +6566,7 @@ index 4e2e1a7..b3ad44d 100644
          let content_mask = self.snapped_content_mask();
          self.next_frame.scene.insert_primitive(PaintSurface {
              order: 0,
-@@ -5421,15 +6523,187 @@ impl Window {
+@@ -5421,15 +6545,187 @@ impl Window {
          });
      }
  
@@ -6725,7 +6754,7 @@ index 4e2e1a7..b3ad44d 100644
          }
  
          Ok(())
-@@ -5444,6 +6718,7 @@ impl Window {
+@@ -5444,6 +6740,7 @@ impl Window {
                      &RenderImageParams {
                          image_id: data.id,
                          frame_index,
@@ -6733,7 +6762,7 @@ index 4e2e1a7..b3ad44d 100644
                      }
                      .into(),
                  )
-@@ -5525,6 +6800,7 @@ impl Window {
+@@ -5525,6 +6822,7 @@ impl Window {
      pub fn layout_bounds(&mut self, layout_id: LayoutId) -> Bounds<Pixels> {
          self.invalidator.debug_assert_prepaint();
  
@@ -6741,7 +6770,7 @@ index 4e2e1a7..b3ad44d 100644
          let scale_factor = self.scale_factor();
          let mut bounds = self
              .layout_engine
-@@ -5665,6 +6941,11 @@ impl Window {
+@@ -5665,6 +6963,11 @@ impl Window {
          }
      }
  
@@ -6753,7 +6782,7 @@ index 4e2e1a7..b3ad44d 100644
      /// Notifies native text services that the focused component's selection changed.
      ///
      /// Text components should call this after application-driven selection changes,
-@@ -5864,6 +7145,7 @@ impl Window {
+@@ -5864,6 +7167,7 @@ impl Window {
      /// Dispatch a mouse, keyboard, or touch event on the window.
      #[profiling::function]
      pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
@@ -6761,7 +6790,7 @@ index 4e2e1a7..b3ad44d 100644
          #[cfg(feature = "profiler")]
          self.window_profiler.begin_input(event.kind_name());
          let update_count_before = self.invalidator.update_count();
-@@ -5874,6 +7156,9 @@ impl Window {
+@@ -5874,6 +7178,9 @@ impl Window {
          self.last_input_modality = match &event {
              PlatformInput::KeyDown(_) => InputModality::Keyboard,
              PlatformInput::MouseMove(_) | PlatformInput::MouseDown(_) => InputModality::Mouse,
@@ -6771,7 +6800,7 @@ index 4e2e1a7..b3ad44d 100644
              PlatformInput::Touch(_) => InputModality::Touch,
              _ => self.last_input_modality,
          };
-@@ -6918,6 +8203,13 @@ impl Window {
+@@ -6918,6 +8225,13 @@ impl Window {
          self.platform_window.activate();
      }
  
@@ -6785,7 +6814,7 @@ index 4e2e1a7..b3ad44d 100644
      /// Requests that the operating system draw attention to this window.
      pub fn request_attention(&self) {
          self.platform_window.request_attention();
-@@ -6925,14 +8217,31 @@ impl Window {
+@@ -6925,14 +8239,31 @@ impl Window {
  
      /// Minimize the current window at the platform level.
      pub fn minimize_window(&self) {
@@ -6817,7 +6846,7 @@ index 4e2e1a7..b3ad44d 100644
      /// Toggle simple (borderless) fullscreen, where the window covers the entire
      /// screen including the menu bar and, on notched displays, the area around the
      /// notch. Unlike [`Window::toggle_fullscreen`], this does not move the window
-@@ -7157,6 +8466,21 @@ impl Window {
+@@ -7157,6 +8488,21 @@ impl Window {
          }
      }
  
@@ -6839,7 +6868,7 @@ index 4e2e1a7..b3ad44d 100644
      /// Register a callback that can interrupt the closing of the current window based the returned boolean.
      /// If the callback returns false, the window won't be closed.
      pub fn on_window_should_close(
-@@ -8163,6 +9487,37 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
+@@ -8163,6 +9509,37 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
      }
  }
  
@@ -6877,7 +6906,7 @@ index 4e2e1a7..b3ad44d 100644
  #[cfg(test)]
  mod tests {
      use std::{
-@@ -8184,6 +9539,20 @@ mod tests {
+@@ -8184,6 +9561,20 @@ mod tests {
          size,
      };
  
@@ -6898,7 +6927,7 @@ index 4e2e1a7..b3ad44d 100644
      #[gpui::test]
      async fn test_focus_handle_release(cx: &mut TestAppContext) {
          let (handle, survivor) = cx.update(|cx| (cx.focus_handle(), cx.focus_handle()));
-@@ -8979,6 +10348,30 @@ mod tests {
+@@ -8979,6 +10370,30 @@ mod tests {
          );
      }
  
@@ -6929,7 +6958,7 @@ index 4e2e1a7..b3ad44d 100644
      /// A frame request that arrives while next-frame callbacks are pending
      /// must never strand them: either the frame runs them, or (when the
      /// inactive-window frame-rate throttle defers the frame) the waker fires
-@@ -10517,6 +11910,69 @@ mod tests {
+@@ -10517,6 +11932,69 @@ mod tests {
      }
  }
  
@@ -6999,7 +7028,7 @@ index 4e2e1a7..b3ad44d 100644
  #[cfg(all(test, any(feature = "inspector", debug_assertions)))]
  mod inspector_tests {
      use super::*;
-@@ -10677,4 +12133,121 @@ mod inspector_tests {
+@@ -10677,4 +12155,121 @@ mod inspector_tests {
          })
          .expect("closed inspector has no bookkeeping and no style overrides");
      }
@@ -7539,10 +7568,10 @@ index 8ede1a5..44b256d 100644
          AtlasTextureKind::Subpixel => unreachable!(),
      };
 diff --git a/crates/gpui_platform/src/gpui_platform.rs b/crates/gpui_platform/src/gpui_platform.rs
-index 0b2dde5..94dbe5e 100644
+index 0b2dde5..741454f 100644
 --- a/crates/gpui_platform/src/gpui_platform.rs
 +++ b/crates/gpui_platform/src/gpui_platform.rs
-@@ -58,6 +58,15 @@ pub fn web_init() {
+@@ -58,6 +58,17 @@ pub fn web_init() {
      gpui_web::init_logging();
  }
  
@@ -7550,6 +7579,8 @@ index 0b2dde5..94dbe5e 100644
 +/// (`gpui_windows::health`).
 +#[cfg(target_os = "windows")]
 +pub use gpui_windows::health::{RenderHealth, render_health};
++#[cfg(target_os = "windows")]
++pub use gpui_windows::set_end_session_flush;
 +
 +/// Test hooks that make draws fail or devices be recreated.
 +#[cfg(all(target_os = "windows", feature = "test-support"))]
@@ -7669,11 +7700,14 @@ index 46f9ffd..ce3a553 100644
                          let paths = &scene.paths[range];
                          if paths.is_empty() {
 diff --git a/crates/gpui_windows/Cargo.toml b/crates/gpui_windows/Cargo.toml
-index 37e4a2f..3549115 100644
+index 37e4a2f..156f7ac 100644
 --- a/crates/gpui_windows/Cargo.toml
 +++ b/crates/gpui_windows/Cargo.toml
-@@ -58,6 +58,7 @@ windows = { workspace = true, features = [
+@@ -56,8 +56,10 @@ windows = { workspace = true, features = [
+     "Win32_Storage_Packaging_Appx",
+     "Win32_System_DataExchange",
      "Win32_System_Diagnostics_Debug",
++    "Win32_System_Kernel",
      "Win32_System_Memory",
      "Win32_System_Performance",
 +    "Win32_System_RemoteDesktop",
@@ -11807,10 +11841,26 @@ index 4cce3e0..b8b90cd 100644
 +    }
 +}
 diff --git a/crates/gpui_windows/src/dispatcher.rs b/crates/gpui_windows/src/dispatcher.rs
-index 55f18b5..9fe3928 100644
+index 55f18b5..d07fc75 100644
 --- a/crates/gpui_windows/src/dispatcher.rs
 +++ b/crates/gpui_windows/src/dispatcher.rs
-@@ -93,6 +93,7 @@ impl WindowsDispatcher {
+@@ -27,6 +27,7 @@ use gpui::{
+ 
+ pub(crate) struct WindowsDispatcher {
+     pub(crate) wake_posted: AtomicBool,
++    pub(crate) shutting_down: AtomicBool,
+     main_sender: PriorityQueueSender<RunnableVariant>,
+     main_thread_id: ThreadId,
+     pub(crate) platform_window_handle: SafeHwnd,
+@@ -48,6 +49,7 @@ impl WindowsDispatcher {
+             platform_window_handle,
+             validation_number,
+             wake_posted: AtomicBool::new(false),
++            shutting_down: AtomicBool::new(false),
+         }
+     }
+ 
+@@ -93,6 +95,7 @@ impl WindowsDispatcher {
          let location = runnable.metadata().location;
          let spawned = runnable.metadata().spawned;
          gpui::profiler::update_running_task(spawned, location);
@@ -11818,6 +11868,60 @@ index 55f18b5..9fe3928 100644
          runnable.run();
          gpui::profiler::save_task_timing();
      }
+@@ -116,17 +119,27 @@ impl PlatformDispatcher for WindowsDispatcher {
+     }
+ 
+     fn dispatch_on_main_thread(&self, runnable: RunnableVariant, priority: Priority) {
++        if self.shutting_down.load(Ordering::Acquire) {
++            // Platform window is being destroyed during shutdown; avoid posting to an invalid HWND
++            // and avoid dropping a potentially !Send runnable on a background thread.
++            std::mem::forget(runnable);
++            return;
++        }
+         match self.main_sender.send(priority, runnable) {
+             Ok(_) => {
+                 if !self.wake_posted.swap(true, Ordering::AcqRel) {
+-                    unsafe {
++                    let result = unsafe {
+                         PostMessageW(
+                             Some(self.platform_window_handle.as_raw()),
+                             WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD,
+                             WPARAM(self.validation_number),
+                             LPARAM(0),
+                         )
+-                        .log_err();
++                    };
++                    if let Err(error) = result
++                        && !self.shutting_down.load(Ordering::Acquire)
++                    {
++                        Err::<(), _>(error).log_err();
+                     }
+                 }
+             }
+@@ -189,3 +202,23 @@ unsafe extern "system" fn run_timer_callback(
+     WindowsDispatcher::execute_runnable(runnable);
+     unsafe { CloseThreadpoolTimer(timer) };
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use gpui::{ForegroundExecutor, PriorityQueueReceiver};
++    use std::sync::Arc;
++
++    #[test]
++    fn dispatch_on_main_thread_skips_post_when_shutting_down() {
++        let (sender, mut receiver) = PriorityQueueReceiver::new();
++        let dispatcher = Arc::new(WindowsDispatcher::new(sender, HWND::default(), 42));
++        dispatcher.shutting_down.store(true, Ordering::Release);
++
++        let executor = ForegroundExecutor::new(dispatcher.clone());
++        executor.spawn(async {}).detach();
++
++        assert!(!dispatcher.wake_posted.load(Ordering::Acquire));
++        assert!(receiver.try_pop().unwrap().is_none());
++    }
++}
 diff --git a/crates/gpui_windows/src/events.rs b/crates/gpui_windows/src/events.rs
 index 4dd0c38..1da9294 100644
 --- a/crates/gpui_windows/src/events.rs
@@ -12538,7 +12642,7 @@ index 0000000..6ca6249
 +    }
 +}
 diff --git a/crates/gpui_windows/src/gpui_windows.rs b/crates/gpui_windows/src/gpui_windows.rs
-index e7a45a0..0bea8ab 100644
+index e7a45a0..41434b9 100644
 --- a/crates/gpui_windows/src/gpui_windows.rs
 +++ b/crates/gpui_windows/src/gpui_windows.rs
 @@ -11,6 +11,8 @@ mod directx_renderer;
@@ -12558,6 +12662,14 @@ index e7a45a0..0bea8ab 100644
  pub(crate) use keyboard::*;
  pub(crate) use platform::*;
  pub(crate) use system_notifications::*;
+@@ -38,6 +41,6 @@ pub(crate) use vsync::*;
+ pub(crate) use window::*;
+ pub(crate) use wrapper::*;
+ 
+-pub use platform::WindowsPlatform;
++pub use platform::{WindowsPlatform, set_end_session_flush};
+ 
+ pub(crate) use windows::Win32::Foundation::HWND;
 diff --git a/crates/gpui_windows/src/health.rs b/crates/gpui_windows/src/health.rs
 new file mode 100644
 index 0000000..9f5b447
@@ -12832,21 +12944,120 @@ index 0000000..9f5b447
 +    }
 +}
 diff --git a/crates/gpui_windows/src/platform.rs b/crates/gpui_windows/src/platform.rs
-index 4cf4b6b..b7da62f 100644
+index 4cf4b6b..b991203 100644
 --- a/crates/gpui_windows/src/platform.rs
 +++ b/crates/gpui_windows/src/platform.rs
-@@ -28,7 +28,9 @@ use windows::{
+@@ -14,7 +14,7 @@ use anyhow::{Context as _, Result, anyhow};
+ use futures::channel::oneshot::Receiver;
+ use gpui_util::{ResultExt, get_powershell, new_std_command};
+ use itertools::Itertools;
+-use parking_lot::RwLock;
++use parking_lot::{Mutex, RwLock};
+ use smallvec::SmallVec;
+ use windows::{
+     UI::ViewManagement::UISettings,
+@@ -24,12 +24,21 @@ use windows::{
+         Security::Credentials::*,
+         System::{
+             Com::*,
++            Diagnostics::Debug::{
++                EXCEPTION_POINTERS, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX,
++                SEM_NOOPENFILEERRORBOX, SetErrorMode, SetUnhandledExceptionFilter,
++            },
+             LibraryLoader::*,
              Ole::*,
              Power::*,
              SystemInformation::*,
 -            SystemServices::{GUID_POWER_SAVING_STATUS, POWER_REQUEST_CONTEXT_VERSION},
+-            Threading::{POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0},
 +            SystemServices::{
 +                GUID_CONSOLE_DISPLAY_STATE, GUID_POWER_SAVING_STATUS, POWER_REQUEST_CONTEXT_VERSION,
 +            },
-             Threading::{POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0},
++            Threading::{
++                GetCurrentProcess, POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT,
++                REASON_CONTEXT_0, TerminateProcess,
++            },
          },
          UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
-@@ -42,9 +44,15 @@ use gpui::*;
+     },
+@@ -39,12 +48,92 @@ use windows::{
+ use crate::*;
+ use gpui::*;
+ 
++static END_SESSION_FLUSH: Mutex<Option<fn()>> = Mutex::new(None);
++static END_SESSION_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
++
++/// Registers a synchronous flush callback run during `WM_ENDSESSION` before the process exits,
++/// even when `AppCell` is borrowed and the GPUI quit callback cannot run.
++pub fn set_end_session_flush(flush: fn()) {
++    *END_SESSION_FLUSH.lock() = Some(flush);
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum EndSessionBranch {
++    ShutdownCompleted,
++    AppBorrowed,
++    NoQuitCallback,
++    ShutdownPanicked,
++}
++
++impl EndSessionBranch {
++    fn as_str(self) -> &'static str {
++        match self {
++            Self::ShutdownCompleted => "shutdown_completed",
++            Self::AppBorrowed => "app_borrowed",
++            Self::NoQuitCallback => "no_quit_callback",
++            Self::ShutdownPanicked => "shutdown_panicked",
++        }
++    }
++}
++
++unsafe extern "system" fn end_session_exception_filter(_: *const EXCEPTION_POINTERS) -> i32 {
++    unsafe {
++        let _ = TerminateProcess(GetCurrentProcess(), 0);
++    }
++    0
++}
++
++fn suppress_end_session_error_boxes() {
++    let flags = SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX;
++    unsafe {
++        let previous = SetErrorMode(flags);
++        SetErrorMode(previous | flags);
++        SetUnhandledExceptionFilter(Some(end_session_exception_filter));
++    }
++}
++
++fn execute_end_session(
++    in_progress: &AtomicBool,
++    flags: u32,
++    suppress_error_boxes: impl FnOnce(),
++    run_quit: impl FnOnce() -> Option<bool>,
++    flush_state: impl FnOnce(),
++    flush_log: impl FnOnce(),
++    terminate: impl FnOnce(u32),
++) -> Option<EndSessionBranch> {
++    if in_progress.swap(true, Ordering::AcqRel) {
++        return None;
++    }
++    suppress_error_boxes();
++    log::info!("Windows end-session received (flags={flags:#x})");
++    let branch = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_quit)) {
++        Ok(Some(true)) => EndSessionBranch::ShutdownCompleted,
++        Ok(Some(false)) => EndSessionBranch::AppBorrowed,
++        Ok(None) => EndSessionBranch::NoQuitCallback,
++        Err(_) => EndSessionBranch::ShutdownPanicked,
++    };
++    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(flush_state));
++    log::info!(
++        "exiting process on Windows end-session (branch={})",
++        branch.as_str()
++    );
++    flush_log();
++    terminate(0);
++    Some(branch)
++}
++
  struct TrackedWindow {
      handle: SafeHwnd,
      frame_signal: Arc<PlatformFrameSignal>,
@@ -12862,7 +13073,7 @@ index 4cf4b6b..b7da62f 100644
      fn as_raw(&self) -> HWND {
          self.handle.as_raw()
      }
-@@ -71,6 +79,8 @@ pub struct WindowsPlatform {
+@@ -71,6 +160,8 @@ pub struct WindowsPlatform {
      handle: HWND,
      suspend_resume_notification: RefCell<Option<HPOWERNOTIFY>>,
      power_saving_notification: RefCell<Option<HPOWERNOTIFY>>,
@@ -12871,7 +13082,7 @@ index 4cf4b6b..b7da62f 100644
      disable_direct_composition: bool,
      has_package_identity: bool,
      app_identity: RefCell<Option<(String, String)>>,
-@@ -248,6 +258,9 @@ impl WindowsPlatform {
+@@ -248,6 +339,9 @@ impl WindowsPlatform {
              .context("CreateWindowExW did not run correctly")?;
          let handle = result?;
  
@@ -12881,7 +13092,7 @@ index 4cf4b6b..b7da62f 100644
          let disable_direct_composition = std::env::var(DISABLE_DIRECT_COMPOSITION)
              .is_ok_and(|value| value == "true" || value == "1");
          let background_executor = BackgroundExecutor::new(dispatcher.clone());
-@@ -278,8 +291,9 @@ impl WindowsPlatform {
+@@ -278,8 +372,9 @@ impl WindowsPlatform {
              background_executor,
              foreground_executor,
              text_system,
@@ -12892,7 +13103,7 @@ index 4cf4b6b..b7da62f 100644
              disable_direct_composition,
              has_package_identity: has_package_identity(),
              drop_target_helper,
-@@ -432,60 +446,175 @@ impl WindowsPlatform {
+@@ -432,60 +527,175 @@ impl WindowsPlatform {
          };
          let stop = Arc::new(AtomicBool::new(false));
          *self.vsync_stop.borrow_mut() = Some(stop.clone());
@@ -13088,7 +13299,7 @@ index 4cf4b6b..b7da62f 100644
  fn encode_restart_arguments(arguments: &[OsString]) -> OsString {
      // `Start-Process` accepts a single native command line, so quote each argument according to
      // the Windows argv parsing rules before passing the complete string through the environment.
-@@ -581,10 +710,7 @@ impl Platform for WindowsPlatform {
+@@ -581,10 +791,7 @@ impl Platform for WindowsPlatform {
          let mut msg = MSG::default();
          unsafe {
              while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -13100,7 +13311,7 @@ index 4cf4b6b..b7da62f 100644
              }
          }
  
-@@ -597,6 +723,12 @@ impl Platform for WindowsPlatform {
+@@ -597,6 +804,12 @@ impl Platform for WindowsPlatform {
      }
  
      fn quit(&self) {
@@ -13113,7 +13324,7 @@ index 4cf4b6b..b7da62f 100644
          self.foreground_executor()
              .spawn(async { unsafe { PostQuitMessage(0) } })
              .detach();
-@@ -752,7 +884,10 @@ impl Platform for WindowsPlatform {
+@@ -752,7 +965,10 @@ impl Platform for WindowsPlatform {
          self.raw_window_handles.write().push(TrackedWindow {
              handle: handle.into(),
              frame_signal: window.state.frame_signal.clone(),
@@ -13124,7 +13335,7 @@ index 4cf4b6b..b7da62f 100644
  
          Ok(Box::new(window))
      }
-@@ -1152,6 +1287,84 @@ impl Platform for WindowsPlatform {
+@@ -1152,6 +1368,84 @@ impl Platform for WindowsPlatform {
      }
  }
  
@@ -13209,7 +13420,7 @@ index 4cf4b6b..b7da62f 100644
  impl WindowsPlatformInner {
      fn new(context: &mut PlatformWindowCreateContext) -> Result<Rc<Self>> {
          let state = WindowsPlatformState::new(context.directx_devices.take());
-@@ -1180,13 +1393,26 @@ impl WindowsPlatformInner {
+@@ -1180,13 +1474,26 @@ impl WindowsPlatformInner {
              .and_then(|window| window_from_hwnd(window.as_raw()))
      }
  
@@ -13242,7 +13453,7 @@ index 4cf4b6b..b7da62f 100644
      }
  
      /// Calls `project` to project to the corresponding callback field, removes it from callbacks, calls `f` with the callback and then puts the callback back.
-@@ -1217,7 +1443,25 @@ impl WindowsPlatformInner {
+@@ -1217,9 +1524,27 @@ impl WindowsPlatformInner {
              | WM_GPUI_DISPLAYS_CHANGED
              | WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(msg, wparam, lparam),
              WM_POWERBROADCAST => self.handle_power_broadcast(wparam, lparam),
@@ -13267,9 +13478,57 @@ index 4cf4b6b..b7da62f 100644
 +                Some(0)
 +            }
              WM_QUERYENDSESSION => Some(1),
-             WM_ENDSESSION if wparam.0 != 0 => self.handle_end_session(),
+-            WM_ENDSESSION if wparam.0 != 0 => self.handle_end_session(),
++            WM_ENDSESSION if wparam.0 != 0 => self.handle_end_session(lparam),
              _ => None,
-@@ -1317,12 +1561,7 @@ impl WindowsPlatformInner {
+         };
+         if let Some(result) = handled {
+@@ -1271,21 +1596,30 @@ impl WindowsPlatformInner {
+         Some(0)
+     }
+ 
+-    fn handle_end_session(&self) -> Option<isize> {
+-        let mut shutdown_completed = false;
+-        self.with_callback(
+-            |callbacks| &callbacks.quit,
+-            |callback| shutdown_completed = callback(),
++    fn handle_end_session(&self, lparam: LPARAM) -> Option<isize> {
++        let _ = execute_end_session(
++            &END_SESSION_IN_PROGRESS,
++            lparam.0 as u32,
++            suppress_end_session_error_boxes,
++            || {
++                let mut result = None;
++                self.with_callback(
++                    |callbacks| &callbacks.quit,
++                    |callback| result = Some(callback()),
++                );
++                result
++            },
++            || {
++                let flush = *END_SESSION_FLUSH.lock();
++                if let Some(flush) = flush {
++                    flush();
++                }
++            },
++            || log::logger().flush(),
++            |code| unsafe {
++                let _ = TerminateProcess(GetCurrentProcess(), code);
++            },
+         );
+-        log::logger().flush();
+-        if shutdown_completed {
+-            std::process::exit(0);
+-        }
+-
+-        // Shutdown couldn't run synchronously, since the AppCell is already borrowed.
+-        // Windows may terminate the application as soon as we return from this handler, but if we post a WM_QUIT message now,
+-        // we may get to gracefully shut down the app before we're terminated by the OS.
+-        unsafe { PostQuitMessage(0) };
+         Some(0)
+     }
+ 
+@@ -1317,12 +1651,7 @@ impl WindowsPlatformInner {
                      // then quit out of foreground work to allow us to process other gpui events first before returning back to foreground task work
                      // if we don't we might not for example process window quit events
                      let mut msg = MSG::default();
@@ -13283,7 +13542,7 @@ index 4cf4b6b..b7da62f 100644
                      let peek_msg = |msg: &mut _, msg_kind| unsafe {
                          PeekMessageW(msg, None, 0, 0, PM_REMOVE | msg_kind).as_bool()
                      };
-@@ -1331,7 +1570,7 @@ impl WindowsPlatformInner {
+@@ -1331,7 +1660,7 @@ impl WindowsPlatformInner {
                      if peek_msg(&mut msg, PM_QS_PAINT) {
                          process_message(&msg);
                      }
@@ -13292,7 +13551,7 @@ index 4cf4b6b..b7da62f 100644
                          process_message(&msg);
                      }
                      // Allow the main loop to process other gpui events before going back into `run_foreground_task`
-@@ -1401,12 +1640,20 @@ impl WindowsPlatformInner {
+@@ -1401,12 +1730,20 @@ impl WindowsPlatformInner {
      fn handle_power_broadcast(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
          match wparam.0 as u32 {
              PBT_APMSUSPEND => {
@@ -13313,7 +13572,7 @@ index 4cf4b6b..b7da62f 100644
                  if let Some(enabled) = unsafe { power_saving_status(lparam) } {
                      if self.state.low_power_mode_enabled.replace(enabled) != enabled {
                          self.with_callback(
-@@ -1434,6 +1681,65 @@ impl WindowsPlatformInner {
+@@ -1434,6 +1771,65 @@ impl WindowsPlatformInner {
      }
  }
  
@@ -13379,7 +13638,18 @@ index 4cf4b6b..b7da62f 100644
  unsafe fn power_saving_status(lparam: LPARAM) -> Option<bool> {
      let setting = unsafe { (lparam.0 as *const POWERBROADCAST_SETTING).as_ref()? };
      if setting.PowerSetting != GUID_POWER_SAVING_STATUS || setting.DataLength != 4 {
-@@ -1464,6 +1770,11 @@ impl Drop for WindowsPlatform {
+@@ -1453,6 +1849,10 @@ unsafe fn power_saving_status(lparam: LPARAM) -> Option<bool> {
+ 
+ impl Drop for WindowsPlatform {
+     fn drop(&mut self) {
++        self.inner
++            .dispatcher
++            .shutting_down
++            .store(true, Ordering::Release);
+         if let Some(stop) = self.vsync_stop.borrow_mut().take() {
+             stop.store(true, Ordering::Release);
+         }
+@@ -1464,6 +1864,11 @@ impl Drop for WindowsPlatform {
              if let Some(notification) = self.power_saving_notification.borrow_mut().take() {
                  UnregisterPowerSettingNotification(notification).log_err();
              }
@@ -13391,7 +13661,7 @@ index 4cf4b6b..b7da62f 100644
              DestroyWindow(self.handle)
                  .context("Destroying platform window")
                  .log_err();
-@@ -1705,6 +2016,45 @@ fn should_auto_hide_scrollbars() -> Result<bool> {
+@@ -1705,6 +2110,45 @@ fn should_auto_hide_scrollbars() -> Result<bool> {
      Ok(ui_settings.AutoHideScrollBars()?)
  }
  
@@ -13437,7 +13707,7 @@ index 4cf4b6b..b7da62f 100644
  fn check_device_lost(device: &ID3D11Device) -> bool {
      let device_state = unsafe { device.GetDeviceRemovedReason() };
      match device_state {
-@@ -1784,22 +2134,31 @@ fn handle_gpu_device_lost(
+@@ -1784,22 +2228,31 @@ fn handle_gpu_device_lost(
          );
      }
  
@@ -13475,7 +13745,7 @@ index 4cf4b6b..b7da62f 100644
                      WM_GPUI_FORCE_UPDATE_WINDOW,
                      Some(WPARAM(validation_number)),
                      None,
-@@ -1807,6 +2166,10 @@ fn handle_gpu_device_lost(
+@@ -1807,6 +2260,10 @@ fn handle_gpu_device_lost(
              }
          }
      }
@@ -13486,7 +13756,7 @@ index 4cf4b6b..b7da62f 100644
      Ok(())
  }
  
-@@ -1921,6 +2284,138 @@ mod tests {
+@@ -1921,6 +2378,138 @@ mod tests {
  
      use crate::{read_from_clipboard, write_to_clipboard};
      use gpui::ClipboardItem;
@@ -13625,6 +13895,251 @@ index 4cf4b6b..b7da62f 100644
      use windows::Win32::Security::Credentials::{
          CRED_PERSIST_SESSION, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
          CredWriteW,
+@@ -2023,4 +2612,244 @@ mod tests {
+             )),
+         );
+     }
++
++    #[test]
++    fn test_execute_end_session_runs_ordered_steps_and_terminates_for_every_branch() {
++        use std::cell::{Cell, RefCell};
++        use std::sync::atomic::AtomicBool;
++
++        let cases: [(&str, fn() -> Option<bool>, super::EndSessionBranch); 4] = [
++            ("completed", || Some(true), super::EndSessionBranch::ShutdownCompleted),
++            ("borrowed", || Some(false), super::EndSessionBranch::AppBorrowed),
++            ("no_callback", || None, super::EndSessionBranch::NoQuitCallback),
++            (
++                "panicked",
++                || panic!("simulated quit panic"),
++                super::EndSessionBranch::ShutdownPanicked,
++            ),
++        ];
++
++        for (name, run_quit, expected_branch) in cases {
++            let in_progress = AtomicBool::new(false);
++            let steps: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
++            let exit_code = Cell::new(None);
++            let branch = super::execute_end_session(
++                &in_progress,
++                0,
++                || steps.borrow_mut().push("suppress"),
++                || {
++                    steps.borrow_mut().push("quit");
++                    run_quit()
++                },
++                || steps.borrow_mut().push("flush_state"),
++                || steps.borrow_mut().push("flush_log"),
++                |code| {
++                    steps.borrow_mut().push("terminate");
++                    exit_code.set(Some(code));
++                },
++            );
++            assert_eq!(branch, Some(expected_branch), "case {name}");
++            assert_eq!(exit_code.get(), Some(0), "case {name}");
++            assert_eq!(
++                *steps.borrow(),
++                vec!["suppress", "quit", "flush_state", "flush_log", "terminate"],
++                "case {name}"
++            );
++
++            // Re-entering while end-session is already in progress is a no-op.
++            let second = super::execute_end_session(
++                &in_progress,
++                0,
++                || panic!("must not re-enter"),
++                || panic!("must not re-enter"),
++                || panic!("must not re-enter"),
++                || panic!("must not re-enter"),
++                |_| panic!("must not re-enter"),
++            );
++            assert_eq!(second, None, "reentrancy case {name}");
++        }
++    }
++
++    #[test]
++    fn test_end_session_child_process() {
++        use gpui::Platform as _;
++        use gpui_util::new_std_command;
++        use parking_lot::Mutex;
++        use std::io::{BufRead, BufReader, Write as _};
++        use std::path::PathBuf;
++        use std::process::Stdio;
++        use std::time::{Duration, Instant};
++        use windows::Win32::{Foundation::*, UI::WindowsAndMessaging::*};
++
++        const CHILD_MODE_ENV: &str = "GPUI_END_SESSION_TEST_MODE";
++        const CHILD_LOG_ENV: &str = "GPUI_END_SESSION_TEST_LOG";
++        const CHILD_STATE_ENV: &str = "GPUI_END_SESSION_TEST_STATE";
++
++        if let Ok(mode) = std::env::var(CHILD_MODE_ENV) {
++            let log_path = PathBuf::from(std::env::var_os(CHILD_LOG_ENV).unwrap());
++            let state_path = PathBuf::from(std::env::var_os(CHILD_STATE_ENV).unwrap());
++
++            struct FileLogger {
++                file: Mutex<std::fs::File>,
++            }
++            impl log::Log for FileLogger {
++                fn enabled(&self, metadata: &log::Metadata) -> bool {
++                    metadata.level() <= log::Level::Info
++                }
++                fn log(&self, record: &log::Record) {
++                    if self.enabled(record.metadata()) {
++                        let mut file = self.file.lock();
++                        let _ = writeln!(file, "{} {}", record.level(), record.args());
++                    }
++                }
++                fn flush(&self) {
++                    let mut file = self.file.lock();
++                    let _ = file.flush();
++                    let _ = file.sync_data();
++                }
++            }
++
++            let logger = Box::leak(Box::new(FileLogger {
++                file: Mutex::new(std::fs::File::create(&log_path).unwrap()),
++            }));
++            let _ = log::set_logger(logger);
++            log::set_max_level(log::LevelFilter::Info);
++
++            static STATE_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
++            *STATE_PATH.lock() = Some(state_path);
++            super::set_end_session_flush(|| {
++                if let Some(path) = STATE_PATH.lock().as_ref() {
++                    let _ = std::fs::write(path, b"flushed");
++                }
++            });
++
++            let platform = super::WindowsPlatform::new(true).unwrap();
++            let quit_returns = mode == "completed";
++            platform.on_quit(Box::new(move || quit_returns));
++            let hwnd = platform.handle.0 as usize;
++            platform.run(Box::new(move || {
++                println!("HWND={hwnd}");
++                let _ = std::io::stdout().flush();
++            }));
++            return;
++        }
++
++        let exe = std::env::current_exe().unwrap();
++        let pid = std::process::id();
++        for (mode, expected_branch) in [
++            ("completed", "shutdown_completed"),
++            ("borrowed", "app_borrowed"),
++        ] {
++            let base = std::env::temp_dir().join(format!("gpui-end-session-{pid}-{mode}"));
++            let _ = std::fs::remove_dir_all(&base);
++            std::fs::create_dir_all(&base).unwrap();
++            let log_path = base.join("session.log");
++            let state_path = base.join("state.txt");
++
++            let mut command = new_std_command(&exe);
++            command
++                .arg("--exact")
++                .arg("platform::tests::test_end_session_child_process")
++                .arg("--nocapture")
++                .env(CHILD_MODE_ENV, mode)
++                .env(CHILD_LOG_ENV, &log_path)
++                .env(CHILD_STATE_ENV, &state_path)
++                .stdout(Stdio::piped())
++                .stderr(Stdio::null());
++            let mut child = command.spawn().unwrap();
++
++            let stdout = child.stdout.take().unwrap();
++            let mut reader = BufReader::new(stdout);
++            let mut hwnd_raw = None;
++            let mut line = String::new();
++            while reader.read_line(&mut line).unwrap() > 0 {
++                if let Some(rest) = line.trim().strip_prefix("HWND=") {
++                    hwnd_raw = rest.parse::<usize>().ok();
++                    break;
++                }
++                line.clear();
++            }
++            let hwnd = HWND(hwnd_raw.expect("child must report hidden platform HWND") as *mut _);
++
++            let mut query_result = 0usize;
++            let sent = unsafe {
++                SendMessageTimeoutW(
++                    hwnd,
++                    WM_QUERYENDSESSION,
++                    WPARAM(0),
++                    LPARAM(0),
++                    SMTO_ABORTIFHUNG | SMTO_BLOCK,
++                    5000,
++                    Some(&mut query_result),
++                )
++            };
++            assert_ne!(sent.0, 0, "WM_QUERYENDSESSION failed for mode {mode}");
++            assert_eq!(query_result, 1, "WM_QUERYENDSESSION must return 1");
++
++            // A cancelled shutdown (wParam == 0) must leave the process running.
++            let mut cancel_result = 0usize;
++            let cancel_sent = unsafe {
++                SendMessageTimeoutW(
++                    hwnd,
++                    WM_ENDSESSION,
++                    WPARAM(0),
++                    LPARAM(0),
++                    SMTO_ABORTIFHUNG | SMTO_BLOCK,
++                    5000,
++                    Some(&mut cancel_result),
++                )
++            };
++            assert_ne!(cancel_sent.0, 0, "WM_ENDSESSION(FALSE) failed for mode {mode}");
++            assert!(
++                child.try_wait().unwrap().is_none(),
++                "cancelled WM_ENDSESSION must not exit child in mode {mode}"
++            );
++
++            let mut end_result = 0usize;
++            unsafe {
++                let _ = SendMessageTimeoutW(
++                    hwnd,
++                    WM_ENDSESSION,
++                    WPARAM(1),
++                    LPARAM(0),
++                    SMTO_ABORTIFHUNG | SMTO_BLOCK,
++                    5000,
++                    Some(&mut end_result),
++                );
++            }
++
++            let deadline = Instant::now() + Duration::from_secs(5);
++            let status = loop {
++                if let Some(status) = child.try_wait().unwrap() {
++                    break status;
++                }
++                if Instant::now() >= deadline {
++                    let _ = child.kill();
++                    let _ = child.wait();
++                    panic!("child did not exit after WM_ENDSESSION in mode {mode}");
++                }
++                std::thread::sleep(Duration::from_millis(20));
++            };
++
++            assert_eq!(status.code(), Some(0), "mode {mode}");
++            assert_eq!(
++                std::fs::read_to_string(&state_path).unwrap_or_default(),
++                "flushed",
++                "mode {mode} must flush state before exit"
++            );
++            let log_text = std::fs::read_to_string(&log_path).unwrap_or_default();
++            assert!(
++                log_text.contains("Windows end-session received (flags=0x0)"),
++                "missing arrival line in mode {mode}: {log_text}"
++            );
++            assert!(
++                log_text.contains(&format!(
++                    "exiting process on Windows end-session (branch={expected_branch})"
++                )),
++                "missing exit branch line in mode {mode}: {log_text}"
++            );
++
++            let _ = std::fs::remove_dir_all(&base);
++        }
++    }
+ }
 diff --git a/crates/gpui_windows/src/shaders.hlsl b/crates/gpui_windows/src/shaders.hlsl
 index 2f9a00c..d1c0572 100644
 --- a/crates/gpui_windows/src/shaders.hlsl
@@ -14631,7 +15146,7 @@ index 5121c41..8eb2964 100644
      }
  }
 diff --git a/crates/gpui_windows/src/window.rs b/crates/gpui_windows/src/window.rs
-index 5d8415a..43e192f 100644
+index 5d8415a..15e6038 100644
 --- a/crates/gpui_windows/src/window.rs
 +++ b/crates/gpui_windows/src/window.rs
 @@ -55,6 +55,8 @@ pub struct WindowsWindowState {
@@ -14743,7 +15258,33 @@ index 5d8415a..43e192f 100644
                          let physical_bounds = this.state.display.get().physical_bounds();
                          StyleAndBounds {
                              style,
-@@ -946,6 +1011,21 @@ impl PlatformWindow for WindowsWindow {
+@@ -613,7 +678,11 @@ impl rwh::HasDisplayHandle for WindowsWindow {
+ impl Drop for WindowsWindow {
+     fn drop(&mut self) {
+         self.0.dialog_owner.close();
+-        unsafe { ShowWindowAsync(self.0.hwnd, SW_HIDE).ok().log_err() };
++        unsafe {
++            if IsWindow(Some(self.0.hwnd)).as_bool() {
++                let _ = ShowWindowAsync(self.0.hwnd, SW_HIDE);
++            }
++        }
+         // `DestroyWindow` below sends `WM_SHOWWINDOW`; without a callback the
+         // resulting visibility report has nothing to notify.
+         self.0.state.callbacks.visibility_change.take();
+@@ -625,8 +694,10 @@ impl Drop for WindowsWindow {
+                 this.dialog_owner.when_idle().await;
+                 let handle = this.hwnd;
+                 unsafe {
+-                    RevokeDragDrop(handle).log_err();
+-                    DestroyWindow(handle).log_err();
++                    if IsWindow(Some(handle)).as_bool() {
++                        RevokeDragDrop(handle).log_err();
++                        DestroyWindow(handle).log_err();
++                    }
+                 }
+             })
+             .detach();
+@@ -946,6 +1017,21 @@ impl PlatformWindow for WindowsWindow {
          unsafe { ShowWindowAsync(self.0.hwnd, SW_MINIMIZE).ok().log_err() };
      }
  
@@ -14765,7 +15306,7 @@ index 5d8415a..43e192f 100644
      fn zoom(&self) {
          unsafe {
              if IsWindowVisible(self.0.hwnd).as_bool() {
-@@ -974,6 +1054,20 @@ impl PlatformWindow for WindowsWindow {
+@@ -974,6 +1060,20 @@ impl PlatformWindow for WindowsWindow {
          self.state.callbacks.request_frame.set(Some(callback));
      }
  
@@ -14786,7 +15327,7 @@ index 5d8415a..43e192f 100644
      fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {
          self.state.callbacks.input.set(Some(callback));
      }
-@@ -1036,13 +1130,57 @@ impl PlatformWindow for WindowsWindow {
+@@ -1036,13 +1136,57 @@ impl PlatformWindow for WindowsWindow {
      }
  
      fn draw(&self, scene: &Scene) {

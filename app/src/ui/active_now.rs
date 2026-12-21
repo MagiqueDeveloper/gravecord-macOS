@@ -302,7 +302,9 @@ impl Root {
             && self.viewport.0 > 1200.
     }
 
-    fn active_now_prepare(&mut self, cx: &mut Context<Self>) {
+    /// Fetches `/users/@me/affinities/v2/users` if personalization consent is granted and the cached
+    /// affinities are stale (> 8h, `UserAffinitiesV2Store`, module 812020) with a 5-minute retry backoff.
+    pub(super) fn ensure_affinities_fetched(&mut self) {
         let time = now();
         if self.stores.consents.get("personalization") == Some(&true)
             && time.saturating_sub(self.active_now.fetched_at) > 8 * 60 * 60 * 1000
@@ -317,6 +319,18 @@ impl Root {
                 route: "/users/@me/affinities/v2/users".into(),
             });
         }
+    }
+
+    /// The affinities JSON payload (fresh REST answer when present, else `UserAffinitiesStoreV2` cache).
+    pub(super) fn affinities_body(&self) -> &Value {
+        self.fetched
+            .get(AFFINITIES)
+            .filter(|body| body["user_affinities"].is_array())
+            .unwrap_or(&self.active_now.body)
+    }
+
+    fn active_now_prepare(&mut self, cx: &mut Context<Self>) {
+        self.ensure_affinities_fetched();
         if !self.active_now.tick_running {
             self.active_now.tick_running = true;
             cx.spawn(async |root, cx| {
@@ -387,12 +401,7 @@ impl Root {
 
     pub(super) fn active_now_column(&mut self, cx: &mut Context<Self>) -> AnyElement {
         self.active_now_prepare(cx);
-        let affinity = now_playing::affinities(
-            self.fetched
-                .get(AFFINITIES)
-                .filter(|body| body["user_affinities"].is_array())
-                .unwrap_or(&self.active_now.body),
-        );
+        let affinity = now_playing::affinities(self.affinities_body());
         let sort = match self
             .stores
             .experiments
@@ -443,16 +452,20 @@ impl Root {
             .parties
             .iter()
             .find_map(|party| self.now_playing_menu(party, cx));
+        let floating = super::theme_layout().is_some();
         div()
-            .parity_left("active-now", 1.)
-            .flex_grow_0()
-            .flex_shrink_1()
-            .flex_basis(relative(0.3))
-            .min_w(px(360.))
-            .max_w(px(420.))
-            .h_full()
-            .border_l_1()
-            .border_color(color("--border-subtle"))
+            .parity_left("active-now", if floating { 0. } else { 1. })
+            .when(floating, |d| d.size_full())
+            .when(!floating, |d| {
+                d.flex_grow_0()
+                    .flex_shrink_1()
+                    .flex_basis(relative(0.3))
+                    .min_w(px(360.))
+                    .max_w(px(420.))
+                    .h_full()
+                    .border_l_1()
+                    .border_color(color("--border-subtle"))
+            })
             .child(
                 div()
                     .relative()
@@ -473,7 +486,7 @@ impl Root {
                                         .parity("active-card")
                                         .mt(px(9.))
                                         .p(px(16.))
-                                        .rounded(px(8.))
+                                        .rounded(px(super::theme_radii().sm_or(8.)))
                                         .bg(color("--background-base-low"))
                                         .text_center()
                                         .child(text(
@@ -561,7 +574,11 @@ impl Root {
             if let Some(image) = self.images.get(url) {
                 return img(image.clone())
                     .size(px(size))
-                    .rounded(px(if size == 24. || size == 32. { 4. } else { 0. }))
+                    .rounded(px(if size == 24. || size == 32. {
+                        super::theme_radii().xs_or(4.)
+                    } else {
+                        0.
+                    }))
                     .into_any_element();
             }
         }
@@ -600,7 +617,7 @@ impl Root {
                     .unwrap_or_else(|| {
                         div()
                             .size_full()
-                            .rounded_full()
+                            .rounded(px(super::theme_radii().round_or(16.)))
                             .relative()
                             .bg(color("--background-surface-high"))
                             .flex()
@@ -613,7 +630,7 @@ impl Root {
                                     .right(px(-4.))
                                     .bottom(px(-4.))
                                     .size(px(20.))
-                                    .rounded_full()
+                                    .rounded(px(super::theme_radii().round_or(10.)))
                                     .bg(super::settings::client_theme::solid(
                                         "--background-base-low",
                                     )),
@@ -627,7 +644,7 @@ impl Root {
                     .right(px(-2.))
                     .bottom(px(-2.))
                     .size(px(16.))
-                    .rounded_full()
+                    .rounded(px(super::theme_radii().round_or(8.)))
                     .bg(color(if super::theme() == dc_tokens::Theme::Light {
                         "--primary-300"
                     } else {
@@ -761,7 +778,7 @@ impl Root {
             )
             .p(px(16.))
             .h(px(68.))
-            .rounded_t(px(15.))
+            .rounded_t(px(super::theme_radii().lg_or(15.)))
             .bg(color("--background-mod-muted"))
             .child(
                 div()
@@ -788,7 +805,7 @@ impl Root {
                             div()
                                 .size(px(24.))
                                 .flex_none()
-                                .rounded_full()
+                                .rounded(px(super::theme_radii().round_or(12.)))
                                 .bg(color("--background-mod-subtle"))
                                 .flex()
                                 .items_center()
@@ -943,7 +960,7 @@ impl Root {
             .w_full()
             .border_1()
             .border_color(color("--border-subtle"))
-            .rounded(px(16.))
+            .rounded(px(super::theme_radii().lg_or(16.)))
             .overflow_hidden()
             .bg(super::settings::client_theme::solid(if menu_open {
                 "--background-surface-higher"
@@ -1018,7 +1035,7 @@ impl Root {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(12.))
+                    .rounded(px(super::theme_radii().md_or(12.)))
                     .bg(color("--background-base-lower")),
                 )
             })
@@ -1109,7 +1126,11 @@ impl Root {
                             img(art)
                                 .size(px(32.))
                                 .object_fit(ObjectFit::Cover)
-                                .rounded(px(if music { 0. } else { 4. }))
+                                .rounded(px(if music {
+                                    0.
+                                } else {
+                                    super::theme_radii().xs_or(4.)
+                                }))
                                 .into_any_element()
                         })
                         .unwrap_or_else(|| self.active_now_art(application, 32., cx)),
@@ -1129,7 +1150,7 @@ impl Root {
                         .right(px(-4.))
                         .bottom(px(-4.))
                         .size(px(16.))
-                        .rounded_full()
+                        .rounded(px(super::theme_radii().round_or(8.)))
                         .border_2()
                         .border_color(super::settings::client_theme::solid(
                             "--background-base-low",
@@ -1138,7 +1159,12 @@ impl Root {
                             "--background-base-low",
                         ))
                         .overflow_hidden()
-                        .child(img(small).size_full().object_fit(ObjectFit::Cover)),
+                        .child(
+                            img(small)
+                                .size_full()
+                                .rounded(px(super::theme_radii().round_or(8.)))
+                                .object_fit(ObjectFit::Cover),
+                        ),
                 )
             });
         let art_node = if let Some(gid) = clickable_game_id.clone() {
@@ -1298,7 +1324,7 @@ impl Root {
                     .child(
                         text(dc_intl::t("dI3q4h"), 12., 16., 600., "--white")
                             .px(px(8.))
-                            .rounded(px(8.))
+                            .rounded(px(super::theme_radii().sm_or(8.)))
                             .bg(color("--status-danger")),
                     ),
             )
@@ -1309,12 +1335,17 @@ impl Root {
                     .mt(px(12.))
                     .w_full()
                     .aspect_ratio(16. / 9.)
-                    .rounded(px(8.))
+                    .rounded(px(super::theme_radii().sm_or(8.)))
                     .overflow_hidden()
                     .relative()
                     .bg(color("--background-mod-normal"))
                     .when_some(preview.clone(), |tile, preview| {
-                        tile.child(img(preview).size_full().object_fit(ObjectFit::Contain))
+                        tile.child(
+                            img(preview)
+                                .size_full()
+                                .rounded(px(super::theme_radii().sm_or(8.)))
+                                .object_fit(ObjectFit::Contain),
+                        )
                             .child(
                                 div()
                                     .absolute()
@@ -1328,7 +1359,7 @@ impl Root {
                                         div()
                                             .px(px(12.))
                                             .py(px(6.))
-                                            .rounded_full()
+                                            .rounded(px(super::theme_radii().round_or(16.)))
                                             .bg(color("--opacity-black-60"))
                                             .text_size(px(14.))
                                             .line_height(px(18.))

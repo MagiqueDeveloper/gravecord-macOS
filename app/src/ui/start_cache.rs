@@ -1257,7 +1257,7 @@ impl Root {
         keys.extend(
             messages
                 .iter()
-                .flat_map(|message| super::media_image::wanted(message, false, false))
+                .flat_map(|message| super::media_image::wanted(message, false, false, false))
                 .map(|(key, _)| key)
                 .filter(|key| kept_for_the_start(key) && key != EMOJI_BUTTON),
         );
@@ -1328,10 +1328,13 @@ impl Root {
             // assets) and the attachments' previews and server emojis kept for the start.
             let gifs = self.pref_on("animate_gifs", true) && !super::motion::reduced();
             let emojis = self.pref_on("animate_emojis", true);
+            let checkpoint_cards = self.checkpoint_cards_enabled();
             let newest: Vec<_> = messages.iter().rev().take(25).collect();
             let wanted = newest
                 .iter()
-                .flat_map(|message| super::media_image::wanted(message, gifs, emojis))
+                .flat_map(|message| {
+                    super::media_image::wanted(message, gifs, emojis, checkpoint_cards)
+                })
                 .chain(super::message_kinds::wanted(messages));
             for (key, url) in wanted {
                 if crate::net::disk_cacheable_raw_image(&key, &url)
@@ -1435,7 +1438,17 @@ impl Root {
         use dc_state::member_list::Row;
         let guild = self.guild?;
         let list = self.stores.member_lists.get(&guild)?;
-        let fits = ((self.viewport.1 / 42.).ceil() as usize + 2).min(MAX_MEMBER_ROWS);
+        let heights = self.member_row_heights(Some(list));
+        let mut covered = 0.;
+        let mut visible = 0usize;
+        for height in heights {
+            if covered >= self.viewport.1 {
+                break;
+            }
+            covered += height;
+            visible += 1;
+        }
+        let fits = (visible + 2).min(MAX_MEMBER_ROWS);
         let mut items = Vec::new();
         let mut pictures = Vec::new();
         for row in list.rows.iter().take(fits) {

@@ -181,7 +181,7 @@ pub(crate) fn runs_dir(repo: &Path) -> PathBuf {
 }
 
 /// How the app gets its session.
-enum Route {
+pub(crate) enum Route {
     /// A local replay of a recording: deterministic, no login.
     Replay(PathBuf),
     /// The stored test login, from this file.
@@ -190,7 +190,7 @@ enum Route {
 
 /// The recording a replayed run uses when none is named: `GRAVECORD_PARITY_REPLAY`, `GRAVECORD_DRIFT_REPLAY`, else
 /// `%USERPROFILE%\gravecord-replay\live-1118` when it exists.
-fn default_replay() -> Option<PathBuf> {
+pub(crate) fn default_replay() -> Option<PathBuf> {
     for key in ["GRAVECORD_PARITY_REPLAY", "GRAVECORD_DRIFT_REPLAY"] {
         if let Some(dir) = std::env::var_os(key).filter(|dir| !dir.is_empty()) {
             return Some(PathBuf::from(dir));
@@ -261,7 +261,7 @@ pub(crate) fn session_state(log: Option<&str>) -> std::result::Result<(), String
     Ok(())
 }
 
-fn build(repo: &Path) -> Result<()> {
+pub(crate) fn build(repo: &Path) -> Result<()> {
     let status = Command::new("cargo")
         .args([
             "build",
@@ -280,14 +280,17 @@ fn build(repo: &Path) -> Result<()> {
 }
 
 /// Runs the app once on the hidden desktop and waits for it to exit (or the time limit).
-fn render(repo: &Path, route: &Route, out: &Path, final_png: &Path, script: &str) -> Result<()> {
+pub(crate) fn render(repo: &Path, route: &Route, out: &Path, final_png: &Path, script: &str) -> Result<()> {
     for path in [out, final_png] {
         let _ = fs::remove_file(path);
         let _ = fs::remove_file(path.with_extension("log"));
         let _ = fs::remove_file(path.with_extension("layout.json"));
         let _ = fs::remove_file(path.with_extension("scene.json"));
     }
-    let built = target_dir(repo).join("debug").join("gravecord.exe");
+    let built = std::env::var_os("GRAVECORD_EXE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| target_dir(repo).join("debug").join("gravecord.exe"));
     if !built.exists() {
         bail!(
             "{} is missing: build it with `cargo build -p gravecord --features capture`",
@@ -376,6 +379,13 @@ pub fn run(repo: &Path, args: &[&str]) -> Result<()> {
     let mut live = false;
     let mut no_build = false;
     let mut out_dir = None;
+    let mut custom_theme = None;
+    let mut base = "Dark";
+    let mut compare_dirs = None;
+    let mut compare_runs = None;
+    let mut baseline_ours = None;
+    let mut baseline_official = None;
+    let mut json_out = None;
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
         let mut value = || rest.next().copied().context("flag without a value");
@@ -387,10 +397,39 @@ pub fn run(repo: &Path, args: &[&str]) -> Result<()> {
             "--out" => out_dir = Some(PathBuf::from(value()?)),
             "--live" => live = true,
             "--no-build" => no_build = true,
+            "--custom-theme" => custom_theme = Some(value()?),
+            "--base" => base = value()?,
+            "--compare-theme" => compare_dirs = Some((PathBuf::from(value()?), PathBuf::from(value()?))),
+            "--compare-runs" => compare_runs = Some((PathBuf::from(value()?), PathBuf::from(value()?))),
+            "--baseline-ours" => baseline_ours = Some(PathBuf::from(value()?)),
+            "--baseline-official" => baseline_official = Some(PathBuf::from(value()?)),
+            "--json" => json_out = Some(PathBuf::from(value()?)),
             other => bail!(
-                "usage: cargo xtask parity [--screen X] [--variant V] [--script S] [--replay DIR | --live] [--out DIR] [--no-build], got {other}"
+                "usage: cargo xtask parity [--screen X] [--variant V] [--script S] [--replay DIR | --live] [--out DIR] [--no-build] | --custom-theme <css|none> [--base Ash|Dark|Onyx|Light] --out DIR | --compare-theme <ours> <official> [--baseline-ours DIR] [--baseline-official DIR] [--json FILE] | --compare-runs <before.json> <after.json>, got {other}"
             ),
         }
+    }
+    if let Some((before, after)) = compare_runs {
+        print!("{}", crate::theme_parity::compare_runs(&before, &after)?);
+        return Ok(());
+    }
+    if let Some((ours, official)) = compare_dirs {
+        let report = crate::theme_parity::compare_theme(
+            &ours,
+            &official,
+            baseline_ours.as_deref(),
+            baseline_official.as_deref(),
+        )?;
+        print!("{}", report.text);
+        if let Some(path) = json_out {
+            fs::write(&path, serde_json::to_string_pretty(&report.json)?)?;
+        }
+        return Ok(());
+    }
+    if let Some(theme) = custom_theme {
+        // A theme capture writes only where it is told to.
+        let dir = out_dir.context("--custom-theme needs --out <dir>")?;
+        return crate::theme_parity::capture_theme(repo, theme, base, &dir, replay, no_build);
     }
     let design = repo.join("design");
     let golden_path = design

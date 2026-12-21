@@ -184,7 +184,7 @@ pub(in crate::ui) fn reset_for_login() {
     ACTIVE.store(0, Ordering::Relaxed);
     PREVIEW.store(false, Ordering::Relaxed);
     EDITING.store(false, Ordering::Relaxed);
-    HIGH_CONTRAST.store(false, Ordering::Relaxed);
+    set_high_contrast(false);
     CUSTOM.with(|slot| *slot.borrow_mut() = None);
 }
 
@@ -258,7 +258,12 @@ pub(in crate::ui) fn overlay(name: &str) -> Option<Rgba> {
 
 /// "High Contrast Mode" (`contrastMode` "high" of the accessibility store): the colour resolver of module 646514 swaps
 /// the listed semantic tokens for the raw colour of `high_contrast_tokens`.
+#[cfg(not(test))]
 static HIGH_CONTRAST: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+thread_local! {
+    static HIGH_CONTRAST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// "Show on/off indicators" (`switchIconsEnabled`): the switch thumb carries a cross (off) or a tick (on), module 489718.
 static SWITCH_ICONS: AtomicBool = AtomicBool::new(false);
@@ -267,8 +272,41 @@ pub(in crate::ui) fn switch_icons() -> bool {
     SWITCH_ICONS.load(Ordering::Relaxed)
 }
 
+pub(in crate::ui) fn high_contrast_enabled() -> bool {
+    #[cfg(not(test))]
+    {
+        HIGH_CONTRAST.load(Ordering::Relaxed)
+    }
+    #[cfg(test)]
+    {
+        HIGH_CONTRAST.with(std::cell::Cell::get)
+    }
+}
+
+fn set_high_contrast(on: bool) {
+    #[cfg(not(test))]
+    HIGH_CONTRAST.store(on, Ordering::Relaxed);
+    #[cfg(test)]
+    HIGH_CONTRAST.with(|slot| slot.set(on));
+}
+
+#[cfg(test)]
+pub(in crate::ui) fn set_high_contrast_for_test(on: bool) {
+    set_high_contrast(on);
+}
+
+/// `.slider_OnqacX .grabber_OnqacX` (`436803`) and `.slider_p3RiOL .grabber_p3RiOL` (`985768`):
+/// `--border-normal` normally, `--border-strong` under `.high-contrast-mode`.
+pub(in crate::ui) fn slider_grabber_border_token() -> &'static str {
+    if high_contrast_enabled() {
+        "--border-strong"
+    } else {
+        "--border-normal"
+    }
+}
+
 pub(in crate::ui) fn high_contrast(name: &str, theme: dc_tokens::Theme) -> Option<Rgba> {
-    if !HIGH_CONTRAST.load(Ordering::Relaxed) {
+    if !high_contrast_enabled() {
         return None;
     }
     let table = super::high_contrast_tokens::TOKENS;
@@ -401,14 +439,14 @@ pub(in crate::ui) fn app_frame_layer() -> Option<Rgba> {
 /// `--background-gradient-lowest` in a light one (a chat's own header points that at `--background-gradient-chat`,
 /// 264141, the same value under a client theme). Under `.custom-client-theme` (419070) both are the window's gradient
 /// under `0.51 + amount * 0.4 * 0.85`, darker than the chat surface below the header in a dark theme. Without a colour
-/// theme, `--__header-bar-background`: `--background-base-lower`.
+/// theme, the fill a CSS theme gives the bar, else `--__header-bar-background`: `--background-base-lower`.
 pub(in crate::ui) fn header_bar_background() -> Rgba {
     match active() {
         Some(swatch) => layer(
             header_bar_opacity(custom_mix_amount().unwrap_or(1.)),
             is_light(swatch),
         ),
-        None => color("--background-base-lower"),
+        None => crate::ui::theme_header_bar_bg().unwrap_or_else(|| color("--background-base-lower")),
     }
 }
 
@@ -1171,7 +1209,7 @@ impl Root {
 
     /// Every frame: the theme rules of `theme_state` put the palette and colour theme on screen.
     pub(in crate::ui) fn sync_client_theme(&mut self) {
-        HIGH_CONTRAST.store(self.pref_on("high_contrast_mode", false), Ordering::Relaxed);
+        set_high_contrast(self.pref_on("high_contrast_mode", false));
         SWITCH_ICONS.store(
             self.pref_on("enable_switch_icons", false),
             Ordering::Relaxed,
@@ -1181,7 +1219,7 @@ impl Root {
 
     /// The gradient or CSS theme wallpaper behind the app, painted first in the window.
     pub(in crate::ui) fn theme_backdrop(&self, width: f32, height: f32) -> Option<AnyElement> {
-        if let Some((picture, bg)) = crate::themes::backdrop_image(theme()) {
+        if let Some(bg) = crate::themes::backdrop_image(theme()) {
             let mut backdrop = div()
                 .absolute()
                 .top_0()
@@ -1189,7 +1227,7 @@ impl Root {
                 .size_full()
                 .bg(rgba(theme().color("--background-base-lowest")))
                 .child(
-                    img(picture)
+                    img(bg.image)
                         .size_full()
                         .object_fit(gpui::ObjectFit::Cover)
                         .opacity(bg.opacity),
@@ -1858,6 +1896,9 @@ mod tests {
 
     #[test]
     fn enter_login_theme_clears_client_theme_and_suspends_overrides() {
+        let _guard = HIGH_CONTRAST_TEST_LOCK.lock().unwrap();
+        // The suspension and the client-theme preset are process-wide: no stylesheet test may read colours meanwhile.
+        let _themes = crate::themes::test_theme_lock();
         let token = "--background-base-lower";
         let default_darker = rgba(Theme::Darker.color(token));
 
@@ -1883,5 +1924,325 @@ mod tests {
         assert_ne!(color(token), default_darker);
         reset_for_login();
         set_theme(Theme::Darker);
+    }
+
+    static HIGH_CONTRAST_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn high_contrast_token_mapping_and_shadow_border_follow_all_four_themes() {
+        let _guard = HIGH_CONTRAST_TEST_LOCK.lock().unwrap();
+        let previous_theme = theme();
+        let previous_hc = high_contrast_enabled();
+        reset_for_login();
+        crate::ui::leave_login_theme();
+
+        let themes = [Theme::Dark, Theme::Light, Theme::Darker, Theme::Midnight];
+        let expected_border_strong = [0xffffffff_u32, 0x2e2e34ff, 0xefeff1ff, 0xd4d5d8ff];
+        let expected_mod_strong = [0x97979f3d_u32, 0x97979f47, 0x97979f3d, 0x97979f47];
+        let expected_secondary_bg = [0x97979f1f_u32, 0x97979f29, 0x97979f1f, 0x97979f29];
+
+        // Default mode (high contrast off): `high_contrast` returns `None`, `--shadow-border` is 8% white/black,
+        // and slider grabber uses `--border-normal`.
+        set_high_contrast_for_test(false);
+        assert_eq!(slider_grabber_border_token(), "--border-normal");
+        for &palette in &themes {
+            set_theme(palette);
+            assert!(high_contrast("--border-strong", palette).is_none());
+            assert!(high_contrast("--background-mod-strong", palette).is_none());
+            let ring = crate::ui::shadow_border();
+            let expected_l = if palette == Theme::Light { 0. } else { 1. };
+            assert!((ring.color.l - expected_l).abs() < 1e-4);
+            assert!((ring.color.a - 0.08).abs() < 1e-4);
+        }
+
+        // High contrast mode on: translucent alphas match `952007`/`646514` directly (not squared),
+        // `--shadow-border` switches to 1px `--border-strong` (`419070`), and slider grabber uses `--border-strong`.
+        set_high_contrast_for_test(true);
+        assert_eq!(slider_grabber_border_token(), "--border-strong");
+        for (index, &palette) in themes.iter().enumerate() {
+            set_theme(palette);
+            assert_eq!(
+                high_contrast("--border-strong", palette),
+                Some(rgba(expected_border_strong[index])),
+                "{palette:?}"
+            );
+            assert_eq!(
+                high_contrast("--background-mod-strong", palette),
+                Some(rgba(expected_mod_strong[index])),
+                "{palette:?}"
+            );
+            assert_eq!(
+                high_contrast("--control-secondary-background-default", palette),
+                Some(rgba(expected_secondary_bg[index])),
+                "{palette:?}"
+            );
+            let ring = crate::ui::shadow_border();
+            let want: Hsla = rgba(expected_border_strong[index]).into();
+            assert!((ring.color.l - want.l).abs() < 1e-3, "{palette:?}");
+            assert!((ring.color.a - 1.).abs() < 1e-3, "{palette:?}");
+            // `shadow_border_in(true)` resolves Light's high-contrast `--border-strong` even on a dark app theme.
+            let light_ring = crate::ui::shadow_border_in(true);
+            let want_light: Hsla = rgba(expected_border_strong[1]).into();
+            assert!((light_ring.color.l - want_light.l).abs() < 1e-3);
+            assert!((light_ring.color.a - 1.).abs() < 1e-3);
+        }
+
+        set_high_contrast_for_test(previous_hc);
+        set_theme(previous_theme);
+    }
+
+    #[cfg(feature = "capture")]
+    #[test]
+    fn high_contrast_window_paints_borders_and_dividers_on_dm_and_channel() {
+        use crate::net::request_channel;
+        use gpui::TestAppContext;
+        use serde_json::json;
+
+        let _guard = HIGH_CONTRAST_TEST_LOCK.lock().unwrap();
+        // No stylesheet from another test may change the colours this test compares.
+        let _themes = crate::themes::test_theme_lock();
+        let previous_theme = theme();
+        let previous_hc = high_contrast_enabled();
+
+        std::thread::Builder::new()
+            .stack_size(128 << 20)
+            .spawn(move || {
+                let mut app = TestAppContext::single();
+                let (requests, _queue) = request_channel();
+                let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+                let (root, cx) = app.add_window_view(|_, cx| Root::new(requests, updates, cx));
+
+                let guild_id: dc_state::Id = 500_000_000_000_000_001;
+                let channel_id: dc_state::Id = 500_000_000_000_000_002;
+                let dm_id: dc_state::Id = 500_000_000_000_000_003;
+
+                let close_hsla = |a: Hsla, b: Rgba| {
+                    let target: Hsla = b.into();
+                    (a.h - target.h).abs() < 0.03
+                        && (a.s - target.s).abs() < 0.03
+                        && (a.l - target.l).abs() < 0.03
+                        && (a.a - target.a).abs() < 0.03
+                };
+
+                root.update(cx, |root, cx| {
+                    root.stores.dispatch(
+                        "READY",
+                        &json!({
+                            "user": {"id": "1", "username": "me"},
+                            "user_settings_proto": "",
+                            "guilds": [{
+                                "id": guild_id.to_string(),
+                                "properties": {"name": "Test Guild", "owner_id": "1"},
+                                "roles": [{"id": guild_id.to_string(), "name": "@everyone", "permissions": "3072"}],
+                                "channels": [{"id": channel_id.to_string(), "name": "general", "type": 0}]
+                            }],
+                            "private_channels": [{
+                                "id": dm_id.to_string(),
+                                "type": 1,
+                                "recipients": [{
+                                    "id": "2",
+                                    "username": "peer",
+                                    "primary_guild": {
+                                        "identity_guild_id": guild_id.to_string(),
+                                        "identity_enabled": true,
+                                        "tag": "TAG",
+                                        "badge": null
+                                    }
+                                }]
+                            }]
+                        }),
+                    );
+                    root.stores.load_messages(
+                        channel_id,
+                        &json!([
+                            {
+                                "id": "1600000000000000011",
+                                "channel_id": channel_id.to_string(),
+                                "type": 0,
+                                "content": "second day",
+                                "author": {"id": "2", "username": "peer"},
+                                "timestamp": "2026-11-24T12:00:00Z"
+                            },
+                            {
+                                "id": "1600000000000000010",
+                                "channel_id": channel_id.to_string(),
+                                "type": 0,
+                                "content": "first day",
+                                "author": {"id": "2", "username": "peer"},
+                                "timestamp": "2026-11-23T12:00:00Z",
+                                "reactions": [{
+                                    "count": 1,
+                                    "me": false,
+                                    "emoji": {"id": null, "name": "\u{1F44D}"}
+                                }]
+                            }
+                        ]),
+                    );
+                    root.script_pref(&["local", "reduced_motion", "on"]);
+                    root.script_pref(&["set", "theme", "4"]);
+                    root.select(guild_id, Some(channel_id));
+                    root.rebuild_rows();
+                    root.show_members = true;
+                    root.show_dm_profile = true;
+                    cx.notify();
+                });
+
+                let draw_quads = |cx: &mut gpui::VisualTestContext| {
+                    // Two passes so `regions::sync_look`'s `on_next_frame` invalidation repaints every region.
+                    for _ in 0..2 {
+                        cx.update(|window, _| window.refresh());
+                        cx.run_until_parked();
+                    }
+                    cx.update(|window, _| (window.painted_quads(), window.scale_factor()))
+                };
+
+                // Channel view in Midnight: high contrast OFF vs ON.
+                let hc_border_subtle = rgba(0xa4a5abff);
+                let hc_input_border = rgba(0x84858dff);
+                let hc_secondary_bg = rgba(0x97979f29);
+                let hc_selected_bg = rgba(0x97979f47);
+
+                let (quads_off, scale) = draw_quads(cx);
+                let has_hc_reaction_border = |quads: &[gpui::Quad]| {
+                    quads.iter().any(|q| {
+                        let w = q.bounds.size.width.as_f32() / scale;
+                        let h = q.bounds.size.height.as_f32() / scale;
+                        (20.0..=120.0).contains(&w)
+                            && (20.0..=36.0).contains(&h)
+                            && q.border_widths.top.as_f32() / scale >= 0.9
+                            && close_hsla(q.border_color, hc_border_subtle)
+                    })
+                };
+                let has_hc_page_divider = |quads: &[gpui::Quad]| {
+                    quads.iter().any(|q| {
+                        let w = q.bounds.size.width.as_f32() / scale;
+                        let h = q.bounds.size.height.as_f32() / scale;
+                        (0.5..=2.0).contains(&w)
+                            && h > 300.0
+                            && q.background
+                                .as_solid()
+                                .is_some_and(|c| close_hsla(c, hc_border_subtle))
+                    })
+                };
+                assert!(
+                    !has_hc_reaction_border(&quads_off),
+                    "normal mode must not draw high-contrast reaction border"
+                );
+                assert!(
+                    !has_hc_page_divider(&quads_off),
+                    "normal mode must not draw high-contrast page divider"
+                );
+
+                // Enable high contrast mode on the guild channel view.
+                root.update(cx, |root, cx| {
+                    root.script_pref(&["local", "high_contrast_mode", "on"]);
+                    cx.notify();
+                });
+                // Prime and settle `Rule::Reaction` / `Rule::Button` 100-150ms CSS transitions.
+                let _ = draw_quads(cx);
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                let (quads_on, _) = draw_quads(cx);
+                assert!(
+                    has_hc_page_divider(&quads_on),
+                    "high-contrast mode must draw 1px --border-subtle page/member dividers"
+                );
+                assert!(
+                    has_hc_reaction_border(&quads_on),
+                    "high-contrast mode must draw 1px --border-subtle border on non-reacted reactions"
+                );
+                // Date divider line (`Row::Divider`): 1px tall horizontal quad in `--border-subtle`.
+                assert!(
+                    quads_on.iter().any(|q| {
+                        let w = q.bounds.size.width.as_f32() / scale;
+                        let h = q.bounds.size.height.as_f32() / scale;
+                        w > 150.0
+                            && (0.5..=2.0).contains(&h)
+                            && q.background
+                                .as_solid()
+                                .is_some_and(|c| close_hsla(c, hc_border_subtle))
+                    }),
+                    "high-contrast mode must draw date divider line in --border-subtle"
+                );
+                // Header search box (`searchBar_i16Ad0`): 1px border in `--input-border-default`.
+                assert!(
+                    quads_on.iter().any(|q| {
+                        let w = q.bounds.size.width.as_f32() / scale;
+                        let h = q.bounds.size.height.as_f32() / scale;
+                        (60.0..=260.0).contains(&w)
+                            && (26.0..=34.0).contains(&h)
+                            && q.border_widths.top.as_f32() / scale >= 0.9
+                            && close_hsla(q.border_color, hc_input_border)
+                    }),
+                    "high-contrast mode must draw header search box border in --input-border-default"
+                );
+
+                // Switch to Home DM view and verify "Find or start a conversation" button border + fill
+                // and selected DM row fill (GPUI paints background and border as separate quads sharing bounds).
+                root.update(cx, |root, cx| {
+                    root.select_home(Some(dm_id));
+                    cx.notify();
+                });
+                let (dm_quads_on, _) = draw_quads(cx);
+                let find_border = dm_quads_on.iter().find(|q| {
+                    let w = q.bounds.size.width.as_f32() / scale;
+                    let h = q.bounds.size.height.as_f32() / scale;
+                    w > 140.0
+                        && (30.0..=34.0).contains(&h)
+                        && q.border_widths.top.as_f32() / scale >= 0.9
+                        && close_hsla(q.border_color, hc_input_border)
+                });
+                assert!(
+                    find_border.is_some(),
+                    "Find or start a conversation must draw 1px --control-secondary-border-default in high contrast"
+                );
+                let find_bounds = find_border.unwrap().bounds;
+                assert!(
+                    dm_quads_on.iter().any(|q| {
+                        q.bounds == find_bounds
+                            && q.background
+                                .as_solid()
+                                .is_some_and(|c| close_hsla(c, hc_secondary_bg))
+                    }),
+                    "Find or start a conversation must fill with --control-secondary-background-default in high contrast"
+                );
+                assert!(
+                    dm_quads_on.iter().any(|q| {
+                        let w = q.bounds.size.width.as_f32() / scale;
+                        let h = q.bounds.size.height.as_f32() / scale;
+                        w > 140.0
+                            && (40.0..=46.0).contains(&h)
+                            && q.background
+                                .as_solid()
+                                .is_some_and(|c| close_hsla(c, hc_selected_bg))
+                    }),
+                    "selected DM row must fill with --interactive-background-selected (27.8% alpha, not squared)"
+                );
+
+                // Turning high contrast off again drops the high-contrast Find button border.
+                root.update(cx, |root, cx| {
+                    root.script_pref(&["local", "high_contrast_mode", "off"]);
+                    cx.notify();
+                });
+                let _ = draw_quads(cx);
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                let (dm_quads_off, _) = draw_quads(cx);
+                assert!(
+                    !dm_quads_off.iter().any(|q| {
+                        let w = q.bounds.size.width.as_f32() / scale;
+                        let h = q.bounds.size.height.as_f32() / scale;
+                        w > 140.0
+                            && (30.0..=34.0).contains(&h)
+                            && q.border_widths.top.as_f32() / scale >= 0.9
+                            && close_hsla(q.border_color, hc_input_border)
+                    }),
+                    "default mode must not draw high-contrast Find button border"
+                );
+            })
+            .expect("spawn window test thread")
+            .join()
+            .expect("high contrast window test panicked");
+
+        set_high_contrast_for_test(previous_hc);
+        set_theme(previous_theme);
     }
 }

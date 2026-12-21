@@ -836,6 +836,7 @@ impl Root {
                     .left_0()
                     .w_full()
                     .h(px(HEADER_H))
+                    .rounded_t(px(11.))
                     .object_fit(gpui::ObjectFit::Fill),
             )
             .children(graphic.map(|graphic| {

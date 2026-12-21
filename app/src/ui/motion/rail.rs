@@ -168,7 +168,7 @@ pub(in crate::ui) fn pill(row: &str, selected: bool, unread: bool) -> AnyElement
                 .top(px((40. - height) / 2.))
                 .w(px(4.))
                 .h(px(height))
-                .rounded_r(px(4.))
+                .rounded_r(px(crate::ui::theme_radii().xs_or(4.)))
                 .bg(color("--text-strong"))
                 .opacity(opacity),
         )

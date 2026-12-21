@@ -232,6 +232,40 @@ pub(crate) fn stream(
     }
 }
 
+/// Decodes a clip up to its picture `wanted` (in the order shown; the last one when the clip is shorter) and
+/// returns only that picture, upright and inside `maximum` as BGRA. The decoder is dropped on return.
+pub(crate) fn still_bgra(
+    bytes: &[u8],
+    maximum: (u32, u32),
+    wanted: usize,
+) -> Result<RgbaImage, String> {
+    let track = VideoTrack::read(bytes).map_err(|e| e.to_string())?;
+    let wanted = wanted.min(track.len().saturating_sub(1));
+    let (samples, _, reorder_depth) = track.vod_timing();
+    let mut decoder = VodDecoder::new_cpu(config(&track)).map_err(|error| error.to_string())?;
+    decoder.set_reorder(reorder_depth);
+    let mut index = 0;
+    for sample in samples {
+        let unit = track.vod_sample(sample.index)?;
+        let decoded = decoder
+            .decode(&unit, sample.pts_100ns, sample.is_sync)
+            .map_err(|error| error.to_string())?;
+        for (_, picture) in decoded {
+            if index == wanted {
+                return drawn(&picture, track.transform(), maximum);
+            }
+            index += 1;
+        }
+    }
+    for (_, picture) in decoder.finish().map_err(|error| error.to_string())? {
+        if index == wanted {
+            return drawn(&picture, track.transform(), maximum);
+        }
+        index += 1;
+    }
+    Err("clip produced no frames".to_owned())
+}
+
 /// Decodes the first video frame from an MP4, WebM, or MKV payload into RGBA pixels.
 pub(crate) fn mp4_first_frame_rgba(bytes: &[u8]) -> Option<RgbaImage> {
     let track = VideoTrack::read(bytes).ok()?;

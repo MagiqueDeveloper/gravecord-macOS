@@ -6047,7 +6047,7 @@ impl Root {
                                     .flex_none()
                                     .rounded_full()
                                     .overflow_hidden()
-                                    .child(img(picture).size(px(48.)))
+                                    .child(img(picture).size(px(48.)).rounded_full())
                             } else {
                                 div()
                                     .size(px(48.))
@@ -6334,7 +6334,7 @@ impl Root {
                                     .flex_none()
                                     .rounded(px(4.))
                                     .overflow_hidden()
-                                    .child(img(picture).size(px(32.)))
+                                    .child(img(picture).size(px(32.)).rounded(px(4.)))
                             }))
                             .child(
                                 div()
@@ -6511,7 +6511,9 @@ impl Root {
                     .overflow_hidden()
                     .bg(color("--background-mod-strong"))
                     .cursor_pointer()
-                    .children(picture.map(|picture| img(picture).w(px(364.)).h(px(180.))))
+                    .children(picture.map(|picture| {
+                        img(picture).w(px(364.)).h(px(180.)).rounded(px(12.))
+                    }))
                     .child(
                         div()
                             .absolute()
@@ -8200,7 +8202,10 @@ impl Root {
                             .items_center()
                             .justify_center()
                             .child(if let Some(picture) = picture {
-                                img(picture).size(px(70.)).into_any_element()
+                                img(picture)
+                                    .size(px(70.))
+                                    .rounded(px(3.))
+                                    .into_any_element()
                             } else {
                                 icon("ob_upload", 24., "--interactive-text-default")
                                     .into_any_element()

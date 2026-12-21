@@ -1,7 +1,8 @@
 //! AVFoundation supplies BGRA frames on its delegate queue. The Rust camera worker owns encoding.
 #![allow(unsafe_code)]
 
-use super::{CameraDevice, DeviceRef, FPS, HEIGHT, WIDTH};
+use super::frame::{CaptureFormat, FrameSizing, convert_to_rgba_sized};
+use super::{CameraDevice, DeviceRef, PixelFormat};
 use crate::apple::{ErrorBuffer, VideoFrame, WantFrame, error_text, pack_bgra};
 use crate::camera::Target;
 use crate::{Error, Result};
@@ -60,8 +61,10 @@ pub(super) fn devices() -> Result<Vec<CameraDevice>> {
 }
 
 struct Frames {
-    send: SyncSender<Vec<u8>>,
+    send: SyncSender<(u32, u32, Vec<u8>)>,
     pending: AtomicBool,
+    target: Target,
+    sizing: FrameSizing,
     // AVFoundation may choose a mode that cannot run at the requested rate. Keep the shared encoder
     // at its configured cadence even when the device delivers more frames.
     next: Cell<Instant>,
@@ -89,24 +92,28 @@ extern "C" fn frame(
     let Some(bgra) = (unsafe { pack_bgra(data, len, width, height, stride) }) else {
         return;
     };
-    let mut rgba = vec![0; WIDTH * HEIGHT * 4];
-    let scale = (width * HEIGHT, height * WIDTH);
-    let (crop_w, crop_h) = if scale.0 >= scale.1 {
-        (scale.1.div_ceil(HEIGHT), height)
-    } else {
-        (width, scale.0.div_ceil(WIDTH))
-    };
-    let (left, top) = ((width - crop_w) / 2, (height - crop_h) / 2);
-    for (y, row) in rgba.chunks_exact_mut(WIDTH * 4).enumerate() {
-        let offset = (top + y * crop_h / HEIGHT) * width;
-        for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
-            let at = (offset + left + x * crop_w / WIDTH) * 4;
-            pixel.copy_from_slice(&[bgra[at + 2], bgra[at + 1], bgra[at], 255]);
-        }
-    }
     // SAFETY: As in want(), only this serialized callback accesses these fields.
     let frames = unsafe { &*context.cast::<Frames>() };
-    let period = Duration::from_micros(1_000_000 / u64::from(FPS));
+    let format = CaptureFormat {
+        pixel: PixelFormat::Rgb32,
+        width,
+        height,
+        stride: 0,
+    };
+    let Ok((out_w, out_h, rgba)) = convert_to_rgba_sized(
+        &bgra,
+        0,
+        format,
+        frames.target.width,
+        frames.target.height,
+        frames.sizing,
+    ) else {
+        return;
+    };
+    let (Ok(out_w), Ok(out_h)) = (u32::try_from(out_w), u32::try_from(out_h)) else {
+        return;
+    };
+    let period = Duration::from_micros(1_000_000 / u64::from(frames.target.fps.max(1)));
     let now = Instant::now();
     // Stay on the same clock grid so jitter around an exact 15 fps device rate does not halve it.
     let next = frames.next.get();
@@ -115,7 +122,7 @@ extern "C" fn frame(
         .next
         .set(next + period * (late.as_micros() / period.as_micros() + 1) as u32);
     frames.pending.store(true, Ordering::Release);
-    if frames.send.try_send(rgba).is_err() {
+    if frames.send.try_send((out_w, out_h, rgba)).is_err() {
         frames.pending.store(false, Ordering::Release);
     }
 }
@@ -132,9 +139,10 @@ impl Drop for NativeCamera {
 pub(super) fn run(
     stop: &AtomicBool,
     device: Option<DeviceRef<'_>>,
-    _target: Target,
-    opened: &mut dyn FnMut(),
-    emit: &mut dyn FnMut(Vec<u8>) -> Result<()>,
+    target: Target,
+    sizing: FrameSizing,
+    opened: &mut dyn FnMut(u32, u32),
+    emit: &mut dyn FnMut(u32, u32, Vec<u8>) -> Result<()>,
 ) -> Result<()> {
     let uid = match device {
         Some(DeviceRef::AvFoundation(uid)) => {
@@ -152,6 +160,8 @@ pub(super) fn run(
     let frames = Box::new(Frames {
         send,
         pending: AtomicBool::new(false),
+        target,
+        sizing,
         next: Cell::new(Instant::now()),
     });
     let context = std::ptr::from_ref(&*frames).cast_mut().cast();
@@ -169,15 +179,20 @@ pub(super) fn run(
     };
     let _camera =
         NativeCamera(NonNull::new(native).ok_or_else(|| Error::unavailable(error_text(&error)))?);
-    opened();
+    let mut first_picture = true;
     let mut last = Instant::now();
     while !stop.load(Ordering::Acquire) {
         match receive.recv_timeout(Duration::from_millis(100)) {
-            Ok(picture) => {
+            Ok((width, height, picture)) => {
                 // Only this atomic field is accessed outside the delegate queue.
                 frames.pending.store(false, Ordering::Release);
                 last = Instant::now();
-                emit(picture)?;
+                if std::mem::take(&mut first_picture) {
+                    opened(width, height);
+                }
+                if !stop.load(Ordering::Acquire) {
+                    emit(width, height, picture)?;
+                }
             }
             Err(RecvTimeoutError::Timeout) if last.elapsed() < Duration::from_secs(5) => {}
             Err(_) => return Err(Error::unavailable("The camera stopped delivering pictures")),

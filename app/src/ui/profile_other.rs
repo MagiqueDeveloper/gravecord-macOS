@@ -37,9 +37,8 @@ pub(crate) struct PopoutMessage {
     _events: Subscription,
 }
 
-fn ordered_roles(guild: &dc_state::Guild, member: &dc_state::members::Member) -> Vec<Id> {
-    let mut roles: Vec<_> = member
-        .roles
+fn ordered_role_ids(guild: &dc_state::Guild, ids: &[Id]) -> Vec<Id> {
+    let mut roles: Vec<_> = ids
         .iter()
         .copied()
         .filter(|id| *id != guild.id && guild.roles.contains_key(id))
@@ -51,6 +50,10 @@ fn ordered_roles(guild: &dc_state::Guild, member: &dc_state::members::Member) ->
     roles
 }
 
+fn ordered_roles(guild: &dc_state::Guild, member: &dc_state::members::Member) -> Vec<Id> {
+    ordered_role_ids(guild, &member.roles)
+}
+
 impl Root {
     pub(super) fn profile_role_chips(
         &self,
@@ -58,7 +61,7 @@ impl Root {
         strong: Hsla,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        self.profile_role_chip_list(self.guild?, user, strong, Some(cx))
+        self.profile_role_chip_list(self.guild?, user, strong, None, Some(cx))
     }
 
     pub(super) fn profile_role_chips_for(
@@ -67,7 +70,17 @@ impl Root {
         user: Id,
         strong: Hsla,
     ) -> Option<AnyElement> {
-        self.profile_role_chip_list(guild, user, strong, None)
+        self.profile_role_chip_list(guild, user, strong, None, None)
+    }
+
+    pub(super) fn profile_role_chips_with_palette(
+        &self,
+        guild: Id,
+        user: Id,
+        strong: Hsla,
+        palette: &super::dm_profile::Palette,
+    ) -> Option<AnyElement> {
+        self.profile_role_chip_list(guild, user, strong, Some(palette), None)
     }
 
     fn profile_role_chip_list(
@@ -75,11 +88,22 @@ impl Root {
         guild: Id,
         user: Id,
         strong: Hsla,
+        palette_override: Option<&super::dm_profile::Palette>,
         mut cx: Option<&mut Context<Self>>,
     ) -> Option<AnyElement> {
         let guild = self.stores.guilds.iter().find(|known| known.id == guild)?;
-        let member = self.stores.members.get(guild.id, user)?;
-        let roles = ordered_roles(guild, member);
+        let is_me = self
+            .stores
+            .current_user
+            .as_ref()
+            .is_some_and(|me| me.id == user);
+        let roles = if let Some(member) = self.stores.members.get(guild.id, user) {
+            ordered_roles(guild, member)
+        } else if is_me && !guild.my_roles.is_empty() {
+            ordered_role_ids(guild, &guild.my_roles)
+        } else {
+            return None;
+        };
         let none = roles.is_empty();
         // 403369 passes allowEditing for the profile popout, including a member with no roles.
         let can_add =
@@ -92,7 +116,14 @@ impl Root {
         if none && !can_add {
             return None;
         }
-        let palette = self.profile_palette(user, Some(guild.id), false);
+        let owned_palette;
+        let palette = match palette_override {
+            Some(palette) => palette,
+            None => {
+                owned_palette = self.profile_palette(user, Some(guild.id), false);
+                &owned_palette
+            }
+        };
         let border = palette.token(if palette.themed {
             "--user-profile-border"
         } else {
@@ -122,7 +153,7 @@ impl Root {
                             .mx(px(4.))
                             .size(px(12.))
                             .flex_none()
-                            .rounded_full()
+                            .rounded(px(super::theme_radii().round_or(6.)))
                             .bg(dot_halo)
                             .flex()
                             .items_center()
@@ -135,12 +166,17 @@ impl Root {
                             .mx(px(4.))
                             .size(px(12.))
                             .flex_none()
-                            .rounded_full()
+                            .rounded(px(super::theme_radii().round_or(6.)))
                             .bg(dot_halo)
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(div().size(px(10.)).rounded_full().bg(tint)),
+                            .child(
+                                div()
+                                    .size(px(10.))
+                                    .rounded(px(super::theme_radii().round_or(5.)))
+                                    .bg(tint),
+                            ),
                         // `roleCircle` (`m.R` of 545442): the gradient or solid tint on the 12px circle.
                         (false, Some(colors)) => div().mx(px(4.)).size(px(12.)).flex_none().child(
                             gpui::img(super::role_gradient::circle(&colors, 12, 1.)).size(px(12.)),
@@ -149,7 +185,7 @@ impl Root {
                             .mx(px(4.))
                             .size(px(12.))
                             .flex_none()
-                            .rounded_full()
+                            .rounded(px(super::theme_radii().round_or(6.)))
                             .bg(tint),
                     };
                     let role_icon = self.role_icon_art(guild, id, 12.).or_else(|| {
@@ -189,7 +225,7 @@ impl Root {
                         .pr(px(if removable { 0. } else { 8. }))
                         .border_1()
                         .border_color(border)
-                        .rounded(px(8.))
+                        .rounded(px(super::theme_radii().sm_or(8.)))
                         .flex()
                         .items_center()
                         .when(clickable, |this| {
@@ -490,7 +526,12 @@ impl Root {
                 id,
                 self.guild,
                 &palette,
-                ("popout-status-bubble", 8. + 95., 53. + 43.),
+                (
+                    "popout-status-bubble",
+                    8. + 95.,
+                    53. + 43.,
+                    crate::inline::PROFILE_POPOUT,
+                ),
                 window,
                 cx,
             ))
@@ -562,7 +603,10 @@ impl Root {
                                 .id("popout-display-name")
                                 .cursor_pointer()
                                 .hover(|style| style.underline())
-                                .on_click(cx.listener(move |this, _, window, cx| {
+                                .on_click(cx.listener(move |this, event, window, cx| {
+                                    if this.profile_text_selected(event) {
+                                        return;
+                                    }
                                     this.profile = None;
                                     this.open_full_profile(id, window, cx);
                                 }))
@@ -570,14 +614,20 @@ impl Root {
                                 .line_height(px(24.))
                                 .font_weight(FontWeight(600.))
                                 .text_color(strong)
-                                .child(super::name_styles::probed(
-                                    super::name_styles::name(
-                                        format!("popout-name-{id}"),
-                                        display_name.clone(),
-                                        self.name_styles(&user, self.guild).as_ref(),
-                                        super::name_styles::Display::Animated,
+                                .child(self.profile_selectable(
+                                    (id, crate::inline::PROFILE_POPOUT),
+                                    crate::inline::PROFILE_NAME,
+                                    display_name.clone(),
+                                    super::name_styles::probed(
+                                        super::name_styles::name(
+                                            format!("popout-name-{id}"),
+                                            display_name.clone(),
+                                            self.name_styles(&user, self.guild).as_ref(),
+                                            super::name_styles::Display::Animated,
+                                        ),
+                                        "profile-name-styled",
                                     ),
-                                    "profile-name-styled",
+                                    cx,
                                 )),
                         )
                         // Not in the pinned client: MoreUserTags (`plugin_hooks/more_user_tags.rs`).
@@ -600,11 +650,20 @@ impl Root {
                                 .id("popout-username")
                                 .cursor_pointer()
                                 .hover(|style| style.underline())
-                                .on_click(cx.listener(move |this, _, window, cx| {
+                                .on_click(cx.listener(move |this, event, window, cx| {
+                                    if this.profile_text_selected(event) {
+                                        return;
+                                    }
                                     this.profile = None;
                                     this.open_full_profile(id, window, cx);
                                 }))
-                                .child(shown);
+                                .child(self.profile_selectable(
+                                    (id, crate::inline::PROFILE_POPOUT),
+                                    crate::inline::PROFILE_USERNAME,
+                                    shown.clone(),
+                                    shown,
+                                    cx,
+                                ));
                             // Module 297413: a concealed name carries "Streamer Mode Enabled".
                             if concealed {
                                 self.with_tip(
@@ -630,7 +689,13 @@ impl Root {
                             let target = div()
                                 .id(gpui::SharedString::from(format!("popout-pronouns-{id}")))
                                 .mr(px(2.))
-                                .child(pronouns);
+                                .child(self.profile_selectable(
+                                    (id, crate::inline::PROFILE_POPOUT),
+                                    crate::inline::PROFILE_PRONOUNS,
+                                    pronouns.clone(),
+                                    pronouns,
+                                    cx,
+                                ));
                             this.child(
                                 div()
                                     .mx(px(1.))
@@ -726,6 +791,7 @@ impl Root {
                         hide_personal_info: self.streamer_hides_personal(),
                         view_full_bio_disabled: false,
                         close_popout: true,
+                        surface: Some(crate::inline::PROFILE_POPOUT),
                     },
                     cx,
                 ))
@@ -1172,6 +1238,9 @@ pub(super) struct ClampedBioOpts {
     pub hide_personal_info: bool,
     pub view_full_bio_disabled: bool,
     pub close_popout: bool,
+    /// The profile surface whose bio can be selected (`crate::inline::PROFILE_POPOUT`...); none in the editor's
+    /// preview and the account panel's status popout.
+    pub surface: Option<u32>,
 }
 
 /// `442228.js`: returns `false` when Streamer Mode hides personal info or bio is empty.
@@ -1259,7 +1328,14 @@ impl Root {
                         // `maxBioHeight_BcddaK` once the box was found taller than 57.75px.
                         .when(truncated, |this| this.max_h(px(BIO_MAX_HEIGHT)))
                         .overflow_hidden()
-                        .child(self.bio_clamped(bio, strong, BIO_CLAMP_LINES, cut, cx))
+                        .child(self.bio_clamped(
+                            bio,
+                            strong,
+                            BIO_CLAMP_LINES,
+                            cut,
+                            opts.surface.map(|surface| (user, surface)),
+                            cx,
+                        ))
                         .on_children_prepainted(move |bounds, _, cx| {
                             let Some(height) =
                                 bounds.first().map(|bounds| f32::from(bounds.size.height))
@@ -1316,6 +1392,7 @@ impl Root {
                 hide_personal_info: self.streamer_hides_personal(),
                 view_full_bio_disabled: false,
                 close_popout: false,
+                surface: Some(crate::inline::PROFILE_DM),
             },
             cx,
         )

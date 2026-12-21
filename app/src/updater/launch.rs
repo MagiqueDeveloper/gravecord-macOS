@@ -280,6 +280,7 @@ pub(super) fn verify_staged(
             sha256,
             prerelease: record.prerelease,
             appimage: None,
+            body: None,
         },
         path,
     })

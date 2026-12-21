@@ -6,18 +6,49 @@
 use super::{FETCH_PREFIX, text};
 use crate::ui::tooltip::{Side, Tip};
 use crate::ui::{Root, color, icon};
-use gpui::{AnyElement, Context, Div, IntoElement, SharedString, Window, div, prelude::*, px, rgba};
+use gpui::{
+    AnyElement, Context, Div, IntoElement, SharedString, Window, div, prelude::*, px, rgba,
+};
 use serde_json::Value;
 
-pub(super) const NITRO_TIER_2_SKU: &str = "521847234246082599";
+pub(super) use crate::ui::shop::data::NITRO_TIER_2_SKU;
 
-/// Whether the suggestions header shows a dismiss (`×`) button (module 927071: shown once >= 3 items are hearted).
+/// Whether the suggestions header shows a dismiss (`×`) button (module 957383 `us`: shown once >= 3 items are hearted).
 pub(super) fn shows_suggestions_dismiss(hearted_count: usize, dismissed: bool) -> bool {
     hearted_count >= 3 && !dismissed
 }
 
+/// Whether the wishlist fetch failed without any loaded wishlist state (module 957383 `uv`: `null != h` returns null).
+pub(super) fn wishlist_fetch_failed(
+    wishlist_body: Option<&Value>,
+    has_cached_wishlist: bool,
+) -> bool {
+    !has_cached_wishlist && wishlist_body.is_some_and(|body| body["fetch_failed"] == true)
+}
+
+/// Whether the suggestions panel can render (module 957383 `us` + `ua`, module 802494 `F`, module 634110 `m`):
+/// both the wishlist fetch (or absence of a wishlist id on the profile) and `/wishlist/gift-recommendations` must have
+/// succeeded (`"success" === o` gates both recommendations and the Nitro takeover tile).
+pub(super) fn suggestions_ready(
+    profile_body: Option<&Value>,
+    wishlist_body: Option<&Value>,
+    gifts_body: Option<&Value>,
+    has_loaded_wishlist: bool,
+) -> bool {
+    let gifts_ok =
+        gifts_body.is_some_and(|body| body["skus"].is_array() && body["fetch_failed"] != true);
+    if !gifts_ok {
+        return false;
+    }
+    has_loaded_wishlist
+        || wishlist_body.is_some_and(|body| body["fetch_failed"] != true)
+        || profile_body.is_some_and(|body| {
+            body["fetch_failed"] != true && crate::ui::shop::data::wishlist_ids(body).is_empty()
+        })
+}
+
 /// `USER_WISHLIST_RECOMMENDATIONS` with the application ids the tab passes: the collectibles shop's own application
-/// (`FYj` of module 652215) and this user.
+/// (`FYj` of module 652215) and this user (module 808247 `fetchWishlistRecommendations`).
 pub(super) fn gifts_route(user: u64) -> String {
     format!(
         "/wishlist/gift-recommendations?application_ids=1096190356233670716&user_ids={user}&max_recommendations=15&localize=true"
@@ -26,43 +57,85 @@ pub(super) fn gifts_route(user: u64) -> String {
 
 /// The skus of a wishlist answer, in the order the server listed them.
 pub(super) fn wishlist_skus(body: &Value) -> Vec<String> {
+    if body["fetch_failed"] == true {
+        return Vec::new();
+    }
     body["wishlist_items"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|item| item["sku"]["id"].as_str().map(str::to_owned))
+        .filter_map(|item| {
+            item["sku"]["id"]
+                .as_str()
+                .or_else(|| item["sku_id"].as_str())
+                .map(str::to_owned)
+        })
         .collect()
 }
 
-/// The skus of the recommendations answer.
+/// The renderable skus of the recommendations answer (module 957383 `d9`: Collectibles, Social Layer Game Item, or
+/// Premium; unsupported product lines render null).
 pub(super) fn gift_skus(body: &Value) -> Vec<String> {
+    if body["fetch_failed"] == true {
+        return Vec::new();
+    }
     body["skus"]
         .as_array()
         .into_iter()
         .flatten()
+        .filter(|sku| {
+            sku["product_line"]
+                .as_i64()
+                .is_none_or(|line| matches!(line, 1 | 7 | 14))
+        })
         .filter_map(|sku| sku["id"].as_str().map(str::to_owned))
         .collect()
 }
 
 /// The grid's skus: the Nitro takeover (an empty sku) first, then the recommendations that are not hearted, at most
-/// eight in all.
+/// eight in all (module 957383 `ua`: `maxWishlistItemsToShow: 8`).
 pub(super) fn suggested(gifts: &[String], hearted: &[String], takeover: bool) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     if takeover {
         out.push(String::new());
     }
-    out.extend(gifts.iter().filter(|sku| !hearted.contains(sku)).cloned());
+    out.extend(
+        gifts
+            .iter()
+            .filter(|sku| !hearted.contains(sku) && (!takeover || sku.as_str() != NITRO_TIER_2_SKU))
+            .cloned(),
+    );
     out.truncate(8);
     out
 }
 
 impl Root {
+    /// Hydrates embedded SKUs and profile effects from `/wishlist/gift-recommendations` (module 808247
+    /// `fetchWishlistRecommendations`), then asks `/storefront/products/skus` only for any stubs still missing.
+    fn hydrate_wishlist_gifts(&mut self, body: &Value) {
+        if body["fetch_failed"] == true {
+            return;
+        }
+        self.shop_seed_effects(body);
+        for product in crate::ui::shop::data::parse_recommendation_products(body) {
+            self.shop
+                .products
+                .entry(product.sku_id.clone())
+                .or_insert(product);
+        }
+        let skus = gift_skus(body);
+        self.editor_wishlist_need(&skus);
+    }
+
     /// The answers of the wishlist reads: the products to load.
     pub(super) fn profile_editor_wishlist_fetched(&mut self, what: &str) {
         let key = format!("{FETCH_PREFIX}{what}");
         let Some(body) = self.fetched.get(&key).cloned() else {
             return;
         };
+        if body["fetch_failed"] == true {
+            return;
+        }
         match what {
             "wishlistprofile" => {
                 if let Some(id) = crate::ui::shop::data::wishlist_ids(&body)
@@ -79,13 +152,16 @@ impl Root {
                 self.shop_take_wishlist(&body);
                 self.editor_wishlist_need(&wishlist_skus(&body));
             }
-            "gifts" => self.editor_wishlist_need(&gift_skus(&body)),
+            "gifts" => self.hydrate_wishlist_gifts(&body),
             _ => {}
         }
     }
 
     fn editor_wishlist_hearted(&self) -> Vec<String> {
-        if !self.shop.wishlist_order.is_empty() || !self.shop.wishlist.is_empty() {
+        if self.shop.wishlist_id.is_some()
+            || !self.shop.wishlist_order.is_empty()
+            || !self.shop.wishlist.is_empty()
+        {
             let mut ordered: Vec<String> = self
                 .shop
                 .wishlist_order
@@ -229,7 +305,8 @@ impl Root {
         } else {
             self.editor_wishlist_preview(sku, 90., window, cx)
         };
-        let group_name = SharedString::from(format!("profile-editor-wishlist-suggest-{target_sku}"));
+        let group_name =
+            SharedString::from(format!("profile-editor-wishlist-suggest-{target_sku}"));
         let heart = self.wishlist_heart_overlay(
             "pe-wl-s",
             group_name.clone(),
@@ -265,18 +342,34 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        let has_loaded_wishlist = self.shop.wishlist_id.is_some()
+            || !self.shop.wishlist_order.is_empty()
+            || !self.shop.wishlist.is_empty();
+        let profile_body = self.fetched.get(&format!("{FETCH_PREFIX}wishlistprofile"));
+        let wishlist_body = self.fetched.get(&format!("{FETCH_PREFIX}wishlist"));
+        if wishlist_fetch_failed(wishlist_body, has_loaded_wishlist) {
+            return div();
+        }
+        let gifts_body = self.fetched.get(&format!("{FETCH_PREFIX}gifts"));
+        let ready = suggestions_ready(profile_body, wishlist_body, gifts_body, has_loaded_wishlist);
         let hearted = self.editor_wishlist_hearted();
-        let gifts = self
-            .fetched
-            .get(&format!("{FETCH_PREFIX}gifts"))
+        let gifts: Vec<_> = gifts_body
             .map(gift_skus)
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|sku| self.shop.products.contains_key(sku) || self.shop_product(sku).is_some())
+            .collect();
         let dismissed = self
             .profile_editor
             .as_ref()
             .is_some_and(|open| open.wishlist_suggestions_dismissed);
-        let takeover = !hearted.iter().any(|sku| sku == NITRO_TIER_2_SKU);
-        let items = suggested(&gifts, &hearted, takeover);
+        // Module 957383 `ua`: `u = "success" === o && !d.has(lf.pe.TIER_2)` (no Nitro subscription check).
+        let takeover = ready && !hearted.iter().any(|sku| sku == NITRO_TIER_2_SKU);
+        let items = if ready {
+            suggested(&gifts, &hearted, takeover)
+        } else {
+            Vec::new()
+        };
 
         let mut hearted_rows: Vec<Vec<gpui::Stateful<Div>>> = Vec::new();
         for sku in &hearted {
@@ -442,7 +535,10 @@ mod tests {
         ];
         let hearted = vec!["sku2".to_owned(), NITRO_TIER_2_SKU.to_owned()];
         // Already hearted Nitro SKU disables the empty-SKU takeover tile; hearted gifts are omitted.
-        assert_eq!(suggested(&gifts, &hearted, false), vec!["sku1", "sku3", "sku4"]);
+        assert_eq!(
+            suggested(&gifts, &hearted, false),
+            vec!["sku1", "sku3", "sku4"]
+        );
         assert_eq!(
             suggested(&gifts, &["sku2".to_owned()], true),
             vec!["", "sku1", "sku3", "sku4"]
@@ -455,5 +551,41 @@ mod tests {
         assert_eq!(dc_intl::t!("1YLUuN"), "Add Nitro to your Wishlist");
         assert_eq!(dc_intl::t!("Hcgz2S"), "Add to your Wishlist");
         assert_eq!(dc_intl::t!("19b82d"), "Remove from your Wishlist");
+    }
+
+    #[test]
+    fn wishlist_uses_embedded_products_and_waits_for_recommendations() {
+        let profile = serde_json::json!({});
+        let failed = serde_json::json!({"fetch_failed":true});
+        let gifts = serde_json::json!({"skus":[
+            {"id":"50","product_line":7,"tenant_metadata":{"collectibles":{
+                "type":0,"item":{"type":0,"asset":"a_test"}
+            }}},
+            {"id":"51"},
+            {"id":"52","product_line":14,"application_id":"111",
+                "tenant_metadata":{"social_layer":{"card_image_asset_id":"123"}}}
+        ]});
+        assert!(!suggestions_ready(Some(&profile), None, None, false));
+        assert!(!suggestions_ready(
+            Some(&profile),
+            None,
+            Some(&failed),
+            false
+        ));
+        assert!(suggestions_ready(Some(&profile), None, Some(&gifts), false));
+        assert_eq!(gift_skus(&gifts), ["50", "51", "52"]);
+        let products = crate::ui::shop::data::parse_recommendation_products(&gifts);
+        assert_eq!(products.len(), 2);
+        assert_eq!(products[0].items[0].sku_id, "50");
+        assert_eq!(products[1].sku_id, "52");
+        assert!(
+            products[1]
+                .fg_static
+                .as_deref()
+                .unwrap()
+                .contains("/111/store/123.")
+        );
+        let nitro = NITRO_TIER_2_SKU.to_owned();
+        assert_eq!(suggested(&[nitro, "50".to_owned()], &[], true), ["", "50"]);
     }
 }

@@ -1,6 +1,5 @@
 //! Browser chat sidebar: 624186, 108926, 812771 and 964404.
 use crate::{
-    net::Request,
     parity::Parity,
     ui::{
         Root, color, icon,
@@ -58,7 +57,7 @@ impl Root {
         self.notify_open = false;
         self.notify_submenu = None;
         self.subscribe_selected_channel(guild, channel);
-        let _ = self.requests.send(Request::LoadMessages { channel });
+        self.load_newest_page(channel);
         self.rebuild_rows();
         self.request_images();
         cx.notify();
@@ -293,5 +292,30 @@ mod tests {
         assert_eq!(resized_width((796., 480.), 766.), 510.);
         assert_eq!(resized_width((796., 480.), 0.), 600.);
         assert_eq!(resized_width((796., 480.), 1200.), 450.);
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod first_page_tests {
+    use crate::ui::jump::FIRST_PAGE_WAIT;
+    use crate::ui::jump::first_page_tests::{CHAT, GUILD, passes, root, with_window};
+
+    #[test]
+    fn a_previewed_channel_whose_first_page_never_comes_ends_in_the_error_state() {
+        with_window(|cx| {
+            let (root, _queue, cx) = root(cx);
+            root.update(cx, |root, cx| {
+                root.guild = Some(GUILD);
+                root.channel_browser_open = true;
+                root.open_browser_preview(CHAT, cx);
+            });
+            cx.run_until_parked();
+            passes(cx, FIRST_PAGE_WAIT);
+            root.update(cx, |root, cx| {
+                assert!(!root.first_page_pending(CHAT));
+                assert!(root.stores.window(CHAT).error);
+                assert!(root.messages_load_error(cx).is_some(), "no Try again");
+            });
+        });
     }
 }

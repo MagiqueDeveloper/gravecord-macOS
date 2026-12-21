@@ -390,6 +390,7 @@ impl Root {
                     .children(shown_frame.map(|frame| {
                         img(frame)
                             .size_full()
+                            .rounded(px(8.))
                             .object_fit(ObjectFit::Fill)
                             .into_any_element()
                     }))
@@ -1064,6 +1065,7 @@ impl Root {
                             .children(thumbnail.map(|thumbnail| {
                                 img(thumbnail)
                                     .size_full()
+                                    .rounded(px(4.))
                                     .object_fit(ObjectFit::Cover)
                                     .into_any_element()
                             })),

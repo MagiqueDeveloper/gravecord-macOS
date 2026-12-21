@@ -207,10 +207,7 @@ impl Editor {
     }
 
     fn audio_engine() -> &'static dc_voice::voice_player::Engine {
-        if crate::storage::is_capture_run() || cfg!(test) {
-            dc_voice::voice_player::set_silent(true);
-        }
-        dc_voice::voice_player::engine()
+        crate::sounds::voice_player()
     }
 
     fn audio_key(&self) -> String {

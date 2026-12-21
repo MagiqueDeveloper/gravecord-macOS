@@ -1010,6 +1010,7 @@ impl Root {
             }
             div()
                 .id("cmd-perms-picker-backdrop")
+                .occlude()
                 .absolute()
                 .inset_0()
                 .bg(rgba(0x00000099))
@@ -1026,6 +1027,8 @@ impl Root {
                 .child(
                     div()
                         .id("cmd-perms-picker-modal")
+                        .debug_selector(|| "cmd-perms-picker-modal".to_owned())
+                        .occlude()
                         .aria_label(dc_intl::t("N+InBa"))
                         .w(px(480.))
                         .max_h(px(520.))
@@ -1098,6 +1101,7 @@ impl Root {
                                 .child(
                                     div()
                                         .id("cmd-perms-picker-cancel")
+                                        .debug_selector(|| "cmd-perms-picker-cancel".to_owned())
                                         .h(px(36.))
                                         .px(px(16.))
                                         .rounded(px(8.))
@@ -1180,6 +1184,7 @@ impl Root {
         let lockout_overlay = modal.lockout_alert.as_ref().map(|reason| {
             div()
                 .id("cmd-perms-lockout-backdrop")
+                .occlude()
                 .absolute()
                 .inset_0()
                 .bg(rgba(0x00000099))
@@ -1189,6 +1194,7 @@ impl Root {
                 .child(
                     div()
                         .id("cmd-perms-lockout-modal")
+                        .occlude()
                         .w(px(420.))
                         .p(px(20.))
                         .rounded(px(12.))
@@ -1293,6 +1299,7 @@ impl Root {
         Some(
             div()
                 .id("cmd-perms-backdrop")
+                .occlude()
                 .track_focus(&modal.focus)
                 .absolute()
                 .inset_0()
@@ -1304,6 +1311,8 @@ impl Root {
                 .child(
                     div()
                         .id("cmd-perms-modal")
+                        .debug_selector(|| "cmd-perms-modal".to_owned())
+                        .occlude()
                         .aria_label(SharedString::from(dc_intl::t("N+InBa")))
                         .relative()
                         .w(px(600.))
@@ -1506,6 +1515,7 @@ impl Root {
                                 .child(
                                     div()
                                         .id("cmd-perms-cancel")
+                                        .debug_selector(|| "cmd-perms-cancel".to_owned())
                                         .h(px(36.))
                                         .px(px(16.))
                                         .rounded(px(8.))
@@ -1563,6 +1573,10 @@ impl Root {
         )
     }
 }
+
+#[cfg(all(test, feature = "capture"))]
+#[path = "command_permissions/window_tests.rs"]
+mod window_tests;
 
 #[cfg(test)]
 mod tests {

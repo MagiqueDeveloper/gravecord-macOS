@@ -537,7 +537,7 @@ fn custom_slider(
                         .size(px(16.))
                         .rounded_full()
                         .border_1()
-                        .border_color(color("--border-normal"))
+                        .border_color(color(super::client_theme::slider_grabber_border_token()))
                         .shadow(vec![shadow(0.14, 1., 4., false)])
                         .bg(rgba(0xffffffff)),
                 ),

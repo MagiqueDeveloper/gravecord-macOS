@@ -156,9 +156,10 @@ pub(crate) fn crop_dimensions(
             let w = width.min(MAX_WIDTH);
             Size::new(w, (9. / 16. * w).min(bound_height))
         }
+        // `height: .4 * c`, with no cap at the picture's height, unlike the server banner.
         UploadType::ScheduledEventImage => {
             let w = width.min(MAX_WIDTH);
-            Size::new(w, (w / SCHEDULED_EVENT_RATIO).min(bound_height))
+            Size::new(w, 0.4 * w)
         }
         UploadType::HomeHeader => {
             let w = width.min(MAX_WIDTH);
@@ -511,6 +512,49 @@ mod tests {
         assert_eq!(editor.crop, Size::new(432., 108.));
         assert_eq!(editor.bounds.top, 54.);
         assert_eq!(editor.bounds.right, 0.);
+    }
+
+    #[test]
+    fn the_event_cover_is_two_and_a_half_to_one() {
+        assert_eq!(
+            max_dimensions(UploadType::ScheduledEventImage),
+            Size::new(2400., 960.)
+        );
+        // 1600 x 1000 at 350 high is 560 x 350, narrowed to 432 x 270 (under 2.5:1); the frame is 432 x 172.8.
+        let editor = Editor::new(
+            UploadType::ScheduledEventImage,
+            Size::new(1600., 1000.),
+            350.,
+        );
+        assert_eq!(editor.image, Size::new(432., 270.));
+        assert!(close(editor.crop.width, 432.));
+        assert!(close(editor.crop.height, 172.8));
+        assert!(close(editor.bounds.top, 48.6));
+        let draw = editor.draw();
+        assert!(close(draw.source_width, 1600.));
+        assert!(close(draw.source_height, 640.));
+        // A larger picture is handed on at 2400 x 960 at most.
+        let wide = Editor::new(
+            UploadType::ScheduledEventImage,
+            Size::new(6000., 2400.),
+            350.,
+        );
+        let draw = wide.draw();
+        assert_eq!((draw.canvas_width, draw.canvas_height), (2400, 960));
+        // A tall, narrow picture turned on its side is drawn 1728 x 172.8: the frame is 432 x 172.8 again, not cut
+        // to the 35px the picture was wide before the turn.
+        let mut tall = Editor::new(
+            UploadType::ScheduledEventImage,
+            Size::new(100., 1000.),
+            350.,
+        );
+        assert!(close(tall.crop.width, 35.));
+        assert!(close(tall.crop.height, 14.));
+        tall.rotate();
+        assert!(close(tall.image.width, 1728.));
+        assert!(close(tall.image.height, 172.8));
+        assert!(close(tall.crop.width, 432.));
+        assert!(close(tall.crop.height, 172.8));
     }
 
     #[test]

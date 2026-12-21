@@ -193,6 +193,28 @@ fn platform_info_kept(target: &str) -> bool {
     target.starts_with("gpui_windows")
 }
 
+/// Flushes and syncs open log files to disk.
+pub fn flush() {
+    if WRITING.with(|writing| writing.get()) {
+        return;
+    }
+    if let Ok(mut sinks) = SINKS.lock() {
+        let Sinks {
+            command_line,
+            debug,
+            tester,
+        } = &mut *sinks;
+        for file in [command_line, debug].into_iter().flatten() {
+            let _ = file.flush();
+            let _ = file.sync_data();
+        }
+        if let Some(sink) = tester {
+            let _ = sink.file.flush();
+            let _ = sink.file.sync_data();
+        }
+    }
+}
+
 impl log::Log for PlatformLog {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
         metadata.level() <= log::Level::Warn
@@ -239,7 +261,9 @@ impl log::Log for PlatformLog {
         }
     }
 
-    fn flush(&self) {}
+    fn flush(&self) {
+        flush();
+    }
 }
 
 /// `text` with every run of 15 or more digits (a Discord id) written as `<id>`.
@@ -466,5 +490,20 @@ mod tests {
         assert_eq!(limit.allow("events.rs:20", start + SITE_EVERY / 2), Some(0));
         assert_eq!(limit.allow("window.rs:10", start + SITE_EVERY), Some(2));
         assert_eq!(limit.allow("window.rs:10", start + SITE_EVERY), None);
+    }
+
+    #[test]
+    fn platform_log_flush_syncs_open_file() {
+        use log::Log;
+        let folder = std::env::temp_dir().join(format!("gc-log-flush-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let path = start_file(&folder).expect("log file must open");
+        let mut writer = Writer;
+        writer.write_all(b"INFO gravecord::platform: end-session test\n").unwrap();
+        PLATFORM_LOG.flush();
+        stop_file();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("end-session test"), "{written}");
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }

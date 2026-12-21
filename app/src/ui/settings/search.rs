@@ -63,6 +63,37 @@ const CLIPS_TITLES: &[&str] = &[
     "Storage Location",
 ];
 
+/// The Gravecord page and its nested Report a Bug page are drawn by hand, so their search terms live here.
+const GRAVECORD_TITLES: &[&str] = &[
+    "Gravecord",
+    "Updates",
+    "Check for Updates",
+    "Restart to Update",
+    "Update channel",
+    "Stable",
+    "Nightly",
+    "New in this version",
+    "All releases",
+    "Memory in use",
+    "Memory",
+    "Report a Bug",
+    "App logs",
+    "Crash log",
+    "Voice logs",
+    "Keep a log file",
+    "Logs",
+    "Gravecord server",
+];
+
+/// The Plugins page and its nested Backup & Restore page are drawn by hand, so their search terms live here.
+const PLUGINS_TITLES: &[&str] = &[
+    "Plugins",
+    "Enable plugins",
+    "Backup & Restore",
+    "Import",
+    "Export",
+];
+
 fn terms_of(key: &str) -> &'static [&'static str] {
     TERMS
         .iter()
@@ -115,6 +146,12 @@ pub(super) fn page_matches(page: Page, label: &str, query: &str) -> bool {
     if page == Page::Clips {
         return matches_any(query, CLIPS_TITLES);
     }
+    if page == Page::Gravecord {
+        return matches_any(query, GRAVECORD_TITLES);
+    }
+    if page == Page::Plugins {
+        return matches_any(query, PLUGINS_TITLES);
+    }
     pages::nodes(page)
         .iter()
         .any(|node| node_matches(node, query))
@@ -157,13 +194,16 @@ impl crate::ui::Root {
             .unwrap_or_default()
     }
 
-    /// Escape clears the field before it closes Settings.
+    /// Escape clears the search field, then exits a nested subpage, before it closes Settings.
     pub(in crate::ui) fn settings_escape(&mut self, cx: &mut gpui::Context<Self>) {
         let typed = self.settings_query(cx);
         match self.settings_extra.search.clone() {
             Some(editor) if !typed.is_empty() => {
                 editor.update(cx, |editor, _| editor.set_text(""));
                 cx.notify();
+            }
+            _ if self.settings_extra.subpage.is_some() => {
+                self.settings_subpage_back(cx);
             }
             _ => self.close_settings(cx),
         }
@@ -223,7 +263,7 @@ mod tests {
         ));
         assert!(page_matches(Page::Clips, "Clips", "without streaming"));
         assert!(!page_matches(
-            Page::Mods,
+            Page::Gravecord,
             "Gravecord",
             "record clips without streaming"
         ));
@@ -233,6 +273,22 @@ mod tests {
     fn record_my_microphone_finds_clips_page() {
         assert!(page_matches(Page::Clips, "Clips", "record my microphone"));
         assert!(page_matches(Page::Clips, "Clips", "microphone"));
-        assert!(!page_matches(Page::Mods, "Gravecord", "record my microphone"));
+        assert!(!page_matches(Page::Gravecord, "Gravecord", "record my microphone"));
+    }
+
+    #[test]
+    fn gravecord_and_plugins_search_finds_moved_pages() {
+        for query in ["updates", "report a bug", "nightly", "logs", "memory"] {
+            assert!(
+                page_matches(Page::Gravecord, "Gravecord", query),
+                "expected Gravecord to match {query:?}"
+            );
+        }
+        assert!(page_matches(Page::Plugins, "Plugins", "backup & restore"));
+        assert!(!page_matches(
+            Page::Gravecord,
+            "Gravecord",
+            "backup & restore"
+        ));
     }
 }

@@ -601,7 +601,7 @@ impl Root {
             })
             .children(
                 icon.filter(|_| guild.icon.is_some())
-                    .map(|picture| img(picture).size(px(32.))),
+                    .map(|picture| img(picture).size(px(32.)).rounded(px(10.))),
             )
             .when(clickable, |this| {
                 this.cursor_pointer()

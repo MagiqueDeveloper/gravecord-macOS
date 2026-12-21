@@ -5,7 +5,7 @@
 #![allow(unsafe_code)]
 
 use super::format::PixelFormat;
-use super::frame::{CaptureFormat, convert_to_rgba};
+use super::frame::{CaptureFormat, FrameSizing, convert_to_rgba_sized, fit_box};
 use super::{CameraDevice, NOT_FOUND, Target};
 use crate::{Error, Result};
 use std::fs::{File, OpenOptions};
@@ -419,19 +419,19 @@ fn open(stop: &AtomicBool, path: Option<&str>, target: Target) -> Result<Option<
     }))
 }
 
-/// Streams `path` (or the first camera that opens) until `stop`, handing each picture to `emit` as RGBA at the
-/// target's size.
+/// Streams `path` (or the first camera that opens) until `stop`, handing each picture to `emit` as RGBA sized
+/// according to `sizing`.
 pub(super) fn run(
     stop: &AtomicBool,
     path: Option<&str>,
     target: Target,
-    opened: &mut dyn FnMut(),
-    emit: &mut dyn FnMut(Vec<u8>) -> Result<()>,
+    sizing: FrameSizing,
+    opened: &mut dyn FnMut(u32, u32),
+    emit: &mut dyn FnMut(u32, u32, Vec<u8>) -> Result<()>,
 ) -> Result<()> {
     let Some(capture) = open(stop, path, target)? else {
         return Ok(());
     };
-    opened();
     let format = CaptureFormat {
         pixel: if capture.pixels.format == YUYV {
             PixelFormat::Yuy2
@@ -446,6 +446,14 @@ pub(super) fn run(
             0
         },
     };
+    let (opened_w, opened_h) = match sizing {
+        FrameSizing::Letterbox => (target.width, target.height),
+        FrameSizing::FitNative => {
+            fit_box(format.width, format.height, target.width, target.height)
+                .unwrap_or((target.width, target.height))
+        }
+    };
+    opened(opened_w as u32, opened_h as u32);
     let mut last_frame = Instant::now();
     while !stop.load(Ordering::Acquire) {
         if last_frame.elapsed() >= Duration::from_secs(5) {
@@ -467,7 +475,7 @@ pub(super) fn run(
             return Err(Error::failed("Polling the camera failed"));
         }
         if poll.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-            return Err(Error::failed("The camera was disconnected"));
+            return Err(Error::DeviceDisconnected("The camera was disconnected".into()));
         }
         if ready == 0 || stop.load(Ordering::Acquire) {
             continue;
@@ -479,6 +487,9 @@ pub(super) fn run(
                 io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
             ) {
                 continue;
+            }
+            if reason.raw_os_error() == Some(libc::ENODEV) {
+                return Err(Error::DeviceDisconnected("The camera was disconnected".into()));
             }
             return Err(Error::failed("A camera picture could not be read"));
         }
@@ -492,16 +503,21 @@ pub(super) fn run(
             // SAFETY: DQBUF gives this process the buffer until QBUF; the length was checked against the mapping and
             // the conversion finishes before it is queued again.
             let bytes = unsafe { std::slice::from_raw_parts(mapping.address.cast::<u8>(), used) };
-            convert_to_rgba(bytes, 0, format, target.width, target.height).ok()
+            convert_to_rgba_sized(bytes, 0, format, target.width, target.height, sizing).ok()
         } else {
             None
         };
-        control(&capture.file, QBUF, &mut buffer)
-            .map_err(|_| Error::failed("A camera buffer could not be queued again"))?;
-        if let Some(rgba) = picture {
+        control(&capture.file, QBUF, &mut buffer).map_err(|reason| {
+            if reason.raw_os_error() == Some(libc::ENODEV) {
+                Error::DeviceDisconnected("The camera was disconnected".into())
+            } else {
+                Error::failed("A camera buffer could not be queued again")
+            }
+        })?;
+        if let Some((out_w, out_h, rgba)) = picture {
             last_frame = Instant::now();
             if !stop.load(Ordering::Acquire) {
-                emit(rgba)?;
+                emit(out_w as u32, out_h as u32, rgba)?;
             }
         }
     }

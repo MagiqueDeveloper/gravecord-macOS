@@ -449,7 +449,7 @@ impl Root {
                 }
                 code
             }
-            None => crate::intl::startup_locale(),
+            None => crate::intl::initial_locale(),
         }
     }
 

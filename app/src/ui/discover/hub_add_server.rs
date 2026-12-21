@@ -250,7 +250,13 @@ impl Root {
             .flex()
             .items_center()
             .justify_center()
-            .when_some(pic, |b, picture| b.child(img(picture).size(px(size))))
+            .when_some(pic, |b, picture| {
+                b.child(
+                    img(picture)
+                        .size(px(size))
+                        .rounded(px((size * 0.3).round())),
+                )
+            })
             .when(
                 !self.images.contains_key(&format!("guild:{}", entry.id)),
                 |b| {

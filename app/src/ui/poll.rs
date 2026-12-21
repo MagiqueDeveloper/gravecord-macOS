@@ -420,7 +420,7 @@ impl Root {
                 .py(px(8.))
                 .border_1()
                 .border_color(color("--border-subtle"))
-                .rounded(px(8.))
+                .rounded(px(super::theme_radii().sm_or(8.)))
                 .bg(color("--background-surface-high"))
                 .child(div().flex_1().overflow_hidden().child(description))
                 .children(target.map(|(channel, poll)| {
@@ -588,7 +588,7 @@ impl Root {
                 .mb(px(4.))
                 .p(px(16.))
                 .overflow_hidden()
-                .rounded(px(8.))
+                .rounded(px(super::theme_radii().sm_or(8.)))
                 .border_1()
                 .border_color(color("--border-subtle"))
                 .bg(color("--background-surface-high"))

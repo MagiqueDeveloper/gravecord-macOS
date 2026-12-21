@@ -405,6 +405,7 @@ impl Root {
                                                     Some(art) => img(art)
                                                         .max_w_full()
                                                         .max_h(px(160.))
+                                                        .rounded(px(7.))
                                                         .into_any_element(),
                                                     None => icon("eye_slash", 32., "--text-muted")
                                                         .into_any_element(),

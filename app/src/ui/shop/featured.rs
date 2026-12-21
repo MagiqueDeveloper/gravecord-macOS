@@ -558,6 +558,7 @@ impl Root {
                     .absolute()
                     .inset_0()
                     .size_full()
+                    .rounded(px(16. - border))
                     .object_fit(ObjectFit::Cover)
             }));
         // `gradient_YuplL1` over the picture: `linear-gradient(${gradientAngle}deg, ${gradientColors})`, which CSS

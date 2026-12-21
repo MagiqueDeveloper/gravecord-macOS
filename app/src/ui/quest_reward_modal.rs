@@ -1121,6 +1121,7 @@ impl Root {
                                                     .child(match tile_img {
                                                         Some(image) => gpui::img(image)
                                                             .size_full()
+                                                            .rounded(px(11.))
                                                             .object_fit(gpui::ObjectFit::Cover)
                                                             .into_any_element(),
                                                         None => icon("gift", 48., "--white")

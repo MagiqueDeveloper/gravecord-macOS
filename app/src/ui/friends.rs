@@ -28,6 +28,7 @@ const LISTEN_INVITE_PREFIX: &str = "listen-invite:";
 enum DmMessage {
     Text(String),
     Listen(ListenInvite),
+    VoiceInvite { user: Id, content: String },
 }
 
 struct ListenInvite {
@@ -68,6 +69,9 @@ pub(super) struct PendingDm {
 enum DmRoute {
     Chat,
     Call { video: bool },
+    /// The overlay's Chat widget (`D$` with a `DM_USER` target, module 145567), for a click on the Now Playing
+    /// notification `notice`, which ends once the DM is open or could not be had.
+    OverlayChat { notice: u64 },
 }
 
 impl PendingDm {
@@ -419,6 +423,11 @@ impl Root {
                     match message {
                         DmMessage::Text(content) => self.start_local_text(channel, content),
                         DmMessage::Listen(invite) => self.post_listen_invite(channel, invite, cx),
+                        DmMessage::VoiceInvite { user, content } => {
+                            if !self.send_voice_invite_dm_in_channel(user, channel, content) {
+                                self.voice_invite_send_failed(user);
+                            }
+                        }
                     }
                 }
                 if let Some(route) = pending.main {
@@ -427,8 +436,23 @@ impl Root {
                 if let Some(as_popout) = pending.sidebar_popout {
                     self.open_sidebar_dm(channel, as_popout, cx);
                 }
-            } else if !pending.messages.is_empty() {
-                self.put_critical_toast(dc_intl::t("jo5Vbl").to_owned(), cx);
+            } else {
+                // `D$` (module 145567) gives null for a DM it could not get, and the overlay click goes on.
+                if let Some(DmRoute::OverlayChat { notice }) = pending.main {
+                    self.overlay_dm_click_done(notice, cx);
+                }
+                if !pending.messages.is_empty() {
+                    let mut had_other = false;
+                    for message in pending.messages {
+                        match message {
+                            DmMessage::VoiceInvite { user, .. } => self.voice_invite_send_failed(user),
+                            DmMessage::Text(_) | DmMessage::Listen(_) => had_other = true,
+                        }
+                    }
+                    if had_other {
+                        self.put_critical_toast(dc_intl::t("jo5Vbl").to_owned(), cx);
+                    }
+                }
             }
             cx.notify();
             return true;
@@ -480,6 +504,18 @@ impl Root {
     /// The DM with `user`, opened; created first when there is none.
     pub(super) fn open_dm_with(&mut self, user: Id, cx: &mut Context<Self>) {
         self.open_person_dm(user, DmRoute::Chat, cx);
+    }
+
+    /// The DM with `user` in the overlay's Chat widget (`D$` with a `DM_USER` target, module 145567), created first
+    /// when there is none, for a click on the Now Playing notification `notice`. The click ends when the DM is open
+    /// or could not be had (`D$` gives null then; module 847181 awaits it either way). This account has no DM with
+    /// itself: nothing opens.
+    pub(super) fn open_dm_in_overlay_chat(&mut self, user: Id, notice: u64, cx: &mut Context<Self>) {
+        if self.stores.current_user.as_ref().is_some_and(|me| me.id == user) {
+            self.overlay_dm_click_done(notice, cx);
+            return;
+        }
+        self.open_person_dm(user, DmRoute::OverlayChat { notice }, cx);
     }
 
     /// A route change only cancels the jump or the call. Text the user
@@ -560,6 +596,21 @@ impl Root {
         }
     }
 
+    /// Sends a voice invite link (`778768` / `774300`) to `user`'s DM, creating the DM first if needed.
+    /// Tracks delivery via `sending_nonces` so the row shows "Sent" only once the DM goes out.
+    pub(super) fn send_voice_invite_dm(&mut self, user: Id, content: String) -> bool {
+        if self.pending_dm_index(user).is_none()
+            && let Some(channel) = self.dm_channel_for_user(user)
+        {
+            return self.send_voice_invite_dm_in_channel(user, channel, content);
+        }
+        if let Some(pending) = self.request_person_dm(user) {
+            pending.messages.push(DmMessage::VoiceInvite { user, content });
+            return true;
+        }
+        false
+    }
+
     pub(super) fn send_listen_invite(
         &mut self,
         user: Id,
@@ -603,11 +654,18 @@ impl Root {
             self.enter_person_dm(channel, route, cx);
         } else if let Some(pending) = self.request_person_dm(user) {
             pending.main = Some(route);
+        } else if let DmRoute::OverlayChat { notice } = route {
+            self.overlay_dm_click_done(notice, cx);
         }
         cx.notify();
     }
 
     fn enter_person_dm(&mut self, channel: Id, route: DmRoute, cx: &mut Context<Self>) {
+        if let DmRoute::OverlayChat { notice } = route {
+            self.overlay_chat_select(channel, cx);
+            self.overlay_dm_click_done(notice, cx);
+            return;
+        }
         self.select_home(Some(channel));
         if let DmRoute::Call { video } = route {
             let active = self.stores.calls.is_call_active(channel, None);
@@ -737,6 +795,7 @@ impl Root {
         let group = SharedString::from(format!("friend-{}", user.id));
         let menu_open = self.friend_menu.is_some_and(|menu| menu.user == id);
         // `actionButton_5GqXgh`: base-lower, the lowest base while the row is hovered or its menu is open.
+        let action_tint = super::theme_icon_tint(dc_themes::IconBox::FriendsAction);
         let action = |name: &'static str, key: String, tint: &'static str| {
             div()
                 .id(SharedString::from(key))
@@ -744,7 +803,7 @@ impl Root {
                     button.parity("friend-message-action")
                 })
                 .size(px(36.))
-                .rounded_full()
+                .rounded(px(super::theme_radii().round_or(18.)))
                 .bg(if menu_open {
                     color("--background-base-lowest")
                 } else {
@@ -770,7 +829,8 @@ impl Root {
                     gpui::svg()
                         .path(format!("icons/{name}.svg"))
                         .size(px(20.))
-                        .flex_none(),
+                        .flex_none()
+                        .when_some(action_tint, |icon, tint| icon.text_color(tint)),
                 )
         };
         let subtitle = match kind {
@@ -894,7 +954,7 @@ impl Root {
                     .on_hover(self.avatar_hover(group.to_string(), cx))
                     .h(px(61.))
                     .px(px(10.))
-                    .rounded(px(8.))
+                    .rounded(px(super::theme_radii().sm_or(8.)))
                     .cursor_pointer()
                     .flex()
                     .items_center()
@@ -1033,7 +1093,7 @@ impl Root {
                 .h(px(32.))
                 .px(px(12.))
                 .py(px(4.))
-                .rounded(px(8.))
+                .rounded(px(super::theme_radii().sm_or(8.)))
                 .cursor_pointer()
                 .flex()
                 .items_center()
@@ -1065,20 +1125,31 @@ impl Root {
                 })
         };
         let adding = current == FriendsTab::Add;
+        let header_tint = super::theme_icon_tint(dc_themes::IconBox::HeaderBar);
         div()
             .parity_below("chat-header", 1.)
             .flex_none()
             .h(px(49.))
-            .border_b_1()
-            .border_color(color("--border-subtle"))
+            .overflow_hidden()
+            .when(super::theme_layout().is_none(), |header| {
+                header
+                    .border_b_1()
+                    .border_color(color("--border-subtle"))
+                    .bg(super::settings::client_theme::header_bar_background())
+            })
             .pl(px(22.))
             .pr(px(8.))
             .flex()
             .items_center()
-            .bg(super::settings::client_theme::header_bar_background())
-            .child(icon("friends_header", 20., "--channels-default"))
+            .child(
+                icon("friends_header", 20., "--channels-default")
+                    .flex_none()
+                    .when_some(header_tint, |icon, tint| icon.text_color(tint)),
+            )
             .child(
                 div()
+                    .flex_none()
+                    .whitespace_nowrap()
                     .ml(px(6.))
                     .line_height(px(20.))
                     .font_weight(FontWeight(500.))
@@ -1087,9 +1158,10 @@ impl Root {
             )
             .child(
                 div()
+                    .flex_none()
                     .ml(px(12.))
                     .size(px(4.))
-                    .rounded_full()
+                    .rounded(px(super::theme_radii().round_or(2.)))
                     .bg(color("--background-mod-strong")),
             )
             .child(div().flex_none().w(px(4.)))
@@ -1115,10 +1187,12 @@ impl Root {
                 // `addFriend_zrUwGA`: brand fill, or while open a 16% brand tint with brand text.
                 div()
                     .id("friends-add")
+                    .flex_none()
+                    .whitespace_nowrap()
                     .mx(px(8.))
                     .h(px(32.))
                     .px(px(12.))
-                    .rounded(px(8.))
+                    .rounded(px(super::theme_radii().sm_or(8.)))
                     .cursor_pointer()
                     .flex()
                     .items_center()
@@ -1146,10 +1220,10 @@ impl Root {
             )
             .child(div().flex_1())
             // `toolbar_ybUK7Z` (8px in) holding `inviteToolbar_zrUwGA` (8px out): New Group DM, a 32px button.
-            // Module 596339 gives it the "New Group DM" tooltip (`HfOgA/`), below as module 753190 places it; the
-            // icon brightens under the pointer as the other header tools.
-            .child(
+            // `599618.15990d6ab5cceadf.css`: `@media (max-width:940px) { .inviteToolbar_zrUwGA { display: none } }`.
+            .children((self.viewport.0 == 0. || self.viewport.0 > 940.).then(|| {
                 div()
+                    .flex_none()
                     .pl(px(8.))
                     .pr(px(8.))
                     .child(
@@ -1168,14 +1242,14 @@ impl Root {
                                     this.tip = None;
                                     this.open_group_dm_picker(window, cx);
                                 }))
-                                .child(
-                                    icon("new_group", 20., "--text-muted").group_hover(
-                                        "new-group-dm",
-                                        |style| {
+                                .child(icon("new_group", 20., "--text-muted").map(|icon| {
+                                    match header_tint {
+                                        Some(tint) => icon.text_color(tint),
+                                        None => icon.group_hover("new-group-dm", |style| {
                                             style.text_color(color("--interactive-text-default"))
-                                        },
-                                    ),
-                                ),
+                                        }),
+                                    }
+                                })),
                             cx,
                         ),
                     )
@@ -1212,8 +1286,8 @@ impl Root {
                                 ),
                             )
                         },
-                    ),
-            )
+                    )
+            }))
     }
 
     /// `addFriendInputWrapper`, measured in `friends/tab-add-friend`: header 30px in, 20px down; the form 8px
@@ -1289,7 +1363,7 @@ impl Root {
             .flex_none()
             .w(px(149.02))
             .h(px(32.))
-            .rounded(px(8.))
+            .rounded(px(super::theme_radii().sm_or(8.)))
             .border_1()
             .border_color(color("--control-primary-border-default"))
             .bg(color("--control-primary-background-default"))
@@ -1311,7 +1385,7 @@ impl Root {
             .parity_with_border("add-friend-wrapper", 1.)
             .mt(px(16.))
             .px(px(12.))
-            .rounded(px(16.))
+            .rounded(px(super::theme_radii().lg_or(16.)))
             .border_1()
             .border_color(if failed {
                 color("--border-feedback-critical")
@@ -1415,7 +1489,7 @@ impl Root {
                         .h(px(64.))
                         .py(px(1.))
                         .pl(px(6.))
-                        .rounded(px(8.))
+                        .rounded(px(super::theme_radii().sm_or(8.)))
                         .border_1()
                         .border_color(color("--border-subtle"))
                         .bg(super::settings::client_theme::solid("--background-base-lower"))
@@ -1431,7 +1505,7 @@ impl Root {
                                 .ml(px(8.))
                                 .size(px(36.))
                                 .flex_none()
-                                .rounded(px(8.))
+                                .rounded(px(super::theme_radii().sm_or(8.)))
                                 .bg(color("--green-360"))
                                 .flex()
                                 .items_center()
@@ -1521,7 +1595,7 @@ impl Root {
                         .mt(px(20.))
                         .h(px(40.))
                         .px(px(15.))
-                        .rounded(px(8.))
+                        .rounded(px(super::theme_radii().sm_or(8.)))
                         .border_1()
                         .border_color(color("--control-primary-border-default"))
                         .bg(color("--control-primary-background-default"))
@@ -1570,7 +1644,7 @@ impl Root {
                     .ml(px(24.))
                     .mr(px(16.))
                     .h(px(40.))
-                    .rounded(px(8.))
+                    .rounded(px(super::theme_radii().sm_or(8.)))
                     .bg(color("--input-background-default"))
                     .when(search_focused, |field| field.border_2())
                     .when(!search_focused, |field| field.border_1())
@@ -1601,7 +1675,7 @@ impl Root {
                                 .flex_none()
                                 .size(px(30.))
                                 .mr(px(if search_focused { 3. } else { 4. }))
-                                .rounded(px(4.))
+                                .rounded(px(super::theme_radii().xs_or(4.)))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -1718,7 +1792,7 @@ impl Root {
                 .id(id)
                 .h(px(34.))
                 .px(px(8.))
-                .rounded(px(2.))
+                .rounded(px(super::theme_radii().xs_or(2.)))
                 .cursor_pointer()
                 .flex()
                 .items_center()
@@ -1737,7 +1811,7 @@ impl Root {
                         } else {
                             color("--interactive-background-hover")
                         })
-                        .rounded(px(4.))
+                        .rounded(px(super::theme_radii().xs_or(4.)))
                 })
                 .child(label)
         };
@@ -1754,7 +1828,7 @@ impl Root {
                             // `menu_M3qk4j`, 144 wide at the pointer, 8px inside; items 34 tall.
                             .w(px(144.))
                             .p(px(8.))
-                            .rounded(px(8.))
+                            .rounded(px(super::theme_radii().sm_or(8.)))
                             .border_1()
                             .border_color(color(super::settings::client_theme::menu_border()))
                             .bg(color("--background-surface-higher"))

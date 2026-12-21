@@ -132,7 +132,15 @@ impl Root {
         self.history.replaying = true;
         match route.guild {
             Some(guild) if self.stores.guilds.iter().any(|known| known.id == guild) => {
-                self.select(guild, route.channel);
+                // A channel deleted or hidden since the route was left gives way to the server's default channel, as
+                // it would have had it been in view (309010 `V`).
+                let channel = self.stores.guild(guild).and_then(|known| match route.channel {
+                    Some(channel) if !self.can_select_guild_channel(known, channel) => {
+                        self.default_guild_channel(known)
+                    }
+                    channel => channel,
+                });
+                self.select(guild, channel);
                 self.favorites_view = route.favorites && self.favorites_guild_enabled();
                 self.guild_guide_open = route.guild_guide && self.has_guild_guide();
                 self.channel_browser_open = route.channel_browser && self.has_channel_browser();
@@ -255,8 +263,11 @@ impl Root {
                         })
                     }),
             );
+        // `.backForwardButtons_nS9Yqn` (`599618.css`): `min-width: var(--custom-guild-list-width)` with two 26px
+        // arrows and a 2px gap centred inside it (5/9/13px left at 64/72/80px rail width).
         let native_buttons = self.traffic_light_inset();
-        let left = px(native_buttons + if back { 9. } else { 37. });
+        let left_base = native_buttons + (self.rail_width() - 54.) / 2.;
+        let left = px(if back { left_base } else { left_base + 28. });
         if enabled {
             let bind = if cfg!(target_os = "macos") {
                 if back { "cmd+[" } else { "cmd+]" }

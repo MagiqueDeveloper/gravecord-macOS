@@ -245,6 +245,15 @@ impl ReadStates {
         }
     }
 
+    /// `CHANNEL_DELETE` and `THREAD_DELETE` (module 218461 `ez`, `clear`): the channel's read state goes, with
+    /// everything it held (the newest message, whether the server knew it, the ack at its last selection).
+    pub fn clear(&mut self, channel: Id) {
+        self.states.remove(&channel);
+        self.latest.remove(&channel);
+        self.opened.remove(&channel);
+        self.ack_at_select.remove(&channel);
+    }
+
     pub fn is_unread(&self, channel: Id, joined: Id) -> bool {
         self.latest
             .get(&channel)

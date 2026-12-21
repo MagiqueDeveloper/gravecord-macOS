@@ -188,7 +188,7 @@ impl Root {
                         }
                     }))
                     .child(match picture {
-                        Some(picture) => img(picture).size_full().into_any_element(),
+                        Some(picture) => img(picture).size_full().rounded(px(8.)).into_any_element(),
                         None => self.game_similar_fallback(id, &name, width),
                     });
                 // `J.m`: the game's name over the cover.

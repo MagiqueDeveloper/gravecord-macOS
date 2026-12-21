@@ -438,9 +438,30 @@ pub fn window_possible(global: Global) -> bool {
     global.oop
 }
 
+/// A clip rectangle this small (device pixels on either side) holds the cursor in place.
+const PINNED_CLIP: i32 = 4;
+
+/// Whether a locked overlay may take a click where the cursor is: the cursor is shown and the game has not pinned it.
+/// A game that hides the cursor, sets none, or clips it to a point leaves it wherever it last was, often over a
+/// notification, and its clicks there belong to the game. `clip` is the size of the cursor's clip rectangle.
+pub fn cursor_free(shown: bool, clip: Option<(i32, i32)>) -> bool {
+    shown && clip.is_none_or(|(width, height)| width > PINNED_CLIP && height > PINNED_CLIP)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hidden_or_pinned_cursor_leaves_the_click_to_the_game() {
+        assert!(cursor_free(true, None));
+        assert!(cursor_free(true, Some((1920, 1080))), "a cursor kept inside the game window is still free");
+        assert!(!cursor_free(false, None), "a hidden cursor");
+        assert!(!cursor_free(false, Some((1920, 1080))));
+        assert!(!cursor_free(true, Some((1, 1))), "a cursor pinned to a point");
+        assert!(!cursor_free(true, Some((0, 0))));
+        assert!(!cursor_free(true, Some((1920, 1))), "a cursor held on one line");
+    }
 
     #[test]
     fn no_switch_combination_draws_a_window_that_window_possible_rules_out() {

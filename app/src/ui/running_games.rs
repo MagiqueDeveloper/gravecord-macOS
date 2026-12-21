@@ -25,6 +25,8 @@ const ADD_OPEN: &str = "games_add_popout/open";
 const ADD_SELECT: &str = "games_add_select";
 /// `GAME_NAME` input: `maxLength: 128`.
 const NAME_LIMIT: usize = 128;
+/// Module 885576 throttles its input listener to one call every 500ms.
+const INPUT_ACTIVITY_THROTTLE_MS: u64 = 500;
 
 pub(super) struct Games {
     pub(super) spotify_running: bool,
@@ -190,6 +192,7 @@ impl Root {
                     0
                 },
                 pid: Some(found.pid),
+                pid_path: found.pid_path.clone(),
                 is_launcher: found.is_launcher,
                 elevated: found.elevated,
                 ..Game::default()
@@ -213,6 +216,7 @@ impl Root {
                 name: Some(found.name.clone()),
                 exe_path: found.exe_path.clone(),
                 pid: Some(found.pid),
+                pid_path: found.pid_path.clone(),
                 is_launcher: found.is_launcher,
                 elevated: found.elevated,
                 ..Game::default()
@@ -293,14 +297,14 @@ impl Root {
                 })
             };
             let visible = self.detect.store.visible_game().cloned();
-            let game = visible.as_ref().and_then(resolve).or_else(|| {
-                self.detect
-                    .store
-                    .visible_running_games()
-                    .into_iter()
-                    .filter(|game| !game.is_launcher)
-                    .find_map(resolve)
-            });
+            let game = self
+                .detect
+                .store
+                .visible_running_games()
+                .into_iter()
+                .filter(|game| !game.is_launcher)
+                .find_map(resolve)
+                .or_else(|| visible.as_ref().and_then(resolve));
             if game.is_some() {
                 self.detect.pending_window_pid = None;
             } else if let Some(pid) = visible
@@ -338,6 +342,7 @@ impl Root {
                                     };
                                     this.detect.pending_window_pid = None;
                                     this.clips_game_changed(Some(resolved), cx);
+                                    this.stream_follow_running_games(cx);
                                     cx.notify();
                                     return true;
                                 }
@@ -358,6 +363,7 @@ impl Root {
             }
             self.clips_game_changed(game, cx);
         }
+        self.stream_follow_running_games(cx);
         self.refresh_own_presence();
         cx.notify();
     }
@@ -690,6 +696,35 @@ impl Root {
     /// The account did something here (a channel opened, a word spoken): the idle clock starts over.
     pub(super) fn note_activity(&mut self) {
         self.detect.app_activity_ms = now_ms();
+    }
+
+    /// Module 885576 takes `keypress`, `mouseup` and `wheel` in the window as activity, at most once every 500ms: idle
+    /// ends on that input, not on the next beat, and a read held while idle can go through on that frame.
+    pub(super) fn note_input(&mut self, cx: &mut Context<Self>) {
+        if now_ms().saturating_sub(self.detect.app_activity_ms) < INPUT_ACTIVITY_THROTTLE_MS {
+            return;
+        }
+        let idle = self.detect.idle.since_ms.is_some();
+        self.note_activity();
+        if idle {
+            cx.notify();
+        }
+    }
+
+    /// `IdleStore.isIdle()` as the read state store sees it (module 885576): idle since the last input, with no window
+    /// focus change or channel selection since, as both are activity to it (`O`).
+    pub(super) fn idle_for_reads(&self) -> bool {
+        self.detect
+            .idle
+            .since_ms
+            .is_some_and(|since| self.detect.app_activity_ms <= since)
+    }
+
+    /// Puts the account into `IdleStore`'s idle state since `since`, with no activity after it.
+    #[cfg(all(test, feature = "capture"))]
+    pub(super) fn go_idle_for_test(&mut self, since: u64) {
+        self.detect.idle.since_ms = Some(since);
+        self.detect.app_activity_ms = 0;
     }
 
     /// The category's subtitle (`useSubtitle` of `REGISTERED_GAMES_ADDED_GAMES_CATEGORY`).

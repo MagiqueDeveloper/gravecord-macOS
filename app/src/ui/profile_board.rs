@@ -229,6 +229,8 @@ impl Root {
                 .id(gpui::SharedString::from(anchor.clone()))
                 .group(group.clone())
                 .relative()
+                // Over the application widget's clickable header: its click and hover stop here.
+                .occlude()
                 .flex_none()
                 .size(px(24.))
                 .mr(px(-4.))
@@ -346,6 +348,7 @@ impl Root {
                     img(cover)
                         .w(px(width))
                         .h(px(height))
+                        .rounded(px(8.))
                         .object_fit(gpui::ObjectFit::Cover),
                 )
                 .into_any_element(),

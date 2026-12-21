@@ -516,7 +516,8 @@ impl Root {
             .into_any_element()
     }
 
-    /// `nV`: the bar above a command's reply, the avatar and "{user} used /{command}" (`rg7U+C` of module 267508).
+    /// `nV`: the bar above a command's reply, the avatar (or slash badge in compact/blocked/ignored) and
+    /// "{user} used {command}" (`rg7U+C`, `et`, `commandHook` of module 267508).
     pub(super) fn interaction_bar(
         &self,
         message: &Message,
@@ -524,8 +525,25 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let (name, user) = message.extra.interaction.as_ref()?;
+        if name.is_empty() {
+            return None;
+        }
         let avatar = self.images.get(&self.guild_avatar_source(user).0).cloned();
         let (margin_left, spine_left, spine_width) = self.reply_spine_geometry(compact);
+        let hide_avatar = compact || self.is_blocked(user.id) || self.stores.is_ignored(user.id);
+        let lead: AnyElement = if hide_avatar {
+            command_slash_badge()
+        } else {
+            self.profile_trigger(
+                format!("interaction-avatar-{}", message.id),
+                user.id,
+                div()
+                    .size(px(16.))
+                    .flex_none()
+                    .children(avatar.map(|image| img(image).size(px(16.)).rounded_full())),
+                cx,
+            )
+        };
         Some(
             div()
                 .relative()
@@ -548,16 +566,50 @@ impl Root {
                         .rounded_tl(px(6.))
                         .border_color(color("--spine-default")),
                 )
-                .child(
-                    div()
-                        .size(px(16.))
-                        .flex_none()
-                        .children(avatar.map(|image| img(image).size(px(16.)).rounded_full())),
-                )
-                .children(self.interaction_words(message.id, name, user, cx))
+                .child(lead)
+                .children(self.interaction_words(message, name, user, cx))
                 .into_any_element(),
         )
     }
+}
+
+/// `et` in module 267508: `replyBadge_2i8Bfm` (16px `--background-base-lowest` disc) holding `ee`
+/// (`commandIcon_2i8Bfm`: 5x9 slash path in `--text-default`), drawn in compact mode or for a blocked/ignored user.
+fn command_slash_badge() -> AnyElement {
+    let tint = color("--text-default");
+    div()
+        .size(px(16.))
+        .flex_none()
+        .rounded_full()
+        .bg(color("--background-base-lowest"))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            gpui::canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    // `viewBox="0 0 6 10"` path `M4.61241 0L6 0.845294L1.38759 10L0 9.15471L4.61241 0Z"`.
+                    let sx = f32::from(bounds.size.width) / 6.;
+                    let sy = f32::from(bounds.size.height) / 10.;
+                    let pt = |x: f32, y: f32| {
+                        gpui::point(bounds.origin.x + px(x * sx), bounds.origin.y + px(y * sy))
+                    };
+                    let mut path = gpui::PathBuilder::fill();
+                    path.move_to(pt(4.61241, 0.));
+                    path.line_to(pt(6., 0.845294));
+                    path.line_to(pt(1.38759, 10.));
+                    path.line_to(pt(0., 9.15471));
+                    path.close();
+                    if let Ok(built) = path.build() {
+                        window.paint_path(built, tint);
+                    }
+                },
+            )
+            .w(px(5.))
+            .h(px(9.)),
+        )
+        .into_any_element()
 }
 
 impl Root {
@@ -600,11 +652,13 @@ impl Root {
     /// `rg7U+C`'s runs: the name (`userHook`), the words, the command (`commandHook`), each 4px after a space.
     fn interaction_words(
         &self,
-        message_id: dc_state::Id,
+        message: &Message,
         command: &str,
         user: &dc_state::User,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        let message_id = message.id;
+        let channel_id = message.channel_id;
         let runs = dc_intl::format_runs(
             "rg7U+C",
             &[
@@ -634,14 +688,115 @@ impl Root {
                         cx,
                     ),
                 ),
-                Some("commandHook") => out.push(
-                    piece
-                        .when(gap, |this| this.ml(px(4.)))
-                        .font_weight(FontWeight(500.))
-                        .text_color(color("--text-link"))
-                        .child(format!("/{command}"))
-                        .into_any_element(),
-                ),
+                Some("commandHook") => match super::command_popout::trigger_kind(message) {
+                    super::command_popout::CommandTriggerKind::DataPopout => {
+                        let key = SharedString::from(format!("command-trigger-{message_id}"));
+                        let group_name = SharedString::from(format!("command-pill-{message_id}"));
+                        let anchors = self.tip_anchors.clone();
+                        let stored = key.clone();
+                        let lookup = key.clone();
+                        out.push(
+                            piece
+                                .id(key)
+                                .relative()
+                                .group(group_name.clone())
+                                .when(gap, |this| this.ml(px(4.)))
+                                .flex()
+                                .items_center()
+                                .px(px(2.))
+                                .rounded(px(3.))
+                                .bg(color("--mention-background"))
+                                .font_weight(FontWeight(500.))
+                                .text_color(color("--text-link"))
+                                .cursor_pointer()
+                                .hover(|style| {
+                                    style
+                                        .bg(color("--brand-500"))
+                                        .text_color(color("--white"))
+                                })
+                                .child(
+                                    gpui::svg()
+                                        .path("icons/menu_apps.svg")
+                                        .size(px(10.))
+                                        .mr(px(3.))
+                                        .flex_none()
+                                        .text_color(color("--text-link"))
+                                        .group_hover(group_name, |style| {
+                                            style.text_color(color("--white"))
+                                        }),
+                                )
+                                .child(SharedString::from(command.to_owned()))
+                                .child(
+                                    gpui::canvas(
+                                        move |bounds, _, _| {
+                                            anchors.borrow_mut().insert(stored.clone(), bounds);
+                                        },
+                                        |_, _, _, _| {},
+                                    )
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .size_full(),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let anchor = this.tip_anchors.borrow().get(&lookup).copied();
+                                    if let Some(anchor) = anchor {
+                                        this.open_command_popout(channel_id, message_id, anchor, cx);
+                                    }
+                                }))
+                                .into_any_element(),
+                        );
+                    }
+                    super::command_popout::CommandTriggerKind::PrimaryEntryPoint => {
+                        let group_name = SharedString::from(format!("command-pill-{message_id}"));
+                        let label = super::command_popout::format_entry_point_name(command);
+                        out.push(
+                            piece
+                                .id(SharedString::from(format!("command-entry-{message_id}")))
+                                .group(group_name.clone())
+                                .when(gap, |this| this.ml(px(4.)))
+                                .flex()
+                                .items_center()
+                                .px(px(2.))
+                                .rounded(px(3.))
+                                .bg(color("--mention-background"))
+                                .font_weight(FontWeight(500.))
+                                .text_color(color("--text-link"))
+                                .cursor_pointer()
+                                .hover(|style| {
+                                    style
+                                        .bg(color("--brand-500"))
+                                        .text_color(color("--white"))
+                                })
+                                .child(
+                                    gpui::svg()
+                                        .path("icons/menu_apps.svg")
+                                        .size(px(10.))
+                                        .mr(px(3.))
+                                        .flex_none()
+                                        .text_color(color("--text-link"))
+                                        .group_hover(group_name, |style| {
+                                            style.text_color(color("--white"))
+                                        }),
+                                )
+                                .child(SharedString::from(label))
+                                .into_any_element(),
+                        );
+                    }
+                    super::command_popout::CommandTriggerKind::Plain => {
+                        // `.commandName_2i8Bfm` (module 267508 `!(0, j.V)(l)`): context-menu commands are not clickable.
+                        out.push(
+                            piece
+                                .when(gap, |this| this.ml(px(4.)))
+                                .opacity(0.64)
+                                .font_weight(FontWeight(500.))
+                                .text_color(color("--text-link"))
+                                .child(SharedString::from(command.to_owned()))
+                                .into_any_element(),
+                        );
+                    }
+                },
                 _ => {
                     let words = text.trim();
                     if !words.is_empty() {
@@ -718,6 +873,52 @@ impl Root {
             self.rebuild_rows();
             cx.notify();
             return "messages: spam redaction on".into();
+        }
+        if let ["command-popout", rest @ ..] = words
+            && !rest.is_empty()
+        {
+            if rest == ["close"] {
+                self.close_command_popout(cx);
+                return "messages: command popout closed".into();
+            }
+            if let ["theme", name] = rest {
+                let theme = match *name {
+                    "light" => super::Theme::Light,
+                    "dark" => super::Theme::Dark,
+                    "midnight" => super::Theme::Midnight,
+                    _ => super::Theme::Darker,
+                };
+                super::set_theme(theme);
+                cx.notify();
+                return format!("messages: theme set to {name}");
+            }
+            let target = rest.join(" ");
+            let Some(channel) = self.channel else {
+                return "messages: no channel is open".into();
+            };
+            let found = self
+                .stores
+                .messages
+                .get(&channel)
+                .and_then(|list| {
+                    list.iter().rev().find(|message| {
+                        message
+                            .extra
+                            .interaction
+                            .as_ref()
+                            .is_some_and(|(name, _)| name == &target)
+                    })
+                })
+                .map(|message| message.id);
+            let Some(message_id) = found else {
+                return format!("messages: no command `{target}` in channel");
+            };
+            let key = SharedString::from(format!("command-trigger-{message_id}"));
+            let Some(anchor) = self.tip_anchors.borrow().get(&key).copied() else {
+                return format!("messages: trigger `{target}` not yet laid out");
+            };
+            self.open_command_popout(channel, message_id, anchor, cx);
+            return format!("messages: opened command popout `{target}`");
         }
         let ["demo", set] = words else {
             return "messages: usage `messages demo <system|starter|command|content>`".to_owned();
@@ -915,6 +1116,110 @@ impl Root {
                     23,
                     "Translated: hello",
                     json!({"interaction": {"id": "2", "type": 3, "name": "Translate", "user": author(901, "grace")}, "author": author(902, "Helper")}),
+                );
+            }
+            "command-popout" => {
+                let bot = json!({"id": "902", "username": "Helper", "bot": true});
+                for (id, name) in [(901_u64, "grace"), (903_u64, "ada")] {
+                    if let Some(user) =
+                        dc_state::User::from_value(&json!({"id": id.to_string(), "username": name}))
+                    {
+                        self.stores.users.insert(user.id, user);
+                    }
+                }
+                if let Some(guild_id) = self.guild
+                    && let Some(guild) = self.stores.guilds.iter_mut().find(|g| g.id == guild_id)
+                {
+                    guild.roles.insert(910, "mod-team".to_owned());
+                }
+                // 1) Loading state: no interaction_data yet; pre-mark requested so inert capture holds the spinner.
+                push(
+                    20,
+                    "Fetching latest metrics...",
+                    json!({
+                        "author": bot,
+                        "interaction": {"id": "10", "type": 2, "name": "status", "user": author(901, "grace")}
+                    }),
+                );
+                let loading_id = base + 1;
+                self.requested
+                    .insert(super::command_popout::fetch_key(channel, loading_id));
+                // 2) Simple command with no options.
+                push(
+                    20,
+                    "Pong! 42ms",
+                    json!({
+                        "author": bot,
+                        "interaction": {"id": "11", "type": 2, "name": "ping", "user": author(901, "grace")},
+                        "interaction_data": {
+                            "id": "101",
+                            "name": "ping",
+                            "type": 1,
+                            "options": [],
+                            "application_command": {"id": "101", "name": "ping", "options": []}
+                        }
+                    }),
+                );
+                // 3) Nested subcommand group + subcommand with several resolved options.
+                push(
+                    20,
+                    "Efficiency report generated: 98.4% uptime over the last 7 days.",
+                    json!({
+                        "author": bot,
+                        "interaction": {"id": "12", "type": 2, "name": "efficiency stats report", "user": author(901, "grace")},
+                        "interaction_data": {
+                            "id": "102",
+                            "name": "efficiency",
+                            "type": 1,
+                            "options": [{
+                                "type": 2,
+                                "name": "stats",
+                                "options": [{
+                                    "type": 1,
+                                    "name": "report",
+                                    "options": [
+                                        {"type": 3, "name": "mode", "value": "fast"},
+                                        {"type": 6, "name": "user", "value": "903"},
+                                        {"type": 7, "name": "channel", "value": channel.to_string()},
+                                        {"type": 8, "name": "role", "value": "910"},
+                                        {"type": 4, "name": "days", "value": 7},
+                                        {"type": 5, "name": "detailed", "value": true},
+                                        {"type": 11, "name": "log", "value": "55501"}
+                                    ]
+                                }]
+                            }],
+                            "application_command": {
+                                "id": "102",
+                                "name": "efficiency",
+                                "options": [{
+                                    "type": 2,
+                                    "name": "stats",
+                                    "options": [{
+                                        "type": 1,
+                                        "name": "report",
+                                        "options": [
+                                            {"type": 3, "name": "mode", "choices": [{"name": "Fast Mode", "value": "fast"}]},
+                                            {"type": 6, "name": "user"},
+                                            {"type": 7, "name": "channel"},
+                                            {"type": 8, "name": "role"},
+                                            {"type": 4, "name": "days"},
+                                            {"type": 5, "name": "detailed"},
+                                            {"type": 11, "name": "log"}
+                                        ]
+                                    }]
+                                }]
+                            }
+                        }
+                    }),
+                );
+                // 4) Context-menu command (type 23): non-clickable plain command name.
+                push(
+                    23,
+                    "Translated: hello world",
+                    json!({
+                        "author": bot,
+                        "interaction": {"id": "13", "type": 2, "name": "Translate", "user": author(901, "grace")}
+                    }),
                 );
             }
             "reactions" => {

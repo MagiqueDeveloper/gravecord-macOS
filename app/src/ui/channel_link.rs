@@ -257,7 +257,9 @@ impl Root {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .when_some(app_pic, |b, pic| b.child(img(pic).size(px(20.))))
+                            .when_some(app_pic, |b, pic| {
+                                b.child(img(pic).size(px(20.)).rounded(px(4.)))
+                            })
                             .when(row.application_icon_url.is_none(), |b| {
                                 b.child(icon("bot_game_controller", 12., "--white"))
                             }),
@@ -390,7 +392,9 @@ impl Root {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .when_some(app_pic, |b, pic| b.child(img(pic).size(px(56.))))
+                            .when_some(app_pic, |b, pic| {
+                                b.child(img(pic).size(px(56.)).rounded(px(12.)))
+                            })
                             .when(row.application_icon_url.is_none(), |b| {
                                 b.child(icon("bot_game_controller", 28., "--white"))
                             }),

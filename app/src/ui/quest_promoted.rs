@@ -465,7 +465,12 @@ impl Root {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .children(reward_img.map(|im| img(im).size_full().object_fit(ObjectFit::Cover)))
+                    .children(reward_img.map(|im| {
+                        img(im)
+                            .size_full()
+                            .rounded(px(7.4))
+                            .object_fit(ObjectFit::Cover)
+                    }))
                     .when(
                         quest.config.assets_reward_tile.is_none()
                             && quest.config.assets_game_tile.is_none(),

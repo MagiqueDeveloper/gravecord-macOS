@@ -53,6 +53,12 @@ impl VideoReady {
         (self.timed_out.contains(&user), began)
     }
 
+    /// A person's tile is not drawn: the video component is unmounted, so a wait that began ends, while an error it
+    /// already reached stays until a picture comes.
+    pub(super) fn unseen(&mut self, user: u64) {
+        self.loading.remove(&user);
+    }
+
     /// Try again: the error goes and the wait starts over.
     pub(super) fn retry(&mut self, user: u64, now: Instant) {
         self.timed_out.remove(&user);
@@ -228,5 +234,20 @@ mod tests {
         assert!(ready.observe(1, true, at(43)).0);
         ready.retry(1, at(43));
         assert!(!ready.observe(1, true, at(50)).0);
+    }
+
+    #[test]
+    fn a_tile_drawn_again_waits_from_then() {
+        let mut ready = VideoReady::default();
+        let start = Instant::now();
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        assert_eq!(ready.observe(1, true, start), (false, true));
+        ready.unseen(1);
+        // Back after 30 seconds without its tile: a new wait, not a failure.
+        assert_eq!(ready.observe(1, true, at(30)), (false, true));
+        assert_eq!(ready.observe(1, true, at(50)), (true, false));
+        // An error reached stays while the tile is away.
+        ready.unseen(1);
+        assert_eq!(ready.observe(1, true, at(51)), (true, true));
     }
 }

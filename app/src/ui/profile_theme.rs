@@ -244,11 +244,15 @@ impl ProfileTheme {
         if let Some(value) = self.profile_override(name) {
             return value;
         }
-        let own = if self.tokens.has(name) {
-            rgba(self.tokens.color(name))
-        } else {
-            rgba(Theme::Darker.color(name))
-        };
+        let own = super::settings::client_theme::high_contrast(name, self.tokens).unwrap_or_else(
+            || {
+                if self.tokens.has(name) {
+                    rgba(self.tokens.color(name))
+                } else {
+                    rgba(Theme::Darker.color(name))
+                }
+            },
+        );
         use super::settings::theme_mix_tokens as lists;
         let (base, text) = if self.light() {
             (lists::BASE_LIGHT, lists::TEXT_LIGHT)

@@ -17,24 +17,39 @@ use std::collections::HashMap;
 const ID: &str = "Translate+";
 const KEY: &str = "plugin-translate-plus:";
 
+#[derive(Clone)]
+struct Shown {
+    channel: Option<Id>,
+    src: String,
+    text: String,
+}
+
 thread_local! {
-    /// The translations shown, by message: the language found and the text.
-    static SHOWN: RefCell<HashMap<Id, (String, String)>> = RefCell::new(HashMap::new());
-    /// The channel they belong to.
-    static CHANNEL: RefCell<Option<Id>> = const { RefCell::new(None) };
+    /// The translations shown, by message: the channel, language found, and translated text.
+    static SHOWN: RefCell<HashMap<Id, Shown>> = RefCell::new(HashMap::new());
+    /// In-flight message translations, mapped to the channel they came from.
+    static PENDING: RefCell<HashMap<Id, Id>> = RefCell::new(HashMap::new());
 }
 
 /// Whether "Translate" is offered for a message with this text.
 pub(in crate::ui) fn translate_plus(content: &str) -> bool {
-    !content.is_empty() && !crate::plugins::bypassed() && crate::plugin_on!("Translate+")
+    !content.trim().is_empty() && !crate::plugins::bypassed() && crate::plugin_on!("Translate+")
 }
 
 impl Root {
     /// `handleTranslate`: the message's text goes out to be translated.
-    pub(in crate::ui) fn translate_plus_start(&mut self, message: Id, content: String) {
+    pub(in crate::ui) fn translate_plus_start(
+        &mut self,
+        channel: Id,
+        message: Id,
+        content: String,
+    ) {
         if !translate_plus(&content) {
             return;
         }
+        PENDING.with(|pending| {
+            pending.borrow_mut().insert(message, channel);
+        });
         let ask = crate::plugins::with(|state| {
             let flag = |name: &str| state.value(ID, name) == Value::Bool(true);
             let target = state.value(ID, "target");
@@ -60,19 +75,45 @@ impl Root {
         let Some(message) = key.strip_prefix(KEY) else {
             return false;
         };
-        // A failed Toki Pona call leaves things as they were (the original's promise rejects).
-        if let (Some(message), Some(src), Some(text)) = (
-            message.parse::<Id>().ok(),
-            body["src"].as_str(),
-            body["text"].as_str(),
-        ) {
+        let parsed_id = message.parse::<Id>().ok();
+        let channel = parsed_id
+            .and_then(|id| PENDING.with(|pending| pending.borrow_mut().remove(&id)))
+            .or(self.channel);
+        if body["ok"].as_bool() != Some(false)
+            && let (Some(message), Some(src), Some(text)) =
+                (parsed_id, body["src"].as_str(), body["text"].as_str())
+            && !text.trim().is_empty()
+        {
+            super::translate::note_provider_outcome(
+                &serde_json::json!({
+                    "ok": true,
+                    "provider": body["provider"].as_str().unwrap_or("google"),
+                    "text": text,
+                }),
+                crate::plugins::translate_ext::TranslateProvider::Google,
+            );
             SHOWN.with(|shown| {
-                shown
-                    .borrow_mut()
-                    .insert(message, (src.to_owned(), text.to_owned()))
+                shown.borrow_mut().insert(
+                    message,
+                    Shown {
+                        channel,
+                        src: src.to_owned(),
+                        text: text.to_owned(),
+                    },
+                )
             });
-            cx.notify();
+            self.invalidate_message_row_height(message);
+        } else {
+            super::translate::note_provider_outcome(
+                body,
+                crate::plugins::translate_ext::TranslateProvider::Google,
+            );
+            self.put_critical_toast(
+                crate::plugins::translate_ext::failure_toast_text(body).to_owned(),
+                cx,
+            );
         }
+        cx.notify();
         true
     }
 
@@ -85,14 +126,19 @@ impl Root {
         use crate::inline::{BoxStyle, Piece};
         use gpui::{IntoElement, ParentElement, Styled, div, px};
         let on = !crate::plugins::bypassed() && crate::plugin_on!("Translate+");
-        let moved = CHANNEL.with(|channel| channel.replace(self.channel) != self.channel);
-        if !on || moved {
-            SHOWN.with(|shown| shown.borrow_mut().clear());
-        }
         if !on {
+            SHOWN.with(|shown| shown.borrow_mut().clear());
+            PENDING.with(|pending| pending.borrow_mut().clear());
             return None;
         }
-        let (src, text) = SHOWN.with(|shown| shown.borrow().get(&message.id).cloned())?;
+        if let Some(active) = self.active_translation_channels() {
+            SHOWN.with(|shown| {
+                shown
+                    .borrow_mut()
+                    .retain(|_, entry| entry.channel.is_some_and(|ch| active.contains(&Some(ch))));
+            });
+        }
+        let Shown { src, text, .. } = SHOWN.with(|shown| shown.borrow().get(&message.id).cloned())?;
         let size = self.chat_font_size();
         let line = (size * 1.375).round();
         let emoji = (22. * size / 16.).round();
@@ -179,7 +225,10 @@ impl Root {
                             move |piece, _, cx| {
                                 if piece == dismiss_at {
                                     SHOWN.with(|shown| shown.borrow_mut().remove(&id));
-                                    let _ = root.update(cx, |_, cx| cx.notify());
+                                    let _ = root.update(cx, |this, cx| {
+                                        this.invalidate_message_row_height(id);
+                                        cx.notify();
+                                    });
                                 } else if let Some(Some((url, label))) =
                                     piece.checked_sub(1).and_then(|at| links.get(at)).cloned()
                                 {

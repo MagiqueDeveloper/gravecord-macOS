@@ -255,6 +255,17 @@ pub(crate) fn shared_custom_theme_message_request(
     }
 }
 
+/// Module 323692 (`iC`): Checkpoint 2026 share card payload wrapped in `ForwardModal`.
+#[derive(Clone, Debug)]
+pub(crate) struct ShareCheckpoint {
+    pub card_type: super::checkpoint::CheckpointCardType,
+    pub label: String,
+    /// The share batch this picker started; while it is `Root::checkpoint_share_batch` the picker is sending.
+    pub batch: Option<u64>,
+    /// Submitted note text kept while a batch is in flight so a failed send restores it if the editor cleared.
+    pub submitted_note: Option<String>,
+}
+
 pub(crate) struct Forward {
     /// The forwarded message; none when a profile is shared.
     pub message: Option<Message>,
@@ -270,6 +281,8 @@ pub(crate) struct Forward {
     pub(super) moment: Option<ShareMoment>,
     /// Module 213453: Custom Themes Share Modal (`CustomThemesShareModalWrapper`, up to 5 destinations).
     pub(super) custom_theme: Option<SharedCustomTheme>,
+    /// Module 323692 (`iC`): Checkpoint 2026 share card forwarded via `customSendHandler`.
+    pub(super) checkpoint: Option<ShareCheckpoint>,
     pub(super) search: Entity<Editor>,
     pub(super) note: Entity<Editor>,
     _events: [Subscription; 2],
@@ -299,6 +312,21 @@ fn note_editor(cx: &mut Context<Editor>) -> Editor {
     let mut editor = Editor::new(editor_style(), cx);
     editor.set_max_height(px(88. - 2. * NOTE_PADDING));
     editor
+}
+
+/// Restores a note cleared by `EditorEvent::Submit` when a send does not close the forward modal.
+pub(super) fn restore_submitted_note(
+    editor: &Entity<Editor>,
+    submitted: Option<&str>,
+    cx: &mut Context<Root>,
+) {
+    if let Some(submitted) = submitted.filter(|s| !s.is_empty()) {
+        editor.update(cx, |ed, _| {
+            if ed.text().is_empty() {
+                ed.set_text(submitted);
+            }
+        });
+    }
 }
 
 impl Root {
@@ -395,6 +423,7 @@ impl Root {
             storefront: None,
             moment: None,
             custom_theme: None,
+            checkpoint: None,
             search,
             note,
             _events: [search_events, note_events],
@@ -464,6 +493,7 @@ impl Root {
             storefront: None,
             moment: Some(moment),
             custom_theme: None,
+            checkpoint: None,
             search,
             note,
             _events: [search_events, note_events],
@@ -527,6 +557,7 @@ impl Root {
             storefront: None,
             moment: None,
             custom_theme: Some(theme),
+            checkpoint: None,
             search,
             note,
             _events: [search_events, note_events],
@@ -534,6 +565,20 @@ impl Root {
             selected: Vec::new(),
             scroll: gpui::ScrollHandle::new(),
         });
+        cx.notify();
+    }
+
+    /// Module 323692 (`iC`): opens `ForwardModal` with a custom send handler for a Checkpoint 2026 card.
+    pub(super) fn open_share_checkpoint(
+        &mut self,
+        share: ShareCheckpoint,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_forward_with(None, None, window, cx);
+        if let Some(f) = self.forward.as_mut() {
+            f.checkpoint = Some(share);
+        }
         cx.notify();
     }
 
@@ -616,6 +661,7 @@ impl Root {
             storefront: None,
             moment: None,
             custom_theme: None,
+            checkpoint: None,
             search,
             note,
             _events: [search_events, note_events],
@@ -806,14 +852,9 @@ impl Root {
         let Some(forward) = self.forward.take() else {
             return;
         };
+        let submitted_note = note.clone();
         if forward.selected.is_empty() {
-            if let Some(submitted) = note.filter(|s| !s.is_empty()) {
-                forward.note.update(cx, |ed, _| {
-                    if ed.text().is_empty() {
-                        ed.set_text(&submitted);
-                    }
-                });
-            }
+            restore_submitted_note(&forward.note, submitted_note.as_deref(), cx);
             self.forward = Some(forward);
             return;
         }
@@ -895,6 +936,42 @@ impl Root {
                 );
                 self.show_success_toast(toast, cx);
             }
+            return;
+        }
+        if forward.checkpoint.is_some() {
+            // Module 323692 (`iC`) / 796104 (`jA`): posts `checkpoint_card_type` + optional note to each chosen
+            // destination; the picker stays open in its sending state until every reply is in
+            // (`handle_checkpoint_share_reply`), then closes only when all of them succeeded.
+            let mut forward = forward;
+            if self.checkpoint_share_sending(&forward) {
+                restore_submitted_note(&forward.note, submitted_note.as_deref(), cx);
+                self.forward = Some(forward);
+                return;
+            }
+            let batch = super::checkpoint::next_share_batch();
+            let card_type = forward.checkpoint.as_ref().map(|c| c.card_type);
+            if let (Some(card_type), Some(cp_share)) = (card_type, forward.checkpoint.as_mut()) {
+                cp_share.batch = Some(batch);
+                cp_share.submitted_note = submitted_note.clone();
+                for destination in &forward.selected {
+                    let _ = self
+                        .requests
+                        .send(super::checkpoint::share_checkpoint_request(
+                            destination.channel(),
+                            &note,
+                            card_type,
+                            batch,
+                        ));
+                }
+                self.checkpoint_share_batch = Some(super::checkpoint::ShareBatch {
+                    id: batch,
+                    pending: forward.selected.len(),
+                    failed: false,
+                });
+            }
+            restore_submitted_note(&forward.note, submitted_note.as_deref(), cx);
+            self.forward = Some(forward);
+            cx.notify();
             return;
         }
         if let Some(theme) = forward.custom_theme.as_ref() {
@@ -1385,7 +1462,12 @@ impl Root {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .children(pic.map(|p| img(p).size_full().object_fit(gpui::ObjectFit::Cover)))
+                    .children(pic.map(|p| {
+                        img(p)
+                            .size_full()
+                            .rounded(px(if single_sku { 8. } else { 6. }))
+                            .object_fit(gpui::ObjectFit::Cover)
+                    }))
                     .when(
                         item.image_url
                             .as_deref()
@@ -1527,6 +1609,7 @@ impl Root {
                         img(im)
                             .max_w(px(400.))
                             .max_h(px(250.))
+                            .rounded(px(7.))
                             .object_fit(gpui::ObjectFit::Contain)
                             .into_any_element()
                     } else {
@@ -1667,6 +1750,7 @@ impl Root {
         let forward = self.forward.as_ref()?;
         let results = self.forward_results(forward);
         let count = forward.selected.len();
+        let cp_sending = self.checkpoint_share_sending(forward);
         let max_dest = if forward.moment.is_some() {
             MAX_MOMENT_DESTINATIONS
         } else {
@@ -1715,6 +1799,8 @@ impl Root {
                     self.custom_theme_share_preview(theme)
                 } else if let Some(sf) = &forward.storefront {
                     self.storefront_share_preview(sf)
+                } else if let Some(cp_share) = &forward.checkpoint {
+                    self.checkpoint_share_preview(cp_share)
                 } else {
                     div().into_any_element()
                 }
@@ -2001,6 +2087,7 @@ impl Root {
                                     || forward.moment.is_some()
                                     || forward.custom_theme.is_some()
                                     || forward.storefront.is_some()
+                                    || forward.checkpoint.is_some()
                                 {
                                     div().child(preview)
                                 } else {
@@ -2217,8 +2304,8 @@ impl Root {
                             .border_1()
                             .border_color(color("--control-primary-border-default"))
                             .bg(color("--control-primary-background-default"))
-                            .when(count == 0, |this| this.opacity(0.5))
-                            .when(count > 0, |this| this.cursor_pointer())
+                            .when(count == 0 || cp_sending, |this| this.opacity(0.5))
+                            .when(count > 0 && !cp_sending, |this| this.cursor_pointer())
                             .flex()
                             .items_center()
                             .justify_center()
@@ -2244,6 +2331,11 @@ impl Root {
                             ),
                     ),
             );
+        let priority = if forward.checkpoint.is_some() || self.checkpoint_2026.is_some() {
+            16
+        } else {
+            3
+        };
         let pose = crate::ui::motion::modal_pose("forward");
         Some(
             deferred(
@@ -2261,10 +2353,55 @@ impl Root {
                     }))
                     .child(modal.posed(pose)),
             )
-            // Above the media viewer (priority 2): Forward stacks over it, as the official does.
-            .with_priority(3)
+            // Above the media viewer (priority 2) and above Checkpoint (priority 15) when opened from it.
+            .with_priority(priority)
             .into_any_element(),
         )
+    }
+
+    fn checkpoint_share_preview(&self, share: &ShareCheckpoint) -> AnyElement {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .child(
+                div()
+                    .size(px(36.))
+                    .flex_none()
+                    .rounded(px(8.))
+                    .bg(gpui::rgba(0x04363aff))
+                    .border_1()
+                    .border_color(gpui::rgba(0x34e2f1ff))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(super::icon("checkpoint", 18., "--white")),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .line_height(px(18.))
+                            .font_weight(FontWeight(600.))
+                            .text_color(color("--text-strong"))
+                            .truncate()
+                            .child(super::checkpoint_data::cp_str("Og2R9d")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .text_color(color("--text-muted"))
+                            .truncate()
+                            .child(share.label.clone()),
+                    ),
+            )
+            .into_any_element()
     }
 
     /// Module 529999 preview card for `SHARE_LINK` / `SHARE_CONTENT`:
@@ -2344,6 +2481,7 @@ impl Root {
                     .child(match thumb {
                         Some(pic) => img(pic)
                             .size_full()
+                            .rounded(px(7.))
                             .object_fit(gpui::ObjectFit::Cover)
                             .into_any_element(),
                         None => icon("activity_rocket", 22., "--icon-subtle").into_any_element(),
@@ -2712,5 +2850,167 @@ mod tests {
         assert!(is_forwardable_channel_kind(ChannelKind::Other(5)));
         assert!(!is_forwardable_channel_kind(ChannelKind::Category));
         assert!(!is_forwardable_channel_kind(ChannelKind::Other(15)));
+    }
+
+    /// Module 323692 (`iC`): a Checkpoint card goes out only from the forward modal's send, one
+    /// `POST /channels/{id}/messages` with `checkpoint_card_type` per picked destination.
+    #[cfg(feature = "capture")]
+    #[test]
+    fn checkpoint_share_sends_only_to_picked_destinations() {
+        use super::super::checkpoint::CheckpointCardType;
+        use crate::net::Request;
+        std::thread::Builder::new()
+            .stack_size(128 << 20)
+            .spawn(|| {
+                let mut app = gpui::TestAppContext::single();
+                let (requests, mut queue) = crate::net::request_channel();
+                let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+                let (root, cx) =
+                    app.add_window_view(|_, cx| super::super::Root::new(requests, updates, cx));
+                let is_post = |r: &Request| {
+                    matches!(r, Request::Rest { method, route, .. }
+                        if *method == reqwest::Method::POST && route.ends_with("/messages"))
+                };
+                root.update_in(cx, |root, window, cx| {
+                    root.open_share_checkpoint(
+                        ShareCheckpoint {
+                            card_type: CheckpointCardType::Default,
+                            label: String::new(),
+                            batch: None,
+                            submitted_note: None,
+                        },
+                        window,
+                        cx,
+                    );
+                    assert!(root.forward.as_ref().is_some_and(|f| f.checkpoint.is_some()));
+                    let opened: Vec<Request> = std::iter::from_fn(|| queue.try_recv()).collect();
+                    assert!(!opened.iter().any(is_post), "opening the picker sends nothing");
+
+                    // Send with nothing picked keeps the modal open and sends nothing.
+                    root.send_forward(None, cx);
+                    assert!(root.forward.is_some());
+                    assert!(queue.try_recv().is_none());
+
+                    root.forward.as_mut().unwrap().selected =
+                        vec![Destination::Channel(11), Destination::Dm(22)];
+                    root.send_forward(Some("@silent my year".to_owned()), cx);
+                    // The picker stays open, sending, until every reply is in.
+                    assert!(root.forward.is_some());
+                    assert!(root.checkpoint_share_sending(root.forward.as_ref().unwrap()));
+                    let sent: Vec<Request> = std::iter::from_fn(|| queue.try_recv()).collect();
+                    assert_eq!(sent.len(), 2);
+                    let mut keys = Vec::new();
+                    for (request, channel) in sent.iter().zip([11u64, 22]) {
+                        assert!(matches!(request, Request::Rest { method, route, body: Some(b), .. }
+                            if *method == reqwest::Method::POST
+                                && *route == format!("/channels/{channel}/messages")
+                                && b["checkpoint_card_type"] == CheckpointCardType::Default.wire()
+                                && b["content"] == "my year"
+                                && b["flags"] == dc_state::SUPPRESS_NOTIFICATIONS_FLAG));
+                        if let Request::Rest { key: Some(key), .. } = request {
+                            keys.push(key.clone());
+                        }
+                    }
+                    // A second send while sending posts nothing.
+                    root.send_forward(None, cx);
+                    assert!(queue.try_recv().is_none());
+
+                    // One failure and one later success: one critical toast, the picker stays open.
+                    assert!(root.handle_checkpoint_response(&keys[0], &json!({ "_error": "403" }), cx));
+                    assert!(root.app_toast.is_none(), "no toast before the last reply");
+                    assert!(root.handle_checkpoint_response(&keys[1], &json!({ "id": "1" }), cx));
+                    assert!(root.app_toast.as_ref().is_some_and(|t| t.critical));
+                    assert!(root.forward.is_some());
+                    assert!(!root.checkpoint_share_sending(root.forward.as_ref().unwrap()));
+
+                    // A retry that fully succeeds closes the picker with one success toast.
+                    root.app_toast = None;
+                    root.send_forward(None, cx);
+                    let keys: Vec<String> = std::iter::from_fn(|| queue.try_recv())
+                        .filter_map(|r| match r {
+                            Request::Rest { key, .. } => key,
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(keys.len(), 2);
+                    for key in &keys {
+                        assert!(root.handle_checkpoint_response(key, &json!({ "id": "2" }), cx));
+                    }
+                    assert!(root.forward.is_none());
+                    assert!(root.app_toast.as_ref().is_some_and(|t| t.success && !t.critical));
+                });
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[cfg(feature = "capture")]
+    #[test]
+    fn checkpoint_share_restores_note_while_sending_and_after_failure() {
+        use super::super::checkpoint::CheckpointCardType;
+        use crate::net::Request;
+        std::thread::Builder::new()
+            .stack_size(128 << 20)
+            .spawn(|| {
+                let mut app = gpui::TestAppContext::single();
+                let (requests, mut queue) = crate::net::request_channel();
+                let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+                let (root, cx) =
+                    app.add_window_view(|_, cx| super::super::Root::new(requests, updates, cx));
+                root.update_in(cx, |root, window, cx| {
+                    root.open_share_checkpoint(
+                        ShareCheckpoint {
+                            card_type: CheckpointCardType::Default,
+                            label: String::new(),
+                            batch: None,
+                            submitted_note: None,
+                        },
+                        window,
+                        cx,
+                    );
+                    let _ = std::iter::from_fn(|| queue.try_recv()).count();
+                    root.forward.as_mut().unwrap().selected = vec![Destination::Channel(11)];
+
+                    // Simulates Enter submit: editor cleared itself and passed the text to `send_forward`.
+                    root.send_forward(Some("my recap note".to_owned()), cx);
+                    assert_eq!(
+                        root.forward.as_ref().unwrap().note.read(cx).text(),
+                        "my recap note"
+                    );
+                    let key = match queue.try_recv() {
+                        Some(Request::Rest { key: Some(key), .. }) => key,
+                        _ => panic!("expected share REST request"),
+                    };
+
+                    // Enter again while the batch is in flight: editor cleared before calling `send_forward`,
+                    // and the early return must restore the submitted text instead of losing it.
+                    root.forward.as_ref().unwrap().note.update(cx, |ed, _| ed.set_text(""));
+                    root.send_forward(Some("edited while sending".to_owned()), cx);
+                    assert_eq!(
+                        root.forward.as_ref().unwrap().note.read(cx).text(),
+                        "edited while sending"
+                    );
+                    assert!(queue.try_recv().is_none());
+
+                    // Even if the editor was empty when the batch fails, the submitted note is restored so
+                    // retrying keeps the note.
+                    root.forward.as_ref().unwrap().note.update(cx, |ed, _| ed.set_text(""));
+                    assert!(root.handle_checkpoint_response(&key, &json!({ "_error": "500" }), cx));
+                    assert!(root.forward.is_some());
+                    assert_eq!(
+                        root.forward.as_ref().unwrap().note.read(cx).text(),
+                        "my recap note"
+                    );
+                    root.send_forward(None, cx);
+                    assert!(matches!(
+                        queue.try_recv(),
+                        Some(Request::Rest { body: Some(b), .. }) if b["content"] == "my recap note"
+                    ));
+                });
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

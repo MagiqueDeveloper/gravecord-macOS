@@ -532,6 +532,7 @@ impl Root {
                         img(picture)
                             .w(px(254.))
                             .h(px(112.))
+                            .rounded_t(px(8.))
                             .object_fit(gpui::ObjectFit::Cover)
                     })),
             )

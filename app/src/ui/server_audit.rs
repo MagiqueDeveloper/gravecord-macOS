@@ -570,6 +570,44 @@ fn build_entries(raw: &[Value], deleted: &mut HashMap<String, String>) -> Vec<En
     rows
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread merged entries with `merged_entries`.
+    pub(super) static MERGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The entries as module 956972 `el` keeps them, newest first: merged as the settings page merges them.
+pub(super) fn merged_entries(raw: &[Value]) -> Vec<Entry> {
+    #[cfg(test)]
+    MERGES.with(|merges| merges.set(merges.get() + 1));
+    build_entries(raw, &mut HashMap::new())
+}
+
+impl Entry {
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub(super) fn action(&self) -> u64 {
+        self.action
+    }
+
+    pub(super) fn user_id(&self) -> Option<&str> {
+        self.user_id.as_deref()
+    }
+
+    /// Every change of `key` as (old value, new value) (`z` of module 898472).
+    pub(super) fn changes_of<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> impl Iterator<Item = (&'a Value, &'a Value)> + 'a {
+        self.changes
+            .iter()
+            .filter(move |change| change.key == key)
+            .map(|change| (&change.old, &change.new))
+    }
+}
+
 /// Calendar words (`moment().calendar()`).
 fn calendar(ms: i64, now: chrono::DateTime<chrono::Local>) -> String {
     use chrono::TimeZone;

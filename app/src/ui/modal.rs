@@ -270,6 +270,7 @@ fn footer_button_shape(
     let icon_only = spec.icon.is_some() && spec.label.is_empty();
     div()
         .id(spec.id)
+        .debug_selector(|| spec.id.into())
         .relative()
         // A button of a dialog is a tab stop; Enter and Space click it.
         .track_focus(&handle.tab_index(0).tab_stop(!disabled))

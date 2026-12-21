@@ -291,7 +291,8 @@ pub(in crate::ui) fn vertical(
                 ),
                 size(px(metrics.thumb_width), px(paint_len)),
             );
-            window.paint_quad(fill(area, color(metrics.token)).corner_radii(px(metrics.radius)));
+            let radius = super::theme_radii().xs_or(metrics.radius);
+            window.paint_quad(fill(area, color(metrics.token)).corner_radii(px(radius)));
         },
     )
     .absolute()
@@ -415,7 +416,8 @@ pub(in crate::ui) fn auto_horizontal(handle: ScrollHandle) -> impl IntoElement {
                 ),
                 size(px(paint_len), px(AUTO.thumb_width)),
             );
-            window.paint_quad(fill(area, color(AUTO.token)).corner_radii(px(AUTO.radius)));
+            let radius = super::theme_radii().xs_or(AUTO.radius);
+            window.paint_quad(fill(area, color(AUTO.token)).corner_radii(px(radius)));
         },
     )
     .absolute()
@@ -558,7 +560,8 @@ pub(in crate::ui) fn list_vertical(
                 ),
                 size(px(metrics.thumb_width), px(paint_len)),
             );
-            window.paint_quad(fill(area, color(metrics.token)).corner_radii(px(metrics.radius)));
+            let radius = super::theme_radii().xs_or(metrics.radius);
+            window.paint_quad(fill(area, color(metrics.token)).corner_radii(px(radius)));
         },
     )
     .absolute()

@@ -265,6 +265,14 @@ impl Root {
         self.pref_on(SYNC_THEME, true)
     }
 
+    /// Whether a picked theme goes to the account. Not in the pinned client: an account without Nitro that a plugin
+    /// lets pick colour themes keeps them on this device, since Discord does not hold them for it.
+    fn theme_goes_to_account(&self) -> bool {
+        let unlocked_by_plugin = self.account_premium() == dc_state::premium::PremiumType::None
+            && self.premium() != dc_state::premium::PremiumType::None;
+        self.theme_sync_on() && !unlocked_by_plugin
+    }
+
     /// The theme the account holds now: `appearance.theme` and the colour theme's preset (Nitro only).
     fn account_pick(&self, state: &ThemeState) -> Pick {
         let theme = match self.stores.theme {
@@ -288,7 +296,7 @@ impl Root {
         let mut pick = resolve(
             &state,
             self.theme_same_as_device(),
-            self.theme_sync_on(),
+            self.theme_goes_to_account(),
             super::controls::device_light(),
             self.account_pick(&state),
         );
@@ -344,7 +352,7 @@ impl Root {
             return None;
         }
         let state = state();
-        if !self.theme_sync_on() && state.local.is_some() {
+        if !self.theme_goes_to_account() && state.local.is_some() {
             return state.local_custom;
         }
         if self.stores.theme == 0 {
@@ -448,7 +456,7 @@ impl Root {
     }
 
     fn write_custom(&mut self, custom: &CustomTheme, theme: u8) {
-        if self.theme_sync_on() {
+        if self.theme_goes_to_account() {
             let patch = self.stores.set_custom_theme(u64::from(theme), custom);
             self.send_theme_patch(patch);
         } else {
@@ -509,7 +517,7 @@ impl Root {
 
     /// A theme was picked by hand: where it goes (account, or this device while syncing is off) and the screen.
     fn take_theme(&mut self, pick: Pick) {
-        if self.theme_sync_on() {
+        if self.theme_goes_to_account() {
             self.write_account_theme(pick);
         } else {
             update(|next| {

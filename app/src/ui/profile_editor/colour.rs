@@ -1,9 +1,9 @@
 //! The colour picker popout (module 508274, `T`): a saturation and brightness box, a hue slider, a hex field with
-//! its "#" and the eyedropper, and the suggested swatches. Used by the banner colour, by the colour swatches of
-//! the display name style editor, and by the role editor's Custom Color button and gradient stops (module 48736
-//! renders `VN` without suggestions or eyedropper there).
+//! its "#" and the eyedropper, and the suggested swatches. Used by the banner colour, the profile theme swatches
+//! (module 927071 `iC` / `iQ` / `iy`), the display name style editor, and the role editor's Custom Color button and
+//! gradient stops (module 48736 renders `VN` without suggestions or eyedropper there).
 
-use super::text;
+use super::{Mode, text};
 use crate::editor::{Editor, EditorEvent};
 use crate::parity::Parity;
 use crate::ui::settings::client_theme::solid;
@@ -20,6 +20,8 @@ use std::rc::Rc;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::ui) enum Target {
     Banner,
+    /// Primary (0) or accent (1) profile theme colour (module 927071 `iC` / `iQ` / `iy`).
+    Theme(usize),
     /// The nth colour of the name style being edited.
     Style(usize),
     /// The role editor's solid Custom Color button (module 508274 `nJ`).
@@ -203,6 +205,16 @@ impl Root {
         top: f32,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        self.profile_editor_colour_popout_div(left, top, cx)
+            .map(IntoElement::into_any_element)
+    }
+
+    pub(super) fn profile_editor_colour_popout_div(
+        &self,
+        left: f32,
+        top: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
         let state = self.colour_state_ref()?;
         let role = state.target.is_role();
         let (hue, saturation, value) = (state.hue, state.saturation, state.value);
@@ -276,11 +288,13 @@ impl Root {
             );
         let mut swatches = Vec::new();
         for (index, value) in SUGGESTED.iter().copied().enumerate() {
+            let swatch_id = format!("colour-suggested-{index}");
+            let label = dc_intl::format("XFIqyk", &[("hex", format!("#{value:06x}").into())]);
             swatches.push(
                 div()
-                    .id(gpui::SharedString::from(format!(
-                        "colour-suggested-{index}"
-                    )))
+                    .id(gpui::SharedString::from(swatch_id.clone()))
+                    .aria_label(gpui::SharedString::from(label))
+                    .relative()
                     // `suggestedColor_BorJ2C`: 32px inside a 1px `--primary-400` border.
                     .size(px(34.))
                     .rounded(px(4.))
@@ -288,6 +302,7 @@ impl Root {
                     .border_color(color("--primary-400"))
                     .bg(rgba((value << 8) | 0xff))
                     .cursor_pointer()
+                    .child(self.anchor_probe(swatch_id))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.profile_editor_set_colour(value, true, cx);
                     })),
@@ -298,7 +313,9 @@ impl Root {
             div()
                 .parity_with_border("profile-editor-colour-popout", 1.)
                 .id("profile-editor-colour-popout")
+                .aria_label(dc_intl::t("WTqQ5e"))
                 .occlude()
+                .on_click(|_, _, cx| cx.stop_propagation())
                 .absolute()
                 .left(px(left))
                 .top(px(top))
@@ -309,6 +326,7 @@ impl Root {
                 .border_color(color("--border-subtle"))
                 .flex()
                 .flex_col()
+                .child(self.anchor_probe("profile-editor-colour-popout"))
                 // `customColorPicker_BorJ2C` for the role editor: base-low, 4px corners, 16px gaps.
                 // GAP: the role popout's inner spacing is the profile capture's; it has no DOM capture of its own.
                 .when(role, |this| {
@@ -371,8 +389,7 @@ impl Root {
                             .gap(px(12.))
                             .children(swatches),
                     )
-                })
-                .into_any_element(),
+                }),
         )
     }
 
@@ -431,10 +448,10 @@ impl Root {
         self.profile_editor_colour_applied(rgb, true, cx);
     }
 
-    /// The popout being shown: the banner's, the name style's, or else the role editor's.
+    /// The popout being shown: the banner/theme picker, the name style's, or else the role editor's.
     fn colour_state_ref(&self) -> Option<&State> {
         if let Some(open) = self.profile_editor.as_ref() {
-            if let Some(state) = open.banner_color.as_ref() {
+            if let Some(state) = open.color_picker.as_ref() {
                 return Some(state);
             }
             if let Some(state) = open
@@ -455,8 +472,8 @@ impl Root {
 
     fn profile_editor_colour_state(&mut self) -> Option<&mut State> {
         if let Some(open) = self.profile_editor.as_mut() {
-            if open.banner_color.is_some() {
-                return open.banner_color.as_mut();
+            if open.color_picker.is_some() {
+                return open.color_picker.as_mut();
             }
             if open
                 .styles
@@ -474,11 +491,12 @@ impl Root {
             .as_mut()
     }
 
-    /// The colour changed: the banner colour is a pending change, a style colour edits the style being built, a
-    /// role colour edits the role's draft on release (when `eager` is false) or immediately (when `commit` or `eager`).
+    /// The colour changed: banner and theme colours update the profile's pending (or try-it-out) state, a style
+    /// colour edits the style being built, and a role colour edits the role's draft on release (when `eager` is
+    /// false) or immediately (when `commit` or `eager`).
     fn profile_editor_colour_applied(&mut self, rgb: u32, commit: bool, cx: &mut Context<Self>) {
         let profile_picking = self.profile_editor.as_ref().is_some_and(|open| {
-            open.banner_color.is_some()
+            open.color_picker.is_some()
                 || open
                     .styles
                     .as_ref()
@@ -506,20 +524,42 @@ impl Root {
             cx.notify();
             return;
         }
-        let saved_hex = self
+        let preview_theme = self
             .profile_editor
             .as_ref()
-            .map(|open| open.saved.accent_color);
+            .zip(self.stores.current_user.as_ref())
+            .map(|(open, user)| self.profile_editor_theme_tile_colors(open, user))
+            .unwrap_or([0x5c64f4, 0x5c64f4]);
         let Some(open) = self.profile_editor.as_mut() else {
             return;
         };
-        if let Some(state) = open.banner_color.as_ref() {
+        if let Some(state) = open.color_picker.as_ref() {
             let hex = state.hex.clone();
+            let target = state.target;
             let shown = hex.read(cx).text().to_owned();
             if shown.len() != 6 || u32::from_str_radix(&shown, 16).ok() != Some(rgb) {
                 hex.update(cx, |editor, _| editor.set_text(&format!("{rgb:06x}")));
             }
-            open.pending.accent_color = (saved_hex.flatten() != Some(rgb)).then_some(Some(rgb));
+            match target {
+                Target::Banner => {
+                    open.pending.accent_color =
+                        (open.saved.accent_color != Some(rgb)).then_some(Some(rgb));
+                }
+                Target::Theme(slot) if slot < 2 => {
+                    if open.mode == Mode::Nitro {
+                        open.trying.set_theme_color(slot, rgb);
+                    } else {
+                        open.pending.theme_colors = apply_theme_color_pick(
+                            open.pending.theme_colors,
+                            open.saved.theme_colors,
+                            preview_theme,
+                            slot,
+                            rgb,
+                        );
+                    }
+                }
+                _ => {}
+            }
         } else if let Some(styles) = open.styles.as_mut()
             && let Some(picking) = styles.picking.as_ref()
         {
@@ -535,5 +575,82 @@ impl Root {
         }
         let _ = hsla(0., 0., 0., 0.);
         cx.notify();
+    }
+}
+
+/// Module 927071 `iC` + module 84540 `tg.p`: applies a primary (`slot == 0`) or accent (`slot == 1`) theme pick
+/// against the currently previewed pair, clearing `pending` when the resulting pair equals the profile's own saved
+/// `theme_colors`.
+pub(super) fn apply_theme_color_pick(
+    pending: Option<Option<[u32; 2]>>,
+    saved: Option<[u32; 2]>,
+    preview: [u32; 2],
+    slot: usize,
+    rgb: u32,
+) -> Option<Option<[u32; 2]>> {
+    if slot >= 2 {
+        return pending;
+    }
+    let current_own = pending.unwrap_or(saved);
+    if current_own.is_some_and(|pair| pair[slot] == rgb) {
+        return pending;
+    }
+    let mut next = preview;
+    next[slot] = rgb;
+    if saved == Some(next) {
+        None
+    } else {
+        Some(Some(next))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_theme_color_pick;
+
+    #[test]
+    fn theme_color_pick_matches_927071_and_84540_pending_rules() {
+        // Main profile with no saved theme: picking even the preview fallback sets a pending pair.
+        assert_eq!(
+            apply_theme_color_pick(None, None, [0x5c64f4, 0x112233], 0, 0x5c64f4),
+            Some(Some([0x5c64f4, 0x112233]))
+        );
+        // Picking accent after primary preserves primary.
+        assert_eq!(
+            apply_theme_color_pick(
+                Some(Some([0xaa0000, 0x112233])),
+                None,
+                [0xaa0000, 0x112233],
+                1,
+                0x00bb00
+            ),
+            Some(Some([0xaa0000, 0x00bb00]))
+        );
+        // Matching own saved slot is a no-op; returning a pending pair to saved clears pending.
+        let saved = Some([0x220044, 0x110022]);
+        assert_eq!(
+            apply_theme_color_pick(None, saved, [0x220044, 0x110022], 0, 0x220044),
+            None
+        );
+        assert_eq!(
+            apply_theme_color_pick(
+                Some(Some([0xff0000, 0x110022])),
+                saved,
+                [0xff0000, 0x110022],
+                0,
+                0x220044
+            ),
+            None
+        );
+        // Server profile inheriting main's theme (saved=None): picking sets an explicit override pair.
+        assert_eq!(
+            apply_theme_color_pick(None, None, [0x220044, 0x110022], 1, 0x00ff00),
+            Some(Some([0x220044, 0x00ff00]))
+        );
+        // After a pending reset (Some(None)), picking a colour replaces the reset with a new pair.
+        assert_eq!(
+            apply_theme_color_pick(Some(None), saved, [0x334455, 0x667788], 0, 0x99aabb),
+            Some(Some([0x99aabb, 0x667788]))
+        );
     }
 }

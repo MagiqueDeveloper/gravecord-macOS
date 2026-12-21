@@ -22,6 +22,10 @@ pub(crate) const MAX_HELD: usize = 3;
 pub(crate) const FRESH_FOR: Duration = Duration::from_secs(10);
 /// How long an unclaimed page is held at all.
 pub(crate) const HELD_FOR: Duration = Duration::from_secs(60);
+/// How long a channel's first page is waited for. A request asked ahead that is still on its way after this is given
+/// up when its channel's load claims it, and the load asks the server itself: a request that never answers (the API
+/// client has no overall timeout) would otherwise hold every later load of the channel, its retries included.
+pub(crate) const WAITED_FOR: Duration = Duration::from_secs(20);
 /// How long nothing is asked ahead after a 429 that named no wait.
 const RATE_LIMIT_HOLD: Duration = Duration::from_secs(5);
 
@@ -166,9 +170,15 @@ impl WarmPages {
         let Some(index) = self.position(channel) else {
             return Claim::Fetch;
         };
-        if let State::InFlight { claimed } = &mut self.entries[index].state {
-            *claimed = true;
-            return Claim::Wait;
+        if matches!(self.entries[index].state, State::InFlight { .. }) {
+            if now.saturating_duration_since(self.entries[index].started) < WAITED_FOR {
+                self.entries[index].state = State::InFlight { claimed: true };
+                return Claim::Wait;
+            }
+            if let Some(abort) = self.remove(index).abort {
+                abort.abort();
+            }
+            return Claim::Fetch;
         }
         let entry = self.remove(index);
         match entry.state {
@@ -301,6 +311,22 @@ mod tests {
         assert_eq!(warm.len(), 0);
         // Delivered once: the next open asks the server.
         assert_eq!(warm.claim(7, now), Claim::Fetch);
+    }
+
+    #[test]
+    fn a_load_stops_waiting_for_a_request_that_does_not_answer() {
+        let now = Instant::now();
+        let mut warm = WarmPages::default();
+        let Warm::Start { seq } = warm.warm(5, now) else {
+            panic!("asked");
+        };
+        assert_eq!(warm.claim(5, now + Duration::from_secs(1)), Claim::Wait);
+        // A reopen or a retry once the first page is overdue asks the server instead of waiting again.
+        assert_eq!(warm.claim(5, now + WAITED_FOR), Claim::Fetch);
+        assert_eq!(warm.len(), 0);
+        // The given-up request's late answer goes nowhere.
+        assert_eq!(warm.arrived(seq, page("1"), 0, now + WAITED_FOR), None);
+        assert_eq!(warm.len(), 0);
     }
 
     #[test]

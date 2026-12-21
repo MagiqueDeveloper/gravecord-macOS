@@ -940,7 +940,7 @@ impl Root {
             records
                 .values()
                 .filter_map(|record| Message::from_value(&readded(record)))
-                .flat_map(|message| super::super::media_image::wanted(&message, false, false))
+                .flat_map(|message| super::super::media_image::wanted(&message, false, false, false))
                 .collect()
         });
         for (key, url) in wanted {

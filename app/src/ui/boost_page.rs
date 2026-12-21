@@ -4661,6 +4661,7 @@ impl Root {
                                                 .absolute()
                                                 .inset_0()
                                                 .size_full()
+                                                .rounded(px(8.))
                                                 .object_fit(ObjectFit::Cover)
                                         }))
                                         .child(

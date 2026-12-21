@@ -308,6 +308,7 @@ impl Root {
                                                     .child(match avatar {
                                                         Some(image) => img(image)
                                                             .size_full()
+                                                            .rounded_full()
                                                             .object_fit(ObjectFit::Cover)
                                                             .into_any_element(),
                                                         None => div()
@@ -554,6 +555,7 @@ impl Root {
             deferred(
                 div()
                     .id("friends-popout-backdrop")
+                    .occlude()
                     .absolute()
                     .inset_0()
                     .on_mouse_down(

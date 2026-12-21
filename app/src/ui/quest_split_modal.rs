@@ -889,7 +889,10 @@ impl Root {
                                         .items_center()
                                         .justify_center()
                                         .children(game_tile_img.map(|im| {
-                                            img(im).size_full().object_fit(ObjectFit::Cover)
+                                            img(im)
+                                                .size_full()
+                                                .rounded(px(7.))
+                                                .object_fit(ObjectFit::Cover)
                                         }))
                                         .when(
                                             quest.config.assets_game_tile.is_none()

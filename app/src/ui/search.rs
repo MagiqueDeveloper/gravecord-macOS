@@ -312,6 +312,32 @@ pub(super) fn results_body(fetched: &serde_json::Value) -> &serde_json::Value {
     }
 }
 
+/// The messages of a search answer (the first of each result) and its threads as (id, name, parent).
+pub(super) fn result_messages(
+    body: Option<&serde_json::Value>,
+) -> (Vec<Message>, Vec<(Id, String, Id)>) {
+    let threads = body
+        .and_then(|body| body["threads"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|thread| {
+            Some((
+                thread["id"].as_str()?.parse().ok()?,
+                thread["name"].as_str()?.to_owned(),
+                thread["parent_id"].as_str()?.parse().ok()?,
+            ))
+        })
+        .collect();
+    let results = body
+        .and_then(|body| body["messages"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|group| group.as_array().and_then(|group| group.first()))
+        .filter_map(Message::from_value)
+        .collect();
+    (results, threads)
+}
+
 pub(super) fn encode(text: &str) -> String {
     text.bytes()
         .map(|byte| match byte {
@@ -1046,6 +1072,7 @@ impl Root {
         message: &Message,
         card_index: usize,
         words: &[String],
+        card: Option<gpui::Rgba>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let target = message.clone();
@@ -1081,9 +1108,14 @@ impl Root {
             .rounded(px(8.))
             .border_1()
             .border_color(color("--border-subtle"))
-            .bg(color("--background-surface-high"))
             .overflow_hidden()
-            .hover(|style| style.bg(color("--background-surface-higher")))
+            .map(|this| match card {
+                // Set with `!important`, so a hover keeps it.
+                Some(card) => this.bg(card),
+                None => this
+                    .bg(color("--background-surface-high"))
+                    .hover(|style| style.bg(color("--background-surface-higher"))),
+            })
             .child(self.search_result_body(message, card_index, words, cx))
             // `button_36544`: Jump button, top right while hovered, matching Pinned Messages.
             .child(
@@ -1136,11 +1168,12 @@ impl Root {
     /// pointer), after the 32px `resultsBlockedImage_3Zk3yP` 20px before the text. A press shows or hides those results
     /// (`SEARCH_SET_SHOW_BLOCKED_RESULTS`) and the list scrolls to its end. The image (`abbc14555963e723.svg` in a dark
     /// theme) is not in the snapshot: its place is kept empty.
-    fn blocked_results_line(
+    pub(super) fn blocked_results_line(
         &self,
         blocked: u64,
         ignored: u64,
         shown: bool,
+        toggle: fn(&mut Self),
         cx: &mut Context<Self>,
     ) -> AnyElement {
         div()
@@ -1157,11 +1190,8 @@ impl Root {
             .text_color(color("--text-muted"))
             .cursor_pointer()
             .hover(|style| style.text_color(color("--text-default")))
-            .on_click(cx.listener(|this, _, _, cx| {
-                if let Some(search) = this.search.as_mut() {
-                    search.show_blocked = !search.show_blocked;
-                    search.scroll.scroll_to_bottom();
-                }
+            .on_click(cx.listener(move |this, _, _, cx| {
+                toggle(this);
                 cx.notify();
             }))
             .child(div().size(px(32.)).flex_none().mr(px(20.)))
@@ -1169,60 +1199,16 @@ impl Root {
             .into_any_element()
     }
 
-    /// `searchResultsWrap_QHVbp3`: the count, Filters and Sort, then results grouped by channel.
-    pub(super) fn search_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let search = self.search.as_ref()?;
-        let closing =
-            super::motion::side_panel::is_closing(super::motion::side_panel::Slot::Search);
-        let query = search
-            .shown
-            .clone()
-            .or_else(|| closing.then(|| search.last_shown.clone()).flatten())?;
-        let words = plain_words(&query);
-        let body = self.fetched.get(RESULTS_KEY).map(results_body);
-        let total = body.and_then(|body| body["total_results"].as_u64());
-        // `el` of module 252715: across all DMs the count gets "in all Direct Messages" under it (`tc619d`).
-        // While searching (`er`) there is no subtitle.
-        let subtitle = (search
-            .last_route
-            .as_deref()
-            .is_some_and(|route| route.starts_with("POST"))
-            && total.is_some())
-        .then(|| dc_intl::tr(ALL_DMS_SUBTITLE));
-        let threads: Vec<(Id, String, Id)> = body
-            .and_then(|body| body["threads"].as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(|thread| {
-                Some((
-                    thread["id"].as_str()?.parse().ok()?,
-                    thread["name"].as_str()?.to_owned(),
-                    thread["parent_id"].as_str()?.parse().ok()?,
-                ))
-            })
-            .collect();
-        let results: Vec<Message> = body
-            .and_then(|body| body["messages"].as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(|group| group.as_array().and_then(|group| group.first()))
-            .filter_map(Message::from_value)
-            .collect();
-        // Module 956972: how many results are blocked (or else ignored), and module 36544 leaves them out until the
-        // line under the results shows them.
-        let (mut blocked, mut ignored) = (0u64, 0u64);
-        let results: Vec<Message> = results
-            .into_iter()
-            .filter(|message| {
-                let (is_blocked, is_ignored) = self.hidden_for_message(message);
-                if is_blocked {
-                    blocked += 1;
-                } else if is_ignored {
-                    ignored += 1;
-                }
-                search.show_blocked || !(is_blocked || is_ignored)
-            })
-            .collect();
+    /// Module 229374 `G`: the results in runs of one channel, each run under its channel's line. `card` is the cards'
+    /// background where the list sets its own (Mod View's `innerContainer_Lcors1 li>div`).
+    pub(super) fn search_result_groups(
+        &self,
+        results: &[Message],
+        threads: &[(Id, String, Id)],
+        words: &[String],
+        card: Option<gpui::Rgba>,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let guild = self.current_guild();
         let guild_id = guild.map(|g| g.id);
         enum GroupKind {
@@ -1312,7 +1298,7 @@ impl Root {
                                 div()
                                     .flex_1()
                                     .min_w(px(0.))
-                                    .child(self.highlighted(&name, &words, 16., 500.)),
+                                    .child(self.highlighted(&name, words, 16., 500.)),
                             )
                             .when(!parent.is_empty(), |row| {
                                 row.child(
@@ -1344,13 +1330,53 @@ impl Root {
                             .iter()
                             .enumerate()
                             .map(|(offset, message)| {
-                                self.search_result(message, index + offset, &words, cx)
+                                self.search_result(message, index + offset, words, card, cx)
                             }),
                     )
                     .into_any_element(),
             );
             index = end;
         }
+        groups
+    }
+
+    /// `searchResultsWrap_QHVbp3`: the count, Filters and Sort, then results grouped by channel.
+    pub(super) fn search_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let search = self.search.as_ref()?;
+        let closing =
+            super::motion::side_panel::is_closing(super::motion::side_panel::Slot::Search);
+        let query = search
+            .shown
+            .clone()
+            .or_else(|| closing.then(|| search.last_shown.clone()).flatten())?;
+        let words = plain_words(&query);
+        let body = self.fetched.get(RESULTS_KEY).map(results_body);
+        let total = body.and_then(|body| body["total_results"].as_u64());
+        // `el` of module 252715: across all DMs the count gets "in all Direct Messages" under it (`tc619d`).
+        // While searching (`er`) there is no subtitle.
+        let subtitle = (search
+            .last_route
+            .as_deref()
+            .is_some_and(|route| route.starts_with("POST"))
+            && total.is_some())
+        .then(|| dc_intl::tr(ALL_DMS_SUBTITLE));
+        let (results, threads) = result_messages(body);
+        // Module 956972: how many results are blocked (or else ignored), and module 36544 leaves them out until the
+        // line under the results shows them.
+        let (mut blocked, mut ignored) = (0u64, 0u64);
+        let results: Vec<Message> = results
+            .into_iter()
+            .filter(|message| {
+                let (is_blocked, is_ignored) = self.hidden_for_message(message);
+                if is_blocked {
+                    blocked += 1;
+                } else if is_ignored {
+                    ignored += 1;
+                }
+                search.show_blocked || !(is_blocked || is_ignored)
+            })
+            .collect();
+        let groups = self.search_result_groups(&results, &threads, &words, None, cx);
         // Module 477654: the count the pager pages and whether page 400's warning stands.
         let pager_total = self.search_pager_total(total);
         let page_warning =
@@ -1497,6 +1523,12 @@ impl Root {
                                         blocked,
                                         ignored,
                                         search.show_blocked,
+                                        |this| {
+                                            if let Some(search) = this.search.as_mut() {
+                                                search.show_blocked = !search.show_blocked;
+                                                search.scroll.scroll_to_bottom();
+                                            }
+                                        },
                                         cx,
                                     )
                                 })),

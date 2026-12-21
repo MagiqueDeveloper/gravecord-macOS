@@ -91,6 +91,8 @@ pub use signal::{
 #[cfg(test)]
 mod capture_lab;
 #[cfg(test)]
+mod deep_lab;
+#[cfg(test)]
 mod level_lab;
 #[cfg(test)]
 mod quiet_lab;
@@ -110,7 +112,7 @@ pub mod voice_player;
 pub mod voice_recorder;
 pub mod voice_wave;
 mod webrtc_vad;
-pub use stream_conn::{StreamEvent, StreamSource, ended_locally};
+pub use stream_conn::{DeviceSource, StreamEvent, StreamSource, device_stream_error, ended_locally};
 pub use video::{RemoteFrame, VideoHub, VideoSink, VideoSource};
 
 pub use audio::clip_mic::{CLIP_MIC_RETRY_DELAY, ClipMic, ClipMicPipeline};
@@ -337,6 +339,14 @@ impl Controls {
             .unwrap_or_else(|e| e.into_inner())
             .is_some()
     }
+    /// The device id currently requested for the call camera (`Some("")` for the default camera, `None` when off).
+    pub fn active_camera_device(&self) -> Option<String> {
+        self.shared
+            .camera
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
     /// Registers (or with `None` removes) the receiver of decoded pictures; see [`VideoSink`]. The call tells the
     /// server whether it wants video (op 15) from this.
     pub fn set_video_sink(&self, sink: Option<VideoSink>) {
@@ -452,6 +462,7 @@ impl StreamControls {
         self.0.send_modify(|state| {
             let next_seq = state
                 .reconfigure
+                .as_ref()
                 .map_or(1, |(seq, _)| seq.wrapping_add(1).max(1));
             state.reconfigure = Some((next_seq, source));
         });
@@ -459,7 +470,7 @@ impl StreamControls {
     /// Ends the connection these controls drive and returns controls for its replacement, paused and previews as
     /// they were (the stream moved to another server).
     pub fn renew(&self) -> Self {
-        let current = *self.0.borrow();
+        let current = self.0.borrow().clone();
         self.stop();
         Self(Arc::new(
             watch::channel(stream_conn::StreamControlState {

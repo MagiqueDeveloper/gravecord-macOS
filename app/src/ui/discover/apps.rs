@@ -433,7 +433,10 @@ impl Root {
                                     .h(px(banner_height))
                                     .overflow_hidden()
                                     .children(cover.map(|image| {
-                                        img(image).size_full().object_fit(ObjectFit::Cover)
+                                        img(image)
+                                            .size_full()
+                                            .rounded_t(px(7.))
+                                            .object_fit(ObjectFit::Cover)
                                     })),
                             )
                             .child(
@@ -448,7 +451,10 @@ impl Root {
                                     .bg(color("--background-base-lowest"))
                                     .overflow_hidden()
                                     .children(icon_image.map(|image| {
-                                        img(image).size_full().object_fit(ObjectFit::Cover)
+                                        img(image)
+                                            .size_full()
+                                            .rounded(px(8.))
+                                            .object_fit(ObjectFit::Cover)
                                     })),
                             ),
                     )
@@ -1228,10 +1234,12 @@ impl Root {
                     .rounded(px(5.))
                     .overflow_hidden()
                     .bg(color("--background-base-lowest"))
-                    .children(
-                        carousel_image_handle
-                            .map(|image| img(image).size_full().object_fit(ObjectFit::Contain)),
-                    ),
+                    .children(carousel_image_handle.map(|image| {
+                        img(image)
+                            .size_full()
+                            .rounded(px(5.))
+                            .object_fit(ObjectFit::Contain)
+                    })),
             )
             .child(
                 div()
@@ -1333,7 +1341,10 @@ impl Root {
                                         .bg(color("--background-base-low"))
                                         .overflow_hidden()
                                         .children(icon_image.map(|image| {
-                                            img(image).size_full().object_fit(ObjectFit::Cover)
+                                            img(image)
+                                                .size_full()
+                                                .rounded(px(20.))
+                                                .object_fit(ObjectFit::Cover)
                                         })),
                                 ),
                             )
@@ -1731,11 +1742,12 @@ impl Root {
                             .flex_none()
                             .rounded(px(12.))
                             .overflow_hidden()
-                            .children(
-                                icon_image.map(|image| {
-                                    img(image).size_full().object_fit(ObjectFit::Cover)
-                                }),
-                            ),
+                            .children(icon_image.map(|image| {
+                                img(image)
+                                    .size_full()
+                                    .rounded(px(12.))
+                                    .object_fit(ObjectFit::Cover)
+                            })),
                     )
                     .child(
                         div()

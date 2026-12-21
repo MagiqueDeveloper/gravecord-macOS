@@ -579,6 +579,10 @@ impl Root {
     ) -> Vec<(AnyElement, f32)> {
         let prefs = Prefs::load();
         let account = self.stream_account();
+        let (active_resolution, active_fps) = self
+            .own_started()
+            .map(|started| started.quality)
+            .unwrap_or_else(|| prefs.shown(account));
         let mut rows: Vec<(AnyElement, f32)> =
             vec![(go_live::group_label(dc_intl::tr("Frame Rate"), tint), 36.)];
         for fps in STREAM_FRAME_RATES {
@@ -593,7 +597,7 @@ impl Root {
                     SharedString::from(format!("stream-settings-fps-{fps}")),
                     content,
                     None,
-                    prefs.fps == fps,
+                    active_fps == fps,
                     tint,
                     cx,
                     move |this, cx| {
@@ -607,7 +611,13 @@ impl Root {
         }
         rows.push((go_live::separator(tint), 17.));
         rows.push((go_live::group_label(dc_intl::tr("Resolution"), tint), 36.));
+        let is_device = self
+            .own_started()
+            .is_some_and(|started| started.is_device());
         for resolution in STREAM_RESOLUTIONS {
+            if is_device && resolution == Resolution::Source {
+                continue;
+            }
             let label = go_live::resolution_text(resolution);
             let content = if resolution_shows_premium(&prefs, account, resolution) {
                 go_live::premium_label(label)
@@ -622,7 +632,7 @@ impl Root {
                     )),
                     content,
                     None,
-                    prefs.resolution == resolution,
+                    active_resolution == resolution,
                     tint,
                     cx,
                     move |this, cx| {

@@ -857,6 +857,7 @@ impl Root {
                     .children(first.thumbnail.clone().map(|picture| {
                         gpui::img(picture)
                             .size_full()
+                            .rounded(px(8.))
                             .object_fit(gpui::ObjectFit::Cover)
                             .opacity(0.6)
                     }))

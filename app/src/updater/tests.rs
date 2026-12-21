@@ -222,10 +222,10 @@ fn a_nightly_with_an_arch_package_still_picks_the_windows_setup() {
     release["assets"]
         .as_array_mut()
         .unwrap()
-        .push(asset("gravecord-setup.exe", setup));
+        .push(asset(setup_asset(), setup));
     for _ in 0..2 {
         let manifest = parse(&release, Asset::Setup).unwrap();
-        assert_eq!(manifest.name, "gravecord-setup.exe");
+        assert_eq!(manifest.name, setup_asset());
         assert_eq!(manifest.sha256, digest(setup));
         assert_eq!(manifest.size, setup.len() as u64);
         assert!(parse(&release, Asset::AppImage).is_err());
@@ -250,6 +250,19 @@ fn a_good_feed_parses_and_a_relative_setup_address_resolves_against_the_feed() {
     assert_eq!(manifest.sha256, digest(data));
     let absolute = feed_json("0.3.0", "https://example.com/dl/setup.exe", data);
     assert!(Manifest::parse(absolute.as_bytes(), &feed(), Policy::STRICT).is_ok());
+}
+
+#[test]
+fn manifest_parse_preserves_release_body() {
+    let data = b"setup bytes";
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&feed_json("0.3.0", "gravecord-setup.exe", data)).unwrap();
+    doc["body"] = serde_json::json!("### Changes in this build\n- Fixed video.\n");
+    let manifest = Manifest::parse(doc.to_string().as_bytes(), &feed(), Policy::STRICT).unwrap();
+    assert_eq!(
+        manifest.body.as_deref(),
+        Some("### Changes in this build\n- Fixed video.\n")
+    );
 }
 
 #[test]
@@ -393,6 +406,7 @@ fn ready_in(dir: &Path, data: &[u8]) -> Ready {
             sha256: digest(data),
             prerelease: false,
             appimage: None,
+            body: None,
         },
         path,
     }
@@ -1294,6 +1308,7 @@ fn staged_in(dir: &Path, version: &str, key: &ed25519_dalek::SigningKey) -> Read
             sha256: digest(&setup),
             prerelease: false,
             appimage: None,
+            body: None,
         },
         path,
     }
@@ -2389,6 +2404,7 @@ mod at_launch {
                 sha256: Sha256::digest(&old_setup).into(),
                 prerelease: true,
                 appimage: None,
+                body: None,
             },
             path: old_path,
         };

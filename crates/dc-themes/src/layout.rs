@@ -27,12 +27,71 @@ pub(crate) enum Panel {
     Page,
     /// `.subtitleContainer_z_gUBg`: the chat's title bar.
     ChatHeader,
+    /// `.container_ybUK7Z.themed_ybUK7Z`: a header bar, the chat's or a page's such as Friends (436803).
+    HeaderBar,
+    /// `.themed_ybUK7Z` or `.container_ybUK7Z` with nothing but `html` or `body` in front: weaker than official's
+    /// `.theme-dark .themed_ybUK7Z` fill (436803), so it reaches the header bar only with `!important`.
+    HeaderBarWeak,
     /// `.chatContent_z_gUBg`: the messages and the composer.
     ChatContent,
+    /// `.name_TNyK-N`: a channel's name in the channel list, as strong as official's `--channels-default` rule
+    /// (f4b2f93f).
+    ChannelName,
+    /// `.modeSelected_TNyK-N .name_TNyK-N`: the selected channel's name.
+    ChannelNameSelected,
+    /// `.wrapper_TNyK-N:hover .name_TNyK-N`: a hovered channel's name, selected or not.
+    ChannelNameHover,
+    /// `.cozy_2i8Bfm .timestamp_2i8Bfm`: a message's header timestamp, from a rule at least as specific as official's
+    /// two-class `--chat-text-muted` one (738015).
+    Timestamp,
+    /// A timestamp rule less specific than official's: it reaches the header timestamp only with `!important`.
+    TimestampWeak,
+    /// `.cozy_2i8Bfm .timestamp_2i8Bfm.alt_2i8Bfm`: the time a grouped message shows on hover, from a rule at least
+    /// as specific as official's three-class `--text-muted` one (738015).
+    TimestampAlt,
+    /// A timestamp rule less specific than official's hover one: it reaches the hover time only with `!important`.
+    TimestampAltWeak,
     /// `.messagesWrapper_8AE1Qq`: the message list when the input is a separate panel.
     Messages,
     /// `.container_86es0b`: the member list.
     Members,
+    /// `.channelTextArea_z_gUBg` / `.channelTextArea_2x8-Qn`, both on one element (264141, 962953): the message
+    /// composer's box.
+    Composer,
+    /// `.scrollableContainer_2x8-Qn` (962953): the text area box inside the composer.
+    ComposerInner,
+    /// `.messageContent_2i8Bfm` (738015): a message's text.
+    MessageContent,
+    /// `.container_zrUwGA > .container_ybUK7Z`: the Friends page header (module 415017).
+    FriendsHeader,
+    /// `.peopleColumn_zrUwGA`: the Friends page list column (module 415017).
+    FriendsList,
+    /// `.nowPlayingColumn_zrUwGA`: the Friends page Active Now column (module 415017).
+    FriendsActivity,
+    /// `.sidebar_cR4ic2`: the User Settings sidebar (module 639876).
+    SettingsSidebar,
+    /// `.fixedContent_cR4ic2 .wrapper_UcGqzv`: the User Settings search input (module 639876).
+    SettingsSearch,
+    /// `.item_xyJHva`: User Settings sidebar navigation item (module 686380).
+    SettingsItem,
+    /// `.item_xyJHva.active_xyJHva`: selected User Settings sidebar navigation item (module 686380).
+    SettingsItemActive,
+    /// `.interactive_zln_tS`: DM / Home sidebar list item (module 763097).
+    DmItem,
+    /// `.interactive_zln_tS.interactiveSelected_zln_tS`: selected DM / Home sidebar list item (module 763097). Its
+    /// single classes `.interactiveSelected_zln_tS` (834050) and `.selected_nl_k3a` (884848) are as strong as
+    /// official's own rules for it.
+    DmItemSelected,
+    /// The selected DM / Home item's `::before`, which some themes paint the selection on instead (ClearVision).
+    DmItemSelectedBefore,
+    /// `.scroller_5dqHTG`: the server list inner scroller.
+    GuildScroller,
+    /// `.svg_hqZPsU > mask`: the server icon rounded mask.
+    GuildIconMask,
+    /// `.wrapper_XpIUHy` / `.avatar_2i8Bfm` / `.replyAvatar_2i8Bfm`: user avatar boxes.
+    Avatar,
+    /// `.svg_XpIUHy > rect` / `circle` / `g`: Discord's native round status indicator inside the avatar SVG.
+    AvatarStatusHide,
     /// The two colored message markers in stylesheet 524434.
     MentionEdge,
     ReplyEdge,
@@ -56,6 +115,128 @@ pub(crate) enum Panel {
     Inbox,
     Toolbar,
     Suggestions,
+    /// The `svg` or the `path` of an icon inside one of the boxes of [`IconBox`].
+    Icon(IconBox, IconPart),
+}
+
+/// A box whose icons a theme colours with `<box> svg { color }` or `<box> path { color | fill }`. Official icons draw
+/// their paths with `fill="currentColor"`, so `color` on the `svg` or the `path`, or `fill` on the `path`, reaches
+/// them; `fill` on the `svg` loses to the path's own attribute. Some boxes also pass down a `color` a theme gives the
+/// box itself (`IconTints::box_color`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IconBox {
+    /// `.iconWrapper_ybUK7Z`: a header bar icon, the channel's or the page's own and each toolbar button's (436803).
+    HeaderBar,
+    /// `.clickable_fErCLM`: a title bar button (inbox, help) (687828).
+    TitleBarButton,
+    /// `.linkButtonIcon_zln_tS`: the icon of a Home link (Friends, Nitro, Shop) (834050).
+    HomeLink,
+    /// `.actionButton_5GqXgh`: a Friends row action (message, more).
+    FriendsAction,
+    /// `.buttonWrapper_hfM7yP`: a composer button (attach, gift, GIF, sticker, emoji). Official fills the attach "+"
+    /// with `currentColor !important` (446860), so a theme's `fill` on `.attachButtonPlus_7TM4SO` does not reach it.
+    ComposerButton,
+    /// `button.button_Y-8oZW .lottieIcon_69Onuk`: an account panel button (mute, deafen, settings) (484555).
+    AccountButton,
+    /// `.button_Z0MHyc`: a message hover toolbar button.
+    MessageToolbar,
+    /// `.actionIcon_Wx6SnQ`: a channel row action (invite, settings) (338965).
+    ChannelAction,
+}
+
+/// Which element of an icon a rule styles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum IconPart {
+    Svg,
+    Path,
+    /// The box itself.
+    Box,
+}
+
+pub(crate) fn icon_box_of_class(class: &str) -> Option<IconBox> {
+    Some(match class {
+        "iconWrapper_ybUK7Z" => IconBox::HeaderBar,
+        "clickable_fErCLM" => IconBox::TitleBarButton,
+        "linkButtonIcon_zln_tS" => IconBox::HomeLink,
+        "actionButton_5GqXgh" => IconBox::FriendsAction,
+        "buttonWrapper_hfM7yP" => IconBox::ComposerButton,
+        "button_Z0MHyc" => IconBox::MessageToolbar,
+        "actionIcon_Wx6SnQ" => IconBox::ChannelAction,
+        _ => return None,
+    })
+}
+
+/// The colour a theme gives the icons of each [`IconBox`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct IconTints {
+    pub header_bar: Option<u32>,
+    pub title_bar_button: Option<u32>,
+    pub home_link: Option<u32>,
+    pub friends_action: Option<u32>,
+    pub composer_button: Option<u32>,
+    pub account_button: Option<u32>,
+    pub message_toolbar: Option<u32>,
+    pub channel_action: Option<u32>,
+    /// `.clickable_fErCLM { color }`, which official's own rule for the box (687828) lets through.
+    pub title_bar_button_box: Option<u32>,
+    /// `.button_hfM7yP { color }` (799357).
+    pub composer_button_box: Option<u32>,
+    /// `button.button_Y-8oZW { color }`, as strong as official's `button.button_Y-8oZW, span.button_Y-8oZW` (718878).
+    pub account_button_box: Option<u32>,
+}
+
+impl IconTints {
+    pub fn get(&self, icon_box: IconBox) -> Option<u32> {
+        match icon_box {
+            IconBox::HeaderBar => self.header_bar,
+            IconBox::TitleBarButton => self.title_bar_button,
+            IconBox::HomeLink => self.home_link,
+            IconBox::FriendsAction => self.friends_action,
+            IconBox::ComposerButton => self.composer_button,
+            IconBox::AccountButton => self.account_button,
+            IconBox::MessageToolbar => self.message_toolbar,
+            IconBox::ChannelAction => self.channel_action,
+        }
+    }
+
+    /// The colour a theme gives the box itself. Its icons take it at rest: official's hover, active and selected
+    /// rules for the box are stronger, and an `svg` or `path` colour (`get`) wins over what the box passes down.
+    pub fn box_color(&self, icon_box: IconBox) -> Option<u32> {
+        match icon_box {
+            IconBox::TitleBarButton => self.title_bar_button_box,
+            IconBox::ComposerButton => self.composer_button_box,
+            IconBox::AccountButton => self.account_button_box,
+            _ => None,
+        }
+    }
+}
+
+/// A path's own `fill`, else its own `color`, else the `color` it inherits from the `svg`. `fill: currentColor` names
+/// no colour of its own and falls through to `color`.
+pub(crate) fn derive_icon_tints(props: &HashMap<(Panel, String), String>) -> IconTints {
+    let get = |icon_box: IconBox, part: IconPart, prop: &str| {
+        props
+            .get(&(Panel::Icon(icon_box, part), prop.to_owned()))
+            .and_then(|value| parse_color(value))
+    };
+    let tint = |icon_box: IconBox| {
+        get(icon_box, IconPart::Path, "fill")
+            .or_else(|| get(icon_box, IconPart::Path, "color"))
+            .or_else(|| get(icon_box, IconPart::Svg, "color"))
+    };
+    IconTints {
+        header_bar: tint(IconBox::HeaderBar),
+        title_bar_button: tint(IconBox::TitleBarButton),
+        home_link: tint(IconBox::HomeLink),
+        friends_action: tint(IconBox::FriendsAction),
+        composer_button: tint(IconBox::ComposerButton),
+        account_button: tint(IconBox::AccountButton),
+        message_toolbar: tint(IconBox::MessageToolbar),
+        channel_action: tint(IconBox::ChannelAction),
+        title_bar_button_box: get(IconBox::TitleBarButton, IconPart::Box, "color"),
+        composer_button_box: get(IconBox::ComposerButton, IconPart::Box, "color"),
+        account_button_box: get(IconBox::AccountButton, IconPart::Box, "color"),
+    }
 }
 
 pub(crate) fn panel_of_class(class: &str) -> Option<Panel> {
@@ -79,9 +260,36 @@ pub(crate) fn panel_of_class(class: &str) -> Option<Panel> {
         "panels_pog62O" => Panel::Panels,
         "page_pog62O" => Panel::Page,
         "subtitleContainer_z_gUBg" => Panel::ChatHeader,
+        "container_ybUK7Z.themed_ybUK7Z" | "themed_ybUK7Z.container_ybUK7Z" => Panel::HeaderBar,
         "chatContent_z_gUBg" => Panel::ChatContent,
+        "name_TNyK-N" => Panel::ChannelName,
         "messagesWrapper_8AE1Qq" => Panel::Messages,
-        "container_86es0b" => Panel::Members,
+        "container_86es0b" | "membersWrap_86es0b" => Panel::Members,
+        "channelTextArea_z_gUBg"
+        | "channelTextArea_2x8-Qn"
+        | "channelTextArea_z_gUBg.channelTextArea_2x8-Qn"
+        | "channelTextArea_2x8-Qn.channelTextArea_z_gUBg" => Panel::Composer,
+        "scrollableContainer_2x8-Qn" | "themedBackground_2x8-Qn" | "scrollableContainer_2x8-Qn.themedBackground_2x8-Qn" => {
+            Panel::ComposerInner
+        }
+        "messageContent_2i8Bfm" => Panel::MessageContent,
+        "peopleColumn_zrUwGA" => Panel::FriendsList,
+        "nowPlayingColumn_zrUwGA" => Panel::FriendsActivity,
+        "sidebar_cR4ic2" => Panel::SettingsSidebar,
+        "item_xyJHva" => Panel::SettingsItem,
+        "item_xyJHva.active_xyJHva" => Panel::SettingsItemActive,
+        "interactive_zln_tS" => Panel::DmItem,
+        "interactive_zln_tS.interactiveSelected_zln_tS"
+        | "interactiveSelected_zln_tS.interactive_zln_tS"
+        | "interactiveSelected_zln_tS"
+        | "selected_nl_k3a"
+        | "interactive_nl_k3a.selected_nl_k3a" => Panel::DmItemSelected,
+        "interactive_zln_tS.interactiveSelected_zln_tS::before"
+        | "interactive_zln_tS.interactiveSelected_zln_tS:before"
+        | "interactiveSelected_zln_tS::before"
+        | "interactiveSelected_zln_tS:before" => Panel::DmItemSelectedBefore,
+        "scroller_5dqHTG" => Panel::GuildScroller,
+        "wrapper_XpIUHy" | "avatar_2i8Bfm" | "replyAvatar_2i8Bfm" => Panel::Avatar,
         "mentioned_SY_P2T:before" | "mentioned_SY_P2T::before" => Panel::MentionEdge,
         "replying_SY_P2T:before" | "replying_SY_P2T::before" => Panel::ReplyEdge,
         _ => return None,
@@ -98,15 +306,364 @@ pub(crate) const PANEL_PROPS: &[&str] = &[
     "margin-inline-start",
     "margin-inline-end",
     "padding",
+    "padding-top",
     "padding-right",
     "padding-bottom",
+    "padding-left",
     "border",
     "border-width",
     "border-color",
     "border-radius",
+    "border-top-left-radius",
+    "border-start-start-radius",
+    "max-width",
+    "color",
     "background-color",
     "fill",
     "background",
+    "display",
+    "mask",
+    "-webkit-mask",
+];
+
+/// Overridden corner radii from CSS `--radius-*` tokens, universal `border-radius`,
+/// and avatar/server-icon mask rules. `None` keeps Discord's default corner radius.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ThemeRadii {
+    pub xs: Option<f32>,
+    pub sm: Option<f32>,
+    pub md: Option<f32>,
+    pub lg: Option<f32>,
+    pub xl: Option<f32>,
+    pub xxl: Option<f32>,
+    pub round: Option<f32>,
+    /// Explicit corner radius for user avatars (e.g. `0.0` when `.avatar_*` / `.wrapper_*` is unrounded).
+    pub avatar: Option<f32>,
+    /// Explicit corner radius for server rail icons (e.g. `0.0` when `.svg_hqZPsU > mask { display: none }`).
+    pub rail_icon: Option<f32>,
+    /// Whether avatar status indicators should render as small squares instead of round masks.
+    pub square_status: bool,
+}
+
+impl ThemeRadii {
+    pub fn is_active(self) -> bool {
+        self.xs.is_some()
+            || self.sm.is_some()
+            || self.md.is_some()
+            || self.lg.is_some()
+            || self.xl.is_some()
+            || self.xxl.is_some()
+            || self.round.is_some()
+            || self.avatar.is_some()
+            || self.rail_icon.is_some()
+            || self.square_status
+    }
+
+    pub fn xs_or(self, default: f32) -> f32 {
+        self.xs.unwrap_or(default)
+    }
+
+    pub fn sm_or(self, default: f32) -> f32 {
+        self.sm.unwrap_or(default)
+    }
+
+    pub fn md_or(self, default: f32) -> f32 {
+        self.md.unwrap_or(default)
+    }
+
+    pub fn lg_or(self, default: f32) -> f32 {
+        self.lg.unwrap_or(default)
+    }
+
+    pub fn round_or(self, default: f32) -> f32 {
+        self.round.unwrap_or(default)
+    }
+
+    pub fn avatar_or(self, default: f32) -> f32 {
+        self.avatar.unwrap_or(default)
+    }
+
+    pub fn rail_icon_or(self, default: f32) -> f32 {
+        self.rail_icon.or(self.md).unwrap_or(default)
+    }
+}
+
+/// Which main-window panel carries a CSS `::before`/`::after` border label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PanelLabelSlot {
+    Guilds,
+    SidebarList,
+    Panels,
+    ChatHeader,
+    Messages,
+    Composer,
+    Members,
+    FriendsHeader,
+    FriendsList,
+    FriendsActivity,
+}
+
+impl PanelLabelSlot {
+    pub(crate) fn from_panel(panel: Panel) -> Option<Self> {
+        Some(match panel {
+            Panel::Guilds => Self::Guilds,
+            Panel::SidebarList => Self::SidebarList,
+            Panel::Panels => Self::Panels,
+            Panel::ChatHeader => Self::ChatHeader,
+            Panel::Messages | Panel::ChatContent => Self::Messages,
+            Panel::Composer => Self::Composer,
+            Panel::Members => Self::Members,
+            Panel::FriendsHeader => Self::FriendsHeader,
+            Panel::FriendsList => Self::FriendsList,
+            Panel::FriendsActivity => Self::FriendsActivity,
+            _ => return None,
+        })
+    }
+}
+
+/// A small text label drawn on a panel's border from CSS `::before` / `::after { content: "..." }`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PanelLabel {
+    pub text: String,
+    pub color: Option<u32>,
+    pub hover_color: Option<u32>,
+    pub background: Option<u32>,
+    pub font_size: f32,
+    pub font_weight: Option<u16>,
+    pub top: f32,
+    pub left: Option<f32>,
+    pub right: Option<f32>,
+    pub padding_x: f32,
+}
+
+/// Border labels extracted for the main window's panels.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PanelLabels {
+    pub guilds: Option<PanelLabel>,
+    pub sidebar_list: Option<PanelLabel>,
+    pub panels: Option<PanelLabel>,
+    pub chat_header: Option<PanelLabel>,
+    pub messages: Option<PanelLabel>,
+    pub composer: Option<PanelLabel>,
+    pub members: Option<PanelLabel>,
+    pub friends_header: Option<PanelLabel>,
+    pub friends_list: Option<PanelLabel>,
+    pub friends_activity: Option<PanelLabel>,
+}
+
+impl PanelLabels {
+    pub fn is_empty(&self) -> bool {
+        self.guilds.is_none()
+            && self.sidebar_list.is_none()
+            && self.panels.is_none()
+            && self.chat_header.is_none()
+            && self.messages.is_none()
+            && self.composer.is_none()
+            && self.members.is_none()
+            && self.friends_header.is_none()
+            && self.friends_list.is_none()
+            && self.friends_activity.is_none()
+    }
+
+    pub fn get(&self, slot: PanelLabelSlot) -> Option<&PanelLabel> {
+        match slot {
+            PanelLabelSlot::Guilds => self.guilds.as_ref(),
+            PanelLabelSlot::SidebarList => self.sidebar_list.as_ref(),
+            PanelLabelSlot::Panels => self.panels.as_ref(),
+            PanelLabelSlot::ChatHeader => self.chat_header.as_ref(),
+            PanelLabelSlot::Messages => self.messages.as_ref(),
+            PanelLabelSlot::Composer => self.composer.as_ref(),
+            PanelLabelSlot::Members => self.members.as_ref(),
+            PanelLabelSlot::FriendsHeader => self.friends_header.as_ref(),
+            PanelLabelSlot::FriendsList => self.friends_list.as_ref(),
+            PanelLabelSlot::FriendsActivity => self.friends_activity.as_ref(),
+        }
+    }
+
+    pub(crate) fn set(&mut self, slot: PanelLabelSlot, label: PanelLabel) {
+        match slot {
+            PanelLabelSlot::Guilds => self.guilds = Some(label),
+            PanelLabelSlot::SidebarList => self.sidebar_list = Some(label),
+            PanelLabelSlot::Panels => self.panels = Some(label),
+            PanelLabelSlot::ChatHeader => self.chat_header = Some(label),
+            PanelLabelSlot::Messages => self.messages = Some(label),
+            PanelLabelSlot::Composer => self.composer = Some(label),
+            PanelLabelSlot::Members => self.members = Some(label),
+            PanelLabelSlot::FriendsHeader => self.friends_header = Some(label),
+            PanelLabelSlot::FriendsList => self.friends_list = Some(label),
+            PanelLabelSlot::FriendsActivity => self.friends_activity = Some(label),
+        }
+    }
+}
+
+/// Component-level surface and text colour overrides extracted from class rules
+/// (e.g. `.sidebar_cR4ic2`, `.fixedContent_cR4ic2 .wrapper_UcGqzv`, `.item_xyJHva`, `.interactive_zln_tS`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ThemeSurfaces {
+    pub settings_sidebar_bg: Option<u32>,
+    pub settings_search_bg: Option<u32>,
+    pub settings_item_color: Option<u32>,
+    pub settings_item_active_color: Option<u32>,
+    pub dm_item_color: Option<u32>,
+    pub dm_item_selected_color: Option<u32>,
+    /// The fill of the selected DM / Home item, unless the theme paints the selection on its `::before`.
+    pub dm_item_selected_bg: Option<u32>,
+    /// The fill of a header bar (`.container_ybUK7Z.themed_ybUK7Z`, 436803).
+    pub header_bar_bg: Option<u32>,
+    /// The fill of the chat's messages and composer (`.chatContent_z_gUBg`, 264141).
+    pub chat_content_bg: Option<u32>,
+    /// The colour of a channel's name in the channel list at rest, selected and hovered (f4b2f93f).
+    pub channel_name_color: Option<u32>,
+    pub channel_name_selected_color: Option<u32>,
+    pub channel_name_hover_color: Option<u32>,
+    /// The fill of the composer's box (`.channelTextArea_z_gUBg`, 264141) and of the text area box inside it
+    /// (`.scrollableContainer_2x8-Qn`, 962953).
+    pub composer_bg: Option<u32>,
+    pub composer_inner_bg: Option<u32>,
+    /// The colour of a message's header timestamp and of the time a grouped message shows on hover (738015).
+    pub timestamp_color: Option<u32>,
+    pub timestamp_alt_color: Option<u32>,
+}
+
+pub(crate) fn derive_surfaces(props: &HashMap<(Panel, String), String>) -> ThemeSurfaces {
+    let color = |panel: Panel, prop: &str| {
+        props
+            .get(&(panel, prop.to_owned()))
+            .and_then(|v| parse_color(v))
+    };
+    // A `background` shorthand without a colour (`0 0`, `none`), like a value that resolves to nothing, leaves the
+    // box transparent.
+    let fill = |panel: Panel| {
+        props
+            .get(&(panel, "background-color".to_owned()))
+            .map(|v| crate::parser::shorthand_fill(v))
+    };
+    ThemeSurfaces {
+        settings_sidebar_bg: color(Panel::SettingsSidebar, "background-color"),
+        settings_search_bg: color(Panel::SettingsSearch, "background-color"),
+        settings_item_color: color(Panel::SettingsItem, "color"),
+        settings_item_active_color: color(Panel::SettingsItemActive, "color"),
+        dm_item_color: color(Panel::DmItem, "color"),
+        dm_item_selected_color: color(Panel::DmItemSelected, "color"),
+        // The `::before` layer is not drawn, so a selection painted there keeps the stock fill rather than none.
+        dm_item_selected_bg: fill(Panel::DmItemSelected)
+            .filter(|_| !props.contains_key(&(Panel::DmItemSelectedBefore, "background-color".to_owned()))),
+        header_bar_bg: fill(Panel::HeaderBar),
+        chat_content_bg: fill(Panel::ChatContent),
+        channel_name_color: color(Panel::ChannelName, "color"),
+        channel_name_selected_color: color(Panel::ChannelNameSelected, "color"),
+        channel_name_hover_color: color(Panel::ChannelNameHover, "color"),
+        composer_bg: fill(Panel::Composer),
+        composer_inner_bg: fill(Panel::ComposerInner),
+        timestamp_color: color(Panel::Timestamp, "color"),
+        timestamp_alt_color: color(Panel::TimestampAlt, "color"),
+    }
+}
+
+/// Fill, top-start corner and border a theme gives one box of the main window's frame through its class rule.
+/// `None` keeps what the box draws without a theme.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FrameBox {
+    pub background: Option<u32>,
+    /// `border-top-left-radius` (or `border-start-start-radius`), else the first `border-radius` value; a box drawn
+    /// rounded all round takes it for every corner.
+    pub radius: Option<f32>,
+    pub border_width: Option<f32>,
+    pub border_color: Option<u32>,
+}
+
+/// The frame boxes of module 795186 a theme restyles without floating them: `.guilds_pog62O` (the server list),
+/// `.sidebarList_pog62O` (the channel or direct message list) and `.panels_pog62O` (the account panel).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ThemeFrame {
+    pub guilds: FrameBox,
+    pub sidebar_list: FrameBox,
+    pub panels: FrameBox,
+}
+
+pub(crate) fn derive_frame(props: &HashMap<(Panel, String), String>) -> ThemeFrame {
+    let get = |panel: Panel, prop: &str| props.get(&(panel, prop.to_owned())).map(String::as_str);
+    let first_length = |value: &str| {
+        split_top_level(value.trim(), ' ')
+            .first()
+            .copied()
+            .and_then(eval_length)
+    };
+    let frame_box = |panel: Panel| {
+        // The shorthand first, then its longhands, as `derive_layout` reads a floating panel's border.
+        let (width, color) = get(panel, "border").map_or((None, None), parse_border_shorthand);
+        let border_width = width.or_else(|| get(panel, "border-width").and_then(first_length));
+        let border_color = color.or_else(|| get(panel, "border-color").and_then(parse_color));
+        let radius = get(panel, "border-top-left-radius")
+            .or_else(|| get(panel, "border-start-start-radius"))
+            .or_else(|| get(panel, "border-radius"))
+            .and_then(first_length);
+        FrameBox {
+            // A `background` shorthand without a colour (`0 0`, `none`) leaves the box transparent.
+            background: get(panel, "background-color").map(crate::parser::shorthand_fill),
+            radius: radius.map(|n| n.clamp(0., 64.)),
+            border_width: border_width.map(|n| n.clamp(0., 16.)),
+            border_color,
+        }
+    };
+    ThemeFrame {
+        guilds: frame_box(Panel::Guilds),
+        sidebar_list: frame_box(Panel::SidebarList),
+        panels: frame_box(Panel::Panels),
+    }
+}
+
+/// The card a theme draws a message's text on through `.messageContent_2i8Bfm` (738015), as Dark+ does: its fill,
+/// corners, padding and widest size. Official gives the text no box of its own, so only a fill makes one.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MessageCard {
+    pub background: u32,
+    pub radius: f32,
+    /// Top, right, bottom and left.
+    pub padding: [f32; 4],
+    pub max_width: Option<f32>,
+}
+
+pub(crate) fn derive_message_card(props: &HashMap<(Panel, String), String>) -> Option<MessageCard> {
+    let get = |prop: &str| props.get(&(Panel::MessageContent, prop.to_owned())).map(String::as_str);
+    let first_length = |value: &str| {
+        split_top_level(value.trim(), ' ')
+            .first()
+            .copied()
+            .and_then(eval_length)
+    };
+    // A `background` shorthand without a colour leaves the text without a card, as a transparent fill does.
+    let background = get("background-color")
+        .map(crate::parser::shorthand_fill)
+        .filter(|fill| fill & 0xff != 0)?;
+    let radius = get("border-top-left-radius")
+        .or_else(|| get("border-start-start-radius"))
+        .or_else(|| get("border-radius"))
+        .and_then(first_length);
+    let side = |name: &str| get(name).and_then(first_length).unwrap_or(0.).clamp(0., 32.);
+    Some(MessageCard {
+        background,
+        radius: radius.unwrap_or(0.).clamp(0., 64.),
+        padding: [side("padding-top"), side("padding-right"), side("padding-bottom"), side("padding-left")],
+        max_width: get("max-width").and_then(first_length).filter(|width| *width > 0.),
+    })
+}
+
+/// Properties read from panel `::before`/`::after` rules for border labels.
+pub(crate) const LABEL_PROPS: &[&str] = &[
+    "content",
+    "color",
+    "background-color",
+    "background",
+    "font-size",
+    "font-weight",
+    "top",
+    "left",
+    "right",
+    "padding",
+    "padding-left",
+    "padding-right",
+    "display",
 ];
 
 /// Splits a box shorthand (`margin`, `padding`) into its four longhands; longhands pass through, the logical
@@ -231,6 +788,11 @@ pub struct ThemeShell {
     pub plugin_switch: Option<PluginSwitch>,
     pub popups: Option<PopupSurfaces>,
     pub embed_radius: Option<f32>,
+    /// Server list column width (`--custom-guild-list-width`), when explicitly set by the theme.
+    pub rail_width: Option<f32>,
+    /// Server list inner scroller top/bottom padding (`.scroller_5dqHTG`).
+    pub rail_padding_top: Option<f32>,
+    pub rail_padding_bottom: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -316,6 +878,9 @@ impl ThemeShell {
                 ..PopupSurfaces::default()
             }),
             embed_radius: None,
+            rail_width: length("--custom-guild-list-width", 48., 96.),
+            rail_padding_top: None,
+            rail_padding_bottom: None,
         }
     }
 }
@@ -355,6 +920,7 @@ pub(crate) fn eval_length(value: &str) -> Option<f32> {
 pub(crate) fn derive_layout(
     props: &HashMap<(Panel, String), String>,
     shell: ThemeShell,
+    universal_radius_important: Option<f32>,
 ) -> Option<ThemeLayout> {
     let get = |panel: Panel, prop: &str| props.get(&(panel, prop.to_owned())).map(String::as_str);
     let len = |panel: Panel, prop: &str| get(panel, prop).and_then(eval_length);
@@ -381,12 +947,13 @@ pub(crate) fn derive_layout(
         Panel::Guilds,
         Panel::Members,
     ];
-    let radius = bordered
-        .iter()
-        .find_map(|p| {
-            get(*p, "border-radius")
-                .and_then(|v| split_top_level(v.trim(), ' ').first().copied())
-                .and_then(eval_length)
+    let radius = universal_radius_important
+        .or_else(|| {
+            bordered.iter().find_map(|p| {
+                get(*p, "border-radius")
+                    .and_then(|v| split_top_level(v.trim(), ' ').first().copied())
+                    .and_then(eval_length)
+            })
         })
         .unwrap_or(0.)
         .max(0.);
@@ -460,12 +1027,143 @@ pub(crate) fn derive_layout(
             list_hover,
             plugin_switch,
             popups,
-            embed_radius: len(Panel::Embed, "border-radius").map(|n| n.clamp(0., 32.)),
+            embed_radius: universal_radius_important
+                .or_else(|| len(Panel::Embed, "border-radius"))
+                .map(|n| n.clamp(0., 32.)),
             mention_edge: get(Panel::MentionEdge, "background-color").and_then(parse_color),
             reply_edge: get(Panel::ReplyEdge, "background-color").and_then(parse_color),
+            rail_padding_top: len(Panel::GuildScroller, "padding-top").map(|n| n.clamp(0., 32.)),
+            rail_padding_bottom: len(Panel::GuildScroller, "padding-bottom")
+                .map(|n| n.clamp(0., 32.)),
             ..shell
         },
     })
+}
+
+/// Derives corner-radius overrides from `--radius-*` variables, universal `border-radius`,
+/// and panel mask/border-radius rules.
+pub(crate) fn derive_radii(
+    vars: &HashMap<String, String>,
+    props: &HashMap<(Panel, String), String>,
+    universal_radius: Option<(f32, bool, bool)>,
+) -> ThemeRadii {
+    let var_len = |key: &str| {
+        vars.get(key)
+            .and_then(|v| eval_length(v))
+            .map(|n| n.clamp(0., 9999.))
+    };
+    let prop_val = |panel: Panel, prop: &str| {
+        props
+            .get(&(panel, prop.to_owned()))
+            .map(|s| s.trim())
+    };
+    let prop_len = |panel: Panel, prop: &str| {
+        prop_val(panel, prop)
+            .and_then(|v| split_top_level(v, ' ').first().copied())
+            .and_then(eval_length)
+            .map(|n| n.clamp(0., 9999.))
+    };
+
+    let (univ_val, univ_important, univ_excludes_avatars) = match universal_radius {
+        Some((v, imp, excl)) => (Some(v.clamp(0., 9999.)), imp, excl),
+        None => (None, false, false),
+    };
+    let pick = |token: &str| {
+        let from_var = var_len(token);
+        if univ_important {
+            univ_val.or(from_var)
+        } else {
+            from_var.or(univ_val)
+        }
+    };
+
+    let xs = pick("--radius-xs");
+    let sm = pick("--radius-sm");
+    let md = pick("--radius-md");
+    let lg = pick("--radius-lg");
+    let xl = pick("--radius-xl");
+    let xxl = pick("--radius-xxl");
+    let round = pick("--radius-round");
+
+    let avatar_mask_none = prop_val(Panel::Avatar, "mask")
+        .or_else(|| prop_val(Panel::Avatar, "-webkit-mask"))
+        .is_some_and(|v| v.eq_ignore_ascii_case("none"));
+    let avatar_radius_prop = prop_len(Panel::Avatar, "border-radius");
+    let avatar = avatar_radius_prop
+        .or_else(|| avatar_mask_none.then_some(0.))
+        .or_else(|| (!univ_excludes_avatars).then_some(round).flatten());
+
+    let rail_mask_hidden = prop_val(Panel::GuildIconMask, "display")
+        .is_some_and(|v| v.eq_ignore_ascii_case("none"));
+    let rail_icon = rail_mask_hidden.then_some(0.).or(md);
+
+    let status_hidden = prop_val(Panel::AvatarStatusHide, "display")
+        .is_some_and(|v| v.eq_ignore_ascii_case("none"));
+    let square_status = status_hidden || avatar.is_some_and(|r| r <= 0.5);
+
+    ThemeRadii {
+        xs,
+        sm,
+        md,
+        lg,
+        xl,
+        xxl,
+        round,
+        avatar,
+        rail_icon,
+        square_status,
+    }
+}
+
+/// Parses a CSS `content` value into plain text; `none` / `normal` / `url(...)` / empty yields `None`.
+pub(crate) fn parse_css_content(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("normal")
+        || trimmed.to_ascii_lowercase().starts_with("url(")
+    {
+        return None;
+    }
+    let quote = trimmed.chars().next()?;
+    if quote != '\'' && quote != '"' {
+        return None;
+    }
+    let mut out = String::new();
+    let mut chars = trimmed[1..].chars();
+    while let Some(ch) = chars.next() {
+        if ch == quote {
+            let trimmed_out = out.trim();
+            return (!trimmed_out.is_empty()).then(|| trimmed_out.to_owned());
+        }
+        if ch == '\\' {
+            if let Some(esc) = chars.next() {
+                out.push(esc);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    None
+}
+
+/// Parses CSS `font-weight` (`100`..`900`, `normal`, `bold`, `lighter`).
+pub(crate) fn parse_font_weight(raw: &str) -> Option<u16> {
+    let first = raw.split_whitespace().next()?;
+    if first.eq_ignore_ascii_case("normal") {
+        Some(400)
+    } else if first.eq_ignore_ascii_case("bold") {
+        Some(700)
+    } else if first.eq_ignore_ascii_case("lighter") {
+        Some(300)
+    } else if let Ok(w) = first.parse::<f32>()
+        && w.is_finite()
+        && (100. ..=900.).contains(&w)
+    {
+        Some((w.round() as u16).clamp(100, 900))
+    } else {
+        None
+    }
 }
 
 /// `border: <width> <style> <color>` in any order: `none` as a style means no border.
@@ -514,6 +1212,7 @@ pub(crate) fn discord_length_default(name: &str) -> Option<&'static str> {
         "--space-48" | "--size-48" => "48px",
         "--space-64" | "--size-64" => "64px",
         "--custom-guild-list-width" => "72px",
+        "--custom-app-top-bar-height" => "32px",
         "--space-80" | "--size-80" => "80px",
         "--space-96" | "--size-96" => "96px",
         "--space-128" | "--size-128" => "128px",
@@ -704,21 +1403,26 @@ mod tests {
 
     #[test]
     fn no_gap_means_no_layout() {
-        assert_eq!(derive_layout(&HashMap::new(), ThemeShell::default()), None);
+        assert_eq!(
+            derive_layout(&HashMap::new(), ThemeShell::default(), None),
+            None
+        );
         assert_eq!(
             derive_layout(
                 &props(&[
                     (Panel::Guilds, "margin-right", "0"),
                     (Panel::ChatContent, "border-radius", "8px"),
                 ]),
-                ThemeShell::default()
+                ThemeShell::default(),
+                None
             ),
             None
         );
         assert_eq!(
             derive_layout(
                 &props(&[(Panel::Guilds, "margin-right", "10%")]),
-                ThemeShell::default()
+                ThemeShell::default(),
+                None
             ),
             None
         );
@@ -758,6 +1462,7 @@ mod tests {
                 (Panel::Members, "background-color", "#000000"),
             ]),
             ThemeShell::default(),
+            None,
         )
         .expect("a gap makes a layout");
         assert_eq!(
@@ -779,6 +1484,7 @@ mod tests {
                 (Panel::ChatContent, "border", "none"),
             ]),
             ThemeShell::default(),
+            None,
         )
         .expect("a gap makes a layout");
         assert_eq!(none.gap, 6.);

@@ -125,6 +125,14 @@ pub(super) fn page_aria_label(page: u64) -> String {
 }
 
 /// The page whose number field is open, and the field.
+/// Whose results a paginator turns: the search panel's, or Mod View's message history (module 229374 with
+/// `onPageChange`, inline under its results).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Pages {
+    Search,
+    ModView,
+}
+
 pub(super) struct Jump {
     pub left: bool,
     pub field: gpui::Entity<Editor>,
@@ -161,7 +169,36 @@ impl Root {
         format!("search: page {page} (offset {offset})")
     }
 
-    fn open_page_jump(&mut self, left: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// `onPageChange` of either paginator.
+    fn turn_page(&mut self, pages: Pages, page: u64, cx: &mut Context<Self>) {
+        match pages {
+            Pages::Search => self.search_page(page, cx),
+            Pages::ModView => self.mod_view_page(page, cx),
+        }
+    }
+
+    /// Where a paginator keeps its open page number field.
+    fn page_jump_slot(&mut self, pages: Pages) -> Option<&mut Option<Jump>> {
+        match pages {
+            Pages::Search => self.search.as_mut().map(|search| &mut search.jump),
+            Pages::ModView => self.mod_view.as_mut().map(|open| &mut open.jump),
+        }
+    }
+
+    fn page_jump(&self, pages: Pages) -> Option<&Jump> {
+        match pages {
+            Pages::Search => self.search.as_ref()?.jump.as_ref(),
+            Pages::ModView => self.mod_view.as_ref()?.jump.as_ref(),
+        }
+    }
+
+    fn open_page_jump(
+        &mut self,
+        pages: Pages,
+        left: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let field = cx.new(|cx| {
             let mut style = editor_style();
             style.size = 16.;
@@ -170,19 +207,19 @@ impl Root {
             editor.set_scrolling_single_line();
             editor
         });
-        let events = cx.subscribe(&field, |this, ed, event: &EditorEvent, cx| {
+        let events = cx.subscribe(&field, move |this, ed, event: &EditorEvent, cx| {
             match event {
                 EditorEvent::Submit(text) => {
-                    let pages = this.search_total_pages();
+                    let last = this.total_pages(pages);
                     // `P`: a whole number between 1 and the last page.
                     match text.trim().parse::<u64>() {
-                        Ok(page) if (1..=pages).contains(&page) => this.search_page(page, cx),
+                        Ok(page) if (1..=last).contains(&page) => this.turn_page(pages, page, cx),
                         _ => {}
                     }
                 }
                 EditorEvent::Cancel => {
-                    if let Some(search) = this.search.as_mut() {
-                        search.jump = None;
+                    if let Some(jump) = this.page_jump_slot(pages) {
+                        *jump = None;
                     }
                 }
                 EditorEvent::Edited => {
@@ -199,14 +236,14 @@ impl Root {
         let handle = gpui::Focusable::focus_handle(field.read(cx), cx);
         window.focus(&handle, cx);
         // `onBlur`: the field closes and forgets what was typed.
-        let blur = cx.on_focus_out(&handle, window, |this, _, _, cx| {
-            if let Some(search) = this.search.as_mut() {
-                search.jump = None;
+        let blur = cx.on_focus_out(&handle, window, move |this, _, _, cx| {
+            if let Some(jump) = this.page_jump_slot(pages) {
+                *jump = None;
             }
             cx.notify();
         });
-        if let Some(search) = self.search.as_mut() {
-            search.jump = Some(Jump {
+        if let Some(jump) = self.page_jump_slot(pages) {
+            *jump = Some(Jump {
                 left,
                 field,
                 _events: events,
@@ -216,14 +253,18 @@ impl Root {
         cx.notify();
     }
 
-    fn search_total_pages(&self) -> u64 {
-        let answered = self
-            .fetched
-            .get(super::search::RESULTS_KEY)
-            .and_then(super::search::total_of);
-        limits(self.search_pager_total(answered), 0)
-            .total_count
-            .div_ceil(PAGE_SIZE)
+    fn total_pages(&self, pages: Pages) -> u64 {
+        let total = match pages {
+            Pages::Search => {
+                let answered = self
+                    .fetched
+                    .get(super::search::RESULTS_KEY)
+                    .and_then(super::search::total_of);
+                self.search_pager_total(answered)
+            }
+            Pages::ModView => self.mod_view_history_total(),
+        };
+        limits(total, 0).total_count.div_ceil(PAGE_SIZE)
     }
 
     /// "We can only return up to 400 pages of results." over the results (`d.w` type warning, 16px under it).
@@ -265,13 +306,34 @@ impl Root {
         offset: u64,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        let nav = self.pager_nav(Pages::Search, total, offset, cx)?;
+        Some(
+            div()
+                .flex_none()
+                .px(px(16.))
+                .border_t_1()
+                .border_color(color("--border-subtle"))
+                .shadow(vec![super::hover_bar::popover_shadow(1.)])
+                .child(div().w_full().text_color(color("--text-strong")).child(nav))
+                .into_any_element(),
+        )
+    }
+
+    /// The paginator (module 876689) of `owner`'s results, or nothing for 25 results or fewer.
+    pub(super) fn pager_nav(
+        &self,
+        owner: Pages,
+        total: u64,
+        offset: u64,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
         let limits = limits(total, offset);
         if limits.total_count <= PAGE_SIZE {
             return None;
         }
         let pages = limits.total_count.div_ceil(PAGE_SIZE);
         let selected = offset / PAGE_SIZE + 1;
-        let jump = self.search.as_ref().and_then(|search| search.jump.as_ref());
+        let jump = self.page_jump(owner);
         let end = |id: &'static str, label: &'static str, back: bool, disabled: bool| {
             let chevron = || {
                 icon(
@@ -312,14 +374,14 @@ impl Root {
                 Item::Back { disabled } => nav.child(
                     end("search-page-back", "vgfxaA", true, disabled).when(!disabled, |this| {
                         this.on_click(cx.listener(move |this, _, _, cx| {
-                            this.search_page(selected - 1, cx);
+                            this.turn_page(owner, selected - 1, cx);
                         }))
                     }),
                 ),
                 Item::Next { disabled } => nav.child(
                     end("search-page-next", "XiOHRX", false, disabled).when(!disabled, |this| {
                         this.on_click(cx.listener(move |this, _, _, cx| {
-                            this.search_page(selected + 1, cx);
+                            this.turn_page(owner, selected + 1, cx);
                         }))
                     }),
                 ),
@@ -349,7 +411,7 @@ impl Root {
                                             .text_color(color("--interactive-text-hover"))
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.search_page(page, cx);
+                                        this.turn_page(owner, page, cx);
                                     }))
                             }
                         })
@@ -419,22 +481,13 @@ impl Root {
                             .text_color(color("--text-default"))
                             .child("\u{2026}")
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_page_jump(left, window, cx);
+                                this.open_page_jump(owner, left, window, cx);
                             })),
                     ),
                 },
             };
         }
-        Some(
-            div()
-                .flex_none()
-                .px(px(16.))
-                .border_t_1()
-                .border_color(color("--border-subtle"))
-                .shadow(vec![super::hover_bar::popover_shadow(1.)])
-                .child(div().w_full().text_color(color("--text-strong")).child(nav))
-                .into_any_element(),
-        )
+        Some(nav)
     }
 }
 

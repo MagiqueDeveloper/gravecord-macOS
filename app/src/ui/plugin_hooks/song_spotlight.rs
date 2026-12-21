@@ -14,7 +14,7 @@ use crate::plugins::song_spotlight::{
 };
 use base64::Engine as _;
 use dc_state::Id;
-use dc_voice::voice_player::{self, Clip};
+use dc_voice::voice_player::Clip;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement, IntoElement,
@@ -268,7 +268,7 @@ impl Root {
     fn toggle_preview_audio(&mut self, audio: &AudioPreview, cx: &mut Context<Self>) {
         let audio_key = format!("{AUDIO_PREFIX}{}", audio.preview_url);
         let current_playing = SPOTLIGHT.with(|s| s.borrow().playing_key.clone());
-        let engine = voice_player::engine();
+        let engine = crate::sounds::voice_player();
         engine.set_volume(preview_volume());
 
         if current_playing.as_deref() == Some(&audio_key) {
@@ -519,7 +519,7 @@ impl Root {
                 st.playing_key.as_deref() == Some(key)
             });
             if should_play && let Some(clip) = clip {
-                let eng = voice_player::engine();
+                let eng = crate::sounds::voice_player();
                 eng.set_volume(preview_volume());
                 eng.play(key, clip, 0.0);
             }
@@ -757,7 +757,7 @@ impl Root {
             .as_ref()
             .and_then(|u| self.images.get(u).cloned());
         let playing_key = SPOTLIGHT.with(|s| s.borrow().playing_key.clone());
-        let eng_status = voice_player::engine().status();
+        let eng_status = crate::sounds::voice_player().status();
         let active_audio = eng_status.playing.then_some(eng_status.key).flatten();
         let single_audio = render.audio.clone();
         let main_audio_url = single_audio
@@ -783,7 +783,7 @@ impl Root {
             .flex()
             .items_center()
             .justify_center()
-            .children(cover.map(|im| img(im).size_full()));
+            .children(cover.map(|im| img(im).size_full().rounded(px(6.))));
         let tip = format_cover_tooltip(song, &render);
         let cover_wrapped = self.with_tip(
             format!("ss-cover-tip-{idx}-{}", song.id),

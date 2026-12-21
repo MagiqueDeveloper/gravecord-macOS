@@ -540,4 +540,57 @@ mod tests {
         }));
         assert_eq!(media(&without_audio, false), Media::Image);
     }
+
+    #[test]
+    fn rich_embed_image_sizing_wide_tall_small_thumbnail_and_missing_dims() {
+        // Wide image scales down into 400x300 preserving 2:1 aspect ratio.
+        let wide = embed(json!({
+            "type": "rich",
+            "title": "Wide",
+            "image": {"url": "https://cdn.example/wide.png", "width": 1200, "height": 600}
+        }));
+        assert_eq!(media(&wide, false), Media::Image);
+        assert!(!shows_thumbnail(&wide, false));
+        assert_eq!(wide.fit(wide.image.as_ref().unwrap()), (400., 200.));
+
+        // Tall image scales down to the 300px height cap preserving 1:2 aspect ratio.
+        let tall = embed(json!({
+            "type": "rich",
+            "title": "Tall",
+            "image": {"url": "https://cdn.example/tall.png", "width": 600, "height": 1200}
+        }));
+        assert_eq!(tall.fit(tall.image.as_ref().unwrap()), (150., 300.));
+
+        // Small images keep natural pixel size when within 400x300, and fit cleanly at 440x205 -> 400x186.
+        let tiny = embed(json!({
+            "type": "rich",
+            "title": "Tiny",
+            "image": {"url": "https://cdn.example/tiny.png", "width": 200, "height": 100}
+        }));
+        assert_eq!(tiny.fit(tiny.image.as_ref().unwrap()), (200., 100.));
+
+        // Rich embed with both thumbnail and large image shows both at their fitted sizes.
+        let with_thumb = embed(json!({
+            "type": "rich",
+            "title": "Deal",
+            "thumbnail": {"url": "https://cdn.example/thumb.png", "width": 256, "height": 256},
+            "image": {"url": "https://cdn.example/banner.png", "width": 440, "height": 205}
+        }));
+        assert_eq!(media(&with_thumb, false), Media::Image);
+        assert!(shows_thumbnail(&with_thumb, false));
+        assert_eq!(thumbnail_size(&with_thumb), Some((80., 80.)));
+        assert_eq!(
+            with_thumb.fit(with_thumb.image.as_ref().unwrap()),
+            (400., 186.)
+        );
+
+        // Missing dimensions are rejected by module 659674 `C` during embed normalization.
+        let missing = embed(json!({
+            "type": "rich",
+            "title": "NoDims",
+            "image": {"url": "https://cdn.example/nodims.png"}
+        }));
+        assert!(missing.image.is_none());
+        assert_eq!(media(&missing, false), Media::None);
+    }
 }

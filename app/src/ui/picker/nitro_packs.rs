@@ -718,7 +718,8 @@ impl Root {
                     .id("picker-view-nitro-emojis-bg")
                     .absolute()
                     .inset_0()
-                    .size(px(32.)),
+                    .size(px(32.))
+                    .rounded(px(8.)),
             )
             .child(
                 svg()

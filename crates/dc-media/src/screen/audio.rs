@@ -117,6 +117,99 @@ pub(crate) fn sanitize(samples: &mut [f32]) {
     }
 }
 
+/// Converts a linear peak amplitude in `[0, 1]` to dBFS, floored at `-100.0` dB and rounded to 0.1 dB.
+#[cfg(any(windows, test))]
+pub(crate) fn peak_db(peak: f32) -> f32 {
+    if !peak.is_finite() || peak <= 0.0 {
+        return -100.0;
+    }
+    let db = (20.0 * peak.log10()).max(-100.0);
+    let rounded = (db * 10.0).round() / 10.0;
+    if rounded == 0.0 { 0.0 } else { rounded }
+}
+
+/// Snapshot emitted by [`AudioTally`] every 5 s while a share's sound capture runs.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct AudioTallySnapshot {
+    pub chunks: u64,
+    pub frames: u64,
+    pub peak_db: f32,
+    pub silent_packets: u64,
+    pub target_pid: u32,
+}
+
+/// Five-second totals for a running system-audio capture (numbers only, no titles or process names).
+#[cfg(any(windows, test))]
+pub(crate) struct AudioTally {
+    since: std::time::Instant,
+    chunks: u64,
+    frames: u64,
+    peak: f32,
+    silent_packets: u64,
+    target_pid: u32,
+}
+
+#[cfg(any(windows, test))]
+impl AudioTally {
+    pub(crate) const EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+    pub(crate) fn new(now: std::time::Instant, target_pid: u32) -> Self {
+        Self {
+            since: now,
+            chunks: 0,
+            frames: 0,
+            peak: 0.0,
+            silent_packets: 0,
+            target_pid,
+        }
+    }
+
+    pub(crate) fn record_packet(&mut self, frames: u64, chunks: u64, peak: f32, silent: bool) {
+        self.frames = self.frames.saturating_add(frames);
+        self.chunks = self.chunks.saturating_add(chunks);
+        if peak.is_finite() && peak > self.peak {
+            self.peak = peak;
+        }
+        if silent {
+            self.silent_packets = self.silent_packets.saturating_add(1);
+        }
+    }
+
+    pub(crate) fn take_if_due(&mut self, now: std::time::Instant) -> Option<AudioTallySnapshot> {
+        if now.saturating_duration_since(self.since) < Self::EVERY {
+            return None;
+        }
+        let snapshot = AudioTallySnapshot {
+            chunks: self.chunks,
+            frames: self.frames,
+            peak_db: peak_db(self.peak),
+            silent_packets: self.silent_packets,
+            target_pid: self.target_pid,
+        };
+        self.since = now;
+        self.chunks = 0;
+        self.frames = 0;
+        self.peak = 0.0;
+        self.silent_packets = 0;
+        Some(snapshot)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn maybe_report(&mut self, now: std::time::Instant) {
+        if let Some(snapshot) = self.take_if_due(now) {
+            tracing::debug!(
+                chunks = snapshot.chunks,
+                frames = snapshot.frames,
+                peak_db = snapshot.peak_db,
+                silent_packets = snapshot.silent_packets,
+                target_pid = snapshot.target_pid,
+                "screen share audio"
+            );
+        }
+    }
+}
+
 /// Running capture; dropping it stops the thread and joins it.
 pub struct AudioCapture {
     #[cfg(windows)]
@@ -821,7 +914,11 @@ mod native {
         if attempts > 0 {
             tracing::info!(attempts, ?mode, "system audio capture runs again");
         }
-        let result = packets(stop, callback, &capture, &event, format);
+        let target_pid = match mode {
+            Mode::ExcludeOwnTree => 0,
+            Mode::OnlyProcessTree(pid) => pid,
+        };
+        let result = packets(stop, callback, &capture, &event, format, target_pid);
         // Always stop before releasing the capture client and event, including after packet errors.
         // SAFETY: the stream was started above.
         let stopped = unsafe { client.Stop() };
@@ -849,18 +946,24 @@ mod native {
         Some(samples)
     }
 
-    /// Hands `samples` on in chunks of at most [`MAX_AUDIO_SAMPLES`].
-    fn deliver(callback: &mut Callback, mut samples: Vec<f32>) {
+    /// Hands `samples` on in chunks of at most [`MAX_AUDIO_SAMPLES`], returning `(chunks_delivered, peak_amplitude)`.
+    fn deliver(callback: &mut Callback, mut samples: Vec<f32>) -> (u64, f32) {
         sanitize(&mut samples);
+        let peak = samples
+            .iter()
+            .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
         if samples.len() <= MAX_AUDIO_SAMPLES {
             callback(AudioChunk { samples });
-            return;
+            return (1, peak);
         }
+        let mut chunks = 0u64;
         for part in samples.chunks(MAX_AUDIO_SAMPLES) {
             callback(AudioChunk {
                 samples: part.to_vec(),
             });
+            chunks += 1;
         }
+        (chunks, peak)
     }
 
     fn packets(
@@ -869,8 +972,11 @@ mod native {
         capture: &IAudioCaptureClient,
         event: &OwnedHandle,
         format: Format,
+        target_pid: u32,
     ) -> windows::core::Result<()> {
+        let mut tally = AudioTally::new(Instant::now(), target_pid);
         while !stop.load(Ordering::Acquire) {
+            tally.maybe_report(Instant::now());
             // SAFETY: the event handle is open for the whole loop.
             match unsafe { WaitForSingleObject(HANDLE(event.as_raw_handle()), 50) } {
                 WAIT_TIMEOUT => continue,
@@ -911,7 +1017,10 @@ mod native {
                         ));
                     }
                     if let Some(samples) = samples {
-                        deliver(callback, samples);
+                        let (chunks, peak) = deliver(callback, samples);
+                        tally.record_packet(frames_held as u64, chunks, peak, silent);
+                    } else if silent && frames_held > 0 {
+                        tally.record_packet(frames_held as u64, 0, 0.0, true);
                     }
                 }
             }
@@ -1150,7 +1259,9 @@ mod native {
             let sink = seen.clone();
             let mut callback: Callback =
                 Box::new(move |chunk: AudioChunk| sink.lock().unwrap().push(chunk.samples.len()));
-            deliver(&mut callback, vec![0.1; MAX_AUDIO_SAMPLES * 2 + 4]);
+            let (chunks, peak) = deliver(&mut callback, vec![0.1; MAX_AUDIO_SAMPLES * 2 + 4]);
+            assert_eq!(chunks, 3);
+            assert!((peak - 0.1).abs() < 1e-6);
             assert_eq!(
                 *seen.lock().unwrap(),
                 [MAX_AUDIO_SAMPLES, MAX_AUDIO_SAMPLES, 4]
@@ -1212,5 +1323,51 @@ mod tests {
         ];
         sanitize(&mut samples);
         assert_eq!(samples, [0.5, -1.0, 1.0, 0.0, 0.0, 0.0, -1.0]);
+    }
+
+    #[test]
+    fn audio_tally_reports_every_five_seconds_and_resets_window() {
+        use std::time::{Duration, Instant};
+
+        assert_eq!(peak_db(0.0), -100.0);
+        assert_eq!(peak_db(-0.5), -100.0);
+        assert_eq!(peak_db(f32::NAN), -100.0);
+        assert_eq!(peak_db(1.0), 0.0);
+        assert_eq!(peak_db(0.5), -6.0);
+
+        let start = Instant::now();
+        let mut tally = AudioTally::new(start, 4242);
+        tally.record_packet(480, 1, 0.25, false);
+        tally.record_packet(480, 1, 0.0, true);
+        assert_eq!(tally.take_if_due(start + Duration::from_secs(4)), None);
+
+        let snap = tally
+            .take_if_due(start + AudioTally::EVERY)
+            .expect("tally due at 5 s");
+        assert_eq!(
+            snap,
+            AudioTallySnapshot {
+                chunks: 2,
+                frames: 960,
+                peak_db: -12.0,
+                silent_packets: 1,
+                target_pid: 4242,
+            }
+        );
+
+        // Next 5 s window with zero packets still reports cleanly as silence.
+        let silent_snap = tally
+            .take_if_due(start + AudioTally::EVERY * 2)
+            .expect("tally due at 10 s");
+        assert_eq!(
+            silent_snap,
+            AudioTallySnapshot {
+                chunks: 0,
+                frames: 0,
+                peak_db: -100.0,
+                silent_packets: 0,
+                target_pid: 4242,
+            }
+        );
     }
 }

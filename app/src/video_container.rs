@@ -501,9 +501,90 @@ fn parse_av1c(payload: &[u8]) -> CodecParams {
 
 // ---- MP4 / MOV demuxer ----
 
-fn parse_mp4_track<'a>(file: &'a [u8], file_len: usize) -> Result<VideoTrack<'a>, ContainerError> {
-    let moov = child(file, b"moov")
-        .ok_or_else(|| ContainerError::Malformed("MP4 parse error: no moov box".to_owned()))?;
+struct SelectedMp4Video<'a> {
+    track_id: u32,
+    mdhd: &'a [u8],
+    stbl: &'a [u8],
+    codec: VideoCodec,
+    params: CodecParams,
+    dimensions: Option<(u32, u32)>,
+    transform: VideoTransform,
+}
+
+#[derive(Clone, Copy, Default)]
+struct TrexDefaults {
+    duration: u32,
+    size: u32,
+    flags: u32,
+}
+
+fn tkhd_track_id(tkhd: &[u8]) -> Option<u32> {
+    let offset = match tkhd.first()? {
+        0 => 12,
+        1 => 20,
+        _ => return None,
+    };
+    be32(tkhd.get(offset..)?)
+}
+
+fn trex_defaults(moov: &[u8], track_id: u32) -> TrexDefaults {
+    let Some(mvex) = child(moov, b"mvex") else {
+        return TrexDefaults::default();
+    };
+    for bx in boxes(mvex) {
+        if &bx.kind != b"trex" {
+            continue;
+        }
+        if be32(bx.payload.get(4..).unwrap_or(&[])) == Some(track_id) {
+            return TrexDefaults {
+                duration: be32(bx.payload.get(12..).unwrap_or(&[])).unwrap_or(0),
+                size: be32(bx.payload.get(16..).unwrap_or(&[])).unwrap_or(0),
+                flags: be32(bx.payload.get(20..).unwrap_or(&[])).unwrap_or(0),
+            };
+        }
+    }
+    TrexDefaults::default()
+}
+
+fn mp4_header_duration_100ns(moov: &[u8], mdhd: &[u8], track_scale: u32) -> i64 {
+    let to_100ns = |ticks: u64, scale: u32| -> i64 {
+        if ticks == 0 || scale == 0 {
+            return 0;
+        }
+        ((i128::from(ticks) * 10_000_000) / i128::from(scale))
+            .clamp(0, i128::from(i64::MAX)) as i64
+    };
+    let mvhd_scale_dur = child(moov, b"mvhd").and_then(|mvhd| match mvhd.first()? {
+        0 => Some((be32(mvhd.get(12..)?)?, u64::from(be32(mvhd.get(16..)?)?))),
+        1 => Some((be32(mvhd.get(20..)?)?, be64(mvhd.get(24..)?)?)),
+        _ => None,
+    });
+    if let Some((mvhd_scale, _)) = mvhd_scale_dur
+        && let Some(mehd) = path(moov, &[b"mvex", b"mehd"])
+    {
+        let frag_dur = match mehd.first() {
+            Some(0) => be32(mehd.get(4..).unwrap_or(&[])).map(u64::from),
+            Some(1) => be64(mehd.get(4..).unwrap_or(&[])),
+            _ => None,
+        };
+        if let Some(dur) = frag_dur.filter(|&d| d > 0) {
+            return to_100ns(dur, mvhd_scale);
+        }
+    }
+    if let Some((mvhd_scale, mvhd_dur)) = mvhd_scale_dur
+        && mvhd_dur > 0
+    {
+        return to_100ns(mvhd_dur, mvhd_scale);
+    }
+    let mdhd_dur = match mdhd.first() {
+        Some(0) => be32(mdhd.get(16..).unwrap_or(&[])).map(u64::from),
+        Some(1) => be64(mdhd.get(24..).unwrap_or(&[])),
+        _ => None,
+    };
+    mdhd_dur.map_or(0, |d| to_100ns(d, track_scale))
+}
+
+fn select_mp4_video<'a>(moov: &'a [u8]) -> Result<SelectedMp4Video<'a>, ContainerError> {
     let mut unsupported_codec: Option<String> = None;
     let mut selected = None;
 
@@ -517,9 +598,9 @@ fn parse_mp4_track<'a>(file: &'a [u8], file_len: usize) -> Result<VideoTrack<'a>
         if hdlr.get(8..12) != Some(b"vide") {
             continue;
         }
-        let transform = child(trak.payload, b"tkhd")
-            .map(VideoTransform::from_tkhd)
-            .unwrap_or_default();
+        let tkhd = child(trak.payload, b"tkhd");
+        let track_id = tkhd.and_then(tkhd_track_id).unwrap_or(1);
+        let transform = tkhd.map(VideoTransform::from_tkhd).unwrap_or_default();
         let Some(mdhd) = child(mdia, b"mdhd") else {
             continue;
         };
@@ -551,14 +632,15 @@ fn parse_mp4_track<'a>(file: &'a [u8], file_len: usize) -> Result<VideoTrack<'a>
                                 .map(|info| (info.width, info.height)),
                             _ => None,
                         };
-                        selected = Some((
+                        selected = Some(SelectedMp4Video {
+                            track_id,
                             mdhd,
                             stbl,
-                            VideoCodec::H264,
+                            codec: VideoCodec::H264,
                             params,
-                            sps_dims.or(entry_dims),
+                            dimensions: sps_dims.or(entry_dims),
                             transform,
-                        ));
+                        });
                         break;
                     }
                 }
@@ -569,47 +651,54 @@ fn parse_mp4_track<'a>(file: &'a [u8], file_len: usize) -> Result<VideoTrack<'a>
                             config_obus: Vec::new(),
                         }
                     });
-                    selected = Some((mdhd, stbl, VideoCodec::Av1, params, entry_dims, transform));
+                    selected = Some(SelectedMp4Video {
+                        track_id,
+                        mdhd,
+                        stbl,
+                        codec: VideoCodec::Av1,
+                        params,
+                        dimensions: entry_dims,
+                        transform,
+                    });
                     break;
                 }
                 b"vp09" => {
-                    selected = Some((
+                    selected = Some(SelectedMp4Video {
+                        track_id,
                         mdhd,
                         stbl,
-                        VideoCodec::Vp9,
-                        CodecParams::Raw,
-                        entry_dims,
+                        codec: VideoCodec::Vp9,
+                        params: CodecParams::Raw,
+                        dimensions: entry_dims,
                         transform,
-                    ));
+                    });
                     break;
                 }
                 b"vp08" => {
-                    selected = Some((
+                    selected = Some(SelectedMp4Video {
+                        track_id,
                         mdhd,
                         stbl,
-                        VideoCodec::Vp8,
-                        CodecParams::Raw,
-                        entry_dims,
+                        codec: VideoCodec::Vp8,
+                        params: CodecParams::Raw,
+                        dimensions: entry_dims,
                         transform,
-                    ));
+                    });
                     break;
                 }
                 b"hvc1" | b"hev1" => {
-                    if let Some(hvcc_payload) = child(children, b"hvcC")
-                        && let Some(params) = parse_hvcc(hvcc_payload)
-                    {
-                        selected =
-                            Some((mdhd, stbl, VideoCodec::Hevc, params, entry_dims, transform));
-                        break;
-                    }
-                    selected = Some((
+                    let params = child(children, b"hvcC")
+                        .and_then(parse_hvcc)
+                        .unwrap_or(CodecParams::Raw);
+                    selected = Some(SelectedMp4Video {
+                        track_id,
                         mdhd,
                         stbl,
-                        VideoCodec::Hevc,
-                        CodecParams::Raw,
-                        entry_dims,
+                        codec: VideoCodec::Hevc,
+                        params,
+                        dimensions: entry_dims,
                         transform,
-                    ));
+                    });
                     break;
                 }
                 other => {
@@ -624,31 +713,448 @@ fn parse_mp4_track<'a>(file: &'a [u8], file_len: usize) -> Result<VideoTrack<'a>
         }
     }
 
-    let Some((mdhd, stbl, codec, params, dimensions, transform)) = selected else {
-        return match unsupported_codec {
-            Some(codec) => Err(ContainerError::UnsupportedCodec {
-                container: ContainerFormat::Mp4,
-                codec,
-            }),
-            None => Err(ContainerError::NoVideoTrack(ContainerFormat::Mp4)),
-        };
-    };
+    selected.ok_or(match unsupported_codec {
+        Some(codec) => ContainerError::UnsupportedCodec {
+            container: ContainerFormat::Mp4,
+            codec,
+        },
+        None => ContainerError::NoVideoTrack(ContainerFormat::Mp4),
+    })
+}
 
-    let located = mp4_samples(stbl, file_len).ok_or_else(|| {
+/// Where a fragment scan puts the samples of its track, in file order.
+pub(crate) trait FragmentSamples {
+    fn count(&self) -> usize;
+    fn push(
+        &mut self,
+        offset: usize,
+        size: usize,
+        pts_100ns: i64,
+        duration_100ns: i64,
+        is_sync: bool,
+    );
+    /// The last `added` samples came from one fragment; `out_of_order` when one of them is presented before the one
+    /// decoded ahead of it.
+    fn fragment_done(&mut self, _added: usize, _out_of_order: bool) {}
+}
+
+impl FragmentSamples for VideoTrack<'_> {
+    fn count(&self) -> usize {
+        self.samples.len()
+    }
+
+    fn push(
+        &mut self,
+        offset: usize,
+        size: usize,
+        pts_100ns: i64,
+        duration_100ns: i64,
+        is_sync: bool,
+    ) {
+        self.total_100ns = self
+            .total_100ns
+            .max(pts_100ns.saturating_add(duration_100ns));
+        self.located.push((offset, size));
+        self.samples.push(VodSample {
+            index: self.samples.len(),
+            pts_100ns,
+            duration_100ns,
+            is_sync,
+        });
+    }
+
+    fn fragment_done(&mut self, added: usize, out_of_order: bool) {
+        if out_of_order {
+            self.reorder_depth = self
+                .reorder_depth
+                .max(trailing_reorder_depth(&self.samples, added));
+        }
+    }
+}
+
+/// A sound track's samples: where each lies in the file.
+impl FragmentSamples for Vec<(usize, usize)> {
+    fn count(&self) -> usize {
+        self.len()
+    }
+
+    fn push(&mut self, offset: usize, size: usize, _: i64, _: i64, _: bool) {
+        self.push((offset, size));
+    }
+}
+
+/// Progressive fragment scanner for fragmented MP4 (`moov` with `mvex`, followed by `moof`/`mdat` pairs).
+pub(crate) struct Fmp4Stream {
+    at: usize,
+    total: Option<usize>,
+    track_id: u32,
+    scale: u32,
+    trex: TrexDefaults,
+    next_dts: u64,
+    base_pts: Option<i128>,
+    /// The presentation time of the last sample indexed, to tell a reordered fragment.
+    last_pts: Option<i64>,
+    fallback: bool,
+}
+
+impl Fmp4Stream {
+    /// Starts a progressive fMP4 stream when `header` holds a fragmented `moov` (`mvex` present and empty `stbl`).
+    pub(crate) fn start(header: &[u8], total: Option<usize>) -> Option<(Self, VideoTrack<'static>)> {
+        let moov = child(header, b"moov")?;
+        child(moov, b"mvex")?;
+        let selected = select_mp4_video(moov).ok()?;
+        let has_moov_samples = mp4_samples(selected.stbl, total.unwrap_or(usize::MAX))
+            .is_some_and(|samples| !samples.is_empty());
+        if has_moov_samples {
+            return None;
+        }
+        let scale = mp4_timescale(selected.mdhd).filter(|&s| s > 0)?;
+        let trex = trex_defaults(moov, selected.track_id);
+        let header_dur = mp4_header_duration_100ns(moov, selected.mdhd, scale);
+        let stream = Self {
+            at: 0,
+            total,
+            track_id: selected.track_id,
+            scale,
+            trex,
+            next_dts: 0,
+            base_pts: None,
+            last_pts: None,
+            fallback: false,
+        };
+        let track = VideoTrack {
+            file: &[],
+            container: ContainerFormat::Mp4,
+            codec: selected.codec,
+            dimensions: selected.dimensions,
+            transform: selected.transform,
+            params: selected.params,
+            located: Vec::new(),
+            samples: Vec::new(),
+            total_100ns: header_dur,
+            reorder_depth: 0,
+        };
+        Some((stream, track))
+    }
+
+    /// Scans the fragments of the track at `trak_index` (0-based, in `moov` order) of a fragmented MP4 whose `ftyp` and
+    /// `moov` are `header`: a sound track read from the fragments as they arrive.
+    pub(crate) fn for_trak(header: &[u8], total: Option<usize>, trak_index: usize) -> Option<Self> {
+        let moov = child(header, b"moov")?;
+        child(moov, b"mvex")?;
+        let trak = boxes(moov)
+            .into_iter()
+            .filter(|entry| &entry.kind == b"trak")
+            .nth(trak_index)?;
+        let track_id = child(trak.payload, b"tkhd").and_then(tkhd_track_id)?;
+        let mdhd = path(trak.payload, &[b"mdia", b"mdhd"])?;
+        let scale = mp4_timescale(mdhd).filter(|&s| s > 0)?;
+        Some(Self {
+            at: 0,
+            total,
+            track_id,
+            scale,
+            trex: trex_defaults(moov, track_id),
+            next_dts: 0,
+            base_pts: None,
+            last_pts: None,
+            fallback: false,
+        })
+    }
+
+    pub(crate) fn scan(&mut self, track: &mut impl FragmentSamples, front: &[u8]) -> Scan {
+        if self.fallback {
+            return Scan::Whole;
+        }
+        let limit = self.total.unwrap_or(usize::MAX);
+        for _ in 0..64 {
+            let Some(header) = front.get(self.at..self.at.saturating_add(8)) else {
+                return Scan::CaughtUp;
+            };
+            let size32 = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+            let kind = [header[4], header[5], header[6], header[7]];
+            let (payload_start, box_len) = match size32 {
+                0 => {
+                    let Some(total) = self.total else {
+                        return Scan::CaughtUp;
+                    };
+                    (self.at + 8, total.saturating_sub(self.at))
+                }
+                1 => {
+                    let Some(large) = front.get(self.at + 8..self.at + 16) else {
+                        return Scan::CaughtUp;
+                    };
+                    let large = u64::from_be_bytes(large.try_into().unwrap_or_default());
+                    match usize::try_from(large) {
+                        Ok(len) if len >= 16 => (self.at + 16, len),
+                        _ => {
+                            self.fallback = true;
+                            return Scan::Whole;
+                        }
+                    }
+                }
+                size if size >= 8 => (self.at + 8, size),
+                _ => {
+                    self.fallback = true;
+                    return Scan::Whole;
+                }
+            };
+            let Some(box_end) = self.at.checked_add(box_len) else {
+                self.fallback = true;
+                return Scan::Whole;
+            };
+            if box_end > limit {
+                self.fallback = true;
+                return Scan::Whole;
+            }
+            if box_end > front.len() {
+                return Scan::CaughtUp;
+            }
+            if &kind == b"moof" {
+                self.parse_moof(track, &front[payload_start..box_end], self.at, limit);
+            }
+            self.at = box_end;
+        }
+        Scan::More
+    }
+
+    pub(crate) fn finish(&mut self, track: &mut VideoTrack<'_>, front: &[u8]) -> Scan {
+        while self.scan(track, front) == Scan::More {}
+        if self.fallback || track.samples.is_empty() {
+            return Scan::Whole;
+        }
+        if !track.samples.iter().any(|s| s.is_sync) {
+            track.samples[0].is_sync = true;
+        }
+        track.reorder_depth = compute_reorder_depth(&track.samples);
+        track.total_100ns = track.total_100ns.max(1);
+        Scan::Finished
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fell_back(&self) -> bool {
+        self.fallback
+    }
+
+    fn parse_moof(
+        &mut self,
+        track: &mut impl FragmentSamples,
+        moof: &[u8],
+        moof_offset: usize,
+        file_limit: usize,
+    ) {
+        let mut prev_traf_end = moof_offset;
+        let mut is_first_traf = true;
+        for traf in boxes(moof).into_iter().filter(|b| &b.kind == b"traf") {
+            let Some(tfhd) = child(traf.payload, b"tfhd") else {
+                continue;
+            };
+            if tfhd.len() < 8 {
+                continue;
+            }
+            let tfhd_flags = u32::from_be_bytes([0, tfhd[1], tfhd[2], tfhd[3]]);
+            let Some(track_id) = be32(&tfhd[4..]) else {
+                continue;
+            };
+            let mut cursor = 8usize;
+            let base_data_offset = if tfhd_flags & 0x000001 != 0 {
+                let v = be64(tfhd.get(cursor..).unwrap_or(&[]));
+                cursor += 8;
+                v
+            } else {
+                None
+            };
+            if tfhd_flags & 0x000002 != 0 {
+                cursor += 4;
+            }
+            let default_dur = if tfhd_flags & 0x000008 != 0 {
+                let v = be32(tfhd.get(cursor..).unwrap_or(&[]));
+                cursor += 4;
+                v
+            } else {
+                None
+            };
+            let default_size = if tfhd_flags & 0x000010 != 0 {
+                let v = be32(tfhd.get(cursor..).unwrap_or(&[]));
+                cursor += 4;
+                v
+            } else {
+                None
+            };
+            let default_flags = if tfhd_flags & 0x000020 != 0 {
+                be32(tfhd.get(cursor..).unwrap_or(&[]))
+            } else {
+                None
+            };
+            let default_base_is_moof = tfhd_flags & 0x020000 != 0;
+            let base: i128 = match base_data_offset {
+                Some(off) => i128::from(off),
+                None if default_base_is_moof || is_first_traf => moof_offset as i128,
+                None => prev_traf_end as i128,
+            };
+            is_first_traf = false;
+
+            let ours = track_id == self.track_id;
+            let tfdt = child(traf.payload, b"tfdt").and_then(|tfdt| match tfdt.first()? {
+                0 => be32(tfdt.get(4..)?).map(u64::from),
+                1 => be64(tfdt.get(4..)?),
+                _ => None,
+            });
+            let mut dts = if ours {
+                tfdt.unwrap_or(self.next_dts)
+            } else {
+                0
+            };
+            let mut trun_cursor = base;
+            let mut pending: Vec<(usize, usize, i128, u32, bool)> = Vec::new();
+            for trun in boxes(traf.payload).into_iter().filter(|b| &b.kind == b"trun") {
+                let payload = trun.payload;
+                if payload.len() < 8 {
+                    continue;
+                }
+                let trun_flags = u32::from_be_bytes([0, payload[1], payload[2], payload[3]]);
+                let Some(count) = be32(&payload[4..]).map(|c| c as usize) else {
+                    continue;
+                };
+                let mut at = 8usize;
+                let data_offset = if trun_flags & 0x000001 != 0 {
+                    let v = be32(payload.get(at..).unwrap_or(&[])).map(|u| u as i32);
+                    at += 4;
+                    v
+                } else {
+                    None
+                };
+                let first_sample_flags = if trun_flags & 0x000004 != 0 {
+                    let v = be32(payload.get(at..).unwrap_or(&[]));
+                    at += 4;
+                    v
+                } else {
+                    None
+                };
+                let mut sample_pos = match data_offset {
+                    Some(delta) => base + i128::from(delta),
+                    None => trun_cursor,
+                };
+                let fallback_dur = default_dur.unwrap_or(self.trex.duration).max(1);
+                let fallback_size = default_size.unwrap_or(self.trex.size);
+                let fallback_flags = default_flags.unwrap_or(self.trex.flags);
+                for idx in 0..count {
+                    let dur = if trun_flags & 0x000100 != 0 {
+                        let Some(v) = be32(payload.get(at..).unwrap_or(&[])) else {
+                            break;
+                        };
+                        at += 4;
+                        v.max(1)
+                    } else {
+                        fallback_dur
+                    };
+                    let size = if trun_flags & 0x000200 != 0 {
+                        let Some(v) = be32(payload.get(at..).unwrap_or(&[])) else {
+                            break;
+                        };
+                        at += 4;
+                        v as usize
+                    } else {
+                        fallback_size as usize
+                    };
+                    let flags = if trun_flags & 0x000400 != 0 {
+                        let Some(v) = be32(payload.get(at..).unwrap_or(&[])) else {
+                            break;
+                        };
+                        at += 4;
+                        v
+                    } else if idx == 0 {
+                        first_sample_flags.unwrap_or(fallback_flags)
+                    } else {
+                        fallback_flags
+                    };
+                    let cts = if trun_flags & 0x000800 != 0 {
+                        let Some(v) = be32(payload.get(at..).unwrap_or(&[])) else {
+                            break;
+                        };
+                        at += 4;
+                        i64::from(v as i32)
+                    } else {
+                        0
+                    };
+                    if let Ok(offset) = usize::try_from(sample_pos)
+                        && offset.checked_add(size).is_some_and(|end| end <= file_limit)
+                        && ours
+                        && track.count() + pending.len() < 200_000
+                    {
+                        let is_sync = if flags == 0 {
+                            idx == 0
+                        } else {
+                            (flags & 0x0001_0000) == 0
+                        };
+                        let pts = i128::from(dts) + i128::from(cts);
+                        pending.push((offset, size, pts, dur, is_sync));
+                    }
+                    sample_pos += size as i128;
+                    if ours {
+                        dts = dts.saturating_add(u64::from(dur));
+                    }
+                }
+                trun_cursor = sample_pos;
+            }
+            if let Ok(end) = usize::try_from(trun_cursor) {
+                prev_traf_end = end;
+            }
+            if !ours || pending.is_empty() {
+                continue;
+            }
+            self.next_dts = dts;
+            let base_pts = *self.base_pts.get_or_insert_with(|| {
+                pending.iter().map(|p| p.2).min().unwrap_or(0)
+            });
+            let scale = i128::from(self.scale);
+            let to_100ns = |ticks: i128| -> i64 {
+                ((ticks * 10_000_000) / scale)
+                    .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+            };
+            let mut out_of_order = false;
+            let added = pending.len();
+            for (offset, size, pts, dur, is_sync) in pending {
+                let rel = pts - base_pts;
+                let pts_100ns = to_100ns(rel);
+                let end_100ns = to_100ns(rel + i128::from(dur));
+                let duration_100ns = end_100ns.saturating_sub(pts_100ns).max(1);
+                if self.last_pts.is_some_and(|last| pts_100ns < last) {
+                    out_of_order = true;
+                }
+                self.last_pts = Some(pts_100ns);
+                track.push(offset, size, pts_100ns, duration_100ns, is_sync);
+            }
+            track.fragment_done(added, out_of_order);
+        }
+    }
+}
+
+fn parse_mp4_track<'a>(file: &'a [u8], file_len: usize) -> Result<VideoTrack<'a>, ContainerError> {
+    let moov = child(file, b"moov")
+        .ok_or_else(|| ContainerError::Malformed("MP4 parse error: no moov box".to_owned()))?;
+    let selected = select_mp4_video(moov)?;
+
+    let located = mp4_samples(selected.stbl, file_len).ok_or_else(|| {
         ContainerError::Malformed("MP4 parse error: unreadable sample table".to_owned())
     })?;
     if located.is_empty() {
+        if let Some((mut stream, mut track)) = Fmp4Stream::start(file, Some(file_len))
+            && stream.finish(&mut track, file) == Scan::Finished
+        {
+            return Ok(VideoTrack { file, ..track });
+        }
         return Err(ContainerError::Malformed(
             "MP4 parse error: empty video track".to_owned(),
         ));
     }
-    let sync = parse_stss(child(stbl, b"stss"), located.len());
-    let scale = mp4_timescale(mdhd)
+    let sync = parse_stss(child(selected.stbl, b"stss"), located.len());
+    let scale = mp4_timescale(selected.mdhd)
         .filter(|&s| s > 0)
         .ok_or_else(|| ContainerError::Malformed("timing error: invalid timescale".to_owned()))?;
-    let stts = child(stbl, b"stts")
+    let stts = child(selected.stbl, b"stts")
         .ok_or_else(|| ContainerError::Malformed("timing error: missing stts".to_owned()))?;
-    let ctts = child(stbl, b"ctts");
+    let ctts = child(selected.stbl, b"ctts");
     let (samples, total_100ns, reorder_depth) = mp4_vod_timing(stts, ctts, scale, &sync)
         .ok_or_else(|| {
             ContainerError::Malformed("timing error: unreadable stts/ctts".to_owned())
@@ -657,10 +1163,10 @@ fn parse_mp4_track<'a>(file: &'a [u8], file_len: usize) -> Result<VideoTrack<'a>
     Ok(VideoTrack {
         file,
         container: ContainerFormat::Mp4,
-        codec,
-        dimensions,
-        transform,
-        params,
+        codec: selected.codec,
+        dimensions: selected.dimensions,
+        transform: selected.transform,
+        params: selected.params,
         located,
         samples,
         total_100ns,
@@ -838,7 +1344,10 @@ fn mp4_vod_timing(
     Some((samples_out, max_end_100ns.max(1), reorder_depth))
 }
 
+/// The deepest a decoder has to hold pictures back: decode order against presentation order, capped at 16.
 fn compute_reorder_depth(samples: &[VodSample]) -> usize {
+    #[cfg(test)]
+    REORDER_WORK.with(|work| work.set(work.get() + samples.len()));
     let mut display_order: Vec<usize> = (0..samples.len()).collect();
     display_order.sort_by_key(|&idx| (samples[idx].pts_100ns, idx));
     let mut reorder_depth = 0usize;
@@ -847,7 +1356,25 @@ fn compute_reorder_depth(samples: &[VodSample]) -> usize {
             reorder_depth = reorder_depth.max(display_idx.abs_diff(decode_idx));
         }
     }
-    reorder_depth.min(16)
+    reorder_depth.min(MAX_REORDER_DEPTH)
+}
+
+const MAX_REORDER_DEPTH: usize = 16;
+
+/// [`compute_reorder_depth`] of the samples a growing index just added, with the ones before them that can still
+/// reorder with them: the work per addition stays the same however long the stream is. The complete index is measured
+/// whole once it is finished.
+fn trailing_reorder_depth(samples: &[VodSample], added: usize) -> usize {
+    let start = samples
+        .len()
+        .saturating_sub(added.saturating_add(2 * MAX_REORDER_DEPTH));
+    compute_reorder_depth(&samples[start..])
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Samples [`compute_reorder_depth`] sorted on this thread, for the tests that bound the indexing work.
+    static REORDER_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 // ---- WebM / Matroska (EBML) demuxer ----
@@ -1233,7 +1760,7 @@ fn element_header(bytes: &[u8], at: usize) -> Option<(u32, usize, Option<usize>)
 /// to the ordinary track. No second copy of the video or per-frame rescan.
 pub(crate) struct WebmStream {
     at: usize,
-    total: usize,
+    total: Option<usize>,
     track: u64,
     scale_ns: i128,
     default_duration: i64,
@@ -1241,6 +1768,7 @@ pub(crate) struct WebmStream {
     timestamp: i128,
     base: Option<i64>,
     infer_previous: bool,
+    has_reorder: bool,
     fallback: bool,
 }
 
@@ -1257,26 +1785,32 @@ pub(crate) enum Scan {
 }
 
 impl WebmStream {
-    pub(crate) fn start(header: &[u8], total: usize) -> Option<(Self, VideoTrack<'static>)> {
+    pub(crate) fn start(header: &[u8], total: Option<usize>) -> Option<(Self, VideoTrack<'static>)> {
         let info = parse_ebml_headers(header).ok()?;
-        if info.container != ContainerFormat::WebM
-            || header.len() >= total
-            || info
-                .audio
-                .as_ref()
-                .is_some_and(|a| !matches!(a.codec_id.as_str(), "A_OPUS" | "A_VORBIS"))
-        {
+        if total.is_some_and(|len| header.len() >= len) {
             return None;
         }
-        let duration = info.duration_ticks? * info.timestamp_scale_ns as f64 / 100.;
-        if !duration.is_finite() || duration < 1. || duration > i64::MAX as f64 {
-            return None;
-        }
+        let duration_100ns = match info.duration_ticks {
+            Some(ticks) => {
+                let duration = ticks * info.timestamp_scale_ns as f64 / 100.;
+                if duration.is_finite() && duration >= 1. && duration <= i64::MAX as f64 {
+                    duration.round() as i64
+                } else {
+                    0
+                }
+            }
+            None => 0,
+        };
         let v = info.video?;
         let (codec, params) = match v.codec_id.as_str() {
             "V_VP8" => (VideoCodec::Vp8, CodecParams::Raw),
             "V_VP9" => (VideoCodec::Vp9, CodecParams::Raw),
             "V_AV1" => (VideoCodec::Av1, parse_av1c(&v.codec_private)),
+            "V_MPEG4/ISO/AVC" => (VideoCodec::H264, parse_avcc(&v.codec_private)?),
+            "V_MPEGH/ISO/HEVC" => (
+                VideoCodec::Hevc,
+                parse_hvcc(&v.codec_private).unwrap_or(CodecParams::Raw),
+            ),
             _ => return None,
         };
         let stream = Self {
@@ -1291,6 +1825,7 @@ impl WebmStream {
             timestamp: 0,
             base: None,
             infer_previous: false,
+            has_reorder: false,
             fallback: false,
         };
         let track = VideoTrack {
@@ -1302,7 +1837,7 @@ impl WebmStream {
             params,
             located: Vec::new(),
             samples: Vec::new(),
-            total_100ns: duration.round() as i64,
+            total_100ns: duration_100ns,
             reorder_depth: 0,
         };
         Some((stream, track))
@@ -1312,6 +1847,7 @@ impl WebmStream {
         if self.fallback {
             return Scan::Whole;
         }
+        let limit = self.total.unwrap_or(usize::MAX);
         // Cap work under the download lock even after a long pause.
         for _ in 0..256 {
             let Some((id, payload, size)) = element_header(front, self.at) else {
@@ -1321,13 +1857,13 @@ impl WebmStream {
                 self.timestamp = 0;
                 self.cluster_end = size
                     .and_then(|len| payload.checked_add(len))
-                    .unwrap_or(self.total);
+                    .unwrap_or(limit);
                 self.at = payload;
                 continue;
             }
             let Some(end) = size
                 .and_then(|len| payload.checked_add(len))
-                .filter(|&end| end <= self.total)
+                .filter(|&end| end <= limit)
             else {
                 return self.whole();
             };
@@ -1349,6 +1885,8 @@ impl WebmStream {
                     if let Some((block, sync, duration)) =
                         video_block(&el, self.track, self.scale_ns)
                     {
+                        // Laced frames share one timestamp, and a stream must open on a keyframe: both are left to
+                        // the complete reader.
                         if block.frames.len() != 1
                             || track.samples.len() >= 200_000
                             || (self.base.is_none() && !sync)
@@ -1361,17 +1899,20 @@ impl WebmStream {
                         else {
                             return self.whole();
                         };
-                        let pts = raw.saturating_sub(*self.base.get_or_insert(raw));
+                        let base = *self.base.get_or_insert(raw);
+                        if raw < base {
+                            return self.whole();
+                        }
+                        let pts = raw - base;
                         if let Some(previous) = track.samples.last_mut() {
                             if pts < previous.pts_100ns {
-                                return self.whole();
-                            }
-                            if pts > previous.pts_100ns && self.infer_previous {
+                                self.has_reorder = true;
+                            } else if pts > previous.pts_100ns && self.infer_previous {
                                 previous.duration_100ns = pts - previous.pts_100ns;
                             }
-                            track.total_100ns = track
-                                .total_100ns
-                                .max(previous.pts_100ns.saturating_add(previous.duration_100ns));
+                            track.total_100ns = track.total_100ns.max(
+                                previous.pts_100ns.saturating_add(previous.duration_100ns),
+                            );
                         }
                         self.infer_previous = duration.is_none();
                         track.located.push(block.frames[0]);
@@ -1381,6 +1922,11 @@ impl WebmStream {
                             duration_100ns: duration.unwrap_or(self.default_duration),
                             is_sync: sync,
                         });
+                        if self.has_reorder {
+                            track.reorder_depth = track
+                                .reorder_depth
+                                .max(trailing_reorder_depth(&track.samples, 1));
+                        }
                     }
                 }
             }
@@ -1392,21 +1938,30 @@ impl WebmStream {
     /// Once the last byte is in, a monotonic index already describes
     /// the complete file. Reparse only if something needs the full reader.
     pub(crate) fn finish(&self, track: &mut VideoTrack<'_>, len: usize) -> Scan {
-        if self.fallback || len != self.total || self.at != len {
+        if self.fallback || self.total.is_some_and(|t| len != t) || self.at != len {
             return Scan::Whole;
         }
         let Some(last) = track.samples.last() else {
             return Scan::Whole;
         };
+        if self.has_reorder {
+            track.reorder_depth = compute_reorder_depth(&track.samples);
+        }
         track.total_100ns = track
             .total_100ns
-            .max(last.pts_100ns.saturating_add(last.duration_100ns));
+            .max(last.pts_100ns.saturating_add(last.duration_100ns))
+            .max(1);
         Scan::Finished
     }
 
     fn whole(&mut self) -> Scan {
         self.fallback = true;
         Scan::Whole
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fell_back(&self) -> bool {
+        self.fallback
     }
 }
 
@@ -1775,7 +2330,7 @@ mod tests {
         ] {
             let boundary = webm_header_end(file).unwrap();
             let (mut stream, mut progressive) =
-                WebmStream::start(&file[..boundary], file.len()).unwrap();
+                WebmStream::start(&file[..boundary], Some(file.len())).unwrap();
             let whole = VideoTrack::read(file).unwrap();
             let mut first = None;
             for size in boundary..=file.len() {
@@ -1805,6 +2360,55 @@ mod tests {
     }
 
     #[test]
+    fn streaming_webm_leaves_laced_blocks_and_a_delta_frame_first_to_the_whole_file() {
+        let file = include_bytes!("../../tests/fixtures/vp9_clip.webm");
+        let boundary = webm_header_end(file).unwrap();
+        let (at, _) = VideoTrack::read(file).unwrap().sample_location(0).unwrap();
+        // The first block's flags sit right before its frame.
+        let mut laced = file.to_vec();
+        laced[at - 1] |= 0x02; // Xiph lacing
+        laced[at] = 1; // two frames
+        laced[at + 1] = 1; // the first of them one byte long
+        let mut delta = file.to_vec();
+        delta[at - 1] &= !0x80;
+        for (name, bytes) in [("laced", laced), ("delta first", delta)] {
+            let (mut stream, mut track) =
+                WebmStream::start(&bytes[..boundary], Some(bytes.len())).unwrap();
+            let mut state = Scan::More;
+            while state == Scan::More {
+                state = stream.scan(&mut track, &bytes);
+            }
+            assert_eq!(state, Scan::Whole, "{name}");
+            assert!(track.samples.is_empty() && stream.fell_back(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_growing_index_measures_reordering_over_its_latest_samples_only() {
+        let file = include_bytes!("../../tests/fixtures/vp9_clip.webm");
+        let boundary = webm_header_end(file).unwrap();
+        let (_, mut track) = WebmStream::start(&file[..boundary], Some(file.len())).unwrap();
+        // I P B B: each picture after the first of four is presented out of its decode order.
+        let fragment = 30;
+        let count = 30_000;
+        REORDER_WORK.with(|work| work.set(0));
+        while track.count() < count {
+            for n in track.count()..track.count() + fragment {
+                let pts = (n / 4 * 4 + [0, 3, 1, 2][n % 4]) as i64 * 333_333;
+                track.push(n, 1, pts, 333_333, n % 30 == 0);
+            }
+            track.fragment_done(fragment, true);
+        }
+        let work = REORDER_WORK.with(std::cell::Cell::get);
+        // Each fragment sorts itself and the samples it can reorder with, never the whole index again.
+        assert!(
+            work <= count / fragment * (fragment + 2 * MAX_REORDER_DEPTH),
+            "sorted {work} samples for {count}"
+        );
+        assert_eq!(track.reorder_depth, compute_reorder_depth(&track.samples));
+    }
+
+    #[test]
     fn non_webm_headers_and_incomplete_clusters_are_not_playable() {
         assert_eq!(webm_header_end(b"not video"), None);
         let file = include_bytes!("../../tests/fixtures/vp9_clip.webm");
@@ -1813,7 +2417,7 @@ mod tests {
         for cut in 0..=end {
             assert_eq!(webm_header_end(&file[..cut]), None);
         }
-        let (mut stream, mut track) = WebmStream::start(&file[..end], file.len()).unwrap();
+        let (mut stream, mut track) = WebmStream::start(&file[..end], Some(file.len())).unwrap();
         let (at, n) = VideoTrack::read(file).unwrap().sample_location(0).unwrap();
         assert_eq!(stream.scan(&mut track, &file[..at + n - 1]), Scan::CaughtUp);
         assert!(track.samples.is_empty());

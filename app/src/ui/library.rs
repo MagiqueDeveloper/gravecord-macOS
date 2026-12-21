@@ -1457,9 +1457,9 @@ impl Root {
                                             .rounded(px(8.))
                                             .overflow_hidden()
                                             .bg(color("--background-mod-muted"))
-                                            .children(
-                                                picture.map(|picture| img(picture).size_full()),
-                                            ),
+                                            .children(picture.map(|picture| {
+                                                img(picture).size_full().rounded(px(8.))
+                                            })),
                                     )
                                     .child(
                                         div()
@@ -1822,13 +1822,6 @@ impl Root {
                     .id("library-launch-menu-backdrop")
                     .absolute()
                     .inset_0()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.library.launch_menu = None;
-                            cx.notify();
-                        }),
-                    )
                     .child(
                         div()
                             .id("library-launch-menu")
@@ -1845,6 +1838,15 @@ impl Root {
                             .flex()
                             .flex_col()
                             .aria_label(SharedString::from(dc_intl::t("tKobzb")))
+                            .on_mouse_down_out(cx.listener(
+                                |this, event: &gpui::MouseDownEvent, _, cx| {
+                                    this.library.launch_menu = None;
+                                    if event.button != MouseButton::Right {
+                                        cx.stop_propagation();
+                                    }
+                                    cx.notify();
+                                },
+                            ))
                             .children(rows),
                     ),
             )
@@ -2249,6 +2251,7 @@ impl Root {
 
         let panel = div()
             .id("library-game-context-menu")
+            .debug_selector(|| "library-game-context-menu".to_owned())
             .occlude()
             .absolute()
             .left(px(left))
@@ -2256,6 +2259,15 @@ impl Root {
             .flex()
             .items_end()
             .gap(px(4.))
+            .on_mouse_down_out(cx.listener(
+                |this, event: &gpui::MouseDownEvent, _, cx| {
+                    this.library.game_menu = None;
+                    if event.button != MouseButton::Right {
+                        cx.stop_propagation();
+                    }
+                    cx.notify();
+                },
+            ))
             .child(
                 div()
                     .w(px(210.))
@@ -2283,20 +2295,6 @@ impl Root {
                     .id("library-game-menu-backdrop")
                     .absolute()
                     .inset_0()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.library.game_menu = None;
-                            cx.notify();
-                        }),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(|this, _, _, cx| {
-                            this.library.game_menu = None;
-                            cx.notify();
-                        }),
-                    )
                     .child(panel),
             )
             .with_priority(3)
@@ -2512,6 +2510,10 @@ impl Root {
             .into_any_element()
     }
 }
+
+#[cfg(all(test, feature = "capture"))]
+#[path = "library/window_tests.rs"]
+mod window_tests;
 
 #[cfg(test)]
 mod tests {

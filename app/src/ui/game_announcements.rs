@@ -551,9 +551,12 @@ impl Root {
             .rounded(px(8.))
             .overflow_hidden()
             .bg(color("--background-base-lower"))
-            .children(
-                picture.map(|picture| img(picture).size_full().object_fit(gpui::ObjectFit::Cover)),
-            )
+            .children(picture.map(|picture| {
+                img(picture)
+                    .size_full()
+                    .rounded(px(8.))
+                    .object_fit(gpui::ObjectFit::Cover)
+            }))
             .into_any_element()
     }
 
@@ -699,7 +702,7 @@ impl Root {
                                 .size(px(20.))
                                 .rounded_full()
                                 .overflow_hidden()
-                                .children(icon.map(|icon| img(icon).size(px(20.))))
+                                .children(icon.map(|icon| img(icon).size(px(20.)).rounded_full()))
                         }))
                         .child(
                             div()

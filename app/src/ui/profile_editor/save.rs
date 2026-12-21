@@ -502,7 +502,12 @@ impl Pending {
             body.insert("accent_color".into(), json!(accent));
         }
         if let Some(theme) = &self.theme_colors {
-            body.insert("theme_colors".into(), json!(theme));
+            let value = match theme {
+                Some(pair) => json!(pair),
+                None if self.guild.is_some() => json!([Value::Null, Value::Null]),
+                None => Value::Null,
+            };
+            body.insert("theme_colors".into(), value);
         }
         if self.profile_effect.is_some() || self.profile_frame.is_some() {
             let effect = self.profile_effect.unwrap_or(equipped.profile_effect);
@@ -524,11 +529,9 @@ impl Pending {
         })
     }
 
-    /// The Server Tag update (`PUT /users/@me/clan`, module 933725).
+    /// The Server Tag update (`PUT /users/@me/clan`, module 933725 / 927071 `uP`, `rc`).
+    /// Editable and saveable on both main and server profiles.
     pub fn clan_write(&self) -> Option<Write> {
-        if self.guild.is_some() {
-            return None;
-        }
         let choice = self.primary_guild_id.as_ref()?;
         let body = match choice {
             Some(guild_id) => json!({
@@ -948,7 +951,13 @@ mod tests {
             json!({"identity_guild_id": null, "identity_enabled": false})
         );
         p.guild = Some(1);
-        assert!(p.clan_write().is_none());
+        let guild_clear = p.clan_write().unwrap();
+        assert_eq!(guild_clear.method, Method::PUT);
+        assert_eq!(guild_clear.route, "/users/@me/clan");
+        assert_eq!(
+            guild_clear.body,
+            json!({"identity_guild_id": null, "identity_enabled": false})
+        );
     }
 
     #[test]
@@ -983,6 +992,84 @@ mod tests {
                     { "id": "w-1", "data": { "type": "favorite_games", "games": [ { "game_id": "1402418696126992445", "comment": "main", "tags": ["love_it"] } ] } }
                 ]
             })
+        );
+    }
+
+    #[test]
+    fn server_profile_writes_cover_overrides_resets_and_server_tag() {
+        // Untouched server profile produces zero writes.
+        let empty = Pending::new(Some(9));
+        assert!(empty.writes(&Equipped::default()).is_empty());
+
+        // Editing server bio/pronouns writes ONLY to the guild profile route.
+        let mut text_edit = Pending::new(Some(9));
+        text_edit.bio = Some("Guild bio".to_owned());
+        text_edit.pronouns = Some("they/them".to_owned());
+        let writes = text_edit.writes(&Equipped::default());
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].method, Method::PATCH);
+        assert_eq!(writes[0].route, "/guilds/9/profile/@me");
+        assert_eq!(
+            writes[0].body,
+            json!({ "bio": "Guild bio", "pronouns": "they/them" })
+        );
+
+        // Clearing server theme colors sends [null, null] (module 927071 `iC` + 435911 `d`);
+        // clearing banner and profile effect sends null / empty collectibles without leaking main's.
+        let mut reset_profile = Pending::new(Some(9));
+        reset_profile.theme_colors = Some(None);
+        reset_profile.banner = Some(None);
+        reset_profile.profile_effect = Some(None);
+        reset_profile.bio = Some(String::new());
+        let own_equipped = Equipped {
+            profile_effect: Some(77),
+            profile_frame: None,
+        };
+        let writes = reset_profile.writes(&own_equipped);
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].route, "/guilds/9/profile/@me");
+        assert_eq!(
+            writes[0].body,
+            json!({
+                "bio": "",
+                "banner": null,
+                "theme_colors": [null, null],
+                "collectibles_sku_ids": []
+            })
+        );
+
+        // Clearing server avatar, decoration, nameplate, and display name styles sends nulls to member route.
+        let mut reset_member = Pending::new(Some(9));
+        reset_member.avatar = Some(None);
+        reset_member.avatar_decoration = Some(None);
+        reset_member.nameplate = Some(None);
+        reset_member.display_name_styles = Some(None);
+        let writes = reset_member.writes(&Equipped::default());
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].method, Method::PATCH);
+        assert_eq!(writes[0].route, "/guilds/9/members/@me");
+        assert_eq!(
+            writes[0].body,
+            json!({
+                "avatar": null,
+                "avatar_decoration_sku_id": null,
+                "collectibles": { "nameplate": null },
+                "display_name_font_id": null,
+                "display_name_effect_id": null,
+                "display_name_colors": null
+            })
+        );
+
+        // Server Tag edit while on a server profile sends ONLY PUT /users/@me/clan.
+        let mut tag_only = Pending::new(Some(9));
+        tag_only.primary_guild_id = Some(Some(1234));
+        let writes = tag_only.writes(&Equipped::default());
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].method, Method::PUT);
+        assert_eq!(writes[0].route, "/users/@me/clan");
+        assert_eq!(
+            writes[0].body,
+            json!({ "identity_guild_id": "1234", "identity_enabled": true })
         );
     }
 }

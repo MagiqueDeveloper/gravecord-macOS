@@ -1028,7 +1028,10 @@ impl Root {
             .id(("event-card", id))
             .w(px(554.))
             .flex_none()
+            .flex()
+            .flex_col()
             .rounded(px(8.))
+            .overflow_hidden()
             .border_1()
             .border_color(if joined_this_event {
                 color("--status-positive-background")
@@ -1042,6 +1045,11 @@ impl Root {
         if first {
             card = card.parity_with_border("events-card", 1.);
         }
+        // `.thumbnail_dUw4ZS` (module 557582 + 886631.css): 120px, flush to the card's top, its top corners at
+        // `--radius-sm`.
+        let cover = self
+            .event_cover(event, 120., 8., false)
+            .map(|cover| cover.debug_selector(|| "events-card-cover".into()));
         let mut status_line = div()
             .flex()
             .items_center()
@@ -1266,53 +1274,53 @@ impl Root {
                     .child(self.event_share_or_copy_button("event-card-copy", event, Size::Sm, cx))
                     .child(self.interested_button("event-card-interested", event, Size::Sm, cx)),
             );
-        card.child(
-            div()
-                .p(px(16.))
-                .flex()
-                .flex_col()
-                .child(status_line)
-                .child(
-                    div()
-                        .mt(px(12.))
-                        .child(
-                            div()
-                                .h(px(24.))
-                                .truncate()
-                                .text_size(px(20.))
-                                .line_height(px(24.))
-                                .font_weight(FontWeight(500.))
-                                .text_color(color("--text-strong"))
-                                .child(event.name.clone()),
-                        )
-                        .children(
-                            event
-                                .description
-                                .clone()
-                                .filter(|text| !text.is_empty())
-                                .map(|text| {
-                                    div()
-                                        .mt(px(8.))
-                                        .line_clamp(2)
-                                        .text_ellipsis()
-                                        .text_size(px(14.))
-                                        .line_height(px(18.))
-                                        .text_color(color("--text-default"))
-                                        .child(text)
-                                }),
-                        ),
-                )
-                .children(speakers_grid)
-                .child(
-                    div()
-                        .mt(px(16.))
-                        .mx(px(-16.))
-                        .h(px(1.))
-                        .bg(color("--border-subtle")),
-                )
-                .child(footer),
-        )
-        .into_any_element()
+        card.children(cover)
+            .child(
+                div()
+                    .p(px(16.))
+                    .flex()
+                    .flex_col()
+                    .child(status_line)
+                    .child(
+                        div()
+                            .mt(px(12.))
+                            .child(
+                                div()
+                                    .h(px(24.))
+                                    .truncate()
+                                    .text_size(px(20.))
+                                    .line_height(px(24.))
+                                    .font_weight(FontWeight(500.))
+                                    .text_color(color("--text-strong"))
+                                    .child(event.name.clone()),
+                            )
+                            .children(
+                                event
+                                    .description
+                                    .as_deref()
+                                    .filter(|text| !text.is_empty())
+                                    .map(|text| {
+                                        // `descriptionText_414Hsw` + `truncate_414Hsw` (modules 773955 + 813754):
+                                        // 4 lines in 72px.
+                                        div().mt(px(8.)).child(self.event_description(
+                                            text,
+                                            (id, 910_000),
+                                            true,
+                                        ))
+                                    }),
+                            ),
+                    )
+                    .children(speakers_grid)
+                    .child(
+                        div()
+                            .mt(px(16.))
+                            .mx(px(-16.))
+                            .h(px(1.))
+                            .bg(color("--border-subtle")),
+                    )
+                    .child(footer),
+            )
+            .into_any_element()
     }
 }
 

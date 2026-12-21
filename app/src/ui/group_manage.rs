@@ -363,8 +363,8 @@ impl Root {
                     .children(peek_time)
                     .h(px(row_height - 2.))
                     .w(px(self.sidebar_row_width()))
-                    .pl(px(8.))
-                    .pr(px(8.))
+                    .pl(px(self.ui_density().space_xs()))
+                    .pr(px(self.ui_density().space_xs()))
                     .rounded(px(8.))
                     .flex()
                     .items_center()
@@ -721,6 +721,7 @@ impl Root {
         Some(
             div()
                 .id("group-coachmark")
+                .block_mouse_except_scroll()
                 .parity("group-coachmark")
                 .absolute()
                 .left(px(-236.))
@@ -877,6 +878,10 @@ impl Root {
         let owner = channel.owner_id;
         let count = self.stores.current_user.iter().count() + channel.recipients.len();
         let people = self.group_member_people();
+        let density = self.ui_density();
+        let row_w = density.member_row_width();
+        let space_xs = density.space_xs();
+        let space_md = density.space_md();
         let mut rows = Vec::with_capacity(people.len());
         for user in people {
             let status = self.stores.status(user.id).to_owned();
@@ -895,15 +900,15 @@ impl Root {
             rows.push(
                 div()
                     .flex_none()
-                    .h(px(42.))
+                    .h(px(density.member_row_height(false)))
                     .pt(px(1.))
                     .ml(px(8.))
                     .child(
                         div()
                             .id(SharedString::from(format!("group-member-{uid}")))
-                            .h(px(40.))
-                            .w(px(248.))
-                            .pl(px(8.))
+                            .h(px(density.member_row_height(false) - 2.))
+                            .w(px(row_w))
+                            .pl(px(space_xs))
                             .rounded(px(8.))
                             .cursor_pointer()
                             .when(dimmed, |this| {
@@ -1017,9 +1022,9 @@ impl Root {
                         .child(
                             div()
                                 .flex_none()
-                                .h(px(42.))
-                                .pl(px(16.))
-                                .pt(px(20.))
+                                .h(px(density.member_group_height()))
+                                .pl(px(space_md))
+                                .pt(px(density.space_lg()))
                                 .text_size(px(14.))
                                 .line_height(px(18.))
                                 .font_weight(FontWeight(500.))
@@ -1037,10 +1042,10 @@ impl Root {
                                 .children(rows)
                                 .when(room, |this| {
                                     this.child(
-                                        div().flex_none().h(px(56.)).pl(px(16.)).pt(px(16.)).child(
+                                        div().flex_none().h(px(56.)).pl(px(space_md)).pt(px(16.)).child(
                                             div()
                                                 .id("group-members-invite")
-                                                .w(px(232.))
+                                                .w(px(density.member_list_width() - 32.))
                                                 .h(px(40.))
                                                 .rounded(px(8.))
                                                 .flex()

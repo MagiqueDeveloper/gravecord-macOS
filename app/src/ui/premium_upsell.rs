@@ -248,7 +248,8 @@ impl Root {
                             .child(
                                 img(super::upload_error::header_glow(478, 241))
                                     .w(px(478.))
-                                    .h(px(241.)),
+                                    .h(px(241.))
+                                    .rounded_t(px(11.)),
                             ),
                     )
                     .child(

@@ -364,7 +364,7 @@ impl Root {
             div()
                 .flex_none()
                 .h(px(16.))
-                .pl(px(28.))
+                .pl(px(20. + self.ui_density().space_xs()))
                 .flex()
                 .items_center()
                 .child(

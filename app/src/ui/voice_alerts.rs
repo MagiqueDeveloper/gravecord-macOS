@@ -165,6 +165,20 @@ pub(super) fn voice_channel_full(
     video_full || (limit_full && !mover)
 }
 
+/// The Stage branch of `Pd` (module 147036): `l > 0 && o >= l` against the guild's Stage video seats, with no seat
+/// kept for movers, or the channel's own limit for a member who cannot move members.
+pub(super) fn stage_channel_full(
+    present: u64,
+    user_limit: u64,
+    has_video: bool,
+    video_seats: u64,
+    mover: bool,
+) -> bool {
+    let video_full = has_video && video_seats > 0 && present >= video_seats;
+    let limit_full = user_limit > 0 && present >= user_limit;
+    video_full || (limit_full && !mover)
+}
+
 /// `disableCallUserConfirmationPrompt` of `UnsyncedUserSettingsStore` (module 964404), off until ticked.
 pub(super) fn call_confirmation_disabled() -> bool {
     crate::storage::get("UnsyncedUserSettingsStore")
@@ -508,6 +522,35 @@ impl Root {
             target.user_limit,
             states.iter().any(|state| state.self_video),
             known.max_video_channel_users,
+            can(permissions::MOVE_MEMBERS) && can(permissions::CONNECT),
+        )
+    }
+
+    /// The Stage branch of `Pd` (module 147036), for the row's "This channel is full." tooltip only; joining a Stage
+    /// goes through its own alerts.
+    pub(super) fn stage_channel_is_full(&self, guild: Id, channel: Id) -> bool {
+        let Some(known) = self.stores.guild(guild) else {
+            return false;
+        };
+        let Some(target) = known.channels.iter().find(|known| known.id == channel) else {
+            return false;
+        };
+        if target.kind != STAGE {
+            return false;
+        }
+        let Some(me) = self.stores.me() else {
+            return false;
+        };
+        let can = |bit| permissions::can_in_channel(known, target, me, bit);
+        let states = self.stores.voice_members(guild, channel);
+        stage_channel_full(
+            states.len() as u64,
+            target.user_limit,
+            // `hasVideo(e.id) || t(d)`: a camera, or a speaker's stream.
+            states
+                .iter()
+                .any(|state| state.self_video || (state.self_stream && !state.suppress)),
+            known.max_stage_video_channel_users,
             can(permissions::MOVE_MEMBERS) && can(permissions::CONNECT),
         )
     }

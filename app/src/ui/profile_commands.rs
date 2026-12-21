@@ -112,23 +112,25 @@ fn includes(list: &Value, value: u64) -> bool {
         .is_some_and(|items| items.iter().any(|item| item.as_u64() == Some(value)))
 }
 
-/// `zl` of module 46477 for a command of the profile's application: `ALLOWED` (true) or one of its refusals.
+/// `zl` of module 46477 for a command of an application: `ALLOWED` (true) or one of its refusals.
 /// `application` is the command's section (its `permissions` and `bot_id`); the installs say which index has it.
-pub(super) fn command_allowed(
+pub(super) fn command_allowed_for_type(
     command: &Value,
     application: &Value,
     place: &CommandPlace,
     guild_installed: bool,
     user_installed: bool,
+    expected_type: u64,
 ) -> bool {
-    if command["type"].as_u64().unwrap_or(CHAT) != CHAT {
+    if command["type"].as_u64().unwrap_or(CHAT) != expected_type {
         return false;
     }
     if command["nsfw"] == true && !place.nsfw_allowed {
         return false;
     }
+    let bot_id = id_of(&application["bot_id"]).or_else(|| id_of(&application["bot"]["id"]));
     let context = if place.private {
-        if place.dm_recipient.is_some() && place.dm_recipient == id_of(&application["bot_id"]) {
+        if place.dm_recipient.is_some() && place.dm_recipient == bot_id {
             CONTEXT_BOT_DM
         } else {
             CONTEXT_PRIVATE_CHANNEL
@@ -188,6 +190,157 @@ pub(super) fn command_allowed(
         return false;
     }
     true
+}
+
+/// `zl` of module 46477 for a chat-input command (`CHAT`, 1) of an application.
+pub(super) fn command_allowed(
+    command: &Value,
+    application: &Value,
+    place: &CommandPlace,
+    guild_installed: bool,
+    user_installed: bool,
+) -> bool {
+    command_allowed_for_type(
+        command,
+        application,
+        place,
+        guild_installed,
+        user_installed,
+        CHAT,
+    )
+}
+
+fn index_sections(index: &Value) -> std::collections::HashMap<String, (&Value, Vec<&Value>)> {
+    let mut sections: std::collections::HashMap<String, (&Value, Vec<&Value>)> =
+        std::collections::HashMap::new();
+    for application in index["applications"].as_array().into_iter().flatten() {
+        let Some(id) = application["id"].as_str() else {
+            continue;
+        };
+        sections
+            .entry(id.to_owned())
+            .or_insert_with(|| (application, Vec::new()));
+    }
+    for command in index["application_commands"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let Some(app_id) = command["application_id"].as_str() else {
+            continue;
+        };
+        if let Some((_, commands)) = sections.get_mut(app_id) {
+            commands.push(command);
+        }
+    }
+    sections
+}
+
+fn section_sort_name(application: &Value) -> String {
+    application["name"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| application["bot"]["username"].as_str())
+        .unwrap_or_default()
+        .to_lowercase()
+}
+
+fn command_sort_name(command: &Value) -> String {
+    command["name_localized"]
+        .as_str()
+        .or_else(|| command["name"].as_str())
+        .unwrap_or_default()
+        .to_lowercase()
+}
+
+/// Merges the user-installed command index (`/users/@me/application-command-index`) with the
+/// guild or channel command index per module 264322 (`er`/`ea`) and filters commands through
+/// module 46477 (`zl`) for `place` and `expected_type`.
+///
+/// Sections are returned ordered by application name (case-insensitive) and commands within each
+/// section by display name, matching module 264322.
+pub(super) fn merged_index_commands(
+    user_index: Option<&Value>,
+    context_index: Option<&Value>,
+    place: &CommandPlace,
+    expected_type: u64,
+) -> Vec<(Value, Value)> {
+    let context_sections = context_index.map(index_sections).unwrap_or_default();
+    let user_sections = user_index.map(index_sections).unwrap_or_default();
+    let mut app_ids = std::collections::BTreeSet::new();
+    // Module 264322 `er`: context sections are only considered with base access permissions,
+    // while user-installed sections are always considered.
+    if place.base_access {
+        app_ids.extend(context_sections.keys().cloned());
+    }
+    app_ids.extend(user_sections.keys().cloned());
+
+    struct GroupedSection {
+        sort_name: String,
+        app_id: String,
+        commands: Vec<(Value, Value)>,
+    }
+
+    let mut grouped: Vec<GroupedSection> = Vec::new();
+    for app_id in app_ids {
+        let context_entry = context_sections.get(&app_id);
+        let user_entry = user_sections.get(&app_id);
+        let guild_installed = context_entry.is_some();
+        let user_installed = user_entry.is_some();
+        let (application, candidates): (&Value, Vec<&Value>) = match (user_entry, context_entry) {
+            (Some((user_app, user_cmds)), Some((_, ctx_cmds))) => {
+                // Module 264322 `er`/`Sx`: user descriptor and user commands take precedence;
+                // non-duplicate context commands for the same app are appended.
+                let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+                let mut merged = Vec::with_capacity(user_cmds.len() + ctx_cmds.len());
+                for &cmd in user_cmds {
+                    if let Some(id) = cmd["id"].as_str() {
+                        seen.insert(id);
+                    }
+                    merged.push(cmd);
+                }
+                for &cmd in ctx_cmds {
+                    if cmd["id"].as_str().is_some_and(|id| seen.contains(id)) {
+                        continue;
+                    }
+                    merged.push(cmd);
+                }
+                (*user_app, merged)
+            }
+            (Some((user_app, user_cmds)), None) => (*user_app, user_cmds.clone()),
+            (None, Some((ctx_app, ctx_cmds))) => (*ctx_app, ctx_cmds.clone()),
+            (None, None) => continue,
+        };
+        let mut allowed: Vec<(Value, Value)> = candidates
+            .into_iter()
+            .filter(|command| {
+                command_allowed_for_type(
+                    command,
+                    application,
+                    place,
+                    guild_installed,
+                    user_installed,
+                    expected_type,
+                )
+            })
+            .map(|command| (command.clone(), application.clone()))
+            .collect();
+        if allowed.is_empty() {
+            continue;
+        }
+        allowed.sort_by_key(|(a, _)| command_sort_name(a));
+        grouped.push(GroupedSection {
+            sort_name: section_sort_name(application),
+            app_id,
+            commands: allowed,
+        });
+    }
+    grouped.sort_by(|a, b| {
+        a.sort_name
+            .cmp(&b.sort_name)
+            .then_with(|| a.app_id.cmp(&b.app_id))
+    });
+    grouped.into_iter().flat_map(|s| s.commands).collect()
 }
 
 /// The application's section of an index: its entry of `applications` and its commands.
@@ -264,17 +417,11 @@ impl Root {
             .is_some_and(|body| body["application"]["popular_application_command_ids"].is_array());
         if has_commands {
             self.request_command_index();
-            if self.requested.insert(USER_INDEX_KEY.to_owned()) {
-                let _ = self.requests.send(crate::net::Request::Fetch {
-                    key: USER_INDEX_KEY.to_owned(),
-                    route: "/users/@me/application-command-index".to_owned(),
-                });
-            }
         }
     }
 
     /// Where a command of the selected channel would run, as `MW` of module 240591 reads it.
-    fn command_place(&self) -> CommandPlace {
+    pub(super) fn command_place(&self) -> CommandPlace {
         let me = self
             .stores
             .current_user
@@ -304,6 +451,8 @@ impl Root {
             .map(|thread| thread.parent_id)
             .or(self.channel)
             .and_then(|id| guild.channels.iter().find(|known| known.id == id));
+        let guild_nsfw_allowed = nsfw_allowed
+            && (channel.is_some_and(|known| known.nsfw) || matches!(guild.nsfw_level, 1 | 3));
         let permissions = match (self.stores.me(), channel) {
             (Some(me), Some(channel)) => p::channel_permissions(guild, channel, me),
             (Some(me), None) => p::guild_permissions(guild, me),
@@ -330,7 +479,7 @@ impl Root {
                 .get(guild.id, me)
                 .map(|member| member.roles.clone())
                 .unwrap_or_default(),
-            nsfw_allowed,
+            nsfw_allowed: guild_nsfw_allowed,
         }
     }
 

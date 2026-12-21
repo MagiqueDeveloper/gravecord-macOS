@@ -70,7 +70,7 @@ fn elevation_high() -> gpui::BoxShadow {
 }
 
 /// `--elevation-stroke`: a 1px black ring at 0.161 on dark themes, 0.078 on light.
-fn elevation_stroke() -> gpui::BoxShadow {
+pub(super) fn elevation_stroke() -> gpui::BoxShadow {
     let light = theme() == Theme::Light;
     gpui::BoxShadow {
         color: gpui::hsla(0., 0., 0., if light { 0.078 } else { 0.161 }),

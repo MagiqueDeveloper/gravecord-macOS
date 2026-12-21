@@ -206,7 +206,7 @@ impl Root {
             .flex_none()
             .h(px(32.))
             .px(px(11.))
-            .rounded(px(8.))
+            .rounded(px(super::theme_radii().sm_or(8.)))
             .border_1()
             .border_color(color("--control-secondary-border-default"))
             .bg(color("--control-secondary-background-default"))

@@ -397,17 +397,19 @@ impl Root {
         title: &'static str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let go_back = cx.listener(|this, _, _, cx| {
-            this.account_panel_back(cx);
-        });
-        let up = cx.listener(|this, _, _, cx| {
-            this.account_panel_back(cx);
-        });
-        div()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .child(
+        self.nested_header_with_parent(dc_intl::tr("Account"), title, true, cx)
+    }
+
+    /// Generalized nested settings header (`parent / title`) with a keyboard-focusable back button and parent crumb.
+    pub(in crate::ui) fn nested_header_with_parent(
+        &self,
+        parent: &'static str,
+        title: &'static str,
+        account_panel: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let back_btn = self
+            .settings_stop(
                 div()
                     .id("settings-nested-back")
                     .size(px(32.))
@@ -416,14 +418,48 @@ impl Root {
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .hover(|style| style.bg(color("--control-icon-only-background-hover")))
-                    .on_click(go_back)
-                    .child(mask_icon(
-                        "role_back",
-                        16.,
-                        "--control-icon-only-icon-default",
-                    )),
+                    .hover(|style| style.bg(color("--control-icon-only-background-hover"))),
+                "settings-nested-back",
+                8.,
+                cx,
             )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if account_panel {
+                    this.account_panel_back(cx);
+                } else {
+                    this.settings_subpage_back(cx);
+                }
+            }))
+            .child(mask_icon(
+                "role_back",
+                16.,
+                "--control-icon-only-icon-default",
+            ));
+        let crumb = self
+            .settings_stop(
+                div()
+                    .id("settings-breadcrumb-parent")
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .text_color(color("--text-subtle"))
+                    .hover(|style| style.text_color(color("--text-default"))),
+                "settings-breadcrumb-parent",
+                4.,
+                cx,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if account_panel {
+                    this.account_panel_back(cx);
+                } else {
+                    this.settings_subpage_back(cx);
+                }
+            }))
+            .child(parent);
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(back_btn)
             .child(
                 div()
                     .flex()
@@ -431,14 +467,7 @@ impl Root {
                     .gap(px(8.))
                     .text_size(px(16.))
                     .line_height(px(20.))
-                    .child(
-                        div()
-                            .id("settings-breadcrumb-account")
-                            .cursor_pointer()
-                            .text_color(color("--text-subtle"))
-                            .on_click(up)
-                            .child(dc_intl::tr("Account")),
-                    )
+                    .child(crumb)
                     .child(div().text_color(color("--text-subtle")).child("/"))
                     .child(
                         div()

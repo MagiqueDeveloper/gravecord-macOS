@@ -138,11 +138,25 @@ fn action_label(action: &str) -> &'static str {
         .map_or(dc_intl::tr("Keybind"), |(_, label, _)| dc_intl::tr(label))
 }
 
-/// Whether a keybind is bound system-wide here. Linux has no overlay, so its keybinds would only take keys from other
-/// apps (the desktop's portal grabs what it binds).
-fn bound_system_wide(keybind: &Keybind) -> bool {
-    !(cfg!(target_os = "linux")
-        && (keybind.action == OVERLAY_LOCK || keybind.action == OVERLAY_CHAT))
+/// Actions that only have an effect while the game overlay is shown over a foreground game
+/// (`overlay_toggle_lock`, `soundboard_hold_keybind`, `soundboard_toggle_keybind`).
+fn overlay_only_action(action: &str) -> bool {
+    matches!(
+        action,
+        OVERLAY_LOCK | OVERLAY_CHAT | SOUNDBOARD_HOLD | SOUNDBOARD_TOGGLE
+    )
+}
+
+/// Whether a keybind needs an OS-level global hook right now. Overlay-only actions (`Shift+\``,
+/// `Ctrl+\``) are no-ops without a shown game overlay, so skipping them until the overlay appears
+/// avoids installing an unconditional global `WH_KEYBOARD_LL` hook at startup. Linux has no
+/// overlay, so overlay actions are never bound system-wide there.
+fn bound_system_wide(keybind: &Keybind, overlay_active: bool) -> bool {
+    if overlay_only_action(&keybind.action) {
+        !cfg!(target_os = "linux") && overlay_active
+    } else {
+        true
+    }
 }
 
 fn plugin_action() -> Option<(&'static str, &'static str, &'static str)> {
@@ -725,6 +739,7 @@ impl Root {
     /// The hooks follow the list: one per registered keybind, none in a harness run (nothing there may read the
     /// real keyboard) and none while a shortcut is being recorded.
     pub(in crate::ui) fn kb_sync_hooks(&mut self) {
+        let overlay_active = self.overlay.shown.is_some();
         let wanted: Vec<(String, String, Vec<[u32; 3]>)> = if storage::is_capture_run()
             || self.settings_extra.kb.recording.is_some()
             || self.voice_is_recording()
@@ -733,7 +748,7 @@ impl Root {
         } else {
             load()
                 .into_iter()
-                .filter(|keybind| registered(keybind) && bound_system_wide(keybind))
+                .filter(|keybind| registered(keybind) && bound_system_wide(keybind, overlay_active))
                 .map(|keybind| (keybind.id, keybind.action, keybind.shortcut))
                 .collect()
         };
@@ -2379,7 +2394,7 @@ mod tests {
         let loaded = parse(&to_json(std::slice::from_ref(&bind)));
         assert_eq!(loaded, std::slice::from_ref(&bind));
         assert!(registered(&bind));
-        assert!(bound_system_wide(&bind));
+        assert!(bound_system_wide(&bind, false));
         assert_ne!(bind.action, INSTANT_SCREEN_SHARE);
         assert_eq!(effect(&bind.action, true, true), None);
         assert_eq!(
@@ -2552,5 +2567,51 @@ mod tests {
             shortcut_text(&decoded[2].shortcut),
             "RIGHT CTRL + RIGHT SHIFT"
         );
+    }
+
+    #[test]
+    fn default_managed_overlay_keybinds_only_hook_while_overlay_is_shown() {
+        let defaults: Vec<Keybind> = load().into_iter().filter(|k| k.managed).collect();
+        assert!(
+            defaults.iter().any(|k| k.action == OVERLAY_LOCK),
+            "managed overlay lock default exists"
+        );
+        assert!(
+            defaults.iter().any(|k| k.action == SOUNDBOARD_HOLD),
+            "managed soundboard hold default exists"
+        );
+        let startup_hooks: Vec<&Keybind> = defaults
+            .iter()
+            .filter(|keybind| registered(keybind) && bound_system_wide(keybind, false))
+            .collect();
+        assert!(
+            startup_hooks.is_empty(),
+            "default managed overlay/soundboard binds must not install a global hook when no overlay is shown"
+        );
+
+        let active_overlay_hooks: Vec<&str> = defaults
+            .iter()
+            .filter(|keybind| registered(keybind) && bound_system_wide(keybind, true))
+            .map(|keybind| keybind.action.as_str())
+            .collect();
+        if cfg!(target_os = "linux") {
+            assert!(active_overlay_hooks.is_empty());
+        } else {
+            assert!(active_overlay_hooks.contains(&OVERLAY_LOCK));
+            assert!(active_overlay_hooks.contains(&SOUNDBOARD_HOLD));
+        }
+
+        let soundboard_toggle = keybind("30", SOUNDBOARD_TOGGLE, false);
+        assert!(!bound_system_wide(&soundboard_toggle, false));
+        assert_eq!(
+            bound_system_wide(&soundboard_toggle, true),
+            !cfg!(target_os = "linux")
+        );
+
+        for action in ["TOGGLE_MUTE", "TOGGLE_DEAFEN", "PUSH_TO_TALK"] {
+            let bind = keybind("31", action, false);
+            assert!(bound_system_wide(&bind, false), "{action}");
+            assert!(bound_system_wide(&bind, true), "{action}");
+        }
     }
 }

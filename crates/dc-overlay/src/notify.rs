@@ -440,14 +440,23 @@ pub fn enter_pose(locked: bool, height: f32, first_height: f32) -> Pose {
     }
 }
 
-/// The pose a dismissed one goes to: transparent, 80% and pushed down (by half its height when unlocked).
-pub fn leave_pose(index: usize, locked: bool, top: f32, height: f32) -> Pose {
+/// The pose a dismissed one goes to (`YEETED`): transparent, 80% and pushed down (by half its height when unlocked).
+/// Only opacity, scale and transform move, so its content's opacity and its height keep going where they were going
+/// (`content_opacity`, `kept_height`): a stacked one leaves with its content hidden at the first one's height.
+pub fn leave_pose(
+    index: usize,
+    locked: bool,
+    top: f32,
+    height: f32,
+    content_opacity: f32,
+    kept_height: f32,
+) -> Pose {
     Pose {
         opacity: 0.,
         scale: 0.8,
         offset: stack_offset(index, locked, top) + if locked { 0. } else { height / 2. },
-        content_opacity: 1.,
-        height,
+        content_opacity,
+        height: kept_height,
     }
 }
 
@@ -467,6 +476,54 @@ pub fn tops(heights: &[f32]) -> Vec<f32> {
             at
         })
         .collect()
+}
+
+/// Where `computeLayout` puts each listed notification, from its measured height (0 while not measured yet).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Layout {
+    /// The place in the layout and the top of each notification; `None` for one not measured yet, which
+    /// `computeLayout` skips (no listener yet): it takes no place, so the others keep theirs until it is measured.
+    pub slots: Vec<Option<(usize, f32)>>,
+    /// `matchHeight`: the height of the first measured one.
+    pub match_height: f32,
+}
+
+/// `computeLayout` of module 57019 over the listed notifications' heights.
+pub fn layout(heights: &[f32]) -> Layout {
+    let mut top = 0.;
+    let mut index = 0;
+    let mut match_height = 0.;
+    let slots = heights
+        .iter()
+        .map(|&height| {
+            if height <= 0. {
+                return None;
+            }
+            if index == 0 {
+                match_height = height;
+            }
+            let slot = (index, top);
+            top += height + 8.;
+            index += 1;
+            Some(slot)
+        })
+        .collect();
+    Layout {
+        slots,
+        match_height,
+    }
+}
+
+/// The order the notifications paint in, from their list index and whether they are leaving: `zIndex: max(5 - index,
+/// 0)`, so a higher index paints first, under the rest; at the same z-index the leaving one comes first in the list, as
+/// the transition group keeps a removed child where it was, so it paints under the one that took its place.
+pub fn paint_order(cards: &[(usize, bool)]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..cards.len()).collect();
+    order.sort_by_key(|&at| {
+        let (index, leaving) = cards[at];
+        (std::cmp::Reverse(index.min(5)), !leaving)
+    });
+    order
 }
 
 #[cfg(test)]
@@ -726,7 +783,47 @@ mod tests {
         );
         assert_eq!(tops(&[80., 60., 40.]), vec![0., 88., 156.]);
         assert_eq!(enter_pose(false, 60., 80.).offset, -60.);
-        assert_eq!(leave_pose(1, false, 88., 60.).offset, 118.);
-        assert_eq!(leave_pose(1, true, 88., 60.).offset, 4.);
+        let listed_leave = leave_pose(1, false, 88., 60., listed.content_opacity, listed.height);
+        assert_eq!(listed_leave.offset, 118.);
+        assert_eq!(
+            (listed_leave.content_opacity, listed_leave.height),
+            (1., 60.)
+        );
+        // A stacked one leaves with its content hidden at the first one's height.
+        let stacked_leave = leave_pose(1, true, 88., 60., second.content_opacity, second.height);
+        assert_eq!(stacked_leave.offset, 4.);
+        assert_eq!(
+            (stacked_leave.content_opacity, stacked_leave.height),
+            (0., 80.)
+        );
+    }
+
+    #[test]
+    fn an_unmeasured_one_takes_no_place_until_it_is_measured() {
+        assert_eq!(
+            layout(&[80., 60., 40.]),
+            Layout {
+                slots: vec![Some((0, 0.)), Some((1, 88.)), Some((2, 156.))],
+                match_height: 80.,
+            }
+        );
+        // A new one in front: the others keep their places and the first one's height until it is measured.
+        assert_eq!(
+            layout(&[0., 80., 60.]),
+            Layout {
+                slots: vec![None, Some((0, 0.)), Some((1, 88.))],
+                match_height: 80.,
+            }
+        );
+        assert_eq!(layout(&[0.]).match_height, 0.);
+    }
+
+    #[test]
+    fn deeper_ones_and_the_leaving_one_paint_underneath() {
+        // Listed 0 and 1, leaving: the old front one (index 0) and a stacked one (index 2).
+        let cards = [(0, false), (1, false), (0, true), (2, true)];
+        assert_eq!(paint_order(&cards), vec![3, 1, 2, 0]);
+        // Past the fifth all share z-index 0 and keep their list order.
+        assert_eq!(paint_order(&[(6, false), (5, false)]), vec![0, 1]);
     }
 }

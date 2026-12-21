@@ -8,6 +8,9 @@
 /// The full commit hash, or `unknown` outside a git checkout.
 pub const COMMIT: &str = include_str!(concat!(env!("OUT_DIR"), "/commit.txt"));
 
+/// The build's commit date as `YYYY-MM-DD`, or empty if unavailable.
+pub const BUILD_DATE: &str = include_str!(concat!(env!("OUT_DIR"), "/build_date.txt"));
+
 /// Whether the build's tree differed from [`COMMIT`] (or was packaged with `--allow-dirty`).
 pub fn dirty() -> bool {
     include_str!(concat!(env!("OUT_DIR"), "/dirty.txt")) == "1"

@@ -463,10 +463,9 @@ pub(crate) fn style_of(kind: Kind) -> StyleRefinement {
     let style = StyleRefinement::default();
     match kind {
         // `title_LnjVAX`: the bar across the window.
-        Kind::Titlebar => style.flex_none().w_full().h(px(32.)),
+        Kind::Titlebar => style.flex_none().w_full().h(px(super::top_bar_height())),
         // `wrapper_5dqHTG` of the server rail.
-        Kind::Rail if super::horizontal_rail().is_some() => style.flex_none().w_full().h(px(72.)),
-        Kind::Rail => style.flex_none().w(px(72.)).h_full(),
+        Kind::Rail => style_of_rail(super::current_density().rail_width()),
         // The channel list and the direct message list, default 303 wide.
         Kind::Sidebar => style_of_sidebar(303.),
         // `.title_f75fb0`: 48 plus its 1px bottom border.
@@ -486,6 +485,16 @@ pub(crate) fn style_of(kind: Kind) -> StyleRefinement {
         Kind::UserPanel => style.absolute().inset_0(),
         // The Shop's bar: 48 and its 1px bottom border.
         Kind::ShopHeader => style.flex_none().w_full().h(px(49.)),
+    }
+}
+
+/// Width-aware layout style for the server rail region (varies with UI density: 64 / 72 / 80).
+pub(crate) fn style_of_rail(rail_width: f32) -> StyleRefinement {
+    let style = StyleRefinement::default();
+    if super::horizontal_rail().is_some() {
+        style.flex_none().w_full().h(px(rail_width))
+    } else {
+        style.flex_none().w(px(rail_width)).h_full()
     }
 }
 
@@ -686,10 +695,22 @@ impl Root {
                         )
                     }
                 };
+                self.cache_forum_strip_width(&self.list, true);
+                if self.open_post_forum().is_some()
+                    && (self.forum_strip_recheck.replace(false)
+                        || f32::from(self.list.viewport_bounds().size.height) <= 0.)
+                {
+                    window.on_next_frame(|_, cx| {
+                        wake_kinds(cx, &[Kind::Messages]);
+                    });
+                }
+                self.ensure_forum_starter_requested();
                 chat.child(self.chat_thumb())
+                    .children(self.stuck_forum_post_actions(cx))
                     .children(skeleton)
                     .children(self.messages_load_error(cx))
                     .children(self.new_messages_bar(cx))
+                    .children(self.messages_error_bar(cx))
                     .children(self.jump_to_present_bar(cx))
                     .into_any_element()
             }
@@ -765,6 +786,12 @@ impl Regions {
         let id = view.entity_id();
         MOUNTED.with(|mounted| mounted.borrow_mut().insert(id));
         Some(AnyView::from(view.clone()).cached(style).into_any_element())
+    }
+
+    /// The composer form's height at its last paint.
+    #[cfg(all(test, feature = "capture"))]
+    pub(crate) fn composer_measured(&self) -> f32 {
+        self.composer.measured.get()
     }
 
     /// Measures the composer form while it paints. A height that differs from the one the region was laid out at

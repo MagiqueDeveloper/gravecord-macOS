@@ -144,17 +144,26 @@ fn clipped(text: &str, max: usize) -> Option<String> {
     (text.chars().count() > max).then(|| text.chars().take(max).collect())
 }
 
+/// The left edge of the chat column around a composer whose padding box starts at `left`: `inset` (`--space-xs`) and 1px of border.
+fn column_left_of(left: f32, inset: f32) -> f32 {
+    left - inset - 1.
+}
+
 impl Root {
-    /// The open guild channel's or thread's text area (module 989161 `nS`); `None` in a DM, where it is never
-    /// disabled.
-    pub(super) fn chat_input(&self) -> Option<permissions::ChatInput> {
-        let guild = self.current_guild()?;
+    /// What the text area of `(guild_id, channel_id)` allows (module 989161 `nS`); `None` when the guild,
+    /// account, or channel/thread is unknown.
+    pub(super) fn chat_input_for(
+        &self,
+        guild_id: Id,
+        channel_id: Id,
+    ) -> Option<permissions::ChatInput> {
+        let guild = self.stores.guild(guild_id)?;
         let me = self.stores.me()?;
         let lurking = self.is_lurking_guild(guild.id);
-        if let Some(channel) = self.current_channel() {
+        if let Some(channel) = guild.channels.iter().find(|known| known.id == channel_id) {
             return Some(permissions::chat_input(guild, channel, None, me, lurking));
         }
-        let thread = self.current_thread()?;
+        let thread = guild.threads.iter().find(|known| known.id == channel_id)?;
         let parent = guild
             .channels
             .iter()
@@ -162,10 +171,16 @@ impl Root {
         Some(permissions::chat_input(
             guild,
             parent,
-            Some(&thread),
+            Some(thread),
             me,
             lurking,
         ))
+    }
+
+    /// The open guild channel's or thread's text area (module 989161 `nS`); `None` in a DM, where it is never
+    /// disabled.
+    pub(super) fn chat_input(&self) -> Option<permissions::ChatInput> {
+        self.chat_input_for(self.guild?, self.channel?)
     }
 
     /// The composer of the open channel takes no input: no typing, pasting, uploading or sending.
@@ -409,9 +424,13 @@ impl Root {
     }
 
     /// The left edge of the chat column whose composer owns the "+" button: the chat beside the sidebars, or an opened
-    /// message request's panel, which sits on the window's right edge.
+    /// message request's panel, which sits on the window's right edge. A drawn composer says it itself, since a voice
+    /// channel's chat sits at the right of the call.
     pub(super) fn composer_column_left(&self) -> f32 {
-        if self.message_requests_active() && self.channel.is_some() {
+        let composer = self.tip_anchors.borrow().get("composer-box").copied();
+        if let Some(composer) = composer {
+            column_left_of(f32::from(composer.left()), self.ui_density().space_xs())
+        } else if self.message_requests_active() && self.channel.is_some() {
             self.viewport.0 - self.mr_panel_width(self.viewport.0)
         } else {
             self.combined_sidebar_width()
@@ -464,7 +483,9 @@ impl Root {
             self.current_dm().is_some_and(|dm| dm.kind == 3)
         };
         // Module 316576 `es`: Upload a File needs Attach Files and Send Messages; a private channel always has it.
-        let can_upload = self.chat_input().is_none_or(|input| input.can_upload());
+        let can_upload = self
+            .channel
+            .is_some_and(|channel| self.can_attach_files_for(self.guild, channel));
         let share_clip = cfg!(windows) && !crate::storage::is_capture_run() && self.clips_listed();
         // `menu_M3qk4j flexible_M3qk4j` (frame composer-plus: 201.44 for "Schedule Message" and its caret): as wide as
         // the widest row, from 144 to 320; a longer label is cut with an ellipsis (`label_M3qk4j`).
@@ -1139,6 +1160,16 @@ mod tests {
                 "layout_type": 1,
             }})
         );
+    }
+
+    #[test]
+    fn the_plus_menu_starts_at_its_composer() {
+        // Beside 312px of sidebars, and in a voice channel's chat at the right of a call.
+        assert_eq!(column_left_of(321., 8.), 312.);
+        assert_eq!(column_left_of(1589., 8.), 1580.);
+        // List Spacing moves the composer in, not the column: 6px at Compact, 10px at Spacious.
+        assert_eq!(column_left_of(319., 6.), 312.);
+        assert_eq!(column_left_of(323., 10.), 312.);
     }
 
     #[test]

@@ -239,13 +239,7 @@ pub(super) fn shell() -> gpui::Div {
         .backdrop_blur(px(8.))
         .occlude()
         .shadow(vec![
-            BoxShadow {
-                color: hsla(0., 0., 1., 0.08),
-                offset: point(px(0.), px(0.)),
-                blur_radius: px(0.),
-                spread_radius: px(1.),
-                inset: false,
-            },
+            super::shadow_border(),
             BoxShadow {
                 color: hsla(0., 0., 0., 0.14),
                 offset: point(px(0.), px(1.)),
@@ -318,7 +312,7 @@ pub(super) fn small_button(
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(8.))
+        .rounded(px(super::theme_radii().sm_or(8.)))
         .border_1()
         .border_color(color(border))
         .bg(color(background))
@@ -939,7 +933,7 @@ impl Root {
                     .children(
                         icon_image
                             .filter(|_| has_icon)
-                            .map(|picture| img(picture).size(px(32.))),
+                            .map(|picture| img(picture).size(px(32.)).rounded(px(10.))),
                     ),
             )
             .child(

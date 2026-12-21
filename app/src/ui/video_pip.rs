@@ -28,14 +28,43 @@
 use super::lottie_icon::{self, Anim};
 use super::tooltip::{Side, Tip};
 use super::video_tiles::TileKind;
-use super::{Root, avatar_source, color, icon};
+use super::{Root, avatar_source, color};
 use dc_state::Id;
+use dc_tokens::Theme;
 use dc_voice::VideoSource;
 use gpui::{
-    AnyElement, Context, FontWeight, IntoElement, SharedString, Window, deferred, div, img,
-    prelude::*, px,
+    AnyElement, Context, FontWeight, IntoElement, Rgba, SharedString, Window, deferred, div, img,
+    prelude::*, px, rgba, svg,
 };
 use std::time::{Duration, Instant};
+
+/// `.videoControls_qOjco6` carries `theme-dark` (module 271195), whatever the app's own theme is.
+pub(super) fn dark(name: &str) -> Rgba {
+    rgba(Theme::Dark.color(name))
+}
+
+pub(super) fn dark_icon(name: &str, size: f32, token: &str) -> gpui::Svg {
+    svg()
+        .path(format!("icons/{name}.svg"))
+        .size(px(size))
+        .flex_none()
+        .text_color(dark(token))
+}
+
+/// `.controlIcon_K9Xq13` (module 693409 `A`, stylesheet 491899): bottom-right PiP icons read
+/// `--interactive-text-default` and `--interactive-text-active` on hover inside `theme-dark`.
+fn control_icon_color() -> Rgba {
+    dark("--interactive-text-default")
+}
+
+fn control_icon_hover_color() -> Rgba {
+    dark("--interactive-text-active")
+}
+
+fn popout_icon() -> gpui::Svg {
+    dark_icon("voice_view_popout", 24., "--interactive-text-default")
+        .hover(|style| style.text_color(control_icon_hover_color()))
+}
 
 /// `fG[VIDEO]` (module 806931), the default width; the height is the 16:9 of `pictureInPictureVideo_qOjco6`.
 const WIDTH: f32 = 320.;
@@ -505,12 +534,13 @@ impl Root {
         run: impl Fn(&mut Root, &mut Window, &mut Context<Root>) + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        // `rightTrayIcon_ScIiLS`: 16px from the one before; the icon is `md` (24px) in `currentColor`.
+        // `rightTrayIcon_ScIiLS`: 16px from the one before; `.controlIcon_K9Xq13` is `md` (24px) in `currentColor`.
         self.with_tip(
             format!("{id}-tip"),
             Tip::body(super::tooltip::Body::Text(label.into()), Side::Top),
             div()
                 .id(id)
+                .debug_selector(move || id.to_owned())
                 .ml(px(16.))
                 .size(px(24.))
                 .flex()
@@ -518,7 +548,9 @@ impl Root {
                 .justify_center()
                 .cursor_pointer()
                 .child(child)
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
                     run(this, window, cx);
                     cx.notify();
                 })),
@@ -622,7 +654,7 @@ impl Root {
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
-                        .child(icon("more_dots", 20., "--white"))
+                        .child(dark_icon("more_dots", 20., "--white"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
                             this.video_pip.switcher = !this.video_pip.switcher;
@@ -755,8 +787,10 @@ impl Root {
                 .id("video-pip-switcher")
                 .flex_none()
                 .cursor_pointer()
-                .child(icon("more_dots", 24., "--white"))
+                .child(dark_icon("more_dots", 24., "--white"))
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
                     this.video_pip.switcher = !this.video_pip.switcher;
                     cx.notify();
                 }))
@@ -768,20 +802,28 @@ impl Root {
             .child(
                 div()
                     .id("video-pip-title")
+                    .debug_selector(|| "video-pip-title".to_owned())
                     .group("video-pip-title")
                     .flex()
                     .items_center()
                     .overflow_hidden()
                     .border_b_1()
                     .border_color(gpui::transparent_black())
-                    .hover(|style| style.border_color(color("--white")))
+                    .hover(|style| style.border_color(dark("--white")))
                     .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| this.video_pip_jump(on_screen, cx)))
-                    .child(div().flex_none().mr(px(2.)).child(icon(
-                        "clips_arrow_small_left",
-                        20.,
-                        "--primary-300",
-                    )))
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.video_pip_jump(on_screen, cx);
+                    }))
+                    .child(
+                        div().flex_none().mr(px(2.)).child(
+                            dark_icon("clips_arrow_small_left", 20., "--primary-300")
+                                .group_hover("video-pip-title", |style| {
+                                    style.text_color(dark("--white"))
+                                }),
+                        ),
+                    )
                     .child(
                         div()
                             .flex_shrink(1.)
@@ -791,7 +833,7 @@ impl Root {
                             .text_size(px(16.))
                             .line_height(px(20.))
                             .font_weight(FontWeight(500.))
-                            .text_color(color("--white"))
+                            .text_color(dark("--text-overlay-light"))
                             .child(title),
                     ),
             )
@@ -810,7 +852,7 @@ impl Root {
                 right.push(self.video_pip_button(
                     "video-pip-popout",
                     dc_intl::t("JzWezz").to_owned(),
-                    icon("voice_view_popout", 24., "--white").into_any_element(),
+                    popout_icon().into_any_element(),
                     |this, window, cx| {
                         if !this.call_popped_out() {
                             this.toggle_call_popout(window, cx);
@@ -828,7 +870,7 @@ impl Root {
                         Anim::ScreenShare,
                         Some("disable"),
                         24.,
-                        color("--white"),
+                        control_icon_color(),
                     )
                     .into_any_element(),
                     move |this, _, cx| {
@@ -851,7 +893,7 @@ impl Root {
                         Anim::Disconnect,
                         None,
                         24.,
-                        color("--white"),
+                        control_icon_color(),
                     )
                     .into_any_element(),
                     |this, _, cx| this.disconnect_from_call(cx),
@@ -868,7 +910,7 @@ impl Root {
                 .text_ellipsis()
                 .text_size(px(16.))
                 .line_height(px(20.))
-                .text_color(color("--white"))
+                .text_color(dark("--text-overlay-light"))
                 .child(user.display_name().to_owned())
         });
         let controls_vis = super::motion::value(
@@ -1001,6 +1043,8 @@ impl Root {
         // `resizeHandle*`: at the window's corner that faces the middle of the app's window.
         let handle = div()
             .id("video-pip-resize")
+            .debug_selector(|| "video-pip-resize".to_owned())
+            .occlude()
             .absolute()
             .size(px(HANDLE))
             .when(corner.top(), |this| this.bottom(px(-HANDLE_OUT)))
@@ -1188,6 +1232,10 @@ impl Root {
     }
 }
 
+#[cfg(all(test, feature = "capture"))]
+#[path = "video_pip/window_tests.rs"]
+mod window_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1307,5 +1355,31 @@ mod tests {
             dock.step_to(ms as f64);
         }
         assert!((dock.position() - 880.).abs() < 1.0);
+    }
+
+    #[test]
+    fn pip_controls_use_dark_scope_tokens_even_when_theme_darkens_white() {
+        let dark_white_css = r#"
+            :root { --colors: on; --bg-4: #16191d; --text-0: var(--bg-4); }
+            @container root style(--colors: on) {
+                body, .theme-dark:not(.custom-user-profile-theme) {
+                    --white: var(--text-0);
+                    --text-overlay-light: var(--text-0);
+                }
+            }
+        "#;
+        let _guard = crate::themes::TestQuickCssGuard::install(dark_white_css);
+        assert_eq!(color("--white"), rgba(0x1619_1dff));
+
+        // `.controlIcon_K9Xq13` (popout, stop-stream, disconnect) uses `--interactive-text-default`
+        // and `--interactive-text-active` in `.videoControls_qOjco6`'s forced `theme-dark`.
+        let expected_default = rgba(Theme::Dark.color("--interactive-text-default"));
+        let expected_hover = rgba(Theme::Dark.color("--interactive-text-active"));
+        assert_eq!(control_icon_color(), expected_default);
+        assert_eq!(control_icon_hover_color(), expected_hover);
+        assert_eq!(popout_icon().style().text.color, Some(expected_default.into()));
+        assert_ne!(control_icon_color(), color("--white"));
+        assert_eq!(dark("--text-overlay-light"), rgba(0xffff_ffff));
+        assert_eq!(dark("--white"), rgba(0xffff_ffff));
     }
 }

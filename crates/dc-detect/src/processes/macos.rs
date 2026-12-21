@@ -4,12 +4,67 @@ use core_graphics::{
     geometry::CGRect,
     window::{
         copy_window_info, kCGNullWindowID, kCGWindowListExcludeDesktopElements,
-        kCGWindowListOptionOnScreenOnly,
+        kCGWindowListOptionIncludingWindow, kCGWindowListOptionOnScreenOnly,
     },
 };
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::{NSRunningApplication, NSWorkspace};
-use std::{collections::HashSet, path::Path, time::Duration};
+use std::{collections::HashSet, ffi::c_void, mem::MaybeUninit, path::Path, time::Duration};
+
+const PROC_PIDT_SHORTBSDINFO: i32 = 13;
+
+#[repr(C)]
+#[allow(dead_code)]
+struct ProcBsdShortInfo {
+    pbsi_pid: u32,
+    pbsi_ppid: u32,
+    pbsi_pgid: u32,
+    pbsi_status: u32,
+    pbsi_comm: [u8; 16],
+    pbsi_flags: u32,
+    pbsi_uid: u32,
+    pbsi_gid: u32,
+    pbsi_ruid: u32,
+    pbsi_rgid: u32,
+    pbsi_svuid: u32,
+    pbsi_svgid: u32,
+    pbsi_rfu: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<ProcBsdShortInfo>() == 64);
+
+unsafe extern "C" {
+    fn proc_pidinfo(
+        pid: i32,
+        flavor: i32,
+        arg: u64,
+        buffer: *mut c_void,
+        buffersize: i32,
+    ) -> i32;
+}
+
+fn parent_pid(pid: u32) -> u32 {
+    let Ok(pid) = i32::try_from(pid) else {
+        return 0;
+    };
+    let mut info = MaybeUninit::<ProcBsdShortInfo>::zeroed();
+    let size = std::mem::size_of::<ProcBsdShortInfo>() as i32;
+    // SAFETY: `info` is a valid, zero-initialized buffer of `size` bytes matching `PROC_PIDT_SHORTBSDINFO`.
+    let read = unsafe {
+        proc_pidinfo(
+            pid,
+            PROC_PIDT_SHORTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if read < size {
+        return 0;
+    }
+    // SAFETY: `proc_pidinfo` populated the full `ProcBsdShortInfo` struct when `read >= size`.
+    unsafe { info.assume_init().pbsi_ppid }
+}
 
 pub fn running_processes() -> std::io::Result<Vec<Process>> {
     Ok(autoreleasepool(|_| {
@@ -26,6 +81,7 @@ pub fn running_processes() -> std::io::Result<Vec<Process>> {
                 let name = Path::new(&path).file_name()?.to_str()?.to_owned();
                 Some(Process {
                     pid,
+                    parent_pid: parent_pid(pid),
                     name,
                     path,
                     cmdline: None,
@@ -113,6 +169,40 @@ pub fn main_window(pid: u32) -> Option<u64> {
         .filter(|&(owner, _, _)| owner == pid)
         .max_by_key(|&(_, _, area)| area)
         .map(|(_, id, _)| id)
+}
+
+pub fn window_pid(hwnd: u64) -> Option<u32> {
+    let window_id = u32::try_from(hwnd)
+        .ok()
+        .filter(|&id| id != kCGNullWindowID)?;
+    let windows = copy_window_info(kCGWindowListOptionIncludingWindow, window_id)?;
+    let owner_key = CFString::from_static_string("kCGWindowOwnerPID");
+    let number_key = CFString::from_static_string("kCGWindowNumber");
+    for entry in windows.iter() {
+        use core_foundation::base::TCFType;
+        // SAFETY: The array owns each reference for the duration of the iteration.
+        let entry = unsafe { CFType::wrap_under_get_rule(*entry) };
+        let Some(dictionary) = entry.downcast::<CFDictionary>() else {
+            continue;
+        };
+        let get_number = |key: &CFString| {
+            dictionary
+                .find(key.as_concrete_TypeRef().cast())
+                .and_then(|value| {
+                    // SAFETY: Quartz window metadata dictionaries contain CF objects for all fields.
+                    unsafe { CFType::wrap_under_get_rule(*value) }
+                        .downcast::<CFNumber>()?
+                        .to_i64()
+                })
+        };
+        if get_number(&number_key).and_then(|id| u32::try_from(id).ok()) != Some(window_id) {
+            continue;
+        }
+        return get_number(&owner_key)
+            .and_then(|pid| u32::try_from(pid).ok())
+            .filter(|&pid| pid != 0);
+    }
+    None
 }
 
 pub fn is_process_elevated(_pid: u32) -> bool {

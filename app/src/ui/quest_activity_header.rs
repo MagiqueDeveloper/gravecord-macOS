@@ -192,6 +192,7 @@ impl Root {
         let coachmark = (state.enrolled && state.show_coachmark).then(|| {
             div()
                 .id("quest-activity-coachmark")
+                .occlude()
                 .w(px(320.))
                 .rounded(px(12.))
                 .border_1()
@@ -271,6 +272,7 @@ impl Root {
         let popout = state.show_popout.then(|| {
             div()
                 .id("quest-activity-popout")
+                .occlude()
                 .w(px(320.))
                 .rounded(px(12.))
                 .border_1()

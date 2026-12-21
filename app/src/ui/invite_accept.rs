@@ -683,6 +683,7 @@ impl Root {
         Some(
             div()
                 .id("invite-accept-backdrop")
+                .occlude()
                 .track_focus(&modal.focus)
                 .absolute()
                 .inset_0()
@@ -694,6 +695,7 @@ impl Root {
                 .child(
                     div()
                         .id("invite-accept-modal")
+                        .occlude()
                         .w(px(440.))
                         .p(px(24.))
                         .rounded(px(12.))

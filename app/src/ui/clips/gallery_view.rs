@@ -625,6 +625,7 @@ impl Root {
                     .absolute()
                     .inset_0()
                     .size_full()
+                    .rounded(px(11.))
                     .object_fit(ObjectFit::Cover)
             }))
             // `footerScrim_PupK8L` (`ab2505b2ddc0c71f.css`): 8px backdrop blur masked to fade upward over 60% of the

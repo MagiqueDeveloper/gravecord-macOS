@@ -281,7 +281,7 @@ impl Root {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .children(thumb.map(|pic| img(pic).size(px(48.))))
+                            .children(thumb.map(|pic| img(pic).size(px(48.)).rounded(px(6.))))
                             .when(item.is_image() || !show_thumb, |this| {
                                 this.when(!item.is_image(), |d| {
                                     d.text_size(px(10.))

@@ -404,7 +404,7 @@ impl Root {
 
     pub(super) fn toggle_inbox(&mut self, cx: &mut Context<Self>) {
         self.leave_mentions();
-        self.schedule.edit = None;
+        self.clear_scheduled_edit();
         if self.inbox.take().is_none() {
             self.close_competing_popouts(super::keyboard::Layer::Inbox);
             // `onOpen` of the inbox button (module 113367 `Vc`): the overdue reminders' notice stops.
@@ -446,7 +446,7 @@ impl Root {
 
     fn set_inbox_tab(&mut self, tab: InboxTab, cx: &mut Context<Self>) {
         if self.inbox != Some(tab) {
-            self.schedule.edit = None;
+            self.clear_scheduled_edit();
             self.leave_mentions();
         }
         self.inbox = Some(tab);
@@ -564,6 +564,27 @@ impl Root {
             && drop_mentions(list, &ids)
         {
             cx.notify();
+        }
+    }
+
+    /// RecentMentionsStore (module 849171 `H`) on `CHANNEL_DELETE` and `THREAD_DELETE`: the mentions in the channel
+    /// leave the list.
+    pub(super) fn mentions_of_deleted_channels(
+        &mut self,
+        deleted: &[dc_state::DeletedChannel],
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(Value::Array(list)) = self.fetched.get_mut(MENTIONS_KEY) {
+            let before = list.len();
+            list.retain(|message| {
+                let channel = message["channel_id"]
+                    .as_str()
+                    .and_then(|id| id.parse::<Id>().ok());
+                !deleted.iter().any(|gone| Some(gone.id) == channel)
+            });
+            if list.len() != before {
+                cx.notify();
+            }
         }
     }
 
@@ -938,7 +959,11 @@ impl Root {
                     .text_size(px(12.))
                     .text_color(color("--text-default"))
                     .when_some(guild_icon.or(dm_avatar), |this, image| {
-                        this.child(img(image).size(px(32.)))
+                        this.child(
+                            img(image)
+                                .size(px(32.))
+                                .rounded(px(if guild.is_some() { 8. } else { 16. })),
+                        )
                     })
                     .when(guild.is_some_and(|guild| guild.icon.is_none()), |this| {
                         this.child(acronym)

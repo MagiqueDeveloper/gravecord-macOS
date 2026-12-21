@@ -2,7 +2,7 @@
 //! `GET /users/{id}/badges` (`USER_BADGES`, module 682618 `RS`; `@me` for the signed-in user).
 
 use super::tooltip::{Body, Side, Tip};
-use super::{Root, SANS, avatar_source, color, icon};
+use super::{Root, avatar_source, color, icon};
 use crate::net::Request;
 use dc_state::Id;
 use gpui::{
@@ -1369,7 +1369,7 @@ impl Root {
                     .line_height(px(26.))
                     .children(eyebrow.map(|eyebrow| {
                         div()
-                            .font_family(SANS)
+                            .font_family(super::ui_font())
                             .font_weight(FontWeight(500.))
                             .text_size(px(14.))
                             .line_height(px(18.))

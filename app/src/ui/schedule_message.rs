@@ -106,6 +106,8 @@ pub(super) struct ScheduledEdit {
     pub caret_seen: std::rc::Rc<std::cell::Cell<Option<(usize, usize)>>>,
     pub saving: bool,
     _events: Subscription,
+    _observe: Subscription,
+    _blur: Subscription,
 }
 
 #[derive(Default)]
@@ -1024,7 +1026,7 @@ impl Root {
                         .filter(|edit| edit.id == id && edit.saving)
                 {
                     if body["ok"] == true {
-                        self.schedule.edit = None;
+                        self.clear_scheduled_edit();
                     } else {
                         edit.saving = false;
                         edit.field.update(cx, |field, _| field.set_disabled(false));
@@ -1086,6 +1088,13 @@ impl Root {
         cx.notify();
     }
 
+    /// Ends the Inbox's scheduled-message inline edit and closes any suggestion list owned by it.
+    pub(super) fn clear_scheduled_edit(&mut self) -> bool {
+        let had = self.schedule.edit.take().is_some();
+        self.clear_scheduled_autocomplete();
+        had
+    }
+
     pub(super) fn edit_scheduled_text(
         &mut self,
         id: Id,
@@ -1110,17 +1119,40 @@ impl Root {
         else {
             return;
         };
+        let target_channel = item.create_args.channel_id;
         let original = scheduled_edit_content(item);
         let has_files = !item.attachment_uploads.is_empty()
             || item.record["attachments"]
                 .as_array()
                 .is_some_and(|a| !a.is_empty());
+        self.clear_autocomplete_state();
         let field = cx.new(|cx| {
             let mut editor = Editor::new(editor_style(), cx);
+            editor.set_markdown_preview(true);
             editor.set_text(&original);
             editor.set_keeps_text(true);
             editor.set_reports_all_edits(true);
             editor
+        });
+        let owner = super::autocomplete::Owner::Scheduled {
+            id,
+            channel: target_channel,
+            editor: field.clone(),
+        };
+        let observe = cx.observe(&field, move |this, observed, cx| {
+            if this
+                .schedule
+                .edit
+                .as_ref()
+                .is_some_and(|edit| edit.id == id && edit.field == observed && !edit.saving)
+            {
+                this.refresh_autocomplete_for(owner.clone(), false, cx);
+            }
+        });
+        let focus_handle = field.read(cx).focus_handle(cx);
+        let blur_editor = field.clone();
+        let blur = cx.on_focus_out(&focus_handle, window, move |this, _, _, cx| {
+            this.close_autocomplete_for_editor(&blur_editor, cx);
         });
         let events = cx.subscribe(&field, move |this, editor, event: &EditorEvent, cx| {
             let Some(edit) = this
@@ -1137,7 +1169,7 @@ impl Root {
                     // which also lets a failed PATCH keep the draft intact for a retry.
                     let text = editor.read(cx).text().trim().to_owned();
                     if text == original.trim() {
-                        this.schedule.edit = None;
+                        this.clear_scheduled_edit();
                         cx.notify();
                         return;
                     }
@@ -1146,16 +1178,17 @@ impl Root {
                     }
                     edit.saving = true;
                     edit.field.update(cx, |field, _| field.set_disabled(true));
+                    this.clear_scheduled_autocomplete();
                     this.update_scheduled_message(id, None, Some(&text), cx);
                 }
                 EditorEvent::Cancel => {
-                    this.schedule.edit = None;
+                    this.clear_scheduled_edit();
                     cx.notify();
                 }
                 _ => {}
             }
         });
-        window.focus(&field.read(cx).focus_handle(cx), cx);
+        window.focus(&focus_handle, cx);
         self.schedule.edit = Some(ScheduledEdit {
             id,
             field,
@@ -1163,6 +1196,8 @@ impl Root {
             caret_seen: Default::default(),
             saving: false,
             _events: events,
+            _observe: observe,
+            _blur: blur,
         });
         cx.notify();
     }

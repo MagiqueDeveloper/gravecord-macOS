@@ -672,7 +672,7 @@ impl Root {
                         }
                         _ => self
                             .elapsed_timer(start as u64, cx)
-                            .font_family(super::SANS)
+                            .font_family(super::ui_font())
                             .text_color(secondary),
                     };
                     Some(

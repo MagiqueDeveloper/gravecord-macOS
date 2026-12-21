@@ -432,7 +432,7 @@ impl Root {
                 .id(id)
                 .h(px(32.))
                 .px(px(11.))
-                .rounded(px(8.))
+                .rounded(px(super::theme_radii().sm_or(8.)))
                 .border_1()
                 .border_color(border)
                 .bg(fill)
@@ -1179,18 +1179,19 @@ impl Root {
         );
         let positive: Hsla = palette.token("--text-feedback-positive").into();
         let (art_w, art_h) = if crunchyroll { (40., 60.) } else { (60., 60.) };
+        let radii = super::theme_radii();
         let art: AnyElement = match picture {
             Some(picture) => div()
                 .w(px(art_w))
                 .h(px(art_h))
                 .flex_none()
-                .rounded(px(8.))
+                .rounded(px(radii.sm_or(8.)))
                 .overflow_hidden()
                 .child(
                     img(picture)
                         .w(px(art_w))
                         .h(px(art_h))
-                        .rounded(px(8.))
+                        .rounded(px(radii.sm_or(8.)))
                         .object_fit(gpui::ObjectFit::Cover),
                 )
                 .into_any_element(),
@@ -1284,8 +1285,13 @@ impl Root {
                 )))
                 .relative()
                 .p(px(12.))
-                .rounded(px(12.))
-                .when(light, |card| {
+                .rounded(px(radii.md_or(12.)))
+                .when(super::settings::client_theme::high_contrast_enabled(), |card| {
+                    // `747400`: `.high-contrast-mode .card_Bu4Al8 { border: 1px solid var(--border-strong) }`.
+                    card.border_1()
+                        .border_color(palette.token("--border-strong"))
+                })
+                .when(!super::settings::client_theme::high_contrast_enabled() && light, |card| {
                     card.border_1()
                         .border_color(palette.token("--border-muted"))
                 })
@@ -1478,7 +1484,7 @@ impl Root {
                         .id("full-profile-activity-message")
                         .h(px(32.))
                         .px(px(12.))
-                        .rounded(px(8.))
+                        .rounded(px(super::theme_radii().sm_or(8.)))
                         .bg(message_bg)
                         .hover(move |style| style.bg(message_hover))
                         .cursor_pointer()

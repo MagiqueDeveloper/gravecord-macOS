@@ -484,7 +484,8 @@ impl Root {
             .bg(color("--background-base-lowest"))
             // The picture's own 2:1; before the first one is drawn, the empty `<img>` takes no room.
             .when_some(preview, |this, preview| {
-                this.aspect_ratio(2.).child(img(preview).size_full())
+                this.aspect_ratio(2.)
+                    .child(img(preview).size_full().rounded(px(20.)))
             });
         // The modal's content scrolls when the window is too short for it (the watermark's box comes last).
         let tall = (f32::from(window.viewport_size().height) - 220.).max(200.);

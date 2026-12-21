@@ -4,7 +4,6 @@
 use super::super::{Root, audio_attachment, color, icon, motion};
 use crate::plugins::State;
 use dc_state::Id;
-use dc_voice::voice_player;
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, div, px,
@@ -70,7 +69,7 @@ impl Root {
             return None;
         }
         let info = ACTIVE.with(|c| c.borrow().clone())?;
-        let status = voice_player::engine().status();
+        let status = crate::sounds::voice_player().status();
         if status.key.as_deref() != Some(info.key.as_str()) {
             return None;
         }
@@ -168,7 +167,7 @@ impl Root {
                         .items_center()
                         .justify_center()
                         .on_click(cx.listener(|_this, _, _, cx| {
-                            voice_player::engine().stop();
+                            crate::sounds::voice_player().stop();
                             ACTIVE.with(|c| *c.borrow_mut() = None);
                             cx.notify();
                         }))

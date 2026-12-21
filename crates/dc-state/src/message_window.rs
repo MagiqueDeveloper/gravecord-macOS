@@ -11,6 +11,9 @@ use std::sync::Arc;
 pub const TRUNCATE_LIMIT: usize = 120;
 /// `ChannelMessages.truncate`: the length a cut leaves (`truncateBottom(60)`, `truncateTop(60)`).
 pub const TRUNCATE_KEEP: usize = 60;
+/// Not in the pinned client: the most messages a window shown only beside the chat keeps while scrolled up. Past it
+/// the newest go and the window stops short of the present.
+pub const BESIDE_ONLY_LIMIT: usize = TRUNCATE_LIMIT * 4;
 /// `class m` `cache`: the most messages one side's cache holds.
 pub const CACHE_LIMIT: usize = 150;
 /// The first page the app asks for when it opens a channel.
@@ -301,6 +304,10 @@ pub struct ChannelWindow<T = crate::Message> {
     pub at_bottom: bool,
     /// Message anchored near the viewport top when `!at_bottom`, used to keep newer-half viewports intact.
     pub anchor_message_id: Option<Id>,
+    /// Not in the pinned client: the channel shows only in a view beside the chat (a thread or a popped-out call's
+    /// chat), which cannot load newer messages back, so its newest ones are not cut while that view is scrolled up
+    /// until the window passes [`BESIDE_ONLY_LIMIT`].
+    pub shown_beside_only: bool,
     // Window snapshots are cloned by the UI. Share the times, allocating
     // only for channels where we actually received a live message.
     arrivals: Option<Arc<BTreeMap<Id, u64>>>,
@@ -326,6 +333,7 @@ impl<T> Default for ChannelWindow<T> {
             jump_sequence_id: 1,
             at_bottom: false,
             anchor_message_id: None,
+            shown_beside_only: false,
             arrivals: None,
             before: Cache {
                 messages: Vec::new(),
@@ -736,8 +744,10 @@ impl<T: Windowed> ChannelWindow<T> {
             });
             if anchor_in_bottom_half {
                 self.truncate_top(array, TRUNCATE_KEEP);
-            } else {
+            } else if !self.shown_beside_only {
                 self.truncate_bottom(array, TRUNCATE_KEEP);
+            } else if array.len() > BESIDE_ONLY_LIMIT {
+                self.truncate_bottom(array, BESIDE_ONLY_LIMIT);
             }
         }
         true
@@ -1352,6 +1362,35 @@ mod tests {
         assert!(!window.jumped);
         assert!(!window.jumped_to_present);
         assert_eq!(window.jump_target_id, None);
+    }
+
+    #[test]
+    fn a_window_shown_only_beside_the_chat_keeps_its_newest_messages_while_scrolled_up() {
+        let mut window = ready();
+        window.at_bottom = false;
+        window.shown_beside_only = true;
+        let mut array = range(1, 120);
+        assert!(window.receive_message(&mut array, M(200)));
+        assert!(!window.has_more_after);
+        assert_eq!(array.len(), 121);
+        assert_eq!(array.first(), Some(&M(1)));
+        assert_eq!(array.last(), Some(&M(200)));
+    }
+
+    #[test]
+    fn a_window_shown_only_beside_the_chat_cuts_its_newest_past_its_ceiling() {
+        let ceiling = TRUNCATE_LIMIT * 4;
+        let mut window = ready();
+        window.at_bottom = false;
+        window.shown_beside_only = true;
+        let mut array = range(1, ceiling as u64);
+        assert!(window.receive_message(&mut array, M(10_000)));
+        assert_eq!(array.len(), ceiling);
+        assert_eq!(array.first(), Some(&M(1)));
+        assert!(window.has_more_after);
+        // Cut off from the present, it takes no more arrivals.
+        assert!(!window.receive_message(&mut array, M(10_001)));
+        assert_eq!(array.len(), ceiling);
     }
 
     #[test]

@@ -27,6 +27,28 @@ use gpui::{
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
+/// The widest place a cover is drawn: the detail dialog's `.banner_7pDS2B`, 680px less the dialog's border and its
+/// 24px margins.
+const COVER_WIDEST: f32 = 630.;
+
+/// The one size every place asks a cover for: the widest place times the screen's pixel ratio, as the first size the
+/// CDN serves that holds it (module 776231), at most the 2048 the list and the detail ask for (modules 327241 and
+/// 237519).
+pub(super) fn event_cover_size() -> u32 {
+    super::media_image::cdn_size_at_least(COVER_WIDEST * super::media_image::pixel_ratio())
+        .min(2048)
+}
+
+/// The key of an event's cover at one size; a new image hash is a new key.
+pub(super) fn event_cover_key(event: Id, image: &str, size: u32) -> String {
+    format!("event-cover:{event}:{image}:{size}")
+}
+
+/// Official CDN cover URL (`691012.js`): `https://{CDN_HOST}/guild-events/{id}/{image}?size={size}`.
+pub(super) fn event_cover_url(event: Id, image: &str, size: u32) -> String {
+    format!("https://cdn.discordapp.com/guild-events/{event}/{image}?size={size}")
+}
+
 /// `canManageGuildEvent` for the rest of the app (Disconnect Actions, module 984624).
 pub(super) fn can_manage_event(
     guild: &dc_state::Guild,
@@ -87,6 +109,7 @@ pub(super) fn layer(
             .inset_0()
             .bg(pose.dim(rgba(0x000000b8)))
             .flex()
+            .flex_col()
             .items_center()
             .justify_center()
             .pt(px(top_pad))
@@ -94,7 +117,15 @@ pub(super) fn layer(
                 close(this, window, cx);
                 cx.notify();
             }))
-            .child(div().posed(pose).child(modal)),
+            .child(
+                div()
+                    .max_h_full()
+                    .min_h(px(0.))
+                    .flex()
+                    .flex_col()
+                    .posed(pose)
+                    .child(modal),
+            ),
     )
     .with_priority(1)
     .into_any_element()
@@ -180,22 +211,25 @@ impl Root {
             })
             .and_then(|guild| self.stores.read_states.typed.get(&(guild, 1)))
             .map_or(0, |state| state.mention_count);
+        let density = self.ui_density();
+        let row_h = density.channel_row_height();
+        let space_xs = density.space_xs();
         div()
             .flex_none()
-            .h(px(34.))
+            .h(px(row_h))
             .pt(px(1.))
-            .pl(px(8.))
+            .pl(px(space_xs))
             .child(
                 div()
                     .id("guild-events-row")
                     .group("guild-events-row")
-                    .h(px(32.))
-                    .w(px(self.sidebar_row_width()))
-                    .px(px(8.))
-                    .rounded(px(8.))
+                    .h(px(row_h - 2.))
+                    .w(px(self.sidebar_row_width() + 8. - space_xs))
+                    .px(px(space_xs))
+                    .rounded(px(super::theme_radii().sm_or(8.)))
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(space_xs))
                     .cursor_pointer()
                     // A channel-like row: `.wrapper:hover .link` and `:active .link` (f4b2f93f8f92b7).
                     .hover(|style| style.bg(color("--interactive-background-hover")))
@@ -237,6 +271,43 @@ impl Root {
         self.guild_events
             .as_ref()
             .map(|open| (open.guild, open.detail.as_ref().map(|detail| detail.event)))
+    }
+
+    /// An event's cover (module 850183): a box `height` tall whenever the event has a cover, before its picture
+    /// arrives and after a fetch that failed, with the picture in it once it is here. The picture is asked for here,
+    /// where it is drawn, and rounds its own corners: `radius` at the top, or all round with `all`.
+    pub(super) fn event_cover(
+        &self,
+        event: &ScheduledEvent,
+        height: f32,
+        radius: f32,
+        all: bool,
+    ) -> Option<gpui::Div> {
+        let image = event.image.as_deref().filter(|image| !image.is_empty())?;
+        let size = event_cover_size();
+        let key = event_cover_key(event.id, image, size);
+        let picture = self.images.get(&key).cloned();
+        if picture.is_none() {
+            self.images
+                .want(key, event_cover_url(event.id, image, size));
+        }
+        Some(
+            div()
+                .h(px(height))
+                .flex_none()
+                .flex()
+                .children(picture.map(|picture| {
+                    let picture = gpui::img(picture)
+                        .debug_selector(|| "event-cover-picture".into())
+                        .size_full()
+                        .object_fit(gpui::ObjectFit::Cover);
+                    if all {
+                        picture.rounded(px(radius))
+                    } else {
+                        picture.rounded_t(px(radius))
+                    }
+                })),
+        )
     }
 
     pub(super) fn open_guild_events(&mut self, cx: &mut Context<Self>) {
@@ -458,7 +529,6 @@ impl Root {
             .into_iter()
             .cloned()
             .collect();
-        let none = upcoming.is_empty();
         let cards: Vec<AnyElement> = upcoming
             .iter()
             .enumerate()
@@ -592,57 +662,13 @@ impl Root {
                         .child("."),
                 )
             });
-        let modal = div()
-            .parity_with_border("events-modal", 1.)
-            .id("events-modal")
-            .occlude()
-            .w(px(604.))
-            .min_h(px(402.))
-            .max_h(px(802.))
-            .flex()
-            .flex_col()
-            .rounded(px(12.))
-            .border_1()
-            .border_color(color("--border-subtle"))
-            .bg(color("--background-surface-high"))
-            .shadow(modal_shadow())
-            .child(header)
-            .child(
-                div()
-                    .parity("events-content")
-                    .flex_1()
-                    .min_h(px(344.))
-                    .pl(px(24.))
-                    // `content__KoJTP contentScrollbarGutter`: 16px end padding beside the `thin` 8px gutter.
-                    .pr(px(24.))
-                    .pt(px(8.))
-                    .pb(px(16.))
-                    .flex()
-                    .flex_col()
-                    .when(none, |this| this.child(empty))
-                    .when(!none, |this| {
-                        this.child(
-                            div()
-                                .relative()
-                                .flex_1()
-                                .min_h(px(0.))
-                                .mr(px(-24.))
-                                .child(
-                                    div()
-                                        .id("events-scroll")
-                                        .size_full()
-                                        .pr(px(24.))
-                                        .overflow_y_scroll()
-                                        .track_scroll(&scroll)
-                                        .child(
-                                            div().flex().flex_col().gap(px(16.)).children(cards),
-                                        ),
-                                )
-                                // `content__KoJTP contentScrollbarGutter__KoJTP` (`516521.Ch`, `thin_tqapBM`).
-                                .child(super::scrollbar::thin_vertical(scroll)),
-                        )
-                    }),
-            );
+        let modal = events_modal_shell(
+            self.viewport.1,
+            header.into_any_element(),
+            empty.into_any_element(),
+            cards,
+            scroll,
+        );
         layer(
             "events-layer",
             0.,
@@ -651,6 +677,96 @@ impl Root {
             cx,
         )
     }
+}
+
+/// Vertical budget for the Events modal (`root__KoJTP` `max-height: 100%` + `medium__KoJTP`
+/// `max-height: 800px` + 2px border inside `layer_C_WHpX` `padding-block: var(--space-24)`).
+/// Returns `(modal_max_h, modal_min_h, scroll_max_h)`.
+fn events_modal_heights(viewport_h: f32) -> (f32, f32, f32) {
+    let available = if viewport_h > 0. {
+        (viewport_h - 48.).max(120.)
+    } else {
+        802.
+    };
+    let max_h = available.min(802.);
+    let min_h = 402.0_f32.min(max_h);
+    // 2px modal border + 56px header = 58px; `.content_JG2DGL` top/bottom padding sits inside the scroller.
+    let scroll_max_h = (max_h - 58.).max(60.);
+    (max_h, min_h, scroll_max_h)
+}
+
+fn events_modal_shell(
+    viewport_h: f32,
+    header: AnyElement,
+    empty: AnyElement,
+    cards: Vec<AnyElement>,
+    scroll: gpui::ScrollHandle,
+) -> gpui::Stateful<gpui::Div> {
+    let none = cards.is_empty();
+    let (max_h, min_h, scroll_max_h) = events_modal_heights(viewport_h);
+    div()
+        .parity_with_border("events-modal", 1.)
+        .id("events-modal")
+        .debug_selector(|| "events-modal".into())
+        .occlude()
+        .w(px(604.))
+        .min_h(px(min_h))
+        .max_h(px(max_h))
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .rounded(px(12.))
+        .border_1()
+        .border_color(color("--border-subtle"))
+        .bg(color("--background-surface-high"))
+        .shadow(modal_shadow())
+        .child(header)
+        .child(
+            div()
+                .parity("events-content")
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_hidden()
+                .pl(px(24.))
+                // `content__KoJTP contentScrollbarGutter`: 16px end padding beside the `thin` 8px gutter.
+                .pr(px(24.))
+                .flex()
+                .flex_col()
+                .when(none, |this| this.pt(px(8.)).pb(px(16.)).child(empty))
+                .when(!none, |this| {
+                    this.child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .flex()
+                            .flex_col()
+                            .mr(px(-24.))
+                            .child(
+                                div()
+                                    .id("events-scroll")
+                                    .w_full()
+                                    .flex_1()
+                                    .min_h(px(0.))
+                                    .max_h(px(scroll_max_h))
+                                    .pr(px(24.))
+                                    .overflow_y_scroll()
+                                    .track_scroll(&scroll)
+                                    .child(
+                                        div()
+                                            .pt(px(8.))
+                                            .pb(px(16.))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(16.))
+                                            .children(cards),
+                                    ),
+                            )
+                            // `content__KoJTP contentScrollbarGutter__KoJTP` (`516521.Ch`, `thin_tqapBM`).
+                            .child(super::scrollbar::thin_vertical(scroll)),
+                    )
+                }),
+        )
 }
 
 /// A form label: 16/20 medium with the red star of a required field.
@@ -673,4 +789,20 @@ pub(super) fn field_label(text: impl Into<SharedString>, required: bool) -> gpui
                     .child("*"),
             )
         })
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod window_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_cover_url_matches_module_691012() {
+        assert_eq!(
+            event_cover_url(12345, "abc987", 1024),
+            "https://cdn.discordapp.com/guild-events/12345/abc987?size=1024"
+        );
+    }
 }

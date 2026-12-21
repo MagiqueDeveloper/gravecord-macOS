@@ -26,6 +26,7 @@ mod frame;
 mod mac;
 #[cfg(target_os = "linux")]
 mod linux;
+mod stream;
 #[cfg(windows)]
 mod windows;
 #[cfg(target_os = "macos")]
@@ -34,6 +35,7 @@ use mac as platform;
 use windows as platform;
 
 pub use format::{Mode, PixelFormat, Target};
+pub use stream::{CapturedFrame, DeviceStreamSettings, StreamWorker};
 
 /// Default capture and encode dimensions (`eQ.videoCapture` / `eQ.videoBudget` of module 731854).
 pub const WIDTH: usize = 1280;
@@ -53,6 +55,13 @@ pub const MAX_ENCODED_BYTES: usize = 512 * 1024;
 /// The error of a start when there is no camera to open (none listed, or the chosen one is gone). The app shows the
 /// official "we can't detect any camera" text for it and the error's own words for every other failure.
 pub const NOT_FOUND: &str = "No camera was detected";
+/// Another app holds the capture device.
+pub const BUSY: &str =
+    "The camera is in use by another app. Close that app or turn its camera off, then try again.";
+/// System privacy settings refused camera access to desktop apps.
+pub const DENIED: &str = "Windows is blocking camera access. Allow desktop apps to use your camera in Windows Settings > Privacy & security > Camera.";
+/// The device opened but stopped delivering pictures.
+pub const TIMEOUT: &str = "Camera stopped delivering frames; check the device and try again";
 
 /// How long [`Camera::start`] waits for the device to open before giving up.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
@@ -485,10 +494,11 @@ fn run(
         &state.stop,
         device,
         target,
-        &mut || {
+        frame::FrameSizing::Letterbox,
+        &mut |_, _| {
             let _ = opened.try_send(Ok(()));
         },
-        &mut |rgba| {
+        &mut |_, _, rgba| {
             if state.stop.load(Ordering::Acquire) {
                 return Ok(());
             }
@@ -519,10 +529,11 @@ fn run(
         &state.stop,
         path,
         target,
-        &mut || {
+        frame::FrameSizing::Letterbox,
+        &mut |_, _| {
             let _ = opened.try_send(Ok(()));
         },
-        &mut |rgba| {
+        &mut |_, _, rgba| {
             if state.stop.load(Ordering::Acquire) {
                 return Ok(());
             }

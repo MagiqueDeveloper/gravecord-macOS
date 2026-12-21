@@ -262,7 +262,9 @@ impl Root {
                                                         .rounded(px(8.))
                                                         .overflow_hidden()
                                                         .children(first_mutual.map(|picture| {
-                                                            img(picture).size(px(24.))
+                                                            img(picture)
+                                                                .size(px(24.))
+                                                                .rounded(px(8.))
                                                         })),
                                                 )
                                                 .child(

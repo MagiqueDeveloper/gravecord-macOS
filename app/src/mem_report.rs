@@ -410,6 +410,47 @@ pub(crate) fn render(
     out
 }
 
+/// The process's private working set in bytes (the figure Windows Task Manager shows), or `None` when the platform
+/// cannot read it.
+#[cfg(windows)]
+pub(crate) fn private_working_set() -> Option<u64> {
+    use windows::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
+    };
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX2 {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
+        ..Default::default()
+    };
+    let read = unsafe {
+        GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            std::ptr::from_mut(&mut counters).cast::<PROCESS_MEMORY_COUNTERS>(),
+            counters.cb,
+        )
+    };
+    read.ok()
+        .map(|()| counters.PrivateWorkingSetSize as u64)
+        .filter(|bytes| *bytes > 0)
+}
+
+/// Private anonymous resident bytes (`RssAnon` in `/proc/self/status`), or `None` if unavailable.
+#[cfg(target_os = "linux")]
+pub(crate) fn private_working_set() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/self/status").ok()?;
+    text.lines()
+        .find_map(|line| line.strip_prefix("RssAnon:"))
+        .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+        .map(|kib| kib * 1024)
+        .filter(|bytes| *bytes > 0)
+}
+
+/// Platforms without a private working set counter hide the row.
+#[cfg(not(any(windows, target_os = "linux")))]
+pub(crate) fn private_working_set() -> Option<u64> {
+    None
+}
+
 #[cfg(windows)]
 #[link(name = "ntdll")]
 unsafe extern "system" {

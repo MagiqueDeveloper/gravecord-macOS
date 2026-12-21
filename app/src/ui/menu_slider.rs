@@ -248,7 +248,7 @@ pub(super) fn track_layers(
         .rounded_full()
         .bg(gpui::white())
         .border_1()
-        .border_color(palette.resolve("--border-normal"))
+        .border_color(palette.resolve(super::settings::client_theme::slider_grabber_border_token()))
         .shadow(vec![BoxShadow {
             color: hsla(0., 0., 0., 0.14),
             offset: point(px(0.), px(1.)),

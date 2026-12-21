@@ -627,13 +627,110 @@ impl Root {
         cx.notify();
     }
 
-    /// The attach button: the system file dialog, several files allowed.
-    pub(super) fn pick_files(&mut self, cx: &mut Context<Self>) {
+    /// Module 316576 (`es`): whether the account may attach files in `(guild, channel)`.
+    /// Private channels (DMs and group DMs, excluding system/blocked 1:1 DMs) are allowed; guild channels and
+    /// threads require an enabled composer with `ATTACH_FILES` and `SEND_MESSAGES` (or `SEND_MESSAGES_IN_THREADS`
+    /// on the parent for unlocked, joined threads), and not behind an unaccepted NSFW/age gate.
+    pub(super) fn can_attach_files_for(
+        &self,
+        guild: Option<dc_state::Id>,
+        channel: dc_state::Id,
+    ) -> bool {
+        if self.spoiler_gating_channel() == Some(channel) {
+            return false;
+        }
+        let Some(guild) = guild else {
+            let Some(dm) = self
+                .stores
+                .private_channels
+                .iter()
+                .find(|known| known.id == channel)
+            else {
+                return false;
+            };
+            if dm.kind == 1
+                && let Some(recipient) = dm
+                    .recipients
+                    .first()
+                    .and_then(|user| self.stores.users.get(user))
+                && (recipient.system || (dm.recipients.len() == 1 && self.is_blocked(recipient.id)))
+            {
+                return false;
+            }
+            return true;
+        };
+        if self
+            .stores
+            .guild(guild)
+            .and_then(|known| known.channels.iter().find(|ch| ch.id == channel))
+            .is_some_and(dc_state::Channel::is_forum)
+        {
+            return false;
+        }
+        self.chat_input_for(guild, channel)
+            .is_some_and(|input| !input.disabled && input.can_upload())
+    }
+
+    /// Whether opening the main composer's native file picker is allowed in the current context.
+    /// Unlike `upload_area_allowed` (module 738876), an active slash command still permits picking files
+    /// through its attachment option cards, while settings/profile layers, NSFW gates, and channels without
+    /// `ATTACH_FILES` / `SEND_MESSAGES` are blocked.
+    pub(super) fn can_pick_files(&self) -> bool {
+        if self.settings.is_some()
+            || self.server_settings.is_some()
+            || self.channel_settings.is_some()
+            || self.profile_editor.is_some()
+        {
+            return false;
+        }
+        let Some(channel) = self.channel else {
+            return false;
+        };
+        self.can_attach_files_for(self.guild, channel)
+    }
+
+    fn apply_picked_files(
+        &mut self,
+        target_channel: dc_state::Id,
+        target_guild: Option<dc_state::Id>,
+        target_user: Option<dc_state::Id>,
+        paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         self.sync_channel_attachments();
-        let target_channel = self.channel;
+        let current_user = self.stores.current_user.as_ref().map(|user| user.id);
+        if target_user.is_some() && current_user != target_user {
+            return;
+        }
+        if !self.can_attach_files_for(target_guild, target_channel) {
+            return;
+        }
+        if self.channel == Some(target_channel) {
+            self.attach_files(paths, cx);
+        } else {
+            self.attach_files_for_inactive_channel(target_channel, target_guild, paths, cx);
+        }
+    }
+
+    fn pick_files_with(
+        &mut self,
+        open: impl FnOnce(
+            PathPromptOptions,
+            &'static [super::native_dialog::FileFilter],
+            &gpui::App,
+        ) -> tokio::sync::oneshot::Receiver<anyhow::Result<Option<Vec<PathBuf>>>>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.sync_channel_attachments();
+        let Some(target_channel) = self.channel else {
+            return false;
+        };
+        if !self.can_pick_files() {
+            return false;
+        }
         let target_guild = self.guild;
         let target_user = self.stores.current_user.as_ref().map(|user| user.id);
-        let picked = super::native_dialog::open_paths(
+        let picked = open(
             PathPromptOptions {
                 files: true,
                 directories: false,
@@ -646,20 +743,17 @@ impl Root {
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = picked.await {
                 let _ = this.update(cx, |this, cx| {
-                    this.sync_channel_attachments();
-                    let current_user = this.stores.current_user.as_ref().map(|user| user.id);
-                    if target_user.is_some() && current_user != target_user {
-                        return;
-                    }
-                    if this.channel == target_channel {
-                        this.attach_files(paths, cx);
-                    } else if let Some(channel) = target_channel {
-                        this.attach_files_for_inactive_channel(channel, target_guild, paths, cx);
-                    }
+                    this.apply_picked_files(target_channel, target_guild, target_user, paths, cx);
                 });
             }
         })
         .detach();
+        true
+    }
+
+    /// The attach button: the system file dialog, several files allowed.
+    pub(super) fn pick_files(&mut self, cx: &mut Context<Self>) {
+        let _ = self.pick_files_with(super::native_dialog::open_paths, cx);
     }
 
     pub(super) fn on_drop_files(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
@@ -784,6 +878,7 @@ impl Root {
         };
         let action = |id: String, name: &str, tint: &str| {
             div()
+                .debug_selector(|| id.clone())
                 .id(SharedString::from(id))
                 .size(px(32.))
                 .p(px(4.))
@@ -843,6 +938,8 @@ impl Root {
                     .absolute()
                     .top(px(-1.))
                     .right(px(-17.))
+                    // The bar lies over the picture, which opens on a click of its own.
+                    .block_mouse_except_scroll()
                     .h(px(34.))
                     .items_center()
                     .rounded(px(4.))
@@ -1272,6 +1369,10 @@ mod tests {
         assert_eq!(file_kind("clip.aep", None), "ae");
     }
 }
+
+#[cfg(all(test, feature = "capture"))]
+#[path = "uploads/window_tests.rs"]
+mod window_tests;
 
 #[cfg(test)]
 mod media_label_tests {

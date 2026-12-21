@@ -912,7 +912,7 @@ impl Root {
                             )),
                     ),
             )
-            .child(self.status_bubble(custom_status, popout.prompt, &palette, cx));
+            .child(self.status_bubble(custom_status, popout.prompt, &palette, None, cx));
 
         let display_name = user.display_name().to_owned();
         let pronouns = body
@@ -1260,13 +1260,7 @@ impl Root {
             }]
         } else {
             vec![
-                BoxShadow {
-                    color: hsla(0., 0., if light { 0. } else { 1. }, 0.08),
-                    offset: point(px(0.), px(0.)),
-                    blur_radius: px(0.),
-                    spread_radius: px(1.),
-                    inset: false,
-                },
+                super::shadow_border_in(light),
                 BoxShadow {
                     color: hsla(0., 0., 0., 0.24),
                     offset: point(px(0.), px(12.)),
@@ -1322,6 +1316,7 @@ impl Root {
                                     hide_personal_info: self.streamer_hides_personal(),
                                     view_full_bio_disabled: false,
                                     close_popout: true,
+                                    surface: None,
                                 },
                                 cx,
                             )
@@ -1352,7 +1347,7 @@ impl Root {
                         .map(|card| div().mt(px(12.)).child(card)),
                     )
                     .children(
-                        self.checkpoint_status_menu_card(cx)
+                        self.checkpoint_status_menu_card(&palette, themed, menu_bg, menu_border, cx)
                             .map(|card| div().mt(px(12.)).child(card)),
                     )
                     .child(div().mt(px(12.)).child(first))
@@ -1496,31 +1491,11 @@ impl Root {
         custom: Option<ResolvedCustomStatus>,
         prompt: &'static str,
         palette: &super::dm_profile::Palette,
+        select: Option<(dc_state::Id, u32)>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let light_theme = palette
-            .theme
-            .as_ref()
-            .is_some_and(super::profile_theme::ProfileTheme::light);
-        let surface = palette.token("--background-surface-highest");
-        let border = palette.token(if palette.themed && !light_theme {
-            "--border-strong"
-        } else {
-            "--border-muted"
-        });
         let text_color = palette.token("--text-default");
         let muted = palette.token("--text-muted");
-        let dot = |size: f32, left: f32, top: f32| {
-            div()
-                .absolute()
-                .left(px(left))
-                .top(px(top))
-                .size(px(size))
-                .rounded_full()
-                .bg(surface)
-                .border_1()
-                .border_color(border)
-        };
         let has_custom = custom.is_some();
         let opens = (!has_custom).then_some(prompt);
         let emoji_only = custom
@@ -1558,7 +1533,17 @@ impl Root {
                         .line_height(px(18.))
                         .text_color(text_color)
                         .children(emoji_el)
-                        .child(div().flex_1().min_w_0().cursor_text().child(custom.text))
+                        // `statusText_rmCN9_`: selectable (`.inner_rmCN9_{user-select:text}`).
+                        .child(div().flex_1().min_w_0().cursor_text().child(
+                            self.profile_wrapped_text(
+                                select,
+                                crate::inline::PROFILE_STATUS,
+                                custom.text,
+                                text_color.into(),
+                                None,
+                                cx,
+                            ),
+                        ))
                         .into_any_element()
                 }
             }
@@ -1568,34 +1553,26 @@ impl Root {
                 .child(super::profile::status_text(prompt, muted))
                 .into_any_element(),
         };
-        div()
-            .absolute()
-            .left(px(103.))
-            .top(px(96.))
-            .max_w(px(181.))
-            .child(
-                div()
+        let actions = has_custom.then(|| {
+            self.custom_status_actions("own-custom-status", palette, cx)
+                .into_any_element()
+        });
+        self.status_bubble_shell(
+            palette,
+            super::full_profile::StatusBubbleShell {
+                parity: None,
+                probe_id: None,
+                left: 103.,
+                top: 96.,
+                max_width: 181.,
+                editable: true,
+                group: "own-custom-status",
+            },
+            |inner_shell| {
+                inner_shell
                     .id("status-bubble")
-                    .group("own-custom-status")
-                    .relative()
-                    .rounded(px(16.))
-                    .border_1()
-                    .border_color(border)
-                    .bg(surface)
-                    .shadow(vec![BoxShadow {
-                        color: hsla(0., 0., 0., 0.14),
-                        offset: point(px(0.), px(1.)),
-                        blur_radius: px(4.),
-                        spread_radius: px(0.),
-                        inset: false,
-                    }])
                     .when(!has_custom, |bubble| bubble.cursor_pointer())
-                    .child(dot(20., 10., -8.))
-                    .child(dot(10., -3., -15.))
                     .child(content)
-                    .when(has_custom, |bubble| {
-                        bubble.child(self.custom_status_actions("own-custom-status", palette, cx))
-                    })
                     .when(!has_custom, |bubble| {
                         bubble.on_click(cx.listener(move |this, _, window, cx| {
                             this.profile = None;
@@ -1603,9 +1580,11 @@ impl Root {
                             this.open_custom_status_with(opens, window, cx);
                             cx.stop_propagation();
                         }))
-                    }),
-            )
-            .into_any_element()
+                    })
+                    .into_any_element()
+            },
+            actions,
+        )
     }
 
     /// The status list at the popout's side, with the durations of the status under the pointer.
@@ -1933,7 +1912,10 @@ impl Root {
                         .bg(banner)
                         .overflow_hidden()
                         .children(self.profile_banner_image(user.id).map(|picture| {
-                            img(picture).size_full().object_fit(gpui::ObjectFit::Cover)
+                            img(picture)
+                                .size_full()
+                                .rounded_t(px(7.))
+                                .object_fit(gpui::ObjectFit::Cover)
                         })),
                 )
                 .child(
@@ -2716,5 +2698,87 @@ mod tests {
         // Clicking outside dismisses the popout layer.
         vcx.simulate_click(point(px(50.), px(50.)), Modifiers::default());
         assert_eq!(view.read_with(&vcx, |h, _| h.dismissed), 1);
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod status_bubble_tests {
+    use super::Root;
+    use crate::inline::{PROFILE_POPOUT, PROFILE_STATUS, profile_block};
+    use crate::net::request_channel;
+    use dc_proto::settings::CustomStatus;
+    use gpui::{Bounds, point, px};
+    use serde_json::json;
+
+    const ME: u64 = 1;
+
+    fn run_on_big_stack(f: impl FnOnce(&mut gpui::TestAppContext) + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(128 << 20)
+            .spawn(move || f(&mut gpui::TestAppContext::single()))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn status_menu_bubble_paint_order_and_dot_offsets_hide_circle_behind_text() {
+        run_on_big_stack(|app| {
+            super::super::motion::force_reduced(Some(true));
+            super::super::motion::freeze(Some(0.));
+            let (requests, _queue) = request_channel();
+            let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+            let (root, cx) = app.add_window_view(|_, cx| Root::new(requests, updates, cx));
+            root.update(cx, |root, cx| {
+                let custom = CustomStatus {
+                    text: "Nitrous".to_owned(),
+                    emoji_id: 0,
+                    emoji_name: String::new(),
+                    expires_at_ms: 0,
+                };
+                let (status_proto, _) =
+                    dc_proto::settings::set_custom_status(&[], Some(&custom), 0);
+                root.stores.dispatch(
+                    "READY",
+                    &json!({
+                        "user": {"id": ME.to_string(), "username": "me", "global_name": "Me"},
+                        "user_settings_proto": status_proto,
+                        "guilds": [],
+                        "private_channels": [],
+                    }),
+                );
+                assert_eq!(
+                    root.resolve_custom_status(ME).map(|s| s.text),
+                    Some("Nitrous".to_owned())
+                );
+                let anchor = Bounds::new(point(px(300.), px(200.)), gpui::size(px(40.), px(40.)));
+                root.open_profile(ME, anchor, false, cx);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            // Reduced motion still fades in for 80 ms after a 10 ms delay.
+            super::super::motion::freeze(Some(200.));
+            root.update(cx, |root, cx| {
+                root.fetched.insert(
+                    format!("profile:{ME}"),
+                    json!({"premium_type": 2, "user_profile": {"theme_colors": [0, 0]}}),
+                );
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let text_bounds = root.read_with(cx, |root, _| {
+                root.selection
+                    .borrow()
+                    .drawn_bounds(profile_block(ME, PROFILE_POPOUT, PROFILE_STATUS))
+                    .expect("self profile popout status text drawn")
+            });
+            let (quads, scale) =
+                cx.update(|window, _| (window.painted_quads(), window.scale_factor()));
+            super::super::full_profile::assert_status_bubble_quads(
+                &quads,
+                scale,
+                text_bounds,
+            );
+        });
     }
 }

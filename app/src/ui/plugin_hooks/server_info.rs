@@ -485,6 +485,7 @@ impl Root {
             gpui::deferred(
                 div()
                     .id("server-info-scrim")
+                    .occlude()
                     .absolute()
                     .inset_0()
                     .bg(gpui::rgba(0x000000b3))
@@ -669,7 +670,7 @@ impl Root {
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-default"))
                             .map(|this| match picture {
-                                Some(picture) => this.child(img(picture).size_full()),
+                                Some(picture) => this.child(img(picture).size_full().rounded_full()),
                                 None => this.child(acronym(&known.name).to_uppercase()),
                             }),
                     )

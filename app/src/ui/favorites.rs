@@ -442,6 +442,7 @@ impl Root {
                                             .absolute()
                                             .inset_0()
                                             .size_full()
+                                            .rounded_t(px(11.))
                                             .object_fit(gpui::ObjectFit::Fill),
                                     )
                                     .child(
@@ -1032,6 +1033,22 @@ impl Root {
         }
     }
 
+    /// FavoriteManager (module 789105) on `CHANNEL_DELETE`: a deleted channel leaves the favourites, the channels of a
+    /// deleted favourite category move to the top (794412 `z`). Threads go only with their own `CHANNEL_DELETE`.
+    pub(super) fn forget_deleted_favorites(&mut self, deleted: &[dc_state::DeletedChannel]) {
+        if !self.stores.settings_loaded() {
+            return;
+        }
+        let mut favorites = self.stores.favorites();
+        let mut changed = false;
+        for gone in deleted.iter().filter(|gone| gone.parent.is_none()) {
+            changed |= favorites.remove_channel(gone.id);
+        }
+        if changed {
+            self.send_favorites(&favorites, "Remove deleted channel from favorites");
+        }
+    }
+
     /// Stores the favourites in the settings and tells the service (`PATCH /users/@me/settings-proto/1`).
     pub(super) fn send_favorites(&mut self, favorites: &dc_proto::settings::Favorites, what: &str) {
         let patch = self.stores.write_favorites(favorites);
@@ -1263,15 +1280,7 @@ impl Root {
             .h_full()
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .border_l_1()
-                    .border_t_1()
-                    .rounded_tl(px(12.))
-                    .border_color(color("--background-mod-subtle")),
-            )
+            .child(super::sidebar_list_edge(true, "--background-mod-subtle"))
             .child(div().flex_none().h(px(1.)))
             .child(
                 div()

@@ -921,7 +921,12 @@ impl Root {
                 div()
                     .absolute()
                     .inset_0()
-                    .child(img(art).size_full().object_fit(ObjectFit::Cover))
+                    .child(
+                        img(art)
+                            .size_full()
+                            .rounded(px(8.))
+                            .object_fit(ObjectFit::Cover),
+                    )
                     .child(
                         div()
                             .absolute()
@@ -944,7 +949,7 @@ impl Root {
                             .size(px(64.))
                             .rounded(px(12.))
                             .overflow_hidden()
-                            .child(img(art).size(px(64.)))
+                            .child(img(art).size(px(64.)).rounded(px(12.)))
                     }))
                     .child(
                         div()
@@ -975,7 +980,12 @@ impl Root {
                     .h_full()
                     .rounded(px(8.))
                     .overflow_hidden()
-                    .child(img(art).size_full().object_fit(ObjectFit::Cover))
+                    .child(
+                        img(art)
+                            .size_full()
+                            .rounded(px(8.))
+                            .object_fit(ObjectFit::Cover),
+                    )
             }));
         let (mut subscriptions, otps) = self
             .fetched
@@ -1194,7 +1204,9 @@ impl Root {
                                     .items_center()
                                     .justify_center()
                                     .child(match thumbnail {
-                                        Some(art) => img(art).size(px(80.)).into_any_element(),
+                                        Some(art) => {
+                                            img(art).size(px(80.)).rounded(px(12.)).into_any_element()
+                                        }
                                         None => icon("storefront_badge", 48., "--icon-strong")
                                             .into_any_element(),
                                     }),
@@ -1378,6 +1390,7 @@ impl Root {
                         .child(match header {
                             Some(art) => img(art)
                                 .size_full()
+                                .rounded_t(px(7.))
                                 .object_fit(ObjectFit::Cover)
                                 .into_any_element(),
                             None => icon("system_ticket", 80., "--white").into_any_element(),

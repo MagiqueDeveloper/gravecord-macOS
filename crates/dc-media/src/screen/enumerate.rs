@@ -3,7 +3,7 @@
 //! done here with the underlying GDI calls.
 #![allow(unsafe_code)]
 
-use super::sources::{DisplayInfo, WindowInfo, assemble};
+use super::sources::{DisplayInfo, WindowInfo, assemble, bounded_name, fallback_minimized_size};
 use super::{Source, SourceId};
 use crate::{Error, Picture, Result};
 use std::collections::HashMap;
@@ -22,8 +22,11 @@ use windows::{
 
 pub(super) fn sources() -> Result<Vec<Source>> {
     let displays = displays()?;
-    let refresh: HashMap<u64, u32> = displays.iter().map(|d| (d.handle, d.refresh_hz)).collect();
-    let windows = windows(&refresh)?;
+    let monitors: HashMap<u64, (u32, u32, u32)> = displays
+        .iter()
+        .map(|d| (d.handle, (d.width, d.height, d.refresh_hz)))
+        .collect();
+    let windows = windows(&monitors)?;
     // SAFETY: no arguments.
     let own = unsafe { GetCurrentProcessId() };
     Ok(assemble(displays, windows, own, |hwnd| {
@@ -109,7 +112,7 @@ fn display_name(index: usize) -> String {
     format!("Screen {}", index + 1)
 }
 
-fn windows(refresh: &HashMap<u64, u32>) -> Result<Vec<WindowInfo>> {
+fn windows(monitors: &HashMap<u64, (u32, u32, u32)>) -> Result<Vec<WindowInfo>> {
     unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
         // SAFETY: `data` is the address of the Vec passed below, alive for the whole enumeration.
         let list = unsafe { &mut *(data.0 as *mut Vec<HWND>) };
@@ -150,8 +153,13 @@ fn windows(refresh: &HashMap<u64, u32>) -> Result<Vec<WindowInfo>> {
                 size_of::<u32>() as u32,
             );
             let minimized = IsIconic(hwnd).as_bool();
-            let (width, height) = shared_size(hwnd).unwrap_or((0, 0));
             let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let monitor_info = monitors.get(&handle_value(monitor)).copied();
+            let (width, height) = fallback_minimized_size(
+                shared_size(hwnd),
+                minimized,
+                monitor_info.map(|(w, h, _)| (w, h)),
+            );
             out.push(WindowInfo {
                 hwnd: hwnd.0 as usize as u64,
                 title,
@@ -163,7 +171,7 @@ fn windows(refresh: &HashMap<u64, u32>) -> Result<Vec<WindowInfo>> {
                 minimized,
                 cloaked: cloaked != 0,
                 tool_window,
-                refresh_hz: refresh.get(&handle_value(monitor)).copied().unwrap_or(0),
+                refresh_hz: monitor_info.map_or(0, |(_, _, hz)| hz),
             });
         }
     }
@@ -296,16 +304,101 @@ fn icon_pixels(icon: HICON) -> Option<Picture> {
     }
 }
 
+/// Pixel size and refresh rate of the monitor nearest `window`.
+fn monitor_metrics(window: HWND) -> Option<(u32, u32, u32)> {
+    // SAFETY: read-only monitor queries into initialized locals.
+    unsafe {
+        let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+        if monitor.is_invalid() {
+            return None;
+        }
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if !GetMonitorInfoW(monitor, &mut info as *mut _ as *mut MONITORINFO).as_bool() {
+            return None;
+        }
+        let device = PCWSTR(info.szDevice.as_ptr());
+        let mut mode = DEVMODEW {
+            dmSize: size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        let have_mode = EnumDisplaySettingsW(device, ENUM_CURRENT_SETTINGS, &mut mode).as_bool();
+        let rect = info.monitorInfo.rcMonitor;
+        let (width, height, refresh_hz) = if have_mode && mode.dmPelsWidth > 0 {
+            (mode.dmPelsWidth, mode.dmPelsHeight, mode.dmDisplayFrequency)
+        } else {
+            (
+                (rect.right - rect.left).max(0) as u32,
+                (rect.bottom - rect.top).max(0) as u32,
+                0,
+            )
+        };
+        let refresh_hz = if refresh_hz <= 1 { 0 } else { refresh_hz };
+        (width > 0 && height > 0).then_some((width, height, refresh_hz))
+    }
+}
+
+/// Builds a [`Source`] for a live window handle even when it is minimized, DWM-cloaked, or hidden on Alt-Tab
+/// (matches module 742527 merging running games into `windowSources` alongside native window enumeration).
+pub(super) fn window_source_fallback(hwnd_raw: u64, fallback_name: &str) -> Option<Source> {
+    if hwnd_raw == 0 {
+        return None;
+    }
+    let hwnd = HWND(hwnd_raw as usize as _);
+    // SAFETY: read-only window queries; closed handles fail cleanly.
+    let title = unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return None;
+        }
+        let length = GetWindowTextLengthW(hwnd);
+        if length > 0 {
+            let mut buf = vec![0u16; length as usize + 1];
+            let written = GetWindowTextW(hwnd, &mut buf).max(0) as usize;
+            let text = String::from_utf16_lossy(&buf[..written]);
+            if !text.trim().is_empty() {
+                text
+            } else {
+                fallback_name.to_owned()
+            }
+        } else {
+            fallback_name.to_owned()
+        }
+    };
+    let metrics = monitor_metrics(hwnd);
+    let (width, height) = shared_size(hwnd)
+        .or_else(|| metrics.map(|(w, h, _)| (w, h)))
+        .unwrap_or((1920, 1080));
+    let refresh_hz = metrics.map_or(0, |(_, _, hz)| hz);
+    Some(Source {
+        id: SourceId::Window(hwnd_raw),
+        name: bounded_name(title),
+        width,
+        height,
+        refresh_hz,
+        icon: window_icon(hwnd),
+    })
+}
+
 /// Size of what a share of this window sends, the same crop the capture takes.
 pub(super) fn window_dimensions(hwnd: u64) -> Option<(u32, u32)> {
     let window = HWND(hwnd as usize as _);
     // SAFETY: read-only window state queries; closed or invalid handles return false.
-    unsafe {
-        if !IsWindow(Some(window)).as_bool() || !IsWindowVisible(window).as_bool() {
+    let (alive, hidden) = unsafe {
+        let alive = IsWindow(Some(window)).as_bool();
+        if !alive {
             return None;
         }
+        let hidden = !IsWindowVisible(window).as_bool() || IsIconic(window).as_bool();
+        (alive, hidden)
+    };
+    if !alive {
+        return None;
     }
-    shared_size(window)
+    shared_size(window).or_else(|| {
+        hidden
+            .then(|| monitor_metrics(window).map(|(w, h, _)| (w, h)))
+            .flatten()
+    })
 }
 
 /// The restored (normal) size of a window from `GetWindowPlacement`, used when a window is minimized (`IsIconic`)

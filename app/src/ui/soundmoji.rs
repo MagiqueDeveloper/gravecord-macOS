@@ -398,7 +398,7 @@ impl Root {
                     data: serde_json::json!({"sound_id": id}),
                 };
                 let _ = updates.send(event(PLAY_START));
-                dc_voice::sound::play(
+                crate::sounds::play_raw(
                     sound.clone(),
                     factor,
                     dc_voice::sound::Output::Default,

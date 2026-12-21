@@ -723,6 +723,13 @@ pub async fn run(
                 };
                 let _ = writeln!(output, "{note}");
             }
+            // Capture only: `messages-failed` fails the open channel's message request (`LOAD_MESSAGES_FAILURE`).
+            ["messages-failed"] => {
+                cx.update(|cx| {
+                    root.update(cx, |root, cx| root.script_messages_failed(cx))
+                });
+                let _ = writeln!(output, "messages-failed: delivered");
+            }
             ["gw", name, json @ ..] => {
                 // `{dm_user}` stands for the open DM's recipient (local fixtures for someone else's presence).
                 let recipient = root.read_with(cx, |root, _| root.script_dm_user());
@@ -1091,6 +1098,10 @@ pub async fn run(
                     let _ = writeln!(output, "editor {}: {selection:?}", label.join(" "));
                 });
             }
+            ["autocomplete", "state"] => {
+                let state = cx.update(|cx| root.read(cx).autocomplete_debug_state());
+                let _ = writeln!(output, "{state}");
+            }
             // Pastes a picture file as if it were on the clipboard (the system clipboard is never touched).
             ["paste-image", path] => {
                 let path = std::path::PathBuf::from(*path);
@@ -1220,6 +1231,11 @@ pub async fn run(
             ["callsim", rest @ ..] => {
                 let line = root.update(cx, |root, cx| root.script_callsim(rest, cx));
                 let _ = writeln!(output, "callsim: {line}");
+            }
+            // `crowd ...`: a crowded voice server made of gateway dispatches (`ui::crowd_fixture`).
+            ["crowd", rest @ ..] => {
+                let line = root.update(cx, |root, cx| root.script_crowd(rest, cx));
+                let _ = writeln!(output, "crowd: {line}");
             }
             ["games", "demo"] => {
                 root.update(cx, |root, cx| root.script_games_demo(cx));
@@ -1594,6 +1610,129 @@ pub async fn run(
                     line
                 });
                 let _ = writeln!(output, "client-theme: {line}");
+            }
+            // Capture only: an in-memory QuickCSS file for this run only (never reads or writes storage).
+            ["quick-css", path] => {
+                let line = if *path == "off" {
+                    crate::themes::script_quick_css(None);
+                    "off".to_owned()
+                } else {
+                    match std::fs::read_to_string(path) {
+                        Ok(body) => {
+                            crate::themes::script_quick_css(Some(body));
+                            "applied".to_owned()
+                        }
+                        Err(error) => error.to_string(),
+                    }
+                };
+                root.update(cx, |_, cx| {
+                    cx.refresh_windows();
+                    cx.notify();
+                });
+                let _ = writeln!(output, "quick-css: {line}");
+            }
+            // Capture only: the base theme of `cargo xtask parity --custom-theme` by its Appearance name (Ash, Dark,
+            // Onyx, Light; `darker` and `midnight` are the palette names of Dark and Onyx).
+            ["base-theme", name] => {
+                let parsed = match name.to_ascii_lowercase().as_str() {
+                    "ash" => Some(dc_tokens::Theme::Dark),
+                    "dark" | "darker" => Some(dc_tokens::Theme::Darker),
+                    "onyx" | "midnight" => Some(dc_tokens::Theme::Midnight),
+                    "light" => Some(dc_tokens::Theme::Light),
+                    _ => None,
+                };
+                if let Some(base) = parsed {
+                    crate::ui::set_theme(base);
+                    root.update(cx, |_, cx| {
+                        cx.refresh_windows();
+                        cx.notify();
+                    });
+                    let _ = writeln!(output, "base-theme: {base:?}");
+                } else {
+                    let _ = writeln!(output, "base-theme: unknown {name}");
+                }
+            }
+            // Capture only: `custom-theme <path>` applies a `.theme.css` file for this run without storing it (the
+            // path may hold spaces); `custom-theme off` removes it.
+            ["custom-theme", rest @ ..] if !rest.is_empty() => {
+                let arg = rest.join(" ");
+                let line = if arg == "off" {
+                    crate::themes::script_quick_css(None);
+                    "off".to_owned()
+                } else {
+                    match std::fs::read_to_string(&arg) {
+                        Ok(body) => {
+                            crate::themes::script_quick_css(Some(body));
+                            "applied".to_owned()
+                        }
+                        Err(error) => error.to_string(),
+                    }
+                };
+                root.update(cx, |_, cx| {
+                    cx.refresh_windows();
+                    cx.notify();
+                });
+                let _ = writeln!(output, "custom-theme: {line}");
+            }
+            // Capture only: `dump-surfaces <view> <path>` draws a frame and merges the painted style of the view's
+            // surfaces into `surfaces.json` (`parity::write_surfaces`).
+            ["dump-surfaces", view, rest @ ..] if !rest.is_empty() => {
+                let path = PathBuf::from(rest.join(" "));
+                let view = (*view).to_owned();
+                let _ = cx.update(|cx| {
+                    window.update(cx, |_, window, cx| {
+                        crate::parity::clear();
+                        crate::ui::regions::prepare_hand_draw(window, cx);
+                        window.draw(cx).clear(cx);
+                        crate::parity::write_surfaces(&path, &view, window, crate::ui::theme());
+                    })
+                });
+                let _ = writeln!(output, "dump-surfaces: {view} -> {}", path.display());
+            }
+            // Capture only: `dump-tokens <path>` writes the base palette with the active theme's tokens over it.
+            ["dump-tokens", rest @ ..] if !rest.is_empty() => {
+                let path = PathBuf::from(rest.join(" "));
+                let tokens = crate::themes::dump_tokens(crate::ui::theme());
+                if let Ok(text) = serde_json::to_string_pretty(&tokens) {
+                    let _ = std::fs::write(&path, text);
+                }
+                let _ = writeln!(output, "dump-tokens: {} -> {}", tokens.len(), path.display());
+            }
+            // Capture only: `hover-probe <id>` moves the pointer to the centre of the element that drew the probe
+            // `id` in the last frame.
+            ["hover-probe", id] => {
+                let found = cx
+                    .update(|cx| {
+                        window.update(cx, |_, window, cx| {
+                            crate::parity::clear();
+                            crate::ui::regions::prepare_hand_draw(window, cx);
+                            window.draw(cx).clear(cx);
+                            crate::parity::locate(id)
+                        })
+                    })
+                    .ok()
+                    .flatten();
+                let line = match found {
+                    Some([x, y, width, height]) => {
+                        let position = point(px(x + width / 2.), px(y + height / 2.));
+                        cx.update(|cx| dispatch(cx, window, moved(position, None)));
+                        format!("hover-probe: {id} at {}, {}", x + width / 2., y + height / 2.)
+                    }
+                    None => format!("hover-probe: {id} not drawn"),
+                };
+                let _ = writeln!(output, "{line}");
+            }
+            // Capture only: a markdown file as the running version's release notes (Settings > Gravecord).
+            ["release-notes", path] => {
+                let line = match std::fs::read_to_string(path) {
+                    Ok(body) => {
+                        crate::updater::script_release_notes(body);
+                        "shown".to_owned()
+                    }
+                    Err(error) => error.to_string(),
+                };
+                root.update(cx, |_, cx| cx.notify());
+                let _ = writeln!(output, "release-notes: {line}");
             }
             // A preference of the proto settings, read as the account holds it, or changed as its row would.
             ["pref", rest @ ..] => {
@@ -2866,6 +3005,17 @@ pub async fn run(
                 let line = root.update(cx, |root, cx| root.script_content(rest, cx));
                 let _ = writeln!(output, "{line}");
             }
+            // Capture only: `modview open|seed|panel <name>` (see `ui/mod_view.rs`).
+            ["modview", rest @ ..] => {
+                let line = cx
+                    .update(|cx| {
+                        window.update(cx, |_, window, cx| {
+                            root.update(cx, |root, cx| root.script_mod_view(rest, window, cx))
+                        })
+                    })
+                    .unwrap_or_default();
+                let _ = writeln!(output, "{line}");
+            }
             // Capture only: `members sim <guild id> <member count>` (see `ui/member_subscriptions.rs`).
             ["members", rest @ ..] => {
                 let line = root.update(cx, |root, cx| {
@@ -2947,6 +3097,15 @@ pub async fn run(
             ["family-center", which] => {
                 let line = root.update(cx, |root, cx| root.script_family_center(which, cx));
                 let _ = writeln!(output, "{line}");
+            }
+            ["profile-editor", "hover-avatar"] => {
+                let target = root.read_with(cx, |root, _| root.profile_editor_avatar_center());
+                if let Some(position) = target {
+                    cx.update(|cx| dispatch(cx, window, moved(position, None)));
+                    let _ = writeln!(output, "profile-editor: hover-avatar");
+                } else {
+                    let _ = writeln!(output, "profile-editor: avatar anchor not ready");
+                }
             }
             ["profile-editor", rest @ ..] => {
                 let line = root.update(cx, |root, cx| root.script_profile_editor(rest, cx));

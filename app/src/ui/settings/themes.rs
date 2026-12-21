@@ -15,9 +15,10 @@ use gpui::{
 use serde_json::Value;
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+mod custom;
 mod preview;
 mod store;
 
@@ -394,6 +395,14 @@ struct ThemesUiState {
     detail: Option<String>,
     advanced: bool,
     confirm: Option<String>,
+    /// The local theme whose settings are unfolded under its card.
+    customising: Option<String>,
+    /// The text boxes of the setting or variable values being typed, by property.
+    custom_fields: HashMap<String, custom::CustomField>,
+    /// Properties whose last typed value did not fit and was not stored.
+    refused: HashSet<String>,
+    /// Properties whose Custom choice was picked with nothing typed yet.
+    custom_waiting: HashSet<String>,
     store_search: Option<Entity<Editor>>,
     online_editor: Option<Entity<Editor>>,
     quick_css_editor: Option<Entity<Editor>>,
@@ -401,6 +410,7 @@ struct ThemesUiState {
     last_hot_reload: Instant,
     fallback_fonts_requested: HashSet<String>,
     fallback_fonts_registered: HashSet<String>,
+    font_wait_timer_armed: bool,
 }
 
 impl Default for ThemesUiState {
@@ -412,6 +422,10 @@ impl Default for ThemesUiState {
             detail: None,
             advanced: false,
             confirm: None,
+            customising: None,
+            custom_fields: HashMap::new(),
+            refused: HashSet::new(),
+            custom_waiting: HashSet::new(),
             store_search: None,
             online_editor: None,
             quick_css_editor: None,
@@ -419,6 +433,7 @@ impl Default for ThemesUiState {
             last_hot_reload: Instant::now() - Duration::from_secs(10),
             fallback_fonts_requested: HashSet::new(),
             fallback_fonts_registered: HashSet::new(),
+            font_wait_timer_armed: false,
         }
     }
 }
@@ -608,11 +623,38 @@ impl Root {
             });
         }
 
-        // 2. Register any newly downloaded `@font-face` files into GPUI's DirectWrite/text system
-        let new_fonts = themes::take_unregistered_font_bytes(base_theme);
+        // 2. Register any newly downloaded `@font-face` files into GPUI's DirectWrite/text system.
+        //    If a batch fails (e.g. one malformed face), register remaining faces individually so
+        //    a single bad file never blocks the rest of the theme's fonts.
+        let (new_fonts, next_wait) = themes::take_unregistered_font_bytes(base_theme);
         if !new_fonts.is_empty() {
-            let cows: Vec<Cow<'static, [u8]>> = new_fonts.into_iter().map(Cow::Owned).collect();
-            let _ = window.text_system().add_fonts(cows);
+            let cows: Vec<Cow<'static, [u8]>> = new_fonts.iter().cloned().map(Cow::Owned).collect();
+            if window.text_system().add_fonts(cows).is_err() {
+                for face in new_fonts {
+                    let _ = window.text_system().add_fonts(vec![Cow::Owned(face)]);
+                }
+            }
+        }
+        if let Some(delay) = next_wait {
+            let arm = UI_STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                if st.font_wait_timer_armed {
+                    false
+                } else {
+                    st.font_wait_timer_armed = true;
+                    true
+                }
+            });
+            if arm {
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(delay + Duration::from_millis(50))
+                        .await;
+                    UI_STATE.with(|s| s.borrow_mut().font_wait_timer_armed = false);
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                })
+                .detach();
+            }
         }
 
         // 3. Fallback: if a theme sets `--font: 'Figtree'` or `--code-font: 'JetBrains Mono'` without
@@ -624,6 +666,9 @@ impl Root {
             let Some(family) = maybe_family else {
                 continue;
             };
+            if themes::has_font_faces_for(base_theme, &family) {
+                continue;
+            }
             let already_reg = UI_STATE.with(|s| s.borrow().fallback_fonts_registered.contains(&family));
             if already_reg {
                 continue;
@@ -930,9 +975,9 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let local = themes::local_themes_snapshot();
-        let (expanded, pending) = UI_STATE.with(|s| {
+        let (expanded, pending, customising) = UI_STATE.with(|s| {
             let st = s.borrow();
-            (st.advanced, st.confirm.clone())
+            (st.advanced, st.confirm.clone(), st.customising.clone())
         });
         let import = action("themes-import", "Import file", Some("inbox_upload"), false)
             .on_click(cx.listener(|this, _, _, cx| this.themes_pick_file(cx)));
@@ -977,6 +1022,34 @@ impl Root {
             for item in local {
                 let filename = item.filename.clone();
                 let selected = pending.as_ref() == Some(&filename);
+                let enabled = item.enabled;
+                let unfolded = item.customisable && customising.as_ref() == Some(&filename);
+                // A theme with settings or documented variables: the cog unfolds them under the card.
+                let cog = item.customisable.then(|| {
+                    let name = filename.clone();
+                    let selector = format!("theme-settings-{filename}");
+                    control(format!("theme-settings-{filename}"))
+                        .size(px(32.))
+                        .rounded(px(8.))
+                        .when(unfolded, |cog| cog.bg(color("--background-mod-normal")))
+                        .hover(|s| s.bg(color("--control-icon-only-background-hover")))
+                        .debug_selector(move || selector)
+                        .child(icon("settings", 20., "--interactive-text-default"))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            // A box still open keeps what was typed in it, as leaving it would.
+                            let open = UI_STATE.with(|s| std::mem::take(&mut s.borrow_mut().custom_fields));
+                            for field in open.values() {
+                                field.store(cx);
+                            }
+                            UI_STATE.with(|s| {
+                                let mut st = s.borrow_mut();
+                                st.customising = (!unfolded).then(|| name.clone());
+                                st.refused.clear();
+                                st.custom_waiting.clear();
+                            });
+                            cx.notify();
+                        }))
+                });
                 let toggle = render::plugin_switch(
                     format!("theme-toggle-{filename}").into(),
                     item.enabled,
@@ -1038,6 +1111,7 @@ impl Root {
                             ),
                         );
                 } else {
+                    let file = filename.clone();
                     let remove = quiet(format!("theme-del-{filename}"), "Delete").on_click(
                         cx.listener(move |_, _, _, cx| {
                             confirm(Some(filename.clone()));
@@ -1048,9 +1122,13 @@ impl Root {
                         row()
                             .gap(px(12.))
                             .child(details)
+                            .children(cog)
                             .child(remove)
                             .child(toggle),
                     );
+                    if unfolded {
+                        entry = entry.child(self.themes_custom_panel(&file, enabled, cx));
+                    }
                 }
                 list = list.child(entry);
             }
@@ -1374,7 +1452,7 @@ impl Root {
                     " (e.g. {})",
                     diag.unsupported_samples
                         .iter()
-                        .take(3)
+                        .take(8)
                         .cloned()
                         .collect::<Vec<_>>()
                         .join(", ")

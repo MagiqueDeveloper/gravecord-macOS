@@ -47,13 +47,15 @@ fn main() {
     }
 }
 
-/// The commit this build comes from and whether the tree had changes, as `commit.txt` (the full hash, or `unknown`
-/// outside a git checkout) and `dirty.txt` (`1` or `0`) in `OUT_DIR`. Files rather than `rustc-env`: a changed
-/// environment variable throws away the crate's whole incremental build, a changed file only what reads it. `cargo xtask package` sets both through
-/// `GRAVECORD_BUILD_COMMIT` and `GRAVECORD_BUILD_DIRTY` after its own checks; any other build asks git.
+/// The commit this build comes from, its commit date (`YYYY-MM-DD`), and whether the tree had changes, as
+/// `commit.txt`, `build_date.txt`, and `dirty.txt` (`1` or `0`) in `OUT_DIR`. Files rather than `rustc-env`: a changed
+/// environment variable throws away the crate's whole incremental build, a changed file only what reads it.
+/// `cargo xtask package` sets them through `GRAVECORD_BUILD_COMMIT`, `GRAVECORD_BUILD_DATE`, and
+/// `GRAVECORD_BUILD_DIRTY` after its own checks; any other build asks git.
 fn provenance() {
     println!("cargo:rerun-if-env-changed=GRAVECORD_BUILD_COMMIT");
     println!("cargo:rerun-if-env-changed=GRAVECORD_BUILD_DIRTY");
+    println!("cargo:rerun-if-env-changed=GRAVECORD_BUILD_DATE");
     let (commit, dirty) = match std::env::var("GRAVECORD_BUILD_COMMIT") {
         Ok(commit) if !commit.trim().is_empty() => (
             commit.trim().to_owned(),
@@ -61,9 +63,16 @@ fn provenance() {
         ),
         _ => from_git(),
     };
+    let build_date = std::env::var("GRAVECORD_BUILD_DATE")
+        .ok()
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty())
+        .or_else(|| git(&["show", "-s", "--format=%cs", "HEAD"]))
+        .unwrap_or_default();
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
     write_if_changed(&out.join("commit.txt"), &commit);
     write_if_changed(&out.join("dirty.txt"), if dirty { "1" } else { "0" });
+    write_if_changed(&out.join("build_date.txt"), &build_date);
 }
 
 /// Leaves an unchanged file alone, so its timestamp asks for no rebuild.

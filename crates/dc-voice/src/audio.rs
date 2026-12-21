@@ -732,6 +732,8 @@ struct SendTally {
     dropped: u64,
     /// Frames the standard suppressor carried in DeepFilterNet's place (loading, falling behind, a quiet microphone).
     standard: u64,
+    /// 10 ms hops DeepFilterNet ran per treatment `[Muted, Both, ErbOnly, Bypass]` at the last tally.
+    stage_hops: [u64; 4],
 }
 
 fn energy(frame: &Frame) -> f64 {
@@ -767,6 +769,19 @@ impl SendTally {
         let fallbacks = crate::process::DEEP_FALLBACKS.load(Ordering::Relaxed);
         let dropped = CAPTURE_DROPPED.load(Ordering::Relaxed);
         let standard = crate::process::DEEP_STANDARD_FRAMES.load(Ordering::Relaxed);
+        let stage_hops: [u64; 4] = std::array::from_fn(|i| {
+            crate::process::DEEP_STAGE_HOPS[i].load(Ordering::Relaxed)
+        });
+        let stage_delta: [u64; 4] =
+            std::array::from_fn(|i| stage_hops[i].saturating_sub(self.stage_hops[i]));
+        let stage_total: u64 = stage_delta.iter().sum();
+        let stage_share = |count: u64| -> f32 {
+            if stage_total == 0 {
+                0.0
+            } else {
+                count as f32 / stage_total as f32
+            }
+        };
         if self.frames > 0 {
             let open_in = level_db(self.open_input, self.open);
             let open_out = level_db(self.open_output, self.open);
@@ -792,6 +807,10 @@ impl SendTally {
                 denoiser_speech_db =
                     f32::from_bits(crate::process::DEEP_SPEECH_LEVEL.load(Ordering::Relaxed)),
                 denoiser_standard_frames = standard.saturating_sub(self.standard),
+                denoiser_muted_share = stage_share(stage_delta[0]),
+                denoiser_both_share = stage_share(stage_delta[1]),
+                denoiser_erb_share = stage_share(stage_delta[2]),
+                denoiser_bypass_share = stage_share(stage_delta[3]),
                 capture_dropped = dropped.saturating_sub(self.dropped),
                 "voice microphone tally"
             );
@@ -801,6 +820,7 @@ impl SendTally {
             fallbacks,
             dropped,
             standard,
+            stage_hops,
             ..SendTally::default()
         };
     }
@@ -1430,6 +1450,306 @@ pub(crate) mod voice_input;
 #[path = "clip_mic.rs"]
 pub mod clip_mic;
 
+/// Stereo 48 kHz capture resampler for Go Live capture-device audio input (`audioDeviceGuid`, module 754712).
+/// Preserves left/right channels (duplicating mono to both) and emits 20 ms 48 kHz stereo frames.
+struct StereoCapture {
+    previous: Option<[f32; 2]>,
+    phase: f64,
+    step: f64,
+    frame: Stereo,
+    index: usize,
+    output: rtrb::Producer<Stereo>,
+}
+
+impl StereoCapture {
+    fn new(rate: u32, output: rtrb::Producer<Stereo>) -> Self {
+        Self {
+            previous: None,
+            phase: 0.0,
+            step: f64::from(rate.max(1)) / 48_000.0,
+            frame: [0.0; 1920],
+            index: 0,
+            output,
+        }
+    }
+
+    fn process<T: cpal::SizedSample>(&mut self, data: &[T], channels: usize, stop: &AtomicBool)
+    where
+        f32: cpal::FromSample<T>,
+    {
+        if stop.load(Ordering::Acquire) || channels == 0 {
+            return;
+        }
+        for frame in data.chunks_exact(channels) {
+            let left = sanitize(frame[0].to_sample::<f32>());
+            let right = if channels >= 2 {
+                sanitize(frame[1].to_sample::<f32>())
+            } else {
+                left
+            };
+            self.sample([left, right]);
+        }
+    }
+
+    fn sample(&mut self, sample: [f32; 2]) {
+        if let Some(previous) = self.previous {
+            while self.phase < 1.0 {
+                let t = self.phase as f32;
+                self.frame[self.index] = previous[0] + (sample[0] - previous[0]) * t;
+                self.frame[self.index + 1] = previous[1] + (sample[1] - previous[1]) * t;
+                self.index += 2;
+                if self.index == 1920 {
+                    let _ = self.output.push(self.frame);
+                    self.index = 0;
+                }
+                self.phase += self.step;
+            }
+            self.phase -= 1.0;
+        }
+        self.previous = Some(sample);
+    }
+}
+
+fn device_audio_input_config(
+    device: &cpal::Device,
+) -> Result<cpal::SupportedStreamConfig, &'static str> {
+    if cfg!(target_os = "windows")
+        && let Ok(config) = device.default_input_config()
+        && usable(&config)
+    {
+        return Ok(config);
+    }
+    if let Ok(supported) = device.supported_input_configs() {
+        let candidates: Vec<_> = supported
+            .take(64)
+            .filter(|c| (1..=8).contains(&c.channels()) && supported_format(c.sample_format()))
+            .filter_map(|c| c.try_with_sample_rate(48_000))
+            .collect();
+        // Prefer stereo (2 channels) for capture cards, otherwise the lowest channel count.
+        if let Some(config) = candidates
+            .into_iter()
+            .min_by_key(|c| (c.channels() != 2, c.channels()))
+        {
+            return Ok(config);
+        }
+    }
+    let config = device
+        .default_input_config()
+        .map_err(|_| "Default audio input format is unavailable")?;
+    usable(&config)
+        .then_some(config)
+        .ok_or("Audio input format is unsupported")
+}
+
+fn build_stereo_input_stream<T>(
+    device: &cpal::Device,
+    config: &cpal::StreamConfig,
+    mut capture: StereoCapture,
+    stop: &Arc<AtomicBool>,
+    failed: &Arc<AtomicBool>,
+) -> Result<cpal::Stream, &'static str>
+where
+    T: cpal::SizedSample,
+    f32: cpal::FromSample<T>,
+{
+    let channels = usize::from(config.channels);
+    let cb_stop = stop.clone();
+    let cb_failed = failed.clone();
+    device
+        .build_input_stream(
+            *config,
+            move |data: &[T], _| {
+                capture.process(data, channels, &cb_stop);
+            },
+            move |error| {
+                if is_fatal(&error) {
+                    cb_failed.store(true, Ordering::Release);
+                }
+            },
+            None,
+        )
+        .map_err(|_| "Could not open capture device audio input")
+}
+
+/// Captures stereo 48 kHz audio from a named input endpoint (such as a capture card's audio interface)
+/// and delivers 20 ms [`dc_media::screen::AudioChunk`]s for a Go Live device stream.
+pub(crate) struct DeviceAudioCapture {
+    stop: Arc<AtomicBool>,
+    failed: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DeviceAudioCapture {
+    pub(crate) fn start(
+        device_name: Option<String>,
+        mut on_chunk: impl FnMut(dc_media::screen::AudioChunk) + Send + 'static,
+    ) -> Result<Self, &'static str> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let failed = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let worker_failed = failed.clone();
+        let worker_finished = finished.clone();
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), &'static str>>(1);
+        let thread = std::thread::Builder::new()
+            .name("dc-voice-device-audio".into())
+            .spawn(move || {
+                struct MarkFinished(Arc<AtomicBool>);
+                impl Drop for MarkFinished {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::Release);
+                    }
+                }
+                let _done = MarkFinished(worker_finished);
+                let host = cpal::default_host();
+                let wanted = device_name.filter(|name| !name.is_empty());
+                let device = match wanted {
+                    Some(name) => pick(host.input_devices().ok(), Some(name))
+                        .ok_or("Selected audio input device is unavailable"),
+                    None => host
+                        .default_input_device()
+                        .ok_or("No default audio input device is available"),
+                };
+                let device = match device {
+                    Ok(device) => device,
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error));
+                        return;
+                    }
+                };
+                let config = match device_audio_input_config(&device) {
+                    Ok(config) => config,
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error));
+                        return;
+                    }
+                };
+                let (ring, mut read) = rtrb::RingBuffer::new(RING);
+                let capture = StereoCapture::new(config.sample_rate(), ring);
+                let stream_config = pulse_buffer(&host, config.config());
+                let stream = match config.sample_format() {
+                    cpal::SampleFormat::F32 => build_stereo_input_stream::<f32>(
+                        &device,
+                        &stream_config,
+                        capture,
+                        &worker_stop,
+                        &worker_failed,
+                    ),
+                    cpal::SampleFormat::I16 => build_stereo_input_stream::<i16>(
+                        &device,
+                        &stream_config,
+                        capture,
+                        &worker_stop,
+                        &worker_failed,
+                    ),
+                    cpal::SampleFormat::I32 => build_stereo_input_stream::<i32>(
+                        &device,
+                        &stream_config,
+                        capture,
+                        &worker_stop,
+                        &worker_failed,
+                    ),
+                    cpal::SampleFormat::U16 => build_stereo_input_stream::<u16>(
+                        &device,
+                        &stream_config,
+                        capture,
+                        &worker_stop,
+                        &worker_failed,
+                    ),
+                    _ => Err("Audio input sample format is not supported"),
+                };
+                let stream = match stream {
+                    Ok(stream) => stream,
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error));
+                        return;
+                    }
+                };
+                if stream.play().is_err() {
+                    let _ = ready_tx.send(Err("Could not start capture device audio input"));
+                    return;
+                }
+                debug!(
+                    rate = config.sample_rate(),
+                    channels = config.channels(),
+                    "go live capture device audio opened"
+                );
+                let _ = ready_tx.send(Ok(()));
+                while !worker_stop.load(Ordering::Acquire) && !worker_failed.load(Ordering::Acquire)
+                {
+                    let mut drained = false;
+                    while let Ok(frame) = read.pop() {
+                        drained = true;
+                        if worker_stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        on_chunk(dc_media::screen::AudioChunk {
+                            samples: frame.to_vec(),
+                        });
+                    }
+                    if !drained {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                drop(stream);
+            })
+            .map_err(|_| "Could not start capture device audio thread")?;
+        match ready_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(())) => Ok(Self {
+                stop,
+                failed,
+                finished,
+                thread: Some(thread),
+            }),
+            Ok(Err(error)) => {
+                stop.store(true, Ordering::Release);
+                let _ = thread.join();
+                Err(error)
+            }
+            Err(_) => {
+                stop.store(true, Ordering::Release);
+                Err("Capture device audio input timed out")
+            }
+        }
+    }
+
+    /// Whether the audio worker reported a fatal error or exited without a stop request.
+    pub(crate) fn failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+            || (self.finished.load(Ordering::Acquire) && !self.stop.load(Ordering::Acquire))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_test_flags(
+        stop: Arc<AtomicBool>,
+        failed: Arc<AtomicBool>,
+        finished: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            stop,
+            failed,
+            finished,
+            thread: None,
+        }
+    }
+}
+
+impl Drop for DeviceAudioCapture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !thread.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if thread.is_finished() {
+                let _ = thread.join();
+            }
+        }
+    }
+}
+
 /// A call's speaker callback without a device: what the OS buffer receives, for offline level measurements.
 #[cfg(test)]
 pub(crate) struct TestSpeaker {
@@ -1632,5 +1952,51 @@ mod tests {
         let mut deaf_buf = vec![0.0f32; 480 * 2];
         playback.render(&mut deaf_buf, 2, &gate);
         assert!(deaf_buf.iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn stereo_device_audio_preserves_channels_and_resamples_to_48khz() {
+        let stop = AtomicBool::new(false);
+        let (ring, mut read) = rtrb::RingBuffer::new(RING);
+        let mut capture = StereoCapture::new(44_100, ring);
+        let stereo: Vec<f32> = std::iter::repeat_n([0.6f32, -0.3], 900).flatten().collect();
+        capture.process(&stereo, 2, &stop);
+        let frame = read.pop().expect("one 48 kHz stereo frame");
+        for pair in frame.as_chunks::<2>().0 {
+            assert!((pair[0] - 0.6).abs() < 1e-5);
+            assert!((pair[1] + 0.3).abs() < 1e-5);
+        }
+
+        // Mono input duplicates onto both left and right channels.
+        let (ring, mut read) = rtrb::RingBuffer::new(RING);
+        let mut mono = StereoCapture::new(48_000, ring);
+        let samples = vec![0.25f32; 962];
+        mono.process(&samples, 1, &stop);
+        let frame = read.pop().expect("one stereo frame from mono");
+        for pair in frame.as_chunks::<2>().0 {
+            assert!((pair[0] - 0.25).abs() < 1e-5);
+            assert!((pair[1] - 0.25).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn device_audio_capture_reports_fatal_error_and_unrequested_worker_exit() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let failed = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let cap = DeviceAudioCapture::from_test_flags(stop.clone(), failed.clone(), finished.clone());
+        assert!(!cap.failed());
+
+        // Worker exiting without stop is reported as failed.
+        finished.store(true, Ordering::Release);
+        assert!(cap.failed());
+
+        // Worker exiting after an explicit stop is not reported as failed.
+        stop.store(true, Ordering::Release);
+        assert!(!cap.failed());
+
+        // A fatal cpal callback error is always reported as failed.
+        failed.store(true, Ordering::Release);
+        assert!(cap.failed());
     }
 }

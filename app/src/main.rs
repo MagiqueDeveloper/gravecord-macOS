@@ -14,6 +14,7 @@ mod clips_capture;
 mod deep_link;
 mod editor;
 mod editor_atoms;
+mod emoji_font;
 mod fonts;
 mod games;
 #[cfg(feature = "capture")]
@@ -904,7 +905,7 @@ fn run() -> Result<()> {
         .ok();
     record_panics();
     record_log();
-    // A tester build always keeps a log for bug reports (Settings > Report a Bug), other builds when it is switched on
+    // A tester build always keeps a log for bug reports (Settings > Gravecord > Report a bug), other builds when it is switched on
     // there; a capture run never writes one.
     if !storage::is_capture_run()
         && logging::keep_log()
@@ -1022,6 +1023,11 @@ fn run() -> Result<()> {
     if let Some(path) = mem_report::requested_path() {
         mem_report::write(&path, &[], false, "before the window");
     }
+    #[cfg(windows)]
+    gpui_platform::set_end_session_flush(|| {
+        storage::flush();
+        latency::flush();
+    });
     let app = application();
     #[cfg(target_os = "macos")]
     let mut mac_urls = deep_link::setup_macos(&app);

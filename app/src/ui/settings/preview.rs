@@ -389,7 +389,12 @@ impl Root {
                 })
                 .when(!me, |this| {
                     this.bg(color("--reaction-background-default"))
-                        .border_color(gpui::transparent_black())
+                        // `17256`: `.high-contrast-mode .reaction_MmKct8 { border-color: var(--border-subtle) }`.
+                        .border_color(if super::client_theme::high_contrast_enabled() {
+                            color("--border-subtle").into()
+                        } else {
+                            gpui::transparent_black()
+                        })
                 })
                 .child(
                     div()

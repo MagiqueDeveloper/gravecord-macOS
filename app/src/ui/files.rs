@@ -341,7 +341,7 @@ impl Root {
             .parity_with_border("attachment-file-card", 1.)
             .w_full()
             .p(px(16.))
-            .rounded(px(8.))
+            .rounded(px(super::theme_radii().sm_or(8.)))
             .border_1()
             .border_color(color("--border-subtle"))
             .bg(color("--background-surface-high"))

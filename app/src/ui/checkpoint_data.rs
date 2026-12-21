@@ -14,6 +14,55 @@ pub(crate) const DISMISS_RELAUNCH: u16 = 913;
 pub(crate) const COACHMARK_GRAPHIC_KEY: &str = "checkpoint:coachmark-graphic";
 pub(crate) const COACHMARK_GRAPHIC_URL: &str = "https://discord.com/assets/88d859762a7a6e23.webp";
 
+/// Official Checkpoint 2026 card texture overlay (`/assets/3315ebed311fec6c.png` in 34494.css).
+pub(crate) const CARD_TEXTURE_KEY: &str = "checkpoint:card-texture";
+pub(crate) const CARD_TEXTURE_URL: &str = "https://discord.com/assets/3315ebed311fec6c.png";
+
+/// Official Checkpoint 2025 card background texture (`816348.css` `.asset_YGli6m`).
+pub(crate) const V2025_ASSET_BG_KEY: &str = "checkpoint:v2025-asset-bg";
+pub(crate) const V2025_ASSET_BG_URL: &str = "https://cdn.discordapp.com/assets/content/7f5bafad92c161f4e3f0aead83b84dfafeacea91a5eb442f49ed5711470b7887.png";
+
+/// Official slide APNG + static fallback pairs (`323692.js`).
+pub(crate) const GLOBE_APNG_URL: &str = "https://cdn.discordapp.com/assets/content/02e9ae4cdbec0b2adef22c9a5659f5c7340e399cc8932e8af6d41e62a37644ae.png";
+pub(crate) const GLOBE_STATIC_URL: &str = "https://cdn.discordapp.com/assets/content/f08be0abd0d224b5f7e1e5d6c1ef8e4d24cddcb712e2c624dcc6ea3d136818d5.png";
+pub(crate) const VOICE_BG_APNG_URL: &str = "https://cdn.discordapp.com/assets/content/04746dc04eab575d0168935af2b1b3f97e2e00439f84bd0f0474276e0c5a81dc.png";
+pub(crate) const VOICE_BG_STATIC_URL: &str = "https://cdn.discordapp.com/assets/content/c4c2d6b631bff3da4e4bb9afffc8f89bc9fb6f76a2fcd824f8a7af83eb7f1e6b.png";
+pub(crate) const MESSAGES_APNG_URL: &str = "https://cdn.discordapp.com/assets/content/d2d8036bb6a32967893421f9956b9e8ed30abde474f68c1a34e824205549c5a1.png";
+pub(crate) const MESSAGES_STATIC_URL: &str = "https://cdn.discordapp.com/assets/content/1dfd8684180df4216b23f0a61617250be8fcc12bc1970ac259892f34fbdb836d.png";
+pub(crate) const GAME_TIME_APNG_URL: &str = "https://cdn.discordapp.com/assets/content/e3289e9a0a7faf4db23c3fefa390126fc64a09120fdb701f9dea833dddf671ef.png";
+pub(crate) const GAME_TIME_STATIC_URL: &str = "https://cdn.discordapp.com/assets/content/312abde9b19fcf85150d507de3f33096992506459b895ab3ea8d92c8f1e04a28.png";
+
+/// Official Lab Night desktop environment backdrop layers (`323692.js` `e_`).
+pub(crate) const LAB_TEX_SKY_URL: &str = "https://cdn.discordapp.com/assets/content/7dde187de68290a9dfe1ff7e2521ade9682c866b64ec57e8c1d3e9278ddd73d6.webp";
+pub(crate) const LAB_TEX_BG_URL: &str = "https://cdn.discordapp.com/assets/content/5fcc2d762e62c2ae52c7381be2ed0f3dc816795344b9303a51024d0521447699.webp";
+pub(crate) const LAB_TEX_MG_LIGHT_URL: &str = "https://cdn.discordapp.com/assets/content/75888ea5b13919a455db725d7c7bff432de103b8b856333bf6293d916f42ab5e.webp";
+pub(crate) const LAB_TEX_MG_BOTTOM_URL: &str = "https://cdn.discordapp.com/assets/content/90c46b4aaf2be6f4539860ac7aef8b6d60ab0c4dbb42acb3755b78452a9dfa69.webp";
+pub(crate) const LAB_TEX_MG_TOP_URL: &str = "https://cdn.discordapp.com/assets/content/ab91ef672e2676d9757f5a5fa465363d66024cff0c0dd9bb75cd6b355ba33d9e.webp";
+pub(crate) const LAB_TEX_BASE_SHADOW_URL: &str = "https://cdn.discordapp.com/assets/content/ed8b72ee7b21e3fdfd09054e873dd9989a77d12902e5bed116dd1e5bc39b3658.webp";
+
+/// Official Checkpoint 2026 audio (`323692.js`). The six route stingers are `L=[N,T,R,O,M,y]`, each played
+/// once from the start; the music is the only loop (`<audio autoPlay loop>` in the volume control).
+pub(crate) const AUDIO_STINGER_N: &str = "https://cdn.discordapp.com/assets/content/05e7df987cb6150a2d6cbfe4aca2cdacfb4188166f8ff9bbde7421afcd85b382.mp3";
+pub(crate) const AUDIO_STINGER_T: &str = "https://cdn.discordapp.com/assets/content/7b28adce16a979de5d4f6b8331dfedca2806d1b0b15f694b7a196db7f624918c.mp3";
+pub(crate) const AUDIO_STINGER_R: &str = "https://cdn.discordapp.com/assets/content/7ff087600e0a6a745646ef51b33c7e4b77ae940e4d6335769c630c356cb8c378.mp3";
+pub(crate) const AUDIO_STINGER_O: &str = "https://cdn.discordapp.com/assets/content/aada5b40828140b41a56df82e81783cd43fd60e30ac1eb3c9f93a087b95dcf03.mp3";
+pub(crate) const AUDIO_STINGER_M: &str = "https://cdn.discordapp.com/assets/content/04536b9e5b26d0b6e85116ce546b7d5ba97da31e7de7a1e02da262bcd5249bb0.mp3";
+pub(crate) const AUDIO_STINGER_Y: &str = "https://cdn.discordapp.com/assets/content/82d771ff521a99ea8e26239d2f2e48ae847e39575bc5bce396739b430b8a6fda.mp3";
+pub(crate) const AUDIO_MUSIC_LOOP: &str = "https://cdn.discordapp.com/assets/content/d271231f4934992caed169c11586a1da060d37b5fd8804b56666b547f03836bd.mp3";
+/// The looping backdrop behind Home and the stats screens (`323692.js` `er`, `.video_1i8KgA`).
+pub(crate) const BG_VIDEO_URL: &str = "https://cdn.discordapp.com/assets/content/a7a4300630ed2733eca4a8bb584c3086a66063d78e2f829faf465d96ff388a93.webm";
+/// Back button and ArrowLeft (`aG`).
+pub(crate) const AUDIO_SFX_BACK: &str = "https://cdn.discordapp.com/assets/content/914f6f5e36c680d00944ba2e6278b45f8b1da722692e101b5986cf7be56c4979.mp3";
+/// Next, Start, replay and Forward buttons and ArrowRight (`aH`).
+pub(crate) const AUDIO_SFX_FORWARD: &str = "https://cdn.discordapp.com/assets/content/d1dfc8280cfbd578f18728598db893d807d9ece6b511389848b7308c399f07a0.mp3";
+/// Save button (`a5`).
+pub(crate) const AUDIO_SFX_SAVE: &str = "https://cdn.discordapp.com/assets/content/1514d999969512ff06ade75018213676ebaf3698af26c0b1b7d3243ec480f920.mp3";
+/// Trait tile hover (`tU` `h`).
+pub(crate) const AUDIO_SFX_HOVER: &str = "https://cdn.discordapp.com/assets/content/fc5527a1a369d8982c6e6fa588f732c7c5364ff00ddd0cf51646f05ad423af36.mp3";
+/// Trait select, emoji chip and share format (`tw`).
+pub(crate) const AUDIO_SFX_SELECT: &str = "https://cdn.discordapp.com/assets/content/48cbcb920dfd15e45e7fe3f297ede63a7891cb0eee9fc44f27053d05d2c6b5ca.mp3";
+pub(crate) const AUDIO_SFX_BEAM_OUT: &str = "https://cdn.discordapp.com/assets/content/b1606a891842fe5460194fb2b7eccef78e635523e7109b9adefad72395f32eae.mp3";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Rarity {
     Default,
@@ -80,20 +129,141 @@ pub(crate) fn is_turkish() -> bool {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CardPalette {
+    pub id: u32,
     pub primary: u32,
     pub secondary: u32,
+    pub tertiary: u32,
     pub shadow: u32,
-    pub gradient_start: u32,
+    pub recap_card_bg_url: &'static str,
+    pub clyde_logo_apng_url: &'static str,
+    pub clyde_logo_static_url: &'static str,
 }
 
 pub(crate) fn palette_for_id(id: u32) -> CardPalette {
     match id {
-        2 => CardPalette { primary: 0x7d53deff, secondary: 0xbcb1d5ff, shadow: 0x411d96ff, gradient_start: 0x2f156bff },
-        3 => CardPalette { primary: 0xff4cd2ff, secondary: 0xd5a9d6ff, shadow: 0xb20086ff, gradient_start: 0x80005fff },
-        4 => CardPalette { primary: 0x35ed7eff, secondary: 0xb2c5b1ff, shadow: 0x0fa44aff, gradient_start: 0x0a7535ff },
-        5 => CardPalette { primary: 0xef3054ff, secondary: 0xe5a1aeff, shadow: 0xa60d2aff, gradient_start: 0x76091eff },
-        6 => CardPalette { primary: 0xffe047ff, secondary: 0xe6cba8ff, shadow: 0xb29400ff, gradient_start: 0x806a00ff },
-        _ => CardPalette { primary: 0x34e2f1ff, secondary: 0x94ccd1ff, shadow: 0x0c9ba7ff, gradient_start: 0x12606dff },
+        2 => CardPalette {
+            id: 2,
+            primary: 0x7d53deff,
+            secondary: 0xbcb1d5ff,
+            tertiary: 0xcfc3ebff,
+            shadow: 0x411d96ff,
+            recap_card_bg_url: "https://cdn.discordapp.com/assets/content/4a63c3de5c45c6c85993095b513e2df12c4a7ee1b89da6ee59143f183b88858d.png",
+            clyde_logo_apng_url: "https://cdn.discordapp.com/assets/content/8fb2da3fe061765e871c1dfe2d1fb9a48cbf7524ec7117cd0f94a9fda343f46a.png",
+            clyde_logo_static_url: "https://cdn.discordapp.com/assets/content/9f8bf55f104794a974363607928664b31db8e6e75b46177a2517f01dcd97b8ed.png",
+        },
+        3 => CardPalette {
+            id: 3,
+            primary: 0xff4cd2ff,
+            secondary: 0xd5a9d6ff,
+            tertiary: 0xe9bbe9ff,
+            shadow: 0xb20086ff,
+            recap_card_bg_url: "https://cdn.discordapp.com/assets/content/03f782ff288303bdb4a2c89c5232dc148176a4ef92a91c0a27946828a23f8c74.png",
+            clyde_logo_apng_url: "https://cdn.discordapp.com/assets/content/12bef24e4178ed2672fcbee94c1278d0957347f971a884f064680bbf838b722e.png",
+            clyde_logo_static_url: "https://cdn.discordapp.com/assets/content/5353e871492a47aff0195b56e072cadc2738537d6da50775c2889820e36b082d.png",
+        },
+        4 => CardPalette {
+            id: 4,
+            primary: 0x35ed7eff,
+            secondary: 0xb2c5b1ff,
+            tertiary: 0xb5dcb3ff,
+            shadow: 0x0fa44aff,
+            recap_card_bg_url: "https://cdn.discordapp.com/assets/content/703d350a9435cde8cc76f3e3222a3c6987e9b0ba400ce0a44e98955c334bcb25.png",
+            clyde_logo_apng_url: "https://cdn.discordapp.com/assets/content/753ed9d0d9931131148aec9cdc2a4feb03ac3b8d16a740e70513ff026f493b8d.png",
+            clyde_logo_static_url: "https://cdn.discordapp.com/assets/content/7eb6e0d189041396a473d966be130dfe83d841fedc8bc7034eadbfc4191b4907.png",
+        },
+        5 => CardPalette {
+            id: 5,
+            primary: 0xef3054ff,
+            secondary: 0xe5a1aeff,
+            tertiary: 0xf6afbcff,
+            shadow: 0xa60d2aff,
+            recap_card_bg_url: "https://cdn.discordapp.com/assets/content/a0900e98dda9e22cd12fb02b24fabbc42f4dcff0fe8f1452c52130d284d2746a.png",
+            clyde_logo_apng_url: "https://cdn.discordapp.com/assets/content/ffe9b4b4b574f5a60dbff2190853fede8d8e7ae9551ac87aba1040c2a2a6c8bf.png",
+            clyde_logo_static_url: "https://cdn.discordapp.com/assets/content/26e82f765e268e1dac1abbaa28f789cdea5ad672d20ac80456e5b270c871c7c4.png",
+        },
+        6 => CardPalette {
+            id: 6,
+            primary: 0xffe047ff,
+            secondary: 0xe6cba8ff,
+            tertiary: 0xffe0b8ff,
+            shadow: 0xb29400ff,
+            recap_card_bg_url: "https://cdn.discordapp.com/assets/content/829db76fbce7913d7aebb80510f98d619143a642bbd7d48ced871be5aab0cb29.png",
+            clyde_logo_apng_url: "https://cdn.discordapp.com/assets/content/a519e1e3b39e63ab70550192f16e91af1c6e9e6590cee36fc395eac4fc8468ce.png",
+            clyde_logo_static_url: "https://cdn.discordapp.com/assets/content/d26dcf1e58ad9e37a79b77776891edbf65edc5fdf16cb224085160b66b55fc27.png",
+        },
+        _ => CardPalette {
+            id: 1,
+            primary: 0x34e2f1ff,
+            secondary: 0x94ccd1ff,
+            tertiary: 0xa5e3e9ff,
+            shadow: 0x0c9ba7ff,
+            recap_card_bg_url: "https://cdn.discordapp.com/assets/content/9e1079ca931d60e62a94fed7ce7f6aae2809869172f8b4539c5912f51d3bc3b0.png",
+            clyde_logo_apng_url: "https://cdn.discordapp.com/assets/content/d981393fc0ea81218a7fb08e9df4c3330f39054472faab4aa46cbcbe450bac04.png",
+            clyde_logo_static_url: "https://cdn.discordapp.com/assets/content/2c1fe7189f4a6e48d1094de3ce0f98b847beca249f309b68785a2befc23adf28.png",
+        },
+    }
+}
+
+/// Official Checkpoint 2025 persona card palettes (`252307.js` + `646514.js`) and illustrations (`989238.js`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct V2025PersonaPalette {
+    pub primary: u32,
+    pub secondary_20: u32,
+    pub art_url: &'static str,
+}
+
+pub(crate) fn v2025_persona(card_id: u32) -> V2025PersonaPalette {
+    match card_id {
+        0 => V2025PersonaPalette {
+            primary: 0x35ed7eff,
+            secondary_20: 0x14a74e33,
+            art_url: "https://cdn.discordapp.com/assets/content/97c629a74c9d42f45a5e3b5f38cad7c76415bafebb327ee641972ea0c346d9ed.png",
+        },
+        1 => V2025PersonaPalette {
+            primary: 0x5efde2ff,
+            secondary_20: 0x1c968133,
+            art_url: "https://cdn.discordapp.com/assets/content/28f1a6c284fccda18aa7a5281e3024c576a39012b5e8c9d44d4862e4ff3bc4ec.png",
+        },
+        2 => V2025PersonaPalette {
+            primary: 0x8eb6fbff,
+            secondary_20: 0x616abb33,
+            art_url: "https://cdn.discordapp.com/assets/content/377e58c9356f0ba294b41aa722b33093952e438e21d5c4571e3ed239a61529fd.png",
+        },
+        3 => V2025PersonaPalette {
+            primary: 0xca9ef9ff,
+            secondary_20: 0xa365e633,
+            art_url: "https://cdn.discordapp.com/assets/content/d6edacbdf55ab0dcfe31b314adacb43d2fc04830f49d995d1f8b48fb46549104.png",
+        },
+        4 => V2025PersonaPalette {
+            primary: 0xf262d5ff,
+            secondary_20: 0xaa1d8633,
+            art_url: "https://cdn.discordapp.com/assets/content/885205a22b61b7423bf5d9539a2499897b226a224577b6daa5918376d57c3289.png",
+        },
+        5 => V2025PersonaPalette {
+            primary: 0xf75990ff,
+            secondary_20: 0xd4236133,
+            art_url: "https://cdn.discordapp.com/assets/content/2ccab1029478c8ca37ea278aea6c260f89d0abfab3e3171c5dde1badb3cb61e3.png",
+        },
+        6 => V2025PersonaPalette {
+            primary: 0xff9138ff,
+            secondary_20: 0xcb630f33,
+            art_url: "https://cdn.discordapp.com/assets/content/5548a717f75e56c4efc11115ddab778b222576682a73b2835ff6549e461f619d.png",
+        },
+        7 => V2025PersonaPalette {
+            primary: 0xffe047ff,
+            secondary_20: 0xb69c1b33,
+            art_url: "https://cdn.discordapp.com/assets/content/b5faf6e2a128b6095a769868d700f10e55c5db3fcca3c29a555bc8514fcd6eaa.png",
+        },
+        8 => V2025PersonaPalette {
+            primary: 0xd9b777ff,
+            secondary_20: 0xad8a4633,
+            art_url: "https://cdn.discordapp.com/assets/content/e92df3121365bb2c6554ea3a219542b6d485a8d508bd62f6b7d9314aade4500d.png",
+        },
+        _ => V2025PersonaPalette {
+            primary: 0xeeeeeeff,
+            secondary_20: 0xa9a9a933,
+            art_url: "https://cdn.discordapp.com/assets/content/63e156d9534821fc67f772dace48c7add4186191274c63bebbd0895ee9a1d4d5.png",
+        },
     }
 }
 
@@ -318,7 +488,7 @@ pub(crate) fn cp_str(key: &str) -> &'static str {
         "Vlu+rH" => if turkish { "İstatistiklerini ve karakterini tekrar gözden geçir. Bunu sadece sen görebilirsin." } else { "Revisit your stats and character. Only you can see this." },
         "e3fPDg" => if turkish { "Checkpoint'i Yeniden Başlat" } else { "Relaunch Checkpoint" },
         "xhZ23b" => if turkish { "2026 yılına dönüp bakalım, {username}.." } else { "Let’s look back at your 2026, {username}." },
-        "hcNhyq" => if turkish { "Checkpoint'ini sadece sen görebilirsin (paylaşmayı seçmediğin sürece). Daha Fazla Bilgi Edin" } else { "Only you can see your Checkpoint (unless you choose to share it). Learn More" },
+        "hcNhyq" => if turkish { "Checkpoint'ini sadece sen görebilirsin (paylaşmayı seçmediğin sürece). [[Daha Fazla Bilgi Edin]]" } else { "Only you can see your Checkpoint (unless you choose to share it). [[Learn More]]" },
         "7YmUVu" => if turkish { "Checkpoint Lab'de işe koyul. İstatistiklerini keşfet, özelliklerin kilidini aç ve yılına göre bir karakter oluştur." } else { "Get cooking in the Checkpoint Lab. Discover your stats, unlock traits, and build a character based on your year." },
         "Fyr+NW" => if turkish { "Küresel trendleri keşfet ve Checkpoint Lab'de bir karakter oluştur." } else { "Discover global trends and cook up a character in the Checkpoint Lab." },
         "2GRr6H" => if turkish { "Mevcut gizlilik ayarların, kişiselleştirilmiş istatistikleri görmeyeceğin anlamına geliyor." } else { "Your existing privacy settings mean you won’t see personalized stats." },
@@ -375,7 +545,7 @@ pub(crate) fn cp_str(key: &str) -> &'static str {
         "BRQODX" => if turkish { "En çok ziyaret ettiğin sunucuyu {numDays} gün ziyaret ettin. Discord genelindeki sunucu ziyaretçilerinin ilk %{percent} yüzdelik dilimindesin. Geldiğin için teşekkürler :')" } else { "You visited your top server {numDays} days. You’re in the top {percent}% of server visitors across Discord. Thanks for showing up :’)" },
         "I1qKWG" => if turkish { "Emoji kullananların ilk %{percent} yüzdelik dilimi arasındasın. İşte favorilerinden bazıları:" } else { "You’re in the top {percent}% of emoji droppers. Here were some of your faves:" },
         "NFptic" => if turkish { "İşte favorilerinden bazıları:" } else { "Here were some of your faves:" },
-        "4FXB/m" => if turkish { "En iyi oyuncular arasında en iyi %{percent} içindesin. Tebrik mi edelim yoksa başsağlığı mı dileyelim?" } else { "You’re in the top {percent}% of players. Congrats? Or condolences." },
+        "4FXB/m" => if turkish { "En iyi oyuncular arasında [[en iyi %{percent}]] içindesin. Tebrik mi edelim yoksa başsağlığı mı dileyelim?" } else { "You’re in the [[top {percent}%]] of players. Congrats? Or condolences." },
         "iCKjh6" => if turkish { "Bu yıl {numDays} gün oyun oynadın.Tebrik mi edelim yoksa başsağlığı mı dileyelim?" } else { "You played games {numDays} days this year. Congrats? Or condolences." },
         "N32w+2" => if turkish { "{numUsers} oyuncu hiçbir oyun gününü kaçırmadı. Kaytardıysan gelecek yıl yine bir fırsatın olacak." } else { "{numUsers} players never skipped a game day. If you slacked off, there’s always next year." },
         "dx4+NI" => if turkish { "Gün kaçırmayan oyuncular" } else { "Players without skip days" },
@@ -410,6 +580,107 @@ pub(crate) fn cp_str(key: &str) -> &'static str {
         "uT5tyB" => if turkish { "Bu yıl kazanılmadı. En az bir gün oynayan herkes için." } else { "Not earned this year. For everyone who played at least one day." },
         "5Mc39J" => if turkish { "Bu yıl kazanılmadı. En sık oyun oynayan ilk %{percent} için." } else { "Not earned this year. For the top {percent}% of days played." },
         "Zl5vPW" => if turkish { "Kategori Seç" } else { "Select Category" },
+        "CdU/PF" => "Checkpoint",
+        "Og2R9d" => "Checkpoint 2026",
+        "goiR2u" => "Checkpoint 2025",
+        "fEptJP" => if turkish { "Bir şeyler ters gitti. Lütfen tekrar dene." } else { "Something went wrong. Please try again." },
+        "4IdR/H" => if turkish { "Lütfen Nitro olmayan bir yüz ifadesi seç." } else { "Please select a non-Nitro facial expression." },
+        "NuujPd" => if turkish { "Lütfen Nitro olmayan bir kıyafet seç." } else { "Please select a non-Nitro outfit." },
+        "o1Zign" => if turkish { "Lütfen Nitro olmayan bir başlık seç." } else { "Please select non-Nitro headwear." },
+        "C0CzoH" => if turkish { "Lütfen Nitro olmayan bir giyilebilir öğe seç." } else { "Please select a non-Nitro wearable." },
+        "+9TbTS" => if turkish { "Lütfen Nitro olmayan bir aura seç." } else { "Please select a non-Nitro aura." },
+        "sTG4TS" => if turkish { "Lütfen Nitro olmayan ayakkabılar seç." } else { "Please select non-Nitro shoes." },
+        "vcRnnQ" => if turkish { "Checkpoint Lab bakım nedeniyle kapalıyken yıllık istatistiklerini keşfet veya küresel trendlere göz at." } else { "Discover your yearly stats or check out global trends while the Checkpoint Lab is closed for maintenance." },
+        "crKDpM" => if turkish { "Checkpoint Lab bakım nedeniyle kapalıyken küresel trendlere göz at." } else { "Check out global trends while the Checkpoint Lab is closed for maintenance." },
+        "IaTl5H" => if turkish { "Checkpoint Lab bakım nedeniyle kapalı. Lütfen daha sonra tekrar dene." } else { "The Checkpoint Lab is closed for maintenance. Please try again later." },
+        "kF+Y3a" => if turkish { "Sessizce izlemekle meşguldün ama diğerlerinin söyleyecek çok şeyi vardı..." } else { "You were busy lurking, but others had a lot to say…" },
+        "Xg82Gy" => if turkish { "Sunucular pek sana göre değildi ama bazıları oldukça popülerdi..." } else { "Servers weren’t really your scene, but some were pretty popular..." },
+        "LQiFqJ" => if turkish { "Skor tutmuyordun ama diğer oyuncular odaklanmıştı..." } else { "You weren’t keeping score, but other players were locked in..." },
+        "bAxEs2" => if turkish { "Bu yıl Discord genelinde {numWords} kelime gönderildi? Bu, orijinal Yunanca Odysseia'nın {numCopies} kopyası gibi." } else { "{numWords} words were sent across Discord this year? That’s like {numCopies} copies of The Odyssey in its original Greek." },
+        "2BuyVC" => if turkish { "Gönderilen kelimeler" } else { "Words sent" },
+        "cYCqz8" => if turkish { "Sayılmayan: görüldü atılan mesaj sayısı." } else { "Not counted: number of messages that were ghosted." },
+        "TOMBAW" => if turkish { "Gevezelik edenlerin [[ilk %{percent}]] yüzdelik dilimi içindesin. Sayılmayan: görmezden gelinen mesajların sayısı." } else { "You’re in the [[top {percent}%]] of chatters. Not counted: number of messages that were ghosted." },
+        "FroqRf" => if turkish { "Favori sunucular" } else { "Favorite servers" },
+        "IN1DaS" => if turkish { "Ev gibi hissettiren buluşma noktaları." } else { "The hangout spots that felt like home." },
+        "bhnqop" => if turkish { "Discord genelinde öne çıkan birkaç şey." } else { "A few standouts across Discord." },
+        "Mb5E6r" => if turkish { "Favori" } else { "Favorite" },
+        "aJMJ6b" => if turkish { "Oturum sayısına göre sıralanmıştır." } else { "Ranked by number of sessions, not crashouts." },
+        "VjXwW9" => if turkish { "En çok benzersiz oyun oynayanların ilk %{percent} dilimindesin. Oturum sayısına göre sıralanmıştır." } else { "That’s in the top {percent}% of unique games played. Ranked by number of sessions, not crashouts." },
+        "0oDeiM" => if turkish { "Sayısız oyun arasında öne çıkanlardan birkaçı:" } else { "Out of countless titles, here were a few of the certified bangers:" },
+        "b4s18j" => if turkish { "En popüler" } else { "Most popular" },
+        "DcxpNj" => if turkish { "Çıkış yapan hit" } else { "Breakout hit" },
+        "OAUTki" => if turkish { "En büyük bağımsız" } else { "Biggest indie" },
+        "M1L00s" => if turkish { "En çok izlenen" } else { "Most watched" },
+        "7nfXWu" => if turkish { "Bazı oyuncular hiçbir oyun gününü kaçırmadı. Kaytardıysan gelecek yıl yine bir fırsatın olacak." } else { "Some players never skipped a game day. If you slacked off, there’s always next year." },
+        "u40i9u" => if turkish { "Tekrar Oynat" } else { "Replay" },
+        "T7cl+Y" => if turkish { "Paylaş" } else { "Share" },
+        "P5zyko" => if turkish { "Checkpoint'ini paylaş" } else { "Share your Checkpoint" },
+        "g476ZL" => if turkish { "Müzik: {name}" } else { "Music By: {name}" },
+        "SntY/v" => if turkish { "Müzik: Exyl. Checkpoint'ini sadece sen görebilirsin (paylaşmayı seçmediğin sürece). Daha Fazla Bilgi Edin" } else { "Music by Exyl. Only you can see your Checkpoint (unless you choose to share it). Learn More" },
+        "CQfBsB" => if turkish { "{hours} s" } else { "{hours}h" },
+        "yRfTht" => if turkish { "{minutes} dk" } else { "{minutes}m" },
+        "x7PkHm" => if turkish { "{minutes} dakika" } else { "{minutes} minutes" },
+        "foKBCN" => if turkish { "{count} mesaj" } else { "{count} messages" },
+        "GultYJ" => if turkish { "En iyi sunucu yok" } else { "No top server" },
+        "cQXIkj" => if turkish { "{days} g" } else { "{days}d" },
+        "RHYx1k" => if turkish { "{count} emoji" } else { "{count} emojis" },
+        "mg1NPe" => if turkish { "Oyun yok" } else { "No games" },
+        "fn+gnp" => if turkish { "Tepki Yok" } else { "No Reactions" },
+        "26V/4h" => if turkish { "Oyun Yok" } else { "No Games" },
+        "eoLmk1" => if turkish { "Sunucu Yok" } else { "No Servers" },
+        "0ZQw/X" => if turkish { "@{name} kullanıcısına mesaj gönder" } else { "Message @{name}" },
+        "fjcCk5" => if turkish { "Mesaj gönderildi!" } else { "Message sent!" },
+        "cWdGf9" => if turkish { "Checkpoint'i tekrar oynat" } else { "Replay Checkpoint" },
+        "ir6nEQ" => if turkish { "Checkpoint'in" } else { "Your Checkpoint" },
+        "RDE0Sc" => if turkish { "Paylaş" } else { "Share" },
+        "I3ltXO" => if turkish { "İlet" } else { "Forward" },
+        "i4jeWR" => if turkish { "Bitti" } else { "Done" },
+        "R3BPH+" => if turkish { "Kaydet" } else { "Save" },
+        "8XPMJj" => if turkish { "En İyi Sunucu" } else { "Top Server" },
+        "3sARW7" => if turkish { "Emojiyi Favorilere Ekle" } else { "Favorite Emoji" },
+        "RbT4Zq" => if turkish { "En Çok Oynanan Oyun" } else { "Most Played Game" },
+        "PoWNfe" => if turkish { "Yok" } else { "None" },
+        "J0fVII" => if turkish { "Mesajlar" } else { "Messages" },
+        "ef+B+T" => "Emoji",
+        "qbCgI7" => if turkish { "Oyunlar" } else { "Games" },
+        "gmMD2I" => if turkish { "Tamamla" } else { "Finalize" },
+        "y4M1na" => if turkish { "Özet" } else { "Summary" },
+        "43M941" => if turkish { "En İyi Sunucu" } else { "Top Server" },
+        "KlujoK" => if turkish { "En Çok Oynanan Oyun" } else { "Top Game" },
+        "jEBIJ2" => if turkish { "En Popüler Emoji" } else { "Top Emoji" },
+        "MSrV9z" => if turkish { "Sesli Konuşma Dakikaları" } else { "Voice Minutes" },
+        "hhh11L" => if turkish { "Gönderilen Mesajlar" } else { "Messages Sent" },
+        // Sentences whose `[[...]]` part is the official `percentHook` tag (`iY`), drawn as an inline tag.
+        "RqXsIs" => if turkish { "En çok gevezelik edenlerin [[ilk %{percent}]] yüzdelik dilimindesin. Peki bu sürenin ne kadarında sesin kapalıydı?" } else { "You’re in the [[top {percent}%]] of yappers. How much of that were you muted though?" },
+        "sIDTV1" => if turkish { "En çok ziyaret ettiğin sunucuyu {numDays} gün ziyaret ettin. Discord genelindeki sunucu ziyaretçilerinin [[ilk %{percent}]] yüzdelik dilimindesin. Geldiğin için teşekkürler :')" } else { "You visited your top server {numDays} {days}. You’re in the [[top {percent}%]] of server visitors across Discord. Thanks for showing up :’)" },
+        "hc0/yJ" => if turkish { "Benzersiz oynanan oyunların [[ilk %{percent}]] yüzdelik diliminde. Çökme sayısına göre değil, oturum sayısına göre sıralandı." } else { "That’s in the [[top {percent}%]] of unique games played. Ranked by number of sessions, not crashouts." },
+        "o7vDrk" => if turkish { "Emoji kullananların [[ilk %{percent}]] yüzdelik dilimi arasındasın. İşte favorilerinden bazıları:" } else { "You’re in the [[top {percent}%]] of emoji droppers. Here were some of your faves:" },
+        "wWKySP" => if turkish { "Gönderilen mesajlar" } else { "Messages sent" },
+        "F0fkrh" => if turkish { "Sunucular" } else { "Servers" },
+        "OzY5Ns" => if turkish { "Ekip" } else { "Squad" },
+        "ZQakPR" => if turkish { "Senin Discord'un" } else { "Your Discord" },
+        "+uwOHt" => if turkish { "Kanka" } else { "Sidekick" },
+        "/7XYsa" => if turkish { "Sesli konuşma dakikaları" } else { "Voice minutes" },
+        "f5S+pt" => if turkish { "En İyi Sunucu Günleri" } else { "Top Server Days" },
+        "xVSlv3" => if turkish { "Gönderilen Emoji" } else { "Emoji Sent" },
+        "y2Y1DD" => if turkish { "Oyun Günleri" } else { "Game Days" },
+        "bKYFke" => if turkish { "{username}'in 2026 yılı" } else { "{username}’s 2026" },
+        "vh/Cc/" => if turkish { "Veriler derleniyor" } else { "Compiling data" },
+        "mkwFiV" => if turkish { "Karakter oluşturuluyor" } else { "Generating character" },
+        "d9mYtC" => if turkish { "Özellikler yükleniyor" } else { "Uploading attributes" },
+        "Vfq58K" => if turkish { "{earnedCount}/{totalCount} kazanıldı" } else { "Earned: {earnedCount}/{totalCount}" },
+        "MugpMu" => if turkish { "{numSessions} oturum" } else { "{numSessions} sessions" },
+        "i5nVyC" => if turkish { "{count} saat" } else { "{count} hours" },
+        "Gobn4e" => if turkish { "{count} dakika" } else { "{count} minutes" },
+        // `countHook` around the count, as `[[...]]`.
+        "SMXZXX" => if turkish { "[[{earnedCount}/{totalCount}]] Kazanılan Temeller:" } else { "[[{earnedCount}/{totalCount}]] Bases Earned:" },
+        "IgiEDV" => if turkish { "[[{earnedCount}/{totalCount}]] Kazanılan Kozmetik Varyantlar:" } else { "[[{earnedCount}/{totalCount}]] Colorways Earned:" },
+        "xGh/fq" => if turkish { "[[{earnedCount}/{totalCount}]] Kazanılan Kıyafetler:" } else { "[[{earnedCount}/{totalCount}]] Outfits Earned:" },
+        "fYp+yq" => if turkish { "[[{earnedCount}/{totalCount}]] Kazanılan Auralar:" } else { "[[{earnedCount}/{totalCount}]] Auras Earned:" },
+        "l57q3i" => if turkish { "[[{earnedCount}/{totalCount}]] Kazanılan Giyilebilir Eşyalar:" } else { "[[{earnedCount}/{totalCount}]] Wearables Earned:" },
+        "BaI4wD" => if turkish { "[[{earnedCount}/{totalCount}]] Kazanılan Ayakkabılar:" } else { "[[{earnedCount}/{totalCount}]] Shoes Earned:" },
+        "QqeBEO" => if turkish { "[[{earnedCount}/{totalCount}]] Kazanılan Başlıklar:" } else { "[[{earnedCount}/{totalCount}]] Headwear Earned:" },
+        "q8GA6h" => if turkish { "[[{earnedCount}/{totalCount}]] Kazanılan İfadeler:" } else { "[[{earnedCount}/{totalCount}]] Expressions Earned:" },
         _ => {
             let existing = dc_intl::t(key);
             if !existing.is_empty() && existing != key { existing } else { "" }

@@ -191,7 +191,7 @@ impl Root {
                     .items_center()
                     .justify_center()
                     .when_some(icon_image.clone(), |this, picture| {
-                        this.child(img(picture).size(px(40.)))
+                        this.child(img(picture).size(px(40.)).rounded(px(12.)))
                     })
                     .when(icon_image.is_none(), |this| {
                         this.child(text(acronym(name), 14., 40., 400., "--text-default"))
@@ -516,7 +516,7 @@ impl Root {
                         .items_center()
                         .justify_center()
                         .when_some(icon_image.clone(), |this, pic| {
-                            this.child(img(pic).size(px(40.)))
+                            this.child(img(pic).size(px(40.)).rounded(px(10.)))
                         })
                         .when(icon_image.is_none(), |this| {
                             this.child(icon("boost_gem", 22., "--white"))

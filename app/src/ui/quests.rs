@@ -3548,7 +3548,12 @@ impl Root {
                     .absolute()
                     .inset_0()
                     .when(hovered, |this| this.opacity(0.8))
-                    .child(img(picture).size_full().object_fit(gpui::ObjectFit::Cover))
+                    .child(
+                        img(picture)
+                            .size_full()
+                            .rounded(px(16.))
+                            .object_fit(gpui::ObjectFit::Cover),
+                    )
             }))
             // `overlay_HjAsMI` with `darkThemeGradient`: `--primary-660` at the bottom, half at the middle, clear on top.
             .child(
@@ -5316,11 +5321,12 @@ impl Root {
                         cx.notify();
                     }))
             })
-            .children(
-                props
-                    .image
-                    .map(|im| img(im).size_full().object_fit(gpui::ObjectFit::Cover)),
-            )
+            .children(props.image.map(|im| {
+                img(im)
+                    .size_full()
+                    .rounded(px(if has_learn { 7. } else { 3. }))
+                    .object_fit(gpui::ObjectFit::Cover)
+            }))
             .when(!has_image, |d| {
                 d.child(icon(
                     if props.is_nitro {

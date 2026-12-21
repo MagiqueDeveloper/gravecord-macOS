@@ -7,7 +7,7 @@
 
 use super::{TIMEOUT, UNAVAILABLE, reason};
 use crate::camera::format::{self, Mode, PixelFormat, Target, valid_dimensions};
-use crate::camera::frame::{self, CaptureFormat, MAX_SAMPLE_BYTES};
+use crate::camera::frame::{self, CaptureFormat, FrameSizing, MAX_SAMPLE_BYTES};
 use crate::camera::{CameraDevice, DeviceRef};
 use crate::{Error, Result};
 use std::{
@@ -510,25 +510,41 @@ pub(super) fn run(
     stop: &AtomicBool,
     device: Option<DeviceRef<'_>>,
     target: Target,
-    opened: &mut dyn FnMut(),
-    emit: &mut dyn FnMut(Vec<u8>) -> Result<()>,
+    sizing: FrameSizing,
+    opened: &mut dyn FnMut(u32, u32),
+    emit: &mut dyn FnMut(u32, u32, Vec<u8>) -> Result<()>,
 ) -> Result<()> {
     // SAFETY: balanced with CoUninitialize below on this thread, after every COM object of `run_graph` was dropped.
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
         .ok()
         .map_err(|e| Error::unavailable(format!("COM could not start on this thread: {e}")))?;
-    let result = run_graph(stop, device, target, opened, emit);
+    let result = run_graph(stop, device, target, sizing, opened, emit);
     // SAFETY: matches the CoInitializeEx above.
     unsafe { CoUninitialize() };
     result
+}
+
+/// Checks whether a DirectShow stream error happened because the device vanished from DirectShow enumeration.
+fn classify_stream_end(
+    opened_id: &str,
+    current_devices: R<Vec<CameraDevice>>,
+    error: Error,
+) -> Error {
+    if let Ok(list) = current_devices
+        && !list.iter().any(|device| device.id == opened_id)
+    {
+        return Error::DeviceDisconnected("The camera was disconnected".into());
+    }
+    error
 }
 
 fn run_graph(
     stop: &AtomicBool,
     device: Option<DeviceRef<'_>>,
     target: Target,
-    opened: &mut dyn FnMut(),
-    emit: &mut dyn FnMut(Vec<u8>) -> Result<()>,
+    sizing: FrameSizing,
+    opened: &mut dyn FnMut(u32, u32),
+    emit: &mut dyn FnMut(u32, u32, Vec<u8>) -> Result<()>,
 ) -> Result<()> {
     if stop.load(Ordering::Acquire) {
         return Ok(());
@@ -538,7 +554,7 @@ fn run_graph(
         Some(DeviceRef::DirectShow(name)) => Some(format!("dshow:{name}")),
         _ => None,
     };
-    let (_, _, moniker) = monikers()?
+    let (opened_id, _, moniker) = monikers()?
         .into_iter()
         .find(|(id, _, _)| wanted.as_deref().is_none_or(|selected| selected == id))
         .ok_or(crate::camera::NOT_FOUND)?;
@@ -757,23 +773,43 @@ fn run_graph(
         0
     };
     let mut last = Instant::now();
+    let mut capture_error: Option<Error> = None;
+    let mut emit_error: Option<Error> = None;
     while !stop.load(Ordering::Acquire) {
         match receive.recv_timeout(Duration::from_millis(50)) {
             Ok(bytes) => {
-                let bytes = bytes?;
-                match frame::convert_to_rgba(&bytes, first, format, target.width, target.height) {
-                    Ok(rgba) => {
+                let bytes = match bytes {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        capture_error = Some(error.into());
+                        break;
+                    }
+                };
+                match frame::convert_to_rgba_sized(
+                    &bytes,
+                    first,
+                    format,
+                    target.width,
+                    target.height,
+                    sizing,
+                ) {
+                    Ok((out_w, out_h, rgba)) => {
                         last = Instant::now();
                         if std::mem::take(&mut first_picture) {
                             debug!(
                                 ?format,
+                                out_w,
+                                out_h,
                                 bottom_up = format.stride < 0,
                                 "DirectShow camera first picture"
                             );
-                            opened();
+                            opened(out_w as u32, out_h as u32);
                         }
-                        if !stop.load(Ordering::Acquire) {
-                            emit(rgba)?;
+                        if !stop.load(Ordering::Acquire)
+                            && let Err(error) = emit(out_w as u32, out_h as u32, rgba)
+                        {
+                            emit_error = Some(error);
+                            break;
                         }
                     }
                     Err(error) if format.pixel == PixelFormat::Mjpeg => {
@@ -781,15 +817,28 @@ fn run_graph(
                     }
                     Err(error) => {
                         debug!(error, ?format, "DirectShow frame conversion failed");
-                        return Err(error.into());
+                        capture_error = Some(error.into());
+                        break;
                     }
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) if last.elapsed() < Duration::from_secs(5) => {}
-            _ => return Err(Error::from(TIMEOUT)),
+            _ => {
+                capture_error = Some(Error::from(TIMEOUT));
+                break;
+            }
         }
     }
     drop(capture);
+    if let Some(error) = emit_error {
+        return Err(error);
+    }
+    if let Some(error) = capture_error {
+        if !first_picture && !stop.load(Ordering::Acquire) {
+            return Err(classify_stream_end(&opened_id, devices(), error));
+        }
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -858,5 +907,38 @@ mod tests {
         // Truncated header is rejected.
         media.cbFormat -= 1;
         assert!(frame_format(&media).is_err());
+    }
+
+    #[test]
+    fn classify_stream_end_marks_missing_device_as_disconnected() {
+        let dev = |id: &str| CameraDevice {
+            id: id.to_owned(),
+            name: "Cam".to_owned(),
+        };
+        // Device absent after re-enumeration -> DeviceDisconnected.
+        let gone = classify_stream_end(
+            "dshow:cam-1",
+            Ok(vec![dev("dshow:cam-2")]),
+            Error::from(TIMEOUT),
+        );
+        assert!(matches!(gone, Error::DeviceDisconnected(_)), "{gone:?}");
+
+        // Device still present -> preserves original timeout error.
+        let still_there = classify_stream_end(
+            "dshow:cam-1",
+            Ok(vec![dev("dshow:cam-1")]),
+            Error::from(TIMEOUT),
+        );
+        assert!(
+            matches!(still_there, Error::Unavailable(ref msg) if msg == TIMEOUT),
+            "{still_there:?}"
+        );
+
+        // Enumeration failure -> preserves original error rather than falsely claiming unplug.
+        let enum_failed = classify_stream_end("dshow:cam-1", Err(UNAVAILABLE), Error::from(TIMEOUT));
+        assert!(
+            !matches!(enum_failed, Error::DeviceDisconnected(_)),
+            "{enum_failed:?}"
+        );
     }
 }

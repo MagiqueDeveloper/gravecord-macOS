@@ -342,11 +342,6 @@ impl User {
                 collectibles::Nameplate::from_value(&value["collectibles"]["nameplate"])
                     .map(std::sync::Arc::new);
         }
-        if self.avatar_decoration.is_none() {
-            self.avatar_decoration =
-                collectibles::AvatarDecoration::from_value(&value["avatar_decoration_data"])
-                    .map(Box::new);
-        }
         if self.flags == 0
             && let Some(flags) = value["flags"].as_u64()
         {
@@ -2772,6 +2767,16 @@ impl GeoRestrictedGuild {
     }
 }
 
+/// A channel or thread a `CHANNEL_DELETE` or `THREAD_DELETE` removed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeletedChannel {
+    pub id: Id,
+    /// None for a DM or a group.
+    pub guild: Option<Id>,
+    /// The channel a thread was in.
+    pub parent: Option<Id>,
+}
+
 #[derive(Default)]
 pub struct Stores {
     /// Not in the pinned client: MessageLogger's `handleDelete`. While the app's plugin is on, a deleted message this
@@ -2927,13 +2932,16 @@ pub struct Stores {
     channel_guilds: HashMap<Id, Id>,
     /// Guilds the account only lurks in: their `joined_at` is null (260509 `DG`, 857071 `isLurking`).
     pub lurking_guilds: HashSet<Id>,
-    /// Guilds READY listed as `{id, unavailable: true}` (an outage) and no GUILD_CREATE has filled in yet. They keep
-    /// their place in the folders: `SortedGuildStore` (711014 `N`) drops a guild only when it is neither known nor
-    /// unavailable, so a reorder during an outage must not write them out of the account's settings.
+    /// Guilds in an outage that no GUILD_CREATE has filled in since: READY listed them as `{id, unavailable: true}`,
+    /// or a `GUILD_DELETE` with `unavailable` took them away (`GUILD_UNAVAILABLE`, GuildAvailabilityStore 919638).
+    /// They keep their place in the folders: `SortedGuildStore` (711014 `N`) drops a guild only when it is neither
+    /// known nor unavailable, so a reorder during an outage must not write them out of the account's settings.
     pub unavailable_guilds: HashSet<Id>,
     /// GeoRestrictedGuildStore (module 543897): the servers READY lists with `geo_restricted` (`CONNECTION_OPEN`'s
     /// `geoRestrictedGuilds`) and those a `GUILD_DELETE` takes away with `geo_restricted` (`GUILD_GEO_RESTRICTED`).
     pub geo_restricted_guilds: Vec<GeoRestrictedGuild>,
+    /// The channels and threads the dispatches since the last [`Stores::take_deleted_channels`] removed.
+    deleted_channels: Vec<DeletedChannel>,
     /// Current user's `merged_members` entry per guild (including unavailable stubs), so delayed
     /// `GUILD_CREATE` or partial updates preserve roles and join date.
     pub my_members_by_guild: HashMap<Id, Value>,
@@ -3050,6 +3058,7 @@ impl Stores {
                 for presence in friends.into_iter().flatten() {
                     self.set_presence(presence);
                 }
+                self.hydrate_guild_members(data);
             }
             "PRESENCE_UPDATE" => self.set_presence(data),
             "GUILD_MEMBERS_CHUNK" => {
@@ -3243,7 +3252,14 @@ impl Stores {
                     self.unavailable_guilds.remove(&geo.id);
                     self.geo_restricted_guilds.push(geo);
                 }
-                // An outage (`unavailable`) keeps the guild; a removal drops it.
+                // An outage (`unavailable`) keeps the guild, marked unavailable until its GUILD_CREATE (module 225123
+                // sends `GUILD_UNAVAILABLE` after it, kept by GuildAvailabilityStore 919638); a removal drops it.
+                if data["unavailable"] == true
+                    && data["geo_restricted"] != true
+                    && let Some(guild) = id(&data["id"])
+                {
+                    self.unavailable_guilds.insert(guild);
+                }
                 if data["unavailable"] != true
                     && let Some(guild) = id(&data["id"])
                 {
@@ -3254,6 +3270,9 @@ impl Stores {
                     self.afk_timeouts.remove(&guild);
                     self.lurking_guilds.remove(&guild);
                 }
+                // SortedGuildStore (711014 `C`) rebuilds the tree on every `GUILD_DELETE`: a server that is gone
+                // leaves its folder and a folder left empty goes.
+                self.sort_guilds();
             }
             "SESSIONS_REPLACE" => self.sessions = Session::list(data),
             "NOTIFICATION_SETTINGS_UPDATE" => {
@@ -3310,6 +3329,12 @@ impl Stores {
             }
             "GUILD_MEMBER_ADD" => {
                 let me = self.current_user.as_ref().map(|user| user.id);
+                if let Some(guild_id) = id(&data["guild_id"])
+                    && data["user"].is_object()
+                    && id(&data["user"]["id"]) != me
+                {
+                    self.merge_member_user(Some(guild_id), &data["user"]);
+                }
                 if me.is_some()
                     && (id(&data["user"]["id"]) == me || id(&data["user_id"]) == me)
                     && let Some(guild_id) = id(&data["guild_id"])
@@ -3324,10 +3349,13 @@ impl Stores {
                 }
             }
             "GUILD_MEMBER_UPDATE" => {
+                let me = self.current_user.as_ref().map(|user| user.id);
                 if let Some(guild) = id(&data["guild_id"]) {
                     self.member_lists.member_updated(guild, data);
+                    if data["user"].is_object() && id(&data["user"]["id"]) != me {
+                        self.merge_member_user(Some(guild), &data["user"]);
+                    }
                 }
-                let me = self.current_user.as_ref().map(|user| user.id);
                 if me.is_some()
                     && (id(&data["user"]["id"]) == me || id(&data["user_id"]) == me)
                     && let Some(guild_id) = id(&data["guild_id"])
@@ -3375,6 +3403,14 @@ impl Stores {
                 }
             }
             "MESSAGE_CREATE" => {
+                if data["state"].as_str() != Some("SENDING")
+                    && data["webhook_id"].is_null()
+                    && data["author"].is_object()
+                    && id(&data["author"]["id"])
+                        .is_some_and(|uid| self.current_user.as_ref().map(|u| u.id) != Some(uid))
+                {
+                    self.merge_user(&data["author"]);
+                }
                 self.merge_message_users(data);
                 if let Some(message) = Message::from_value(data) {
                     let me = self.current_user.as_ref().map(|user| user.id);
@@ -3428,8 +3464,11 @@ impl Stores {
                                 thread.total_message_sent = prev.total_message_sent;
                             }
                         }
-                        guild.threads.retain(|known| known.id != thread.id);
-                        if !thread.archived {
+                        // ChannelStore (734057 `J`) merges an update into the thread it knows, archived or not; a
+                        // thread it does not know is added only while active (ActiveThreadsStore 970278).
+                        if let Some(known) = guild.threads.iter_mut().find(|known| known.id == thread.id) {
+                            *known = thread;
+                        } else if !thread.archived {
                             guild.threads.push(thread);
                         }
                     }
@@ -3437,9 +3476,20 @@ impl Stores {
             }
             "THREAD_DELETE" => {
                 if let (Some(guild), Some(thread)) = (id(&data["guild_id"]), id(&data["id"]))
-                    && let Some(guild) = self.guilds.iter_mut().find(|known| known.id == guild)
+                    && let Some(known) = self.guilds.iter_mut().find(|known| known.id == guild)
                 {
-                    guild.threads.retain(|known| known.id != thread);
+                    let parent = known
+                        .threads
+                        .iter()
+                        .find(|known| known.id == thread)
+                        .map(|known| known.parent_id)
+                        .or_else(|| id(&data["parent_id"]));
+                    known.threads.retain(|known| known.id != thread);
+                    self.forget_deleted_channel(DeletedChannel {
+                        id: thread,
+                        guild: Some(guild),
+                        parent,
+                    });
                 }
             }
             "THREAD_LIST_SYNC" => {
@@ -3571,6 +3621,30 @@ impl Stores {
                     for guild in &mut self.guilds {
                         guild.channels.retain(|known| known.id != channel);
                     }
+                    // ThreadManager (444261 `handleChannelDelete`): each thread of the channel is deleted with it.
+                    let threads: Vec<(Id, Id, u64)> = self
+                        .guilds
+                        .iter()
+                        .flat_map(|guild| {
+                            guild
+                                .threads
+                                .iter()
+                                .filter(|thread| thread.parent_id == channel)
+                                .map(|thread| (guild.id, thread.id, thread.kind))
+                        })
+                        .collect();
+                    for (guild, thread, kind) in threads {
+                        self.dispatch(
+                            "THREAD_DELETE",
+                            &json!({"id": thread.to_string(), "guild_id": guild.to_string(),
+                                "parent_id": channel.to_string(), "type": kind}),
+                        );
+                    }
+                    self.forget_deleted_channel(DeletedChannel {
+                        id: channel,
+                        guild: id(&data["guild_id"]),
+                        parent: None,
+                    });
                 }
             }
             "CHANNEL_UPDATES" => {
@@ -4562,6 +4636,7 @@ impl Stores {
                 self.my_members_by_guild.insert(guild_id, member);
             }
         }
+        self.hydrate_guild_members(data);
         self.voice_states = data["guilds"]
             .as_array()
             .into_iter()
@@ -4757,12 +4832,14 @@ impl Stores {
             .filter(|guild| !self.lurking_guilds.contains(&guild.id))
             .map(|guild| guild.id)
             .collect();
-        known.extend(
-            self.unavailable_guilds
-                .iter()
-                .copied()
-                .filter(|id| !self.lurking_guilds.contains(id)),
-        );
+        // A server in an outage after `GUILD_DELETE` is still known; one READY listed as unavailable is not.
+        let unknown: Vec<Id> = self
+            .unavailable_guilds
+            .iter()
+            .copied()
+            .filter(|id| !self.lurking_guilds.contains(id) && !known.contains(id))
+            .collect();
+        known.extend(unknown);
         let unlisted: Vec<Id> = known
             .iter()
             .copied()
@@ -5063,6 +5140,24 @@ impl Stores {
         }
     }
 
+    /// `LOAD_MESSAGE_INTERACTION_DATA_SUCCESS` (module 596344): attaches fetched command data to one message.
+    pub fn set_message_interaction_data(
+        &mut self,
+        channel: Id,
+        message: Id,
+        data: message_kinds::InteractionData,
+    ) -> bool {
+        let Some(known) = self
+            .messages
+            .get_mut(&channel)
+            .and_then(|list| list.iter_mut().find(|known| known.id == message))
+        else {
+            return false;
+        };
+        known.extra.interaction_data = Some(Box::new(data));
+        true
+    }
+
     /// Members in a voice channel, in the order they joined.
     pub fn voice_members(&self, guild: Id, channel: Id) -> Vec<&VoiceState> {
         self.voice_states
@@ -5093,6 +5188,59 @@ impl Stores {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(channel);
         self.typing.get(&channel).into_iter().flatten()
+    }
+
+    /// Hydrates guild members from `guilds[i].members`, `merged_members[i]`, and
+    /// `activity_instances[].participants[].member` (`225123` / `696451`), resolving `user_id`
+    /// entries against `self.users` and `self.current_user`.
+    fn hydrate_guild_members(&mut self, data: &Value) {
+        let Some(guilds) = data["guilds"].as_array() else {
+            return;
+        };
+        let merged = data["merged_members"].as_array();
+        for (index, guild) in guilds.iter().enumerate() {
+            let Some(guild_id) = id(&guild["id"]) else {
+                continue;
+            };
+            for member in guild["members"].as_array().into_iter().flatten() {
+                self.hydrate_guild_member(guild_id, member);
+            }
+            if let Some(entries) = merged
+                .and_then(|list| list.get(index))
+                .and_then(Value::as_array)
+            {
+                for member in entries {
+                    self.hydrate_guild_member(guild_id, member);
+                }
+            }
+            for instance in guild["activity_instances"].as_array().into_iter().flatten() {
+                for participant in instance["participants"].as_array().into_iter().flatten() {
+                    let member = &participant["member"];
+                    if member.is_object() {
+                        self.hydrate_guild_member(guild_id, member);
+                    }
+                }
+            }
+        }
+    }
+
+    fn hydrate_guild_member(&mut self, guild_id: Id, member: &Value) {
+        if member["user"].is_object() {
+            self.members.apply_member(guild_id, member, None);
+            self.merge_member_user(Some(guild_id), &member["user"]);
+            return;
+        }
+        let Some(uid) = id(&member["user_id"]) else {
+            return;
+        };
+        let resolved = self
+            .users
+            .get(&uid)
+            .cloned()
+            .or_else(|| self.current_user.as_ref().filter(|me| me.id == uid).cloned());
+        if let Some(user) = resolved {
+            self.members.apply_member_with_user(guild_id, member, user);
+        }
     }
 
     /// Member dispatch has already parsed this event. Share identical
@@ -5140,6 +5288,9 @@ impl Stores {
         let Some(user_id) = id(&value["id"]) else {
             return;
         };
+        if self.current_user.as_ref().is_some_and(|me| me.id == user_id) {
+            return;
+        }
         if let Some(existing) = self.users.get_mut(&user_id) {
             let before = existing.clone();
             existing.enrich_from_value(value);
@@ -5515,7 +5666,9 @@ impl Stores {
                 continue;
             };
             if let Some(guild) = guild
+                && message.webhook_id.is_none()
                 && value["member"].is_object()
+                && self.members.find(guild, message.author.id).is_none()
             {
                 self.members
                     .apply_member(guild, &value["member"], Some(&value["author"]));
@@ -5587,6 +5740,19 @@ impl Stores {
         self.messages.remove(&channel);
         self.windows.remove(&channel);
         self.channel_access.remove(&channel);
+    }
+
+    /// A deleted channel or thread: ReadStateStore (218461 `ez`) forgets its read state and MessageStore (596344 `$`)
+    /// its messages; the views that show it learn of it through [`Stores::take_deleted_channels`].
+    fn forget_deleted_channel(&mut self, deleted: DeletedChannel) {
+        self.read_states.clear(deleted.id);
+        self.clear_messages(deleted.id);
+        self.deleted_channels.push(deleted);
+    }
+
+    /// The channels and threads removed since the last call, oldest first.
+    pub fn take_deleted_channels(&mut self) -> Vec<DeletedChannel> {
+        std::mem::take(&mut self.deleted_channels)
     }
 
     /// Enforces [`StoreBudget`] retention caps across messages/windows, guild members, presences, and users without
@@ -5883,6 +6049,16 @@ impl Stores {
                 {
                     reply.referenced = None;
                     reply.extra.reference_deleted = true;
+                }
+            }
+        }
+        // The same store is keyed by the referenced message, so the starter of a thread a deleted message began
+        // (`THREAD_STARTER_MESSAGE`, in that thread's own list: the thread has the message's id) reads as deleted too.
+        for &message in ids {
+            for starter in self.messages.get_mut(&message).into_iter().flatten() {
+                if starter.kind == 21 && starter.reference_id == Some(message) {
+                    starter.referenced = None;
+                    starter.extra.reference_deleted = true;
                 }
             }
         }
@@ -6888,7 +7064,7 @@ mod tests {
             &json!({"guild_id": "1", "id": "9", "parent_id": "5", "name": "t2", "type": 11,
                 "thread_metadata": {"archived": true}}),
         );
-        assert!(stores.guilds[0].threads.is_empty());
+        assert!(stores.guilds[0].threads[0].archived && stores.guilds[0].threads[0].joined);
         stores.dispatch(
             "THREAD_UPDATE",
             &json!({"guild_id": "1", "id": "9", "parent_id": "5", "name": "t2", "type": 11,
@@ -9707,5 +9883,524 @@ mod tests {
             .find(|t| t.id == 200)
             .unwrap();
         assert_eq!(t2.message_count, 0);
+    }
+
+    /// Module 444261 `handleChannelDelete`: every thread of a deleted channel gets a `THREAD_DELETE`. ReadStateStore
+    /// (218461 `ez`) clears the read state of each, and MessageStore (596344 `Y`) drops the messages of every channel
+    /// that is no longer known.
+    #[test]
+    fn a_deleted_channel_takes_its_threads_read_states_and_messages() {
+        let mut stores = Stores::default();
+        stores.dispatch(
+            "READY",
+            &json!({"user": {"id": "10", "username": "me"}, "guilds": []}),
+        );
+        stores.dispatch(
+            "GUILD_CREATE",
+            &json!({"id": "1", "properties": {"name": "g", "owner_id": "2"},
+                "roles": [{"id": "1", "name": "@everyone", "permissions": "3072"}],
+                "channels": [{"id": "30", "type": 0, "name": "a", "position": 0},
+                    {"id": "40", "type": 0, "name": "b", "position": 1}],
+                "threads": [{"id": "31", "guild_id": "1", "parent_id": "30", "type": 11, "name": "t",
+                    "last_message_id": "500", "thread_metadata": {"archived": false},
+                    "member": {"id": "31", "user_id": "10", "flags": 0,
+                        "join_timestamp": "2026-11-01T00:00:00+00:00"}}]}),
+        );
+        for channel in [30, 31, 40] {
+            stores.read_states.states.insert(
+                channel,
+                read_state::ReadState {
+                    acked: 1,
+                    ..Default::default()
+                },
+            );
+            let mut sent = message(&format!("{channel}9"), "hi");
+            sent["channel_id"] = json!(channel.to_string());
+            stores
+                .messages
+                .insert(channel, vec![Message::from_value(&sent).unwrap()]);
+        }
+        stores.dispatch("CHANNEL_DELETE", &json!({"id": "30", "guild_id": "1", "type": 0}));
+        let guild = stores.guild(1).unwrap();
+        assert!(guild.threads.is_empty(), "the thread of the deleted channel goes");
+        assert!(!unread::guild_counts_uncached(&stores, guild, chrono::Utc::now()).unread);
+        for gone in [30, 31] {
+            assert!(!stores.read_states.states.contains_key(&gone));
+            assert!(!stores.read_states.latest.contains_key(&gone));
+            assert!(!stores.messages.contains_key(&gone));
+        }
+        assert!(stores.read_states.states.contains_key(&40));
+        assert!(stores.messages.contains_key(&40));
+    }
+
+    /// ChannelStore (module 734057 `J`) merges a `THREAD_UPDATE` into the thread it knows whatever `archived` says;
+    /// only the active list (970278) lets an archived thread go.
+    #[test]
+    fn an_archived_thread_stays_known_with_its_state() {
+        let mut stores = Stores::default();
+        stores.dispatch("READY", &ready());
+        stores.dispatch(
+            "THREAD_CREATE",
+            &json!({"guild_id": "2", "id": "9", "parent_id": "23", "name": "t", "type": 11,
+                "thread_metadata": {"archived": false}}),
+        );
+        stores.dispatch(
+            "THREAD_UPDATE",
+            &json!({"guild_id": "2", "id": "9", "parent_id": "23", "name": "t2", "type": 11,
+                "thread_metadata": {"archived": true, "locked": true}}),
+        );
+        let thread = stores.guild(2).unwrap().threads.iter().find(|t| t.id == 9);
+        assert!(thread.is_some_and(|t| t.archived && t.locked && t.name == "t2"));
+        // A thread this client never knew does not arrive archived.
+        stores.dispatch(
+            "THREAD_UPDATE",
+            &json!({"guild_id": "2", "id": "10", "parent_id": "23", "name": "u", "type": 11,
+                "thread_metadata": {"archived": true}}),
+        );
+        assert!(!stores.guild(2).unwrap().threads.iter().any(|t| t.id == 10));
+    }
+
+    /// ReferencedMessageStore (module 9842 `O`): a deleted message is marked deleted wherever it is referenced, so the
+    /// starter row of the thread it began reads "Original message was deleted" (module 117096).
+    #[test]
+    fn a_deleted_thread_start_marks_the_starter_inside_the_thread() {
+        let mut stores = Stores::default();
+        stores.dispatch("READY", &ready());
+        let original = message("40", "the start");
+        let starter = json!({"id": "41", "channel_id": "40", "type": 21, "content": "", "flags": 0,
+            "timestamp": "2026-11-07T18:59:00.000000+00:00",
+            "author": {"id": "10", "username": "me", "discriminator": "0"},
+            "message_reference": {"message_id": "40", "channel_id": "23", "guild_id": "2"},
+            "referenced_message": original.clone()});
+        stores
+            .messages
+            .insert(23, vec![Message::from_value(&original).unwrap()]);
+        stores
+            .messages
+            .insert(40, vec![Message::from_value(&starter).unwrap()]);
+        stores.dispatch(
+            "MESSAGE_DELETE",
+            &json!({"id": "40", "channel_id": "23", "guild_id": "2"}),
+        );
+        let kept = &stores.messages[&40][0];
+        assert!(kept.referenced.is_none());
+        assert!(kept.extra.reference_deleted);
+    }
+
+    /// `GUILD_DELETE` with `unavailable` is followed by `GUILD_UNAVAILABLE` (module 225123), which
+    /// GuildAvailabilityStore (919638) keeps until the server's `GUILD_CREATE`.
+    #[test]
+    fn an_outage_marks_the_server_unavailable_until_it_returns() {
+        let mut stores = Stores::default();
+        stores.dispatch("READY", &ready());
+        stores.dispatch("GUILD_DELETE", &json!({"id": "2", "unavailable": true}));
+        assert!(stores.guild(2).is_some());
+        assert!(stores.unavailable_guilds.contains(&2));
+        stores.dispatch(
+            "GUILD_CREATE",
+            &json!({"id": "2", "properties": {"name": "back"}, "channels": []}),
+        );
+        assert!(!stores.unavailable_guilds.contains(&2));
+    }
+
+    /// SortedGuildStore (module 711014) rebuilds the tree on every `GUILD_DELETE`: a removed server leaves its folder,
+    /// a folder left empty goes, and a server in an outage keeps its place.
+    #[test]
+    fn a_removed_server_leaves_its_folder() {
+        use dc_proto::settings::{GuildFolderEntry, set_guild_folders};
+        let mut stores = Stores::default();
+        stores.dispatch("READY", &ready());
+        stores.settings_loaded = true;
+        let folder = GuildFolderEntry {
+            id: Some(5),
+            guild_ids: vec![1, 2],
+            ..GuildFolderEntry::default()
+        };
+        stores.settings_raw = set_guild_folders(&[], &[folder]).1;
+        stores.refresh_guild_order();
+        stores.dispatch("GUILD_DELETE", &json!({"id": "2", "unavailable": true}));
+        assert_eq!(stores.folders.folder(5).unwrap().guilds, vec![1, 2]);
+        stores.dispatch("GUILD_DELETE", &json!({"id": "2"}));
+        assert_eq!(stores.folders.folder(5).unwrap().guilds, vec![1]);
+        stores.dispatch(
+            "GUILD_DELETE",
+            &json!({"id": "1", "unavailable": true, "geo_restricted": true, "name": "Far"}),
+        );
+        assert!(stores.folders.folder(5).is_none());
+    }
+
+    /// Modules `225123` + `696451`: `READY` and `READY_SUPPLEMENTAL` `merged_members` hydrate
+    /// against `READY.users` into `GuildMembers`, along with embedded `guilds[].members` and
+    /// `activity_instances[].participants[].member`.
+    #[test]
+    fn ready_and_supplemental_hydrate_merged_guild_members() {
+        let mut stores = Stores::default();
+        stores.dispatch(
+            "READY",
+            &json!({
+                "user": { "id": "10", "username": "me", "discriminator": "0" },
+                "users": [
+                    { "id": "20", "username": "alpha_member", "global_name": "Alpha", "discriminator": "0" },
+                    { "id": "30", "username": "supp_member", "global_name": "Supp", "discriminator": "0" }
+                ],
+                "guilds": [
+                    { "id": "100", "properties": { "name": "Guild One" }, "channels": [] }
+                ],
+                "merged_members": [
+                    [
+                        { "user_id": "10", "roles": ["1"] },
+                        { "user_id": "20", "nick": "ServerAlpha", "roles": ["2"] }
+                    ]
+                ]
+            }),
+        );
+
+        let alpha = stores
+            .members
+            .get(100, 20)
+            .expect("READY merged_members should hydrate non-self guild member");
+        assert_eq!(alpha.user.username, "alpha_member");
+        assert_eq!(alpha.nick.as_deref(), Some("ServerAlpha"));
+        assert_eq!(alpha.roles, vec![2]);
+
+        let me = stores
+            .members
+            .get(100, 10)
+            .expect("READY merged_members should hydrate current_user member");
+        assert_eq!(me.user.username, "me");
+
+        assert!(stores.members.get(100, 30).is_none());
+
+        stores.dispatch(
+            "READY_SUPPLEMENTAL",
+            &json!({
+                "guilds": [
+                    {
+                        "id": "100",
+                        "voice_states": [],
+                        "activity_instances": [
+                            {
+                                "participants": [
+                                    {
+                                        "member": {
+                                            "user": {
+                                                "id": "40",
+                                                "username": "activity_member",
+                                                "discriminator": "0"
+                                            },
+                                            "nick": "Player40",
+                                            "roles": []
+                                        }
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                ],
+                "merged_members": [
+                    [
+                        { "user_id": "30", "nick": "SuppNick", "roles": ["3"] }
+                    ]
+                ]
+            }),
+        );
+
+        let supp = stores
+            .members
+            .get(100, 30)
+            .expect("READY_SUPPLEMENTAL merged_members should hydrate against READY.users");
+        assert_eq!(supp.user.username, "supp_member");
+        assert_eq!(supp.nick.as_deref(), Some("SuppNick"));
+        assert_eq!(supp.roles, vec![3]);
+
+        let activity = stores
+            .members
+            .get(100, 40)
+            .expect("READY_SUPPLEMENTAL activity_instances participant member should hydrate");
+        assert_eq!(activity.user.username, "activity_member");
+        assert_eq!(activity.nick.as_deref(), Some("Player40"));
+        assert_eq!(
+            stores.users.get(&40).map(|u| u.username.as_str()),
+            Some("activity_member")
+        );
+    }
+
+    #[test]
+    fn stale_message_and_embedded_payloads_never_override_removed_avatar_decoration() {
+        let mut stores = Stores::default();
+        stores.dispatch(
+            "READY",
+            &json!({
+                "user": {
+                    "id": "1",
+                    "username": "me",
+                    "avatar_decoration_data": { "sku_id": "100", "asset": "a_old_me" }
+                },
+                "users": [
+                    {
+                        "id": "2",
+                        "username": "bob",
+                        "avatar_decoration_data": { "sku_id": "300", "asset": "a_old_bob" }
+                    }
+                ],
+                "guilds": [{
+                    "id": "10",
+                    "properties": { "name": "srv" },
+                    "channels": [{ "id": "50", "type": 0, "name": "general", "position": 0 }],
+                    "members": [
+                        {
+                            "user": {
+                                "id": "1",
+                                "username": "me",
+                                "avatar_decoration_data": { "sku_id": "100", "asset": "a_old_me" }
+                            },
+                            "roles": [],
+                            "avatar_decoration_data": { "sku_id": "200", "asset": "a_guild_me" }
+                        },
+                        {
+                            "user": {
+                                "id": "2",
+                                "username": "bob",
+                                "avatar_decoration_data": { "sku_id": "300", "asset": "a_old_bob" }
+                            },
+                            "roles": [],
+                            "avatar_decoration_data": { "sku_id": "400", "asset": "a_guild_bob" }
+                        }
+                    ]
+                }]
+            }),
+        );
+
+        // Explicit removals arrive via USER_UPDATE and GUILD_MEMBER_UPDATE.
+        stores.dispatch(
+            "USER_UPDATE",
+            &json!({
+                "id": "1",
+                "username": "me",
+                "avatar_decoration_data": null
+            }),
+        );
+        stores.dispatch(
+            "GUILD_MEMBER_UPDATE",
+            &json!({
+                "guild_id": "10",
+                "user": { "id": "1", "username": "me", "avatar_decoration_data": null },
+                "roles": [],
+                "avatar_decoration_data": null
+            }),
+        );
+        stores.dispatch(
+            "GUILD_MEMBER_UPDATE",
+            &json!({
+                "guild_id": "10",
+                "user": { "id": "2", "username": "bob", "avatar_decoration_data": null },
+                "roles": [],
+                "avatar_decoration_data": null
+            }),
+        );
+        assert!(stores.current_user.as_ref().unwrap().avatar_decoration.is_none());
+        assert!(stores.users.get(&1).unwrap().avatar_decoration.is_none());
+        assert!(stores.users.get(&2).unwrap().avatar_decoration.is_none());
+        assert!(stores.members.get(10, 1).unwrap().avatar_decoration.is_none());
+        assert!(stores.members.get(10, 2).unwrap().avatar_decoration.is_none());
+
+        // Older history page carrying stale author and member decorations must not resurrect None.
+        stores.load_messages(
+            50,
+            &json!([
+                {
+                    "id": "1001",
+                    "channel_id": "50",
+                    "content": "older mine",
+                    "timestamp": "2026-11-11T12:00:00.000000+00:00",
+                    "author": {
+                        "id": "1",
+                        "username": "me",
+                        "avatar_decoration_data": { "sku_id": "100", "asset": "a_old_me" }
+                    },
+                    "member": {
+                        "roles": [],
+                        "avatar_decoration_data": { "sku_id": "200", "asset": "a_guild_me" }
+                    }
+                },
+                {
+                    "id": "1002",
+                    "channel_id": "50",
+                    "content": "older bob",
+                    "timestamp": "2026-11-11T12:01:00.000000+00:00",
+                    "author": {
+                        "id": "2",
+                        "username": "bob",
+                        "avatar_decoration_data": { "sku_id": "300", "asset": "a_old_bob" }
+                    },
+                    "member": {
+                        "roles": [],
+                        "avatar_decoration_data": { "sku_id": "400", "asset": "a_guild_bob" }
+                    }
+                }
+            ]),
+        );
+        assert_eq!(stores.messages[&50].len(), 2);
+
+        // Secondary embedded payloads must not resurrect None for either current_user or others.
+        for (event, uid, sku) in [
+            ("TYPING_START", "1", "100"),
+            ("TYPING_START", "2", "300"),
+            ("VOICE_STATE_UPDATE", "1", "100"),
+            ("VOICE_STATE_UPDATE", "2", "300"),
+        ] {
+            stores.dispatch(
+                event,
+                &json!({
+                    "guild_id": "10",
+                    "channel_id": "50",
+                    "user_id": uid,
+                    "member": {
+                        "user": {
+                            "id": uid,
+                            "username": if uid == "1" { "me" } else { "bob" },
+                            "avatar_decoration_data": { "sku_id": sku }
+                        },
+                        "roles": []
+                    }
+                }),
+            );
+        }
+
+        // Hydrating a member from authoritative UserStore (avatar_decoration = None) must not
+        // pull back a stale known.user.avatar_decoration.
+        let mut stale_member = stores.members.get(10, 2).unwrap().clone();
+        stale_member.user.avatar_decoration = Some(Box::new(collectibles::AvatarDecoration {
+            sku_id: 300,
+            asset: Some("a_old_bob".to_owned()),
+            expires_at: None,
+        }));
+        stores.members.upsert(10, stale_member);
+        stores.dispatch(
+            "READY_SUPPLEMENTAL",
+            &json!({
+                "guilds": [{ "id": "10", "voice_states": [] }],
+                "merged_members": [[{ "user_id": "2", "roles": [] }]]
+            }),
+        );
+
+        assert!(stores.current_user.as_ref().unwrap().avatar_decoration.is_none());
+        assert!(stores.users.get(&1).unwrap().avatar_decoration.is_none());
+        assert!(stores.users.get(&2).unwrap().avatar_decoration.is_none());
+        assert!(stores.members.get(10, 1).unwrap().avatar_decoration.is_none());
+        assert!(stores.members.get(10, 2).unwrap().avatar_decoration.is_none());
+        assert!(stores.members.get(10, 2).unwrap().user.avatar_decoration.is_none());
+
+        // Replacement via USER_UPDATE / GUILD_MEMBER_UPDATE is preserved across stale history.
+        stores.dispatch(
+            "USER_UPDATE",
+            &json!({
+                "id": "1",
+                "username": "me",
+                "avatar_decoration_data": { "sku_id": "555" }
+            }),
+        );
+        stores.dispatch(
+            "GUILD_MEMBER_UPDATE",
+            &json!({
+                "guild_id": "10",
+                "user": { "id": "1", "username": "me" },
+                "roles": [],
+                "avatar_decoration_data": { "sku_id": "777" }
+            }),
+        );
+        stores.load_messages(
+            50,
+            &json!([{
+                "id": "1000",
+                "channel_id": "50",
+                "content": "even older",
+                "timestamp": "2026-11-11T11:59:00.000000+00:00",
+                "author": {
+                    "id": "1",
+                    "username": "me",
+                    "avatar_decoration_data": { "sku_id": "100" }
+                },
+                "member": {
+                    "roles": [],
+                    "avatar_decoration_data": { "sku_id": "200" }
+                }
+            }]),
+        );
+        assert_eq!(stores.messages[&50].len(), 1);
+        assert_eq!(
+            stores
+                .current_user
+                .as_ref()
+                .and_then(|u| u.avatar_decoration.as_deref())
+                .map(|d| d.sku_id),
+            Some(555)
+        );
+        assert_eq!(
+            stores
+                .members
+                .get(10, 1)
+                .and_then(|m| m.avatar_decoration.as_ref())
+                .map(|d| d.sku_id),
+            Some(777)
+        );
+
+        // Live DM MESSAGE_CREATE from another user updates and clears their decoration, while a
+        // webhook message never overwrites it.
+        stores.dispatch(
+            "MESSAGE_CREATE",
+            &json!({
+                "id": "2001",
+                "channel_id": "99",
+                "content": "hi",
+                "timestamp": "2026-11-11T12:05:00.000000+00:00",
+                "author": {
+                    "id": "2",
+                    "username": "bob",
+                    "avatar_decoration_data": { "sku_id": "888" }
+                }
+            }),
+        );
+        assert_eq!(
+            stores
+                .users
+                .get(&2)
+                .and_then(|u| u.avatar_decoration.as_deref())
+                .map(|d| d.sku_id),
+            Some(888)
+        );
+        stores.dispatch(
+            "MESSAGE_CREATE",
+            &json!({
+                "id": "2002",
+                "channel_id": "99",
+                "content": "removed",
+                "timestamp": "2026-11-11T12:06:00.000000+00:00",
+                "author": {
+                    "id": "2",
+                    "username": "bob",
+                    "avatar_decoration_data": null
+                }
+            }),
+        );
+        assert!(stores.users.get(&2).unwrap().avatar_decoration.is_none());
+        stores.dispatch(
+            "MESSAGE_CREATE",
+            &json!({
+                "id": "2003",
+                "channel_id": "50",
+                "webhook_id": "9001",
+                "content": "hook",
+                "timestamp": "2026-11-11T12:07:00.000000+00:00",
+                "author": {
+                    "id": "2",
+                    "username": "Hook",
+                    "bot": true,
+                    "discriminator": "0000",
+                    "avatar_decoration_data": { "sku_id": "999" }
+                }
+            }),
+        );
+        assert!(stores.users.get(&2).unwrap().avatar_decoration.is_none());
     }
 }

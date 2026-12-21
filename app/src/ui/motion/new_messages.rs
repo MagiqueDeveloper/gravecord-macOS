@@ -27,6 +27,8 @@ pub const BAR_HEIGHT: f32 = 34.;
 pub struct Bar {
     pub label: String,
     pub first_id: Id,
+    /// The channel's ack, which the click jumps past (module 383055 `tw`).
+    pub ack: Id,
 }
 
 /// One rendered frame of the bar.
@@ -142,6 +144,7 @@ mod tests {
         Bar {
             label: label.to_owned(),
             first_id,
+            ack: 0,
         }
     }
 

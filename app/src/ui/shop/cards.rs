@@ -441,8 +441,11 @@ impl Root {
                 )
                 .into_any_element()
         };
-        let no_footer_pad =
-            brand || matches!(surface, "checkout-gift" | "collected" | "orb-checkout");
+        let no_footer_pad = brand
+            || matches!(
+                surface,
+                "checkout-gift" | "collected" | "orb-checkout" | "wishlist"
+            );
         match product.kind {
             data::KIND_BUNDLE => {
                 self.shop_bundle_preview(product, surface, size, hovering, brand, window, cx)
@@ -487,11 +490,43 @@ impl Root {
                     )
                     .into_any_element()
             }
+            data::KIND_SOCIAL_LAYER_GAME_ITEM => {
+                // Module 366523 (`d`): social-layer card background + foreground art.
+                let bg = self.shop_cover_at(product.bg_static.as_deref(), size, size, (0.5, 0.5));
+                let fg = product
+                    .fg_static
+                    .as_deref()
+                    .and_then(|url| self.shop_img_box(url, size, size));
+                div()
+                    .relative()
+                    .size_full()
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .children(bg)
+                    .children(fg.map(|art| {
+                        img(art)
+                            .absolute()
+                            .inset_0()
+                            .size_full()
+                            .object_fit(ObjectFit::Contain)
+                    }))
+                    .into_any_element()
+            }
             data::KIND_AVATAR_DECORATION => {
-                let id = item.map_or(product.sku_id.clone(), |item| item.sku_id.clone());
+                let id = item
+                    .filter(|item| !item.sku_id.is_empty())
+                    .map_or(product.sku_id.clone(), |item| item.sku_id.clone());
                 let label = item.map_or(product.name.as_str(), |item| item.label.as_str());
                 if no_footer_pad {
-                    deco(self, window, cx, &id, label, size * 0.46, size * 0.55)
+                    let (avatar_px, ring_px) = if surface == "wishlist" {
+                        // Module 607123 (`SIZE_80`) + CSS `scaledSkuPreview_PJ8wak` (`scale(.613)` on 90px tiles).
+                        (size * 0.54, size * 0.65)
+                    } else {
+                        (size * 0.46, size * 0.55)
+                    };
+                    deco(self, window, cx, &id, label, avatar_px, ring_px)
                 } else {
                     // `SIZE_120` with its 144px decoration, centred in the preview area above the 56px foot
                     // (`productPreviewContainer_UGbKo5.hasBottomContent`), at the scale of a 242px card.
@@ -513,12 +548,16 @@ impl Root {
                 }
             }
             data::KIND_NAMEPLATE if surface == "card" => {
-                let id = item.map_or(product.sku_id.clone(), |item| item.sku_id.clone());
+                let id = item
+                    .filter(|item| !item.sku_id.is_empty())
+                    .map_or(product.sku_id.clone(), |item| item.sku_id.clone());
                 let label = item.map(|item| item.label.clone());
                 self.shop_card_nameplate_preview(&id, label.as_deref(), size, hovering, window, cx)
             }
             data::KIND_NAMEPLATE => {
-                let id = item.map_or(product.sku_id.clone(), |item| item.sku_id.clone());
+                let id = item
+                    .filter(|item| !item.sku_id.is_empty())
+                    .map_or(product.sku_id.clone(), |item| item.sku_id.clone());
                 let palette = item.map(|item| item.palette.as_str()).unwrap_or_default();
                 let label = item.map(|item| item.label.clone());
                 self.shop_small_nameplate_preview(
@@ -540,10 +579,14 @@ impl Root {
                     if let Some(thumbnail) = &item.thumbnail {
                         urls.push(thumbnail.clone());
                     }
+                    let frame_sku = if item.sku_id.is_empty() {
+                        product.sku_id.as_str()
+                    } else {
+                        item.sku_id.as_str()
+                    };
                     for layer in &item.layers {
                         urls.push(format!(
-                            "https://cdn.discordapp.com/media/v1/collectibles-shop/{}/{layer}/static",
-                            item.sku_id
+                            "https://cdn.discordapp.com/media/v1/collectibles-shop/{frame_sku}/{layer}/static",
                         ));
                     }
                 }
@@ -633,7 +676,7 @@ impl Root {
     ) -> AnyElement {
         let scale = size / 242.;
         // `.density-*` heights of `nameplatePreview_PaSpLC`: compact 38, default 42, spacious (`density-cozy`) 48.
-        let plate_height = [38., 42., 48.][self.pref_index("appearance_ui_density", 1).min(2)];
+        let plate_height = self.ui_density().nameplate_preview_height();
         let width = (size - 16.).min(252.);
         let art = self.shop_animated_media(
             &format!("shop-plate-card-{id}"),
@@ -1198,8 +1241,11 @@ impl Root {
                         .child(skeleton_bar(80.)),
                 )
         });
-        let no_footer_pad =
-            brand || matches!(surface, "checkout-gift" | "collected" | "orb-checkout");
+        let no_footer_pad = brand
+            || matches!(
+                surface,
+                "checkout-gift" | "collected" | "orb-checkout" | "wishlist"
+            );
         div()
             .size_full()
             .when(!no_footer_pad, |el| el.pb(px(56. * scale)))

@@ -287,7 +287,20 @@ pub fn decode_stream<R>(
 where
     R: std::io::Read + std::io::Seek + Send + Sync + 'static,
 {
-    decode_source(Box::new(Streamed { inner: reader, len }), sink)
+    decode_stream_track(reader, len, None, sink)
+}
+
+/// Like [`decode_stream`], selecting `track_id` when present (e.g. the first enabled audio track of a multi-track MP4).
+pub fn decode_stream_track<R>(
+    reader: R,
+    len: Option<u64>,
+    track_id: Option<u32>,
+    sink: impl FnMut(&[f32]) -> bool,
+) -> Result<(), &'static str>
+where
+    R: std::io::Read + std::io::Seek + Send + Sync + 'static,
+{
+    decode_source(Box::new(Streamed { inner: reader, len }), track_id, sink)
 }
 
 /// Read interleaved audio in file order. In particular, seeking to
@@ -297,15 +310,70 @@ pub fn decode_sequential<R: std::io::Read + Send + Sync + 'static>(
     reader: R,
     sink: impl FnMut(&[f32]) -> bool,
 ) -> Result<(), &'static str> {
+    decode_sequential_track(reader, None, sink)
+}
+
+/// Like [`decode_sequential`], selecting `track_id` when present.
+pub fn decode_sequential_track<R: std::io::Read + Send + Sync + 'static>(
+    reader: R,
+    track_id: Option<u32>,
+    sink: impl FnMut(&[f32]) -> bool,
+) -> Result<(), &'static str> {
     decode_source(
         Box::new(symphonia::core::io::ReadOnlySource::new(reader)),
+        track_id,
+        sink,
+    )
+}
+
+/// Decodes sound track `track` (its 0-based `trak` index) of an MP4 whose packets the caller reads itself: `header` is
+/// the file's `ftyp` and `moov`, and `next` gives the track's packets in order (`None` at the end). A fragmented MP4
+/// stores each fragment's pictures before its sound, and a demuxer reading forward cannot go back to the pictures it
+/// skipped; the caller reads the sound where it lies instead. Mono 48 kHz samples go to `sink` as they are decoded.
+pub fn decode_mp4_track_packets(
+    header: Vec<u8>,
+    track: u32,
+    mut next: impl FnMut() -> Option<Vec<u8>>,
+    sink: impl FnMut(&[f32]) -> bool,
+) -> Result<(), &'static str> {
+    let mut hint = Hint::new();
+    hint.with_extension("mp4");
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            MediaSourceStream::new(Box::new(Cursor::new(header)), Default::default()),
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|_| "Not a sound file")?;
+    let params = probed
+        .format
+        .tracks()
+        .iter()
+        .find(|found| found.id == track && found.codec_params.codec != CODEC_TYPE_NULL)
+        .ok_or("The file has no audio track")?
+        .codec_params
+        .clone();
+    decode_packets(
+        &params,
+        || {
+            Ok(next().map(|data| {
+                symphonia::core::formats::Packet::new_from_boxed_slice(
+                    track,
+                    0,
+                    0,
+                    data.into_boxed_slice(),
+                )
+            }))
+        },
         sink,
     )
 }
 
 fn decode_source(
     source: Box<dyn symphonia::core::io::MediaSource>,
-    mut sink: impl FnMut(&[f32]) -> bool,
+    preferred_track: Option<u32>,
+    sink: impl FnMut(&[f32]) -> bool,
 ) -> Result<(), &'static str> {
     let source = MediaSourceStream::new(
         source,
@@ -322,31 +390,59 @@ fn decode_source(
         )
         .map_err(|_| "Not a sound file")?;
     let mut format = probed.format;
-    let track = format
-        .tracks()
-        .iter()
-        .find(|track| track.codec_params.codec != CODEC_TYPE_NULL)
+    let track = preferred_track
+        .and_then(|id| {
+            format
+                .tracks()
+                .iter()
+                .find(|track| track.id == id && track.codec_params.codec != CODEC_TYPE_NULL)
+        })
+        .or_else(|| {
+            format
+                .tracks()
+                .iter()
+                .find(|track| track.codec_params.codec != CODEC_TYPE_NULL)
+        })
         .ok_or("The file has no audio track")?;
     let track_id = track.id;
+    let params = track.codec_params.clone();
+    decode_packets(
+        &params,
+        || loop {
+            match format.next_packet() {
+                Ok(packet) if packet.track_id() == track_id => return Ok(Some(packet)),
+                Ok(_) => {}
+                Err(DecodeError::IoError(_)) | Err(DecodeError::ResetRequired) => return Ok(None),
+                Err(_) => return Err(()),
+            }
+        },
+        sink,
+    )
+}
+
+/// Decodes the packets `next` gives (`Ok(None)` at the end, `Err` for a damaged stream) to mono 48 kHz samples for
+/// `sink`, up to the attachment limit. Once samples came out, a damaged packet ends the sound where it is.
+fn decode_packets(
+    params: &symphonia::core::codecs::CodecParameters,
+    mut next: impl FnMut() -> Result<Option<symphonia::core::formats::Packet>, ()>,
+    mut sink: impl FnMut(&[f32]) -> bool,
+) -> Result<(), &'static str> {
     let limit = ATTACHMENT_MAX_SECONDS * 48_000;
     let mut written = 0usize;
     let mut out = Vec::new();
-    if track.codec_params.codec == symphonia::core::codecs::CODEC_TYPE_OPUS {
+    if params.codec == symphonia::core::codecs::CODEC_TYPE_OPUS {
         const CHANNELS: usize = 2;
         let mut decoder = opus2::Decoder::new(48_000, opus2::Channels::Stereo)
             .map_err(|_| "The Opus decoder is unavailable")?;
         let mut frame = vec![0f32; 5760 * CHANNELS];
         let mut mono = MonoResampler::new(48_000);
         loop {
-            let packet = match format.next_packet() {
-                Ok(packet) => packet,
-                Err(DecodeError::IoError(_)) | Err(DecodeError::ResetRequired) => break,
-                Err(_) if written > 0 => break,
-                Err(_) => return Err("The sound file is damaged"),
+            let packet = match next() {
+                Ok(Some(packet)) => packet,
+                Ok(None) => break,
+                Err(()) if written > 0 => break,
+                Err(()) => return Err("The sound file is damaged"),
             };
-            if packet.track_id() != track_id {
-                continue;
-            }
             if let Ok(count) = decoder.decode_float(&packet.data, &mut frame, false) {
                 out.clear();
                 mono.push(&frame[..count * CHANNELS], CHANNELS, &mut out);
@@ -359,20 +455,17 @@ fn decode_source(
         return Ok(());
     }
     let mut decoder = symphonia::default::get_codecs()
-        .make(&track.codec_params, &DecoderOptions::default())
+        .make(params, &DecoderOptions::default())
         .map_err(|_| "The sound file's codec is unavailable")?;
     let mut mono: Option<MonoResampler> = None;
     let mut converted: Option<SampleBuffer<f32>> = None;
     loop {
-        let packet = match format.next_packet() {
-            Ok(packet) => packet,
-            Err(DecodeError::IoError(_)) | Err(DecodeError::ResetRequired) => break,
-            Err(_) if written > 0 => break,
-            Err(_) => return Err("The sound file is damaged"),
+        let packet = match next() {
+            Ok(Some(packet)) => packet,
+            Ok(None) => break,
+            Err(()) if written > 0 => break,
+            Err(()) => return Err("The sound file is damaged"),
         };
-        if packet.track_id() != track_id {
-            continue;
-        }
         let buffer = match decoder.decode(&packet) {
             Ok(buffer) => buffer,
             // A bad frame is skipped, as players do.

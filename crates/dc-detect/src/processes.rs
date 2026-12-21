@@ -14,6 +14,8 @@ pub const MAX_PROCESSES: usize = 4096;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Process {
     pub pid: u32,
+    /// Immediate parent process id (`th32ParentProcessID` on Windows, `PPid` on Linux), or 0 if unknown.
+    pub parent_pid: u32,
     /// The image file name, `game.exe`.
     pub name: String,
     /// The full image path as the system reports it, or the file name when the query is refused.
@@ -22,6 +24,130 @@ pub struct Process {
     pub cmdline: Option<String>,
     /// Whether the process runs elevated (admin privileges) on Windows (module 119191 / 397369).
     pub elevated: bool,
+}
+
+/// Builds root-to-self process ancestor chains (`pidPath`, modules 253400 and 596339) from a process table.
+/// Stops at cycles, self-parents, or missing ancestors, with a bounded depth.
+pub fn build_pid_paths(processes: &[Process]) -> HashMap<u32, Vec<u32>> {
+    const MAX_DEPTH: usize = 64;
+    let parents: HashMap<u32, u32> = processes
+        .iter()
+        .map(|process| (process.pid, process.parent_pid))
+        .collect();
+    let mut paths = HashMap::with_capacity(processes.len());
+    for process in processes {
+        let mut chain = Vec::with_capacity(4);
+        let mut cursor = process.pid;
+        for _ in 0..MAX_DEPTH {
+            if cursor == 0 || chain.contains(&cursor) {
+                break;
+            }
+            chain.push(cursor);
+            let Some(&parent) = parents.get(&cursor) else {
+                break;
+            };
+            if parent == 0 || parent == cursor {
+                break;
+            }
+            if !parents.contains_key(&parent) {
+                chain.push(parent);
+                break;
+            }
+            cursor = parent;
+        }
+        chain.reverse();
+        paths.insert(process.pid, chain);
+    }
+    paths
+}
+
+/// Pure snapshot of one top-level window used to decide whether a process owns a window and which window is its main one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowCandidate {
+    pub hwnd: u64,
+    pub pid: u32,
+    pub title_non_empty: bool,
+    pub area: i64,
+    pub visible: bool,
+    pub iconic: bool,
+    pub cloaked: bool,
+    pub owned: bool,
+    pub tool_window: bool,
+    pub system_helper_class: bool,
+}
+
+/// Window classes created by Windows infrastructure (IME, GDI+, OLE) rather than an application's own surface.
+pub fn is_system_helper_class(class: &str) -> bool {
+    matches!(
+        class,
+        "IME"
+            | "MSCTFIME UI"
+            | "GDI+ Hook Window Class"
+            | "CicMarshalWndClass"
+            | "OleMainThreadWndClass"
+            | "tooltips_class32"
+    )
+}
+
+/// Whether `candidate` counts as a real top-level application window in `visible_window_pids`.
+/// Keeps minimized (`IsIconic`) and DWM-cloaked titled windows so Alt-Tabbed exclusive-fullscreen games
+/// do not vanish from running game detection.
+pub fn is_windowed_process_candidate(candidate: &WindowCandidate) -> bool {
+    if candidate.pid == 0
+        || candidate.owned
+        || candidate.tool_window
+        || candidate.system_helper_class
+    {
+        return false;
+    }
+    if !candidate.visible {
+        return false;
+    }
+    if candidate.iconic || candidate.cloaked {
+        return candidate.title_non_empty;
+    }
+    candidate.area >= 64 * 64 && (candidate.title_non_empty || candidate.area >= 320 * 200)
+}
+
+/// Picks the best top-level window for a known game `pid` from `candidates`.
+/// Prefers visible uncloaked windows (titled and largest first), then minimized or DWM-cloaked titled windows,
+/// then hidden (`SW_HIDE`) titled non-helper windows so an Alt-Tabbed exclusive-fullscreen game stays resolvable.
+pub fn select_main_window(pid: u32, candidates: &[WindowCandidate]) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    let rank = |candidate: &WindowCandidate| -> Option<(u8, bool, i64)> {
+        if candidate.pid != pid
+            || candidate.hwnd == 0
+            || candidate.owned
+            || candidate.tool_window
+            || candidate.system_helper_class
+        {
+            return None;
+        }
+        if candidate.visible && !candidate.cloaked && !candidate.iconic {
+            if candidate.area >= 64 * 64 {
+                return Some((3, candidate.title_non_empty, candidate.area));
+            }
+            if candidate.title_non_empty {
+                return Some((2, true, candidate.area.max(1)));
+            }
+            return None;
+        }
+        if candidate.visible && (candidate.iconic || candidate.cloaked) && candidate.title_non_empty
+        {
+            return Some((2, true, candidate.area.max(1)));
+        }
+        if !candidate.visible && candidate.title_non_empty {
+            return Some((1, true, candidate.area.max(1)));
+        }
+        None
+    };
+    candidates
+        .iter()
+        .filter_map(|candidate| rank(candidate).map(|score| (score, candidate.hwnd)))
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, hwnd)| hwnd)
 }
 
 /// Every process this user may see.
@@ -44,6 +170,11 @@ pub fn foreground_pid() -> Option<u32> {
 /// the official client's visible game), as a handle value. `None` when the process has no such window.
 pub fn main_window(pid: u32) -> Option<u64> {
     native::main_window(pid)
+}
+
+/// The process id that owns `hwnd`, when readable.
+pub fn window_pid(hwnd: u64) -> Option<u32> {
+    native::window_pid(hwnd)
 }
 
 /// How long ago `pid` started, when readable.
@@ -333,6 +464,7 @@ mod native {
                     let elevated = is_process_elevated(pid);
                     out.push(Process {
                         pid,
+                        parent_pid: entry.th32ParentProcessID,
                         name,
                         path,
                         cmdline,
@@ -346,51 +478,69 @@ mod native {
         }
     }
 
-    /// Top-level visible window info: `(pid, area, titled)`, excluding cloaked or tool windows.
-    unsafe fn window_info(window: *mut core::ffi::c_void) -> Option<(u32, i64, bool)> {
+    /// Inspects one top-level window into a [`super::WindowCandidate`].
+    unsafe fn inspect_window(window: *mut core::ffi::c_void) -> Option<super::WindowCandidate> {
         use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GWL_EXSTYLE, GetWindowLongW, IsIconic, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+            GWL_EXSTYLE, GetClassNameW, GetWindowLongW, IsIconic, WS_EX_APPWINDOW,
+            WS_EX_TOOLWINDOW,
         };
         // SAFETY: caller passes a valid window handle enumerated by `EnumWindows`.
         unsafe {
-            if IsWindowVisible(window) == 0 || !GetWindow(window, GW_OWNER).is_null() {
-                return None;
-            }
-            let mut cloaked = 0u32;
-            if DwmGetWindowAttribute(
-                window,
-                DWMWA_CLOAKED as u32,
-                (&mut cloaked as *mut u32).cast(),
-                core::mem::size_of::<u32>() as u32,
-            ) == 0
-                && cloaked != 0
-            {
-                return None;
-            }
-            let ex_style = GetWindowLongW(window, GWL_EXSTYLE) as u32;
-            if (ex_style & WS_EX_TOOLWINDOW) != 0 && (ex_style & WS_EX_APPWINDOW) == 0 {
-                return None;
-            }
             let mut pid = 0u32;
             GetWindowThreadProcessId(window, &mut pid);
             if pid == 0 {
                 return None;
             }
-            let titled = GetWindowTextLengthW(window) > 0;
-            if IsIconic(window) != 0 {
-                return titled.then_some((pid, 1, true));
-            }
-            let mut rect: RECT = std::mem::zeroed();
-            if GetWindowRect(window, &mut rect) == 0 {
-                return None;
-            }
-            let width = i64::from(rect.right - rect.left);
-            let height = i64::from(rect.bottom - rect.top);
-            if width < 64 || height < 64 {
-                return None;
-            }
-            Some((pid, width * height, titled))
+            let visible = IsWindowVisible(window) != 0;
+            let owned = !GetWindow(window, GW_OWNER).is_null();
+            let ex_style = GetWindowLongW(window, GWL_EXSTYLE) as u32;
+            let tool_window = (ex_style & WS_EX_TOOLWINDOW) != 0 && (ex_style & WS_EX_APPWINDOW) == 0;
+            let mut cloaked = 0u32;
+            let cloaked = DwmGetWindowAttribute(
+                window,
+                DWMWA_CLOAKED as u32,
+                (&mut cloaked as *mut u32).cast(),
+                core::mem::size_of::<u32>() as u32,
+            ) == 0
+                && cloaked != 0;
+            let iconic = IsIconic(window) != 0;
+            let title_non_empty = GetWindowTextLengthW(window) > 0;
+            let mut class_buf = [0u16; 128];
+            let class_len = GetClassNameW(window, class_buf.as_mut_ptr(), class_buf.len() as i32);
+            let class = if class_len > 0 {
+                wide(&class_buf[..class_len as usize])
+            } else {
+                String::new()
+            };
+            let area = if iconic {
+                1
+            } else {
+                let mut rect: RECT = std::mem::zeroed();
+                if GetWindowRect(window, &mut rect) != 0 {
+                    let width = i64::from(rect.right - rect.left).max(0);
+                    let height = i64::from(rect.bottom - rect.top).max(0);
+                    if width >= 64 && height >= 64 {
+                        width * height
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                }
+            };
+            Some(super::WindowCandidate {
+                hwnd: window as usize as u64,
+                pid,
+                title_non_empty,
+                area,
+                visible,
+                iconic,
+                cloaked,
+                owned,
+                tool_window,
+                system_helper_class: super::is_system_helper_class(&class),
+            })
         }
     }
 
@@ -398,10 +548,10 @@ mod native {
         // SAFETY: `param` is the address of the set `visible_window_pids` passes to `EnumWindows` below.
         unsafe {
             let pids = &mut *(param as *mut HashSet<u32>);
-            if let Some((pid, area, titled)) = window_info(window)
-                && (titled || area >= 320 * 200)
+            if let Some(candidate) = inspect_window(window)
+                && super::is_windowed_process_candidate(&candidate)
             {
-                pids.insert(pid);
+                pids.insert(candidate.pid);
             }
         }
         1
@@ -409,36 +559,45 @@ mod native {
 
     struct Search {
         pid: u32,
-        best: Option<(bool, i64, u64)>,
+        candidates: Vec<super::WindowCandidate>,
     }
 
     unsafe extern "system" fn each_candidate(window: *mut core::ffi::c_void, param: isize) -> i32 {
         // SAFETY: `param` is the address of the `Search` that `main_window` passes to `EnumWindows` below.
         unsafe {
             let search = &mut *(param as *mut Search);
-            let Some((pid, area, titled)) = window_info(window) else {
-                return 1;
-            };
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(window, &mut pid);
             if pid != search.pid {
                 return 1;
             }
-            if search
-                .best
-                .is_none_or(|(best_titled, best_area, _)| (titled, area) > (best_titled, best_area))
-            {
-                search.best = Some((titled, area, window as usize as u64));
+            if let Some(candidate) = inspect_window(window) {
+                search.candidates.push(candidate);
             }
         }
         1
     }
 
     pub fn main_window(pid: u32) -> Option<u64> {
-        let mut search = Search { pid, best: None };
+        let mut search = Search {
+            pid,
+            candidates: Vec::new(),
+        };
         // SAFETY: the callback only touches `search`, which outlives the call.
         unsafe {
             EnumWindows(Some(each_candidate), &mut search as *mut Search as isize);
         }
-        search.best.map(|(_, _, window)| window)
+        super::select_main_window(pid, &search.candidates)
+    }
+
+    pub fn window_pid(hwnd: u64) -> Option<u32> {
+        if hwnd == 0 {
+            return None;
+        }
+        let mut pid = 0u32;
+        // SAFETY: read-only query; stale or invalid handles leave `pid` at 0.
+        unsafe { GetWindowThreadProcessId(hwnd as usize as *mut core::ffi::c_void, &mut pid) };
+        (pid != 0).then_some(pid)
     }
 
     pub fn foreground_pid() -> Option<u32> {
@@ -556,13 +715,16 @@ mod native {
         // SAFETY: `param` points to `&mut HashMap<u32, String>` passed to `EnumWindows`.
         unsafe {
             let titles = &mut *(param as *mut HashMap<u32, String>);
-            if let Some((pid, _, true)) = window_info(window) {
+            if let Some(candidate) = inspect_window(window)
+                && super::is_windowed_process_candidate(&candidate)
+                && candidate.title_non_empty
+            {
                 let mut buf = [0u16; 256];
                 let len = GetWindowTextW(window, buf.as_mut_ptr(), buf.len() as i32);
                 if len > 0 {
                     let title = wide(&buf[..len as usize]);
                     if !title.trim().is_empty() {
-                        titles.entry(pid).or_insert(title);
+                        titles.entry(candidate.pid).or_insert(title);
                     }
                 }
             }
@@ -626,8 +788,18 @@ mod native {
             if name.is_empty() {
                 continue;
             }
+            let parent_pid = std::fs::read_to_string(dir.join("status"))
+                .ok()
+                .and_then(|status| {
+                    status
+                        .lines()
+                        .find_map(|line| line.strip_prefix("PPid:"))
+                        .and_then(|value| value.trim().parse::<u32>().ok())
+                })
+                .unwrap_or(0);
             found.push(Process {
                 pid,
+                parent_pid,
                 name,
                 path,
                 cmdline: None,
@@ -646,6 +818,10 @@ mod native {
     }
 
     pub fn main_window(_pid: u32) -> Option<u64> {
+        None
+    }
+
+    pub fn window_pid(_hwnd: u64) -> Option<u32> {
         None
     }
 
@@ -700,6 +876,10 @@ mod native {
         None
     }
 
+    pub fn window_pid(_hwnd: u64) -> Option<u32> {
+        None
+    }
+
     pub fn process_age(_pid: u32) -> Option<std::time::Duration> {
         None
     }
@@ -746,5 +926,92 @@ mod tests {
     #[test]
     fn process_age_reads_current_process() {
         assert!(super::process_age(std::process::id()).is_some());
+    }
+
+    #[test]
+    fn pid_paths_link_launcher_and_game_under_shared_parent_and_break_cycles() {
+        let make = |pid: u32, parent_pid: u32, name: &str| Process {
+            pid,
+            parent_pid,
+            name: name.into(),
+            path: name.into(),
+            cmdline: None,
+            elevated: false,
+        };
+        let processes = vec![
+            make(100, 1, "RiotClientServices.exe"),
+            make(500, 100, "LeagueClient.exe"),
+            make(7892, 500, "LeagueClientUx.exe"),
+            make(6328, 500, "League of Legends.exe"),
+            // Synthetic cycle must terminate cleanly.
+            make(901, 902, "loop_a.exe"),
+            make(902, 901, "loop_b.exe"),
+        ];
+        let paths = build_pid_paths(&processes);
+        assert_eq!(paths[&7892], vec![1, 100, 500, 7892]);
+        assert_eq!(paths[&6328], vec![1, 100, 500, 6328]);
+        assert!(paths[&901].ends_with(&[901]));
+        assert!(paths[&902].ends_with(&[902]));
+    }
+
+    #[test]
+    fn main_window_resolves_minimized_cloaked_and_hidden_fullscreen_games() {
+        let base = WindowCandidate {
+            hwnd: 0x220578,
+            pid: 6328,
+            title_non_empty: true,
+            area: 0,
+            visible: true,
+            iconic: false,
+            cloaked: false,
+            owned: false,
+            tool_window: false,
+            system_helper_class: false,
+        };
+        // Minimized titled window counts as windowed and resolves.
+        let iconic = WindowCandidate {
+            iconic: true,
+            ..base.clone()
+        };
+        assert!(is_windowed_process_candidate(&iconic));
+        assert_eq!(select_main_window(6328, &[iconic]), Some(0x220578));
+
+        // DWM-cloaked titled window (Alt-Tabbed exclusive fullscreen) counts as windowed and resolves.
+        let cloaked = WindowCandidate {
+            cloaked: true,
+            ..base.clone()
+        };
+        assert!(is_windowed_process_candidate(&cloaked));
+        assert_eq!(select_main_window(6328, &[cloaked]), Some(0x220578));
+
+        // Hidden titled window (SW_HIDE on focus loss) still resolves for a known game PID,
+        // while IME / GDI+ helper windows are ignored.
+        let hidden_game = WindowCandidate {
+            visible: false,
+            ..base.clone()
+        };
+        let ime_helper = WindowCandidate {
+            hwnd: 0x9999,
+            visible: false,
+            system_helper_class: true,
+            ..base.clone()
+        };
+        assert!(!is_windowed_process_candidate(&hidden_game));
+        assert_eq!(
+            select_main_window(6328, &[ime_helper, hidden_game.clone()]),
+            Some(0x220578)
+        );
+
+        // Visible uncloaked large window beats hidden/minimized ones.
+        let visible_big = WindowCandidate {
+            hwnd: 0x3333,
+            area: 1920 * 1080,
+            visible: true,
+            ..base
+        };
+        assert_eq!(
+            select_main_window(6328, &[hidden_game, visible_big]),
+            Some(0x3333)
+        );
     }
 }

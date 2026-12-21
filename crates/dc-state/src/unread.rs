@@ -382,6 +382,44 @@ pub(crate) fn stored_message_mention(
     )
 }
 
+/// Module 218461 `ey` (`Wm`), the test Mark Unread counts with (module 439147): a message of a known channel, not from a
+/// blocked or ignored author, that pings the account or sits in an unmuted private channel. Unlike the badge rule it
+/// has no author or age test.
+fn marks_unread_mention(stores: &Stores, message: &crate::Message, now: DateTime<Utc>) -> bool {
+    let Some(me) = stores.current_user.as_ref().map(|user| user.id) else {
+        return false;
+    };
+    if message.blocked
+        || message.ignored
+        || stores.relationships.get(&message.author.id) == Some(&2)
+        || stores.is_ignored(message.author.id)
+    {
+        return false;
+    }
+    let channel = message.channel_id;
+    if let Some(guild) = stores.guild_of_channel(channel) {
+        let settings = stores.guild_settings.guilds.get(&guild.id);
+        return message.mentions_me(
+            me,
+            &guild.my_roles,
+            settings.is_some_and(|s| s.suppress_everyone),
+            settings.is_some_and(|s| s.suppress_roles),
+        );
+    }
+    stores.private_channels.iter().any(|known| known.id == channel)
+        && (message.mentions_me(me, &[], false, false) || !muted(stores, 0, channel, None, now))
+}
+
+/// The `mention_count` Mark Unread sends (module 439147): the loaded messages of `channel` after `acked` that
+/// `ey` counts.
+pub fn mark_unread_mentions(stores: &Stores, channel: Id, acked: Id, now: DateTime<Utc>) -> u64 {
+    stores.messages.get(&channel).map_or(0, |list| {
+        list.iter()
+            .filter(|message| message.id > acked && marks_unread_mention(stores, message, now))
+            .count() as u64
+    })
+}
+
 fn add_mentions(counts: &mut Counts, stores: &Stores, channel: Id) {
     if let Some(state) = stores.read_states.states.get(&channel) {
         // The badge as shown: a hidden channel's count is filtered (`ReadStates::hidden`).

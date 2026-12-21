@@ -872,7 +872,7 @@ impl Root {
                                     cx.open_url(&url);
                                 })
                             })
-                            .children(art.map(|pic| img(pic).size(px(32.)))),
+                            .children(art.map(|pic| img(pic).size(px(32.)).rounded(px(4.)))),
                     )
                     .child(
                         div()

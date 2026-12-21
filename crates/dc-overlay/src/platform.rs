@@ -46,7 +46,8 @@ use windows_sys::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNot
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     ALTTABINFO, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
     EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_SWITCHEND, GA_ROOT,
-    GW_HWNDPREV, GWL_EXSTYLE, GWL_STYLE, GetAltTabInfoW, GetAncestor, GetClientRect, GetCursorPos,
+    CURSOR_SHOWING, CURSORINFO, GW_HWNDPREV, GWL_EXSTYLE, GWL_STYLE, GetAltTabInfoW, GetAncestor,
+    GetClientRect, GetClipCursor, GetCursorInfo, GetCursorPos,
     GetForegroundWindow, GetLayeredWindowAttributes, GetMessageW, GetWindow,
     GetWindowDisplayAffinity, GetWindowLongPtrW,
     GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible,
@@ -751,6 +752,23 @@ pub fn hide(window: isize) {
 /// also clip what is drawn outside it. So the cursor is followed instead: over a zone the window takes the click
 /// (still without being activated), anywhere else it is click-through. `cursor` is the cursor in the window's client
 /// area with the area's size, both in device pixels.
+/// Whether the cursor is the user's to point with ([`crate::decision::cursor_free`]): shown, with a cursor set, and
+/// not clipped to a point.
+pub fn cursor_free() -> bool {
+    let mut info = CURSORINFO {
+        cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+        ..Default::default()
+    };
+    let mut clip = RECT::default();
+    // SAFETY: plain queries with valid out pointers; `cbSize` is set as GetCursorInfo requires.
+    let (read, clipped) = unsafe { (GetCursorInfo(&mut info) != 0, GetClipCursor(&mut clip) != 0) };
+    let shown = read && info.flags & CURSOR_SHOWING != 0 && !info.hCursor.is_null();
+    crate::decision::cursor_free(
+        shown,
+        clipped.then_some((clip.right - clip.left, clip.bottom - clip.top)),
+    )
+}
+
 pub fn cursor(window: isize) -> Option<((f32, f32), (f32, f32))> {
     let window = hwnd(window);
     let mut point = POINT { x: 0, y: 0 };

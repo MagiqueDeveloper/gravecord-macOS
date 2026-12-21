@@ -115,6 +115,7 @@ impl Root {
                 .child(match self.stream_preview_image(guild_id, target, user) {
                     Some(image) => img(image)
                         .size_full()
+                        .rounded(px(6.))
                         .object_fit(gpui::ObjectFit::Contain)
                         .into_any_element(),
                     None => div()
@@ -359,9 +360,13 @@ impl Root {
         };
         Some(
             div()
-                // `card_Bu4Al8`: 8px of padding, 12px in the full profile.
+                // `card_Bu4Al8`: 8px of padding, 12px in the full profile (`747400`: 1px `--border-strong` in HC).
                 .p(px(if activity_tab { 12. } else { 8. }))
                 .rounded(px(8.))
+                .when(super::settings::client_theme::high_contrast_enabled(), |card| {
+                    card.border_1()
+                        .border_color(palette.token("--border-strong"))
+                })
                 .bg(palette.token("--user-profile-overlay-background"))
                 .flex()
                 .flex_col()

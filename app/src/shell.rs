@@ -172,6 +172,18 @@ impl Shell {
             cx.quit();
             return false;
         }
+        if matches!(update, Update::Tray(Action::Restart)) {
+            return match crate::relaunch::start_successor() {
+                Ok(()) => {
+                    cx.quit();
+                    false
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "restart: could not start a new copy");
+                    true
+                }
+            };
+        }
         if matches!(update, Update::Tray(Action::Show)) {
             window.activate_window();
             return true;

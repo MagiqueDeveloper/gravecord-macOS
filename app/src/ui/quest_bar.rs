@@ -366,11 +366,12 @@ impl Root {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .children(
-                                reward_img
-                                    .as_ref()
-                                    .map(|im| img(im.clone()).size_full().object_fit(gpui::ObjectFit::Cover)),
-                            )
+                            .children(reward_img.as_ref().map(|im| {
+                                img(im.clone())
+                                    .size_full()
+                                    .rounded(px(6.))
+                                    .object_fit(gpui::ObjectFit::Cover)
+                            }))
                             .when(reward_img.is_none(), |this| {
                                 this.child(icon("home_quests", 20., "--text-brand"))
                             }),

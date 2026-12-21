@@ -18,7 +18,7 @@
 
 use super::hover_popout::Timing;
 use super::tooltip::{Body, Side, Tip};
-use super::{Root, avatar_source, color, icon};
+use super::{Root, avatar_source, color};
 use dc_state::{Id, User};
 use gpui::{AnyElement, Context, FontWeight, IntoElement, SharedString, div, img, prelude::*, px};
 
@@ -108,15 +108,15 @@ impl Root {
             .flex_grow_0()
             .items_center()
             .child(
-                icon("clips_eye", 24., "--primary-300")
+                super::video_pip::dark_icon("clips_eye", 24., "--primary-300")
                     .mr(px(4.))
-                    .hover(|style| style.text_color(color("--white"))),
+                    .hover(|style| style.text_color(super::video_pip::dark("--white"))),
             )
             .child(
                 div()
                     .text_size(px(16.))
                     .line_height(px(16.))
-                    .text_color(color("--white"))
+                    .text_color(super::video_pip::dark("--white"))
                     .child(users.len().to_string()),
             );
         Some(

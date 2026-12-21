@@ -2,5 +2,7 @@
 patches/gpui.patch text eol=lf
 # Bash parses a carriage return after a function brace as part of the token.
 packaging/arch/PKGBUILD text eol=lf
+# sh runs these in the AppImage container, which reads a carriage return as part of each command.
+packaging/appimage/*.sh text eol=lf
 app/assets/models/*.tflite binary
 app/assets/models/LICENSE text eol=lf

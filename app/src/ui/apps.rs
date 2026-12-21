@@ -210,17 +210,62 @@ impl Root {
             .and_then(|key| self.fetched.get(&key))
     }
 
+    pub(super) fn user_command_index_value(&self) -> Option<&Value> {
+        self.fetched.get(super::profile_commands::USER_INDEX_KEY)
+    }
+
+    /// Module 264322 `es(channel)`: only guilds and 1-on-1 bot DMs have a channel/guild command index.
+    fn should_fetch_context_command_index(&self) -> bool {
+        match (self.guild, self.channel) {
+            (Some(_), _) => true,
+            (None, Some(_)) => self.current_dm().is_some_and(|dm| {
+                dm.kind == 1
+                    && dm.recipients.len() == 1
+                    && self
+                        .stores
+                        .users
+                        .get(&dm.recipients[0])
+                        .is_some_and(|user| user.bot)
+            }),
+            _ => false,
+        }
+    }
+
     pub(super) fn command_index_loading(&self) -> bool {
-        let Some(key) = self.command_index_key() else {
-            return false;
+        let inflight = |key: &str| {
+            self.requested.contains(key)
+                && !self.fetched.contains_key(key)
+                && !self.fetch_failures.contains_key(key)
         };
-        self.requested.contains(&key) && !self.fetched.contains_key(&key)
+        let context_loading = self.should_fetch_context_command_index()
+            && self
+                .command_index_key()
+                .is_some_and(|key| inflight(&key));
+        context_loading || inflight(super::profile_commands::USER_INDEX_KEY)
+    }
+
+    /// Fetches `/users/@me/application-command-index` once per session/invalidation (`264322` `et`).
+    pub(super) fn request_user_command_index(&mut self) {
+        let key = super::profile_commands::USER_INDEX_KEY;
+        self.retry_failed_fetch(key);
+        if !self.requested.insert(key.to_owned()) {
+            return;
+        }
+        let _ = self.requests.send(Request::Fetch {
+            key: key.to_owned(),
+            route: "/users/@me/application-command-index".to_owned(),
+        });
     }
 
     pub(super) fn request_command_index(&mut self) {
+        self.request_user_command_index();
+        if !self.should_fetch_context_command_index() {
+            return;
+        }
         let Some(key) = self.command_index_key() else {
             return;
         };
+        self.retry_failed_fetch(&key);
         if !self.requested.insert(key.clone()) {
             return;
         }
@@ -232,8 +277,27 @@ impl Root {
         let _ = self.requests.send(Request::Fetch { key, route });
     }
 
+    /// Drops the cached user-installed command index (`264322` `USER_APPLICATION_UPDATE` / `_REMOVE`).
+    pub(super) fn invalidate_user_command_index(&mut self) {
+        let key = super::profile_commands::USER_INDEX_KEY;
+        self.requested.remove(key);
+        self.fetched.remove(key);
+        self.fetch_failures.remove(key);
+    }
+
+    /// Drops all cached command indexes (`264322` `CONNECTION_OPEN`).
+    pub(super) fn invalidate_all_command_indexes(&mut self) {
+        self.requested
+            .retain(|key| !key.starts_with("command-index:"));
+        self.fetched
+            .retain(|key, _| !key.starts_with("command-index:"));
+        self.fetch_failures
+            .retain(|key, _| !key.starts_with("command-index:"));
+    }
+
     /// Drops cached command indexes so the next `/` or launcher view reloads them (`264322`
-    /// `APPLICATION_COMMAND_EXECUTE_BAD_VERSION` and `GUILD_APPLICATION_COMMAND_INDEX_UPDATE`).
+    /// `APPLICATION_COMMAND_EXECUTE_BAD_VERSION`, `GUILD_APPLICATION_COMMAND_INDEX_UPDATE`,
+    /// `GUILD_DELETE` and `CHANNEL_DELETE`).
     pub(super) fn invalidate_command_index(
         &mut self,
         guild: Option<Id>,
@@ -246,22 +310,50 @@ impl Root {
             (None, None) => None,
         };
         if let Some(key) = context_key {
+            let bot_dms: Vec<String> = if guild.is_some() {
+                self.fetched
+                    .get(&key)
+                    .and_then(|index| index["applications"].as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|app| {
+                        app["bot_id"]
+                            .as_str()
+                            .or_else(|| app["bot"]["id"].as_str())
+                            .and_then(|id| id.parse::<Id>().ok())
+                    })
+                    .filter_map(|bot_id| {
+                        self.stores
+                            .private_channels
+                            .iter()
+                            .find(|dm| dm.kind == 1 && dm.recipients == [bot_id])
+                            .map(|dm| format!("command-index:channel:{}", dm.id))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             self.requested.remove(&key);
             self.fetched.remove(&key);
+            self.fetch_failures.remove(&key);
+            for dm_key in bot_dms {
+                self.requested.remove(&dm_key);
+                self.fetched.remove(&dm_key);
+                self.fetch_failures.remove(&dm_key);
+            }
         }
         if let Some(app_id) = app_id {
             let app_key = format!("{}{app_id}", super::launcher_home::APP_INDEX_PREFIX);
             self.requested.remove(&app_key);
             self.fetched.remove(&app_key);
+            self.fetch_failures.remove(&app_key);
             let user_has_app = self
                 .fetched
                 .get(super::profile_commands::USER_INDEX_KEY)
                 .and_then(|index| index["applications"].as_array())
                 .is_some_and(|apps| apps.iter().any(|app| app["id"].as_str() == Some(app_id)));
             if user_has_app {
-                self.requested
-                    .remove(super::profile_commands::USER_INDEX_KEY);
-                self.fetched.remove(super::profile_commands::USER_INDEX_KEY);
+                self.invalidate_user_command_index();
             }
         }
     }
@@ -391,29 +483,16 @@ impl Root {
     }
 
     fn commands_of_type(&self, kind: u64) -> Vec<(Value, Option<Value>)> {
-        let Some(index) = self
-            .command_index_key()
-            .and_then(|key| self.fetched.get(&key))
-        else {
-            return Vec::new();
-        };
-        let applications = index["applications"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        index["application_commands"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|command| command["type"].as_u64() == Some(kind))
-            .map(|command| {
-                let application = applications
-                    .iter()
-                    .find(|application| application["id"] == command["application_id"])
-                    .cloned();
-                (command.clone(), application)
-            })
-            .collect()
+        let place = self.command_place();
+        super::profile_commands::merged_index_commands(
+            self.user_command_index_value(),
+            self.command_index_value(),
+            &place,
+            kind,
+        )
+        .into_iter()
+        .map(|(command, application)| (command, Some(application)))
+        .collect()
     }
 
     fn app_icon_element(&self, app_id: &str, app_icon: Option<&str>) -> Option<AnyElement> {

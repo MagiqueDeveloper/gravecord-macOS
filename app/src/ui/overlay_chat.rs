@@ -121,6 +121,17 @@ impl Root {
 
     /// `D$` with a channel target: the chat opens in the overlay (and in the app, whose rows and composer it draws).
     pub(super) fn overlay_chat_select(&mut self, channel: Id, cx: &mut Context<Self>) {
+        self.overlay_chat_select_at(channel, None, cx);
+    }
+
+    /// `D$` with a channel target and its `messageId`: a channel whose messages are not loaded yet loads the page
+    /// around the message (`fetchMessages({messageId})` in `D` of module 171076); a loaded one opens as it is.
+    pub(super) fn overlay_chat_select_at(
+        &mut self,
+        channel: Id,
+        message: Option<Id>,
+        cx: &mut Context<Self>,
+    ) {
         let info = self.overlay_channel_info(channel);
         let voice = self.call.as_ref().map(|call| call.channel);
         self.overlay
@@ -134,8 +145,16 @@ impl Root {
             layout.set_enabled(layout::TEXT_CHAT, true, &mut super::overlay::new_widget_id);
             true
         });
+        let around = message.filter(|_| !self.stores.messages.contains_key(&channel));
+        if let Some(message) = around {
+            self.jump.route = Some((channel, message));
+        }
         if self.channel != Some(channel) {
             self.open_notification_channel(channel, cx);
+        }
+        self.jump.route = None;
+        if let Some(message) = around {
+            self.jump_to_message_id(channel, message, false, None);
         }
     }
 
@@ -545,7 +564,9 @@ impl Root {
                     .flex_col()
                     .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(div().flex_1().min_h(px(0.)).children(rows))
-                    .when(current, |this| this.child(self.composer_bar(cx))),
+                    .when(current, |this| {
+                        this.child(self.composer_bar_in(true, cx))
+                    }),
             )
             .into_any_element()
     }

@@ -1047,6 +1047,7 @@ impl Root {
                                                         .top_0()
                                                         .left_0()
                                                         .size_full()
+                                                        .rounded(px(4.))
                                                         .object_fit(gpui::ObjectFit::Cover),
                                                 )
                                                 .child(

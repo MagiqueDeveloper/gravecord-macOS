@@ -141,6 +141,36 @@ pub fn parse_google_metadata(bytes: &[u8]) -> Result<Vec<GoogleFontEntry>, Strin
 }
 
 pub fn extract_font_urls(css: &str) -> Vec<String> {
+    // Parse via `dc_themes` first so Basic Latin subsets precede non-Latin subsets
+    // (`latin-ext`, `cyrillic`, etc.) and upright weights come before italic.
+    let parsed = dc_themes::compile_stylesheets(&[css], dc_tokens::Theme::Darker);
+    if !parsed.font_faces.is_empty() {
+        let mut faces = parsed.font_faces;
+        faces.sort_by_key(|f| {
+            (
+                !f.covers_basic_latin,
+                f.italic,
+                f.weight.abs_diff(400),
+                f.weight,
+            )
+        });
+        let mut urls = Vec::new();
+        for face in faces {
+            let clean = face.url.trim();
+            if (clean.starts_with("https://") || clean.starts_with("http://"))
+                && (clean.ends_with(".woff2")
+                    || clean.ends_with(".ttf")
+                    || clean.ends_with(".otf")
+                    || clean.ends_with(".woff"))
+                && !urls.iter().any(|u| u == clean)
+            {
+                urls.push(clean.to_owned());
+            }
+        }
+        if !urls.is_empty() {
+            return urls;
+        }
+    }
     let mut urls = Vec::new();
     let mut rest = css;
     while let Some((_, after)) = rest.split_once("url(") {
@@ -163,13 +193,7 @@ pub fn extract_font_urls(css: &str) -> Vec<String> {
 }
 
 pub fn decode_font_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
-    if bytes.starts_with(b"wOF2") {
-        wuff::decompress_woff2(bytes).ok()
-    } else if bytes.len() >= 12 {
-        Some(bytes.to_vec())
-    } else {
-        None
-    }
+    crate::themes::decode_font_bytes(bytes)
 }
 
 pub fn save_cached_metadata(entries: &[GoogleFontEntry]) {
@@ -312,6 +336,41 @@ mod tests {
             vec![
                 "https://fonts.gstatic.com/s/inter/v18/a.woff2",
                 "https://fonts.gstatic.com/s/inter/v18/b.woff2",
+            ]
+        );
+    }
+
+    #[test]
+    fn extracts_latin_subset_over_latin_ext_and_orders_upright_first() {
+        let css = r#"
+@font-face {
+  font-family: 'Demo Mono';
+  font-style: italic;
+  font-weight: 400;
+  src: url(https://fonts.gstatic.com/s/demo/italic.woff2) format('woff2');
+  unicode-range: U+0000-00FF;
+}
+@font-face {
+  font-family: 'Demo Mono';
+  font-style: normal;
+  font-weight: 400;
+  src: url(https://fonts.gstatic.com/s/demo/latin-ext.woff2) format('woff2');
+  unicode-range: U+0100-02BA;
+}
+@font-face {
+  font-family: 'Demo Mono';
+  font-style: normal;
+  font-weight: 400;
+  src: url(https://fonts.gstatic.com/s/demo/latin.woff2) format('woff2');
+  unicode-range: U+0000-00FF;
+}
+"#;
+        assert_eq!(
+            extract_font_urls(css),
+            vec![
+                "https://fonts.gstatic.com/s/demo/latin.woff2",
+                "https://fonts.gstatic.com/s/demo/italic.woff2",
+                "https://fonts.gstatic.com/s/demo/latin-ext.woff2",
             ]
         );
     }

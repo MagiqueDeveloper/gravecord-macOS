@@ -329,14 +329,13 @@ impl Root {
                         #[cfg(target_os = "linux")]
                         _pick: None,
                         name: "Simulated Screen".to_owned(),
-                        info: dc_media::screen::Source {
-                            id: dc_media::screen::SourceId::Display(1),
-                            name: "Simulated Screen".to_owned(),
+                        source: super::voice_video::StartedSource::Screen(
+                            dc_media::screen::SourceId::Display(1),
                             width,
                             height,
-                            refresh_hz: fps,
-                            icon: None,
-                        },
+                            fps,
+                            "Simulated Screen".to_owned(),
+                        ),
                         quality: (resolution, fps),
                         icon: None,
                     },

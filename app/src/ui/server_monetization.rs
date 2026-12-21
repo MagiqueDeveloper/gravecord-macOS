@@ -425,6 +425,7 @@ impl Root {
         Some(
             div()
                 .id("monetization-backdrop")
+                .occlude()
                 .track_focus(&modal.focus)
                 .absolute()
                 .inset_0()
@@ -436,6 +437,7 @@ impl Root {
                 .child(
                     div()
                         .id("monetization-modal")
+                        .occlude()
                         .w(px(540.))
                         .max_h(px(640.))
                         .rounded(px(12.))

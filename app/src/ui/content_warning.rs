@@ -191,7 +191,7 @@ impl Root {
     /// Confirms and sends the held message from module `926262` ("Send Now" / `Enter`).
     pub(super) fn confirm_content_warning(&mut self, cx: &mut Context<Self>) {
         if let Some(popout) = self.content_warning.take() {
-            self.composer.update(cx, |editor, _| editor.set_text(""));
+            self.composer.update(cx, |editor, _| editor.clear_sent());
             self.send_bypass_warning(popout.pending_content);
             cx.notify();
         }

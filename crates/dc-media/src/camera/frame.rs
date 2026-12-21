@@ -5,10 +5,51 @@
 //! RGBA frame size without unsafe code.
 
 use super::format::{MAX_DIMENSION, MAX_PIXELS, PixelFormat, valid_dimensions};
+use crate::screen::{MAX_HEIGHT, MAX_WIDTH};
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::bytestream::ZCursor;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
+
+/// How a captured camera frame is sized into its target bounding box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FrameSizing {
+    /// Call camera: fit into exact `target_w x target_h`, letterboxing or pillarboxing where aspects differ.
+    Letterbox,
+    /// Go Live capture device: keep the source's aspect ratio inside `target_w x target_h`, never upscale,
+    /// and round down to even dimensions (`screen::output_size` rules) with no baked-in black bars.
+    FitNative,
+}
+
+/// Computes the output size for a `src_w x src_h` source fitted inside `max_w x max_h` without upscaling or
+/// altering aspect ratio, clamped to 4K (`MAX_WIDTH` x `MAX_HEIGHT`) and rounded down to even dimensions.
+pub(crate) fn fit_box(
+    src_w: usize,
+    src_h: usize,
+    max_w: usize,
+    max_h: usize,
+) -> Option<(usize, usize)> {
+    if src_w < 2 || src_h < 2 || max_w < 2 || max_h < 2 {
+        return None;
+    }
+    let box_w = max_w.min(MAX_WIDTH as usize);
+    let box_h = max_h.min(MAX_HEIGHT as usize);
+    let (w, h) = if src_w <= box_w && src_h <= box_h {
+        (src_w, src_h)
+    } else {
+        let (sw, sh) = (src_w as u64, src_h as u64);
+        let (bw, bh) = (box_w as u64, box_h as u64);
+        if sw.checked_mul(bh)? > bw.checked_mul(sh)? {
+            let scaled_h = (sh.checked_mul(bw)? + sw / 2) / sw;
+            (box_w, usize::try_from(scaled_h).ok()?)
+        } else {
+            let scaled_w = (sw.checked_mul(bh)? + sh / 2) / sh;
+            (usize::try_from(scaled_w).ok()?, box_h)
+        }
+    };
+    let (w, h) = (w & !1, h & !1);
+    (w >= 2 && h >= 2).then_some((w, h))
+}
 
 /// Hard upper bound on a single captured sample buffer (8K RGB32 plus row padding headroom).
 pub(crate) const MAX_SAMPLE_BYTES: usize = MAX_PIXELS * 4 + 4096 * 64;
@@ -107,6 +148,7 @@ impl CaptureFormat {
 /// Converts and aspect-preserving scales one captured frame into a tightly packed `out_w x out_h` RGBA buffer.
 ///
 /// `first` is the byte offset of the top row inside `bytes` (non-zero for bottom-up RGB or offset 2D surfaces).
+#[cfg(test)]
 pub(crate) fn convert_to_rgba(
     bytes: &[u8],
     first: usize,
@@ -114,7 +156,21 @@ pub(crate) fn convert_to_rgba(
     out_w: usize,
     out_h: usize,
 ) -> std::result::Result<Vec<u8>, &'static str> {
-    if !valid_dimensions(out_w, out_h) {
+    convert_to_rgba_sized(bytes, first, format, out_w, out_h, FrameSizing::Letterbox)
+        .map(|(_, _, rgba)| rgba)
+}
+
+/// Converts one captured frame into tightly packed RGBA, either letterboxing into exact `target_w x target_h`
+/// (`FrameSizing::Letterbox`) or keeping the source aspect ratio without upscaling (`FrameSizing::FitNative`).
+pub(crate) fn convert_to_rgba_sized(
+    bytes: &[u8],
+    first: usize,
+    format: CaptureFormat,
+    target_w: usize,
+    target_h: usize,
+    sizing: FrameSizing,
+) -> std::result::Result<(usize, usize, Vec<u8>), &'static str> {
+    if !valid_dimensions(target_w, target_h) {
         return Err("Camera output dimensions are out of bounds");
     }
     if !valid_dimensions(format.width, format.height) {
@@ -123,15 +179,24 @@ pub(crate) fn convert_to_rgba(
     if bytes.is_empty() || bytes.len() > MAX_SAMPLE_BYTES {
         return Err("Camera sample buffer is empty or exceeds the byte budget");
     }
-    match format.pixel {
-        PixelFormat::Rgb32 => convert_rgb32(bytes, first, format, out_w, out_h),
-        PixelFormat::Rgb24 => convert_rgb24(bytes, first, format, out_w, out_h),
-        PixelFormat::Nv12 => convert_nv12(bytes, first, format, out_w, out_h),
-        PixelFormat::Yuy2 => convert_yuy2(bytes, first, format, out_w, out_h),
-        PixelFormat::I420 => convert_i420(bytes, first, format, out_w, out_h),
-        PixelFormat::Mjpeg => convert_mjpeg(bytes, out_w, out_h),
-        PixelFormat::Other => Err("Camera pixel format is not supported"),
+    if format.pixel == PixelFormat::Mjpeg {
+        return convert_mjpeg(bytes, target_w, target_h, sizing);
     }
+    let (out_w, out_h) = match sizing {
+        FrameSizing::Letterbox => (target_w, target_h),
+        FrameSizing::FitNative => fit_box(format.width, format.height, target_w, target_h)
+            .ok_or("Camera output dimensions are out of bounds")?,
+    };
+    let rgba = match format.pixel {
+        PixelFormat::Rgb32 => convert_rgb32(bytes, first, format, out_w, out_h, sizing)?,
+        PixelFormat::Rgb24 => convert_rgb24(bytes, first, format, out_w, out_h, sizing)?,
+        PixelFormat::Nv12 => convert_nv12(bytes, first, format, out_w, out_h, sizing)?,
+        PixelFormat::Yuy2 => convert_yuy2(bytes, first, format, out_w, out_h, sizing)?,
+        PixelFormat::I420 => convert_i420(bytes, first, format, out_w, out_h, sizing)?,
+        PixelFormat::Mjpeg => unreachable!(),
+        PixelFormat::Other => return Err("Camera pixel format is not supported"),
+    };
+    Ok((out_w, out_h, rgba))
 }
 
 fn validate_strided_plane(
@@ -161,26 +226,31 @@ fn validate_strided_plane(
     Ok(())
 }
 
-/// Aspect-preserving scaling of a `src_w x src_h` source into `out_w x out_h` RGBA, letterboxing or pillarboxing with
-/// opaque black where aspect ratios differ.
-fn letterbox_rgba(
+/// Scales a `src_w x src_h` source into `out_w x out_h` RGBA: either letterboxing/pillarboxing with opaque black
+/// (`FrameSizing::Letterbox`) or filling the aspect-matched `out_w x out_h` directly (`FrameSizing::FitNative`).
+fn sample_rgba(
     src_w: usize,
     src_h: usize,
     out_w: usize,
     out_h: usize,
+    sizing: FrameSizing,
     mut pixel: impl FnMut(usize, usize) -> [u8; 3],
 ) -> Vec<u8> {
     let mut rgba = vec![0u8; out_w * out_h * 4];
-    for px in rgba.chunks_exact_mut(4) {
-        px[3] = 255;
-    }
-    let (draw_w, draw_h) = if src_w.saturating_mul(out_h) > src_h.saturating_mul(out_w) {
-        (out_w, (src_h.saturating_mul(out_w) / src_w).max(1))
-    } else {
-        ((src_w.saturating_mul(out_h) / src_h).max(1), out_h)
+    let (draw_w, draw_h, left, top) = match sizing {
+        FrameSizing::FitNative => (out_w, out_h, 0, 0),
+        FrameSizing::Letterbox => {
+            for px in rgba.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+            let (dw, dh) = if src_w.saturating_mul(out_h) > src_h.saturating_mul(out_w) {
+                (out_w, (src_h.saturating_mul(out_w) / src_w).max(1))
+            } else {
+                ((src_w.saturating_mul(out_h) / src_h).max(1), out_h)
+            };
+            (dw, dh, (out_w - dw) / 2, (out_h - dh) / 2)
+        }
     };
-    let left = (out_w - draw_w) / 2;
-    let top = (out_h - draw_h) / 2;
     let x_map: Vec<usize> = (0..draw_w).map(|x| x * src_w / draw_w).collect();
     for y in 0..draw_h {
         let sy = y * src_h / draw_h;
@@ -191,9 +261,24 @@ fn letterbox_rgba(
             dest[0] = rgb[0];
             dest[1] = rgb[1];
             dest[2] = rgb[2];
+            dest[3] = 255;
         }
     }
     rgba
+}
+
+/// Scales an already-decoded RGBA frame to `out_w x out_h` without letterboxing.
+pub(crate) fn scale_rgba(
+    rgba: &[u8],
+    src_w: usize,
+    src_h: usize,
+    out_w: usize,
+    out_h: usize,
+) -> Vec<u8> {
+    sample_rgba(src_w, src_h, out_w, out_h, FrameSizing::FitNative, |sx, sy| {
+        let at = (sy * src_w + sx) * 4;
+        [rgba[at], rgba[at + 1], rgba[at + 2]]
+    })
 }
 
 fn convert_rgb32(
@@ -202,6 +287,7 @@ fn convert_rgb32(
     format: CaptureFormat,
     out_w: usize,
     out_h: usize,
+    sizing: FrameSizing,
 ) -> std::result::Result<Vec<u8>, &'static str> {
     let stride = format
         .effective_stride()
@@ -226,11 +312,12 @@ fn convert_rgb32(
         return Ok(rgba);
     }
     let stride_isize = stride as isize;
-    Ok(letterbox_rgba(
+    Ok(sample_rgba(
         format.width,
         format.height,
         out_w,
         out_h,
+        sizing,
         |sx, sy| {
             let row = (first as isize + stride_isize * sy as isize) as usize;
             let at = row + sx * 4;
@@ -245,6 +332,7 @@ fn convert_rgb24(
     format: CaptureFormat,
     out_w: usize,
     out_h: usize,
+    sizing: FrameSizing,
 ) -> std::result::Result<Vec<u8>, &'static str> {
     let stride = format
         .effective_stride()
@@ -254,11 +342,12 @@ fn convert_rgb24(
         .ok_or("Camera RGB24 row size overflows")?;
     validate_strided_plane(bytes, first, stride, row_bytes, format.height)?;
     let stride_isize = stride as isize;
-    Ok(letterbox_rgba(
+    Ok(sample_rgba(
         format.width,
         format.height,
         out_w,
         out_h,
+        sizing,
         |sx, sy| {
             let row = (first as isize + stride_isize * sy as isize) as usize;
             let at = row + sx * 3;
@@ -299,6 +388,7 @@ fn convert_nv12(
     format: CaptureFormat,
     out_w: usize,
     out_h: usize,
+    sizing: FrameSizing,
 ) -> std::result::Result<Vec<u8>, &'static str> {
     let stride = format
         .effective_stride()
@@ -329,7 +419,7 @@ fn convert_nv12(
     }
     let hd = h >= 720;
     let max_uv_pair = uv_row_bytes.saturating_sub(2);
-    Ok(letterbox_rgba(w, h, out_w, out_h, |sx, sy| {
+    Ok(sample_rgba(w, h, out_w, out_h, sizing, |sx, sy| {
         let y = bytes[first + sy * pitch + sx];
         if uv_row_bytes < 2 {
             return yuv_rgb(y, 128, 128, hd);
@@ -345,6 +435,7 @@ fn convert_i420(
     format: CaptureFormat,
     out_w: usize,
     out_h: usize,
+    sizing: FrameSizing,
 ) -> std::result::Result<Vec<u8>, &'static str> {
     let stride = format
         .effective_stride()
@@ -381,7 +472,7 @@ fn convert_i420(
         return Err("Camera I420 frame does not fit its sample buffer");
     }
     let hd = h >= 720;
-    Ok(letterbox_rgba(w, h, out_w, out_h, |sx, sy| {
+    Ok(sample_rgba(w, h, out_w, out_h, sizing, |sx, sy| {
         let y = bytes[first + sy * pitch + sx];
         let uv_idx = (sy / 2) * uv_pitch + (sx / 2);
         yuv_rgb(y, bytes[u_base + uv_idx], bytes[v_base + uv_idx], hd)
@@ -394,6 +485,7 @@ fn convert_yuy2(
     format: CaptureFormat,
     out_w: usize,
     out_h: usize,
+    sizing: FrameSizing,
 ) -> std::result::Result<Vec<u8>, &'static str> {
     let stride = format
         .effective_stride()
@@ -417,7 +509,7 @@ fn convert_yuy2(
     }
     let hd = h >= 720;
     let max_quad = min_row.saturating_sub(4);
-    Ok(letterbox_rgba(w, h, out_w, out_h, |sx, sy| {
+    Ok(sample_rgba(w, h, out_w, out_h, sizing, |sx, sy| {
         let row = first + sy * pitch;
         let y = bytes[row + sx * 2];
         if min_row < 4 {
@@ -449,9 +541,10 @@ fn decode_jpeg_rgba(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
 
 fn convert_mjpeg(
     bytes: &[u8],
-    out_w: usize,
-    out_h: usize,
-) -> std::result::Result<Vec<u8>, &'static str> {
+    target_w: usize,
+    target_h: usize,
+    sizing: FrameSizing,
+) -> std::result::Result<(usize, usize, Vec<u8>), &'static str> {
     let decoded = decode_jpeg_rgba(bytes).or_else(|| {
         // UVC webcams frequently omit both the DHT segment and the AVI1 APP0 header; retry with AVI1 so the decoder
         // fills the standard Annex K Huffman tables.
@@ -465,16 +558,23 @@ fn convert_mjpeg(
         decode_jpeg_rgba(&patched)
     });
     let (w, h, mut rgba) = decoded.ok_or("Camera MJPEG frame could not be decoded")?;
+    let (out_w, out_h) = match sizing {
+        FrameSizing::Letterbox => (target_w, target_h),
+        FrameSizing::FitNative => {
+            fit_box(w, h, target_w, target_h).ok_or("Camera output dimensions are out of bounds")?
+        }
+    };
     if w == out_w && h == out_h {
         for pixel in rgba.chunks_exact_mut(4) {
             pixel[3] = 255;
         }
-        return Ok(rgba);
+        return Ok((out_w, out_h, rgba));
     }
-    Ok(letterbox_rgba(w, h, out_w, out_h, |sx, sy| {
+    let scaled = sample_rgba(w, h, out_w, out_h, sizing, |sx, sy| {
         let at = (sy * w + sx) * 4;
         [rgba[at], rgba[at + 1], rgba[at + 2]]
-    }))
+    });
+    Ok((out_w, out_h, scaled))
 }
 
 #[cfg(test)]
@@ -634,6 +734,53 @@ mod tests {
         assert!(mjpeg_no_dht.len() < jpeg.len());
         let rgba_no_dht = convert_to_rgba(&mjpeg_no_dht, 0, format, 64, 64).unwrap();
         assert_eq!(rgba_no_dht, rgba);
+    }
+
+    #[test]
+    fn fit_native_keeps_aspect_never_upscales_and_omits_black_bars() {
+        // 4:3 webcam at 720p: small native mode stays 640x480; larger 4:3 scales to 960x720.
+        assert_eq!(fit_box(640, 480, 1280, 720), Some((640, 480)));
+        assert_eq!(fit_box(1600, 1200, 1280, 720), Some((960, 720)));
+        // 16:9 webcam at 480p box (640x480) fits to 640x360 without letterboxing.
+        assert_eq!(fit_box(1280, 720, 640, 480), Some((640, 360)));
+        assert_eq!(fit_box(1920, 1080, 640, 480), Some((640, 360)));
+        // 720p-only device at 1080p never upscales.
+        assert_eq!(fit_box(1280, 720, 1920, 1080), Some((1280, 720)));
+        // 16:9 native 1080p at 1080p stays 1920x1080; at 720p scales to 1280x720.
+        assert_eq!(fit_box(1920, 1080, 1920, 1080), Some((1920, 1080)));
+        assert_eq!(fit_box(1920, 1080, 1280, 720), Some((1280, 720)));
+        // Odd source rounds down to even.
+        assert_eq!(fit_box(641, 481, 1280, 720), Some((640, 480)));
+
+        // 4:3 white RGB24 into 1280x720 FitNative keeps 640x480 with every pixel white (no black pillars).
+        let rgb24_4x3 = CaptureFormat {
+            pixel: PixelFormat::Rgb24,
+            width: 640,
+            height: 480,
+            stride: 640 * 3,
+        };
+        let white_bgr = vec![255u8; 640 * 480 * 3];
+        let (w, h, out) =
+            convert_to_rgba_sized(&white_bgr, 0, rgb24_4x3, 1280, 720, FrameSizing::FitNative)
+                .unwrap();
+        assert_eq!((w, h), (640, 480));
+        assert_eq!(out.len(), 640 * 480 * 4);
+        assert!(out.chunks_exact(4).all(|px| px == [255, 255, 255, 255]));
+
+        // 16:9 white RGB24 at 480p box (640x480) produces 640x360 with no black letterbox bars.
+        let rgb24_16x9 = CaptureFormat {
+            pixel: PixelFormat::Rgb24,
+            width: 1280,
+            height: 720,
+            stride: 1280 * 3,
+        };
+        let white_hd = vec![255u8; 1280 * 720 * 3];
+        let (w, h, out) =
+            convert_to_rgba_sized(&white_hd, 0, rgb24_16x9, 640, 480, FrameSizing::FitNative)
+                .unwrap();
+        assert_eq!((w, h), (640, 360));
+        assert_eq!(out.len(), 640 * 360 * 4);
+        assert!(out.chunks_exact(4).all(|px| px == [255, 255, 255, 255]));
     }
 
     #[test]

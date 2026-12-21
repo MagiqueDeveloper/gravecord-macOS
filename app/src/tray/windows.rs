@@ -345,7 +345,7 @@ impl Native {
             if action == Action::VoiceSettings {
                 self.show();
             }
-            if action == Action::Quit {
+            if matches!(action, Action::Quit | Action::Restart) {
                 self.exiting.set(true);
             }
             let _ = self.sender.send(Update::Tray(action));

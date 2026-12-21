@@ -390,28 +390,37 @@ fn scheme_light(scheme: u32) -> Option<bool> {
     }
 }
 
+/// Read with the registry API: a `reg query` process every 3 s cost a process start each time, and some outlived us.
 #[cfg(windows)]
 fn read_apps_use_light_theme() -> Option<bool> {
-    use std::os::windows::process::CommandExt;
-    let output = std::process::Command::new("reg")
-        .args([
-            "query",
-            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
-            "/v",
-            "AppsUseLightTheme",
-        ])
-        .creation_flags(0x0800_0000)
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    let value = text.split_whitespace().last()?;
-    Some(value != "0x0")
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    use windows::core::w;
+    let mut value = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut value).cast()),
+            Some(&raw mut size),
+        )
+    }
+    .is_ok()
+    .then_some(value != 0)
 }
 
 impl Root {
     /// A setting took its new value: what has to happen right away besides the pages reading it.
     pub(in crate::ui) fn setting_applied(&mut self, key: &'static str) {
         self.theme_switch_changed(key);
+        if key == "appearance_ui_density" {
+            super::super::set_ui_density(self.ui_density());
+            self.sidebar_window.set(Default::default());
+            self.member_window.seen = None;
+        }
         if key == "clips_allow_voice_recording_setting" {
             self.clips.engine.ui.menu.allow_voice_in_others_clips =
                 self.pref_on("clips_allow_voice_recording_setting", true);

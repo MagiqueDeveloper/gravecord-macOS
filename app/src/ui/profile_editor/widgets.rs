@@ -476,11 +476,10 @@ pub(in crate::ui) fn widget_data_title(data: &WidgetData) -> gpui::SharedString 
             }
         }
         WidgetData::ClipsGallery { .. } => dc_intl::t!("zY8Ghg").into(),
-        WidgetData::Application { application_id } => FEATURED
-            .iter()
-            .find(|app| app.id == application_id)
-            .map(|app| app.name.to_owned())
-            .unwrap_or_else(|| application_id.clone())
+        // The name comes from the application record (`Root::app_widget_header`); only a featured app's is known here.
+        WidgetData::Application { application_id } => featured_app(application_id)
+            .map(|(name, _)| name)
+            .unwrap_or_default()
             .into(),
     }
 }
@@ -574,6 +573,7 @@ fn cover(image: Option<std::sync::Arc<gpui::Image>>) -> Div {
             img(image)
                 .w(px(56.))
                 .h(px(74.66))
+                .rounded(px(8.))
                 .object_fit(gpui::ObjectFit::Cover)
         }))
 }
@@ -1034,10 +1034,12 @@ impl Root {
                             .rounded(px(8.))
                             .overflow_hidden()
                             .bg(palette.token("--background-mod-subtle"))
-                            .children(
-                                self.widget_image(&format!("{CDN}{url}"))
-                                    .map(|image| img(image).size(px(art_width - 32.)).opacity(0.2)),
-                            ),
+                            .children(self.widget_image(&format!("{CDN}{url}")).map(|image| {
+                                img(image)
+                                    .size(px(art_width - 32.))
+                                    .rounded(px(8.))
+                                    .opacity(0.2)
+                            })),
                     ),
                     Art::Skeleton => div().w(px(art_width)).p(px(16.)).child(skeleton(
                         art_width - 32.,
@@ -1138,7 +1140,7 @@ impl Root {
                     .overflow_hidden()
                     .children(
                         self.widget_image(&format!("{CDN}{path}"))
-                            .map(|image| img(image).size(px(16.))),
+                            .map(|image| img(image).size(px(16.)).rounded(px(2.))),
                     )
             }))
             .child(
@@ -1224,19 +1226,39 @@ impl Root {
         };
         let can_add_game = max_games_for_data(&widget.data)
             .is_some_and(|max| widget.data.games().is_some_and(|games| games.len() < max));
-        let app_icon_el = match &widget.data {
-            WidgetData::Application { application_id } => FEATURED
-                .iter()
-                .find(|app| app.id == application_id)
-                .and_then(|app| self.widget_image(&format!("{CDN}{}", app.icon)))
-                .map(|image| {
-                    div()
-                        .size(px(20.))
-                        .rounded(px(4.))
-                        .overflow_hidden()
-                        .child(img(image).size(px(20.)))
-                }),
+        // An application widget is named by its application record, the skeleton bar until it arrives.
+        let app_header = match &widget.data {
+            WidgetData::Application { application_id } => {
+                self.request_app_widget_record(application_id);
+                Some(self.app_widget_header(application_id))
+            }
             _ => None,
+        };
+        let app_icon_el = app_header
+            .as_ref()
+            .and_then(|header| header.icon_url.as_deref())
+            .and_then(|url| self.widget_image(url))
+            .map(|image| {
+                div()
+                    .size(px(20.))
+                    .rounded(px(4.))
+                    .overflow_hidden()
+                    .child(img(image).size(px(20.)).rounded(px(4.)))
+            });
+        let title_el = match app_header.map(|header| header.name) {
+            Some(None) => crate::ui::app_widget::text_placeholder(
+                15. * crate::ui::app_widget::ch_per_px(cx.text_system()) * 15.,
+                20.,
+                palette,
+            )
+            .into_any_element(),
+            named => div()
+                .text_size(px(15.))
+                .line_height(px(20.))
+                .font_weight(FontWeight(600.))
+                .text_color(palette.token("--text-strong"))
+                .child(named.flatten().map_or(title, gpui::SharedString::from))
+                .into_any_element(),
         };
         let header = div()
             .flex()
@@ -1256,14 +1278,7 @@ impl Root {
                             .items_center()
                             .gap(px(6.))
                             .children(app_icon_el)
-                            .child(
-                                div()
-                                    .text_size(px(15.))
-                                    .line_height(px(20.))
-                                    .font_weight(FontWeight(600.))
-                                    .text_color(palette.token("--text-strong"))
-                                    .child(title),
-                            ),
+                            .child(title_el),
                     )
                     .children(subtitle.map(|sub| {
                         div()
@@ -1441,6 +1456,7 @@ impl Root {
                                             img(image)
                                                 .w(px(64.))
                                                 .h(px(85.))
+                                                .rounded(px(8.))
                                                 .object_fit(gpui::ObjectFit::Cover)
                                         })),
                                 )
@@ -1645,6 +1661,7 @@ impl Root {
                                             img(image)
                                                 .w(px(72.))
                                                 .h(px(96.))
+                                                .rounded(px(8.))
                                                 .object_fit(gpui::ObjectFit::Cover)
                                         }))
                                         .child(
@@ -1722,7 +1739,12 @@ impl Root {
                             .size(px(56.))
                             .rounded(px(8.))
                             .overflow_hidden()
-                            .child(img(image).size(px(56.)).object_fit(gpui::ObjectFit::Cover))
+                            .child(
+                                img(image)
+                                    .size(px(56.))
+                                    .rounded(px(8.))
+                                    .object_fit(gpui::ObjectFit::Cover),
+                            )
                     }))
                     .into_any_element()
             }
@@ -1954,7 +1976,10 @@ impl Root {
                             .cursor_pointer()
                             .children(cover_img.map(|image| {
                                 div().size(px(22.)).rounded(px(4.)).overflow_hidden().child(
-                                    img(image).size(px(22.)).object_fit(gpui::ObjectFit::Cover),
+                                    img(image)
+                                        .size(px(22.))
+                                        .rounded(px(4.))
+                                        .object_fit(gpui::ObjectFit::Cover),
                                 )
                             }))
                             .child(icon("plus_small", 14., "--text-strong"))
@@ -2419,7 +2444,7 @@ impl Root {
                                                     .size(px(20.))
                                                     .rounded(px(4.))
                                                     .overflow_hidden()
-                                                    .child(img(image).size(px(20.)))
+                                                    .child(img(image).size(px(20.)).rounded(px(4.)))
                                             }))
                                             .child(text(
                                                 gpui::SharedString::from(name),
@@ -2718,6 +2743,7 @@ impl Root {
         Some(
             div()
                 .id("profile-editor-widget-modal-backdrop")
+                .occlude()
                 .absolute()
                 .inset_0()
                 .bg(color("--background-scrim"))
@@ -2789,7 +2815,10 @@ impl Root {
                             .items_center()
                             .justify_center()
                             .children(icon_img.map(|image| {
-                                img(image).size(px(24.)).object_fit(gpui::ObjectFit::Cover)
+                                img(image)
+                                    .size(px(24.))
+                                    .rounded(px(4.))
+                                    .object_fit(gpui::ObjectFit::Cover)
                             })),
                     )
                     .child(
@@ -2881,6 +2910,7 @@ impl Root {
         Some(
             div()
                 .id("profile-editor-game-picker-away")
+                .occlude()
                 .absolute()
                 .inset_0()
                 .bg(color("--background-scrim"))
@@ -3169,6 +3199,7 @@ pub(super) fn render_clip_gallery_media(
         .children(thumb.map(|image| {
             gpui::img(image)
                 .size_full()
+                .rounded(px(8.))
                 .object_fit(fit)
                 .when(is_uploading, |img| img.opacity(0.45))
         }))

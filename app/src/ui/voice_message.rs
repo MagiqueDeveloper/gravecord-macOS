@@ -10,7 +10,7 @@ use super::audio_menu::{slider_to_volume, volume_to_slider};
 use super::{Root, color, icon, motion};
 use crate::parity::Parity;
 use dc_state::{Attachment, Message};
-use dc_voice::voice_player::{self, Clip};
+use dc_voice::voice_player::Clip;
 use dc_voice::voice_wave::{self, Segment};
 use gpui::{
     AnyElement, Bounds, Context, DispatchPhase, FontFeatures, FontWeight, IntoElement, MouseButton,
@@ -252,7 +252,7 @@ impl Hub {
     }
 
     fn apply_output(&self) {
-        let engine = voice_player::engine();
+        let engine = crate::sounds::voice_player();
         engine.set_speed(self.speed);
         engine.set_volume(self.volume);
         engine.set_muted(self.muted);
@@ -279,7 +279,7 @@ impl Hub {
                     } else {
                         self.speed
                     };
-                voice_player::engine().set_speed(effective_speed);
+                crate::sounds::voice_player().set_speed(effective_speed);
                 let pill = self.pill(key);
                 pill.want_play = false;
                 pill.ended_at = None;
@@ -289,7 +289,7 @@ impl Hub {
                     pill.cached
                 };
                 pill.played = true;
-                voice_player::engine().play(key, clip, from);
+                crate::sounds::voice_player().play(key, clip, from);
             }
             Some(Load::Failed) => {
                 self.pill(key).want_play = false;
@@ -308,9 +308,9 @@ impl Hub {
     /// The play or pause button.
     pub(super) fn toggle(&mut self, key: &str, url: &str, duration: f64) {
         self.sync_stored_volume();
-        let status = voice_player::engine().status();
+        let status = crate::sounds::voice_player().status();
         if status.key.as_deref() == Some(key) && status.playing {
-            voice_player::engine().pause();
+            crate::sounds::voice_player().pause();
             return;
         }
         self.request(key, url);
@@ -321,7 +321,7 @@ impl Hub {
     /// Plays when `play` and not playing, pauses when not `play` and playing (a harness step, not a button).
     #[cfg(any(test, feature = "capture"))]
     pub(super) fn toggle_if(&mut self, key: &str, duration: f64, play: bool) {
-        let status = voice_player::engine().status();
+        let status = crate::sounds::voice_player().status();
         let playing = status.key.as_deref() == Some(key) && status.playing;
         if play != playing {
             self.toggle(key, "", duration);
@@ -331,21 +331,21 @@ impl Hub {
     /// Moves the playhead to `fraction` of the message (module 408822 `d`).
     pub(super) fn seek(&mut self, key: &str, fraction: f64, duration: f64) {
         let at = (fraction.clamp(0., 1.) * duration).min(duration);
-        let status = voice_player::engine().status();
+        let status = crate::sounds::voice_player().status();
         let pill = self.pill(key);
         pill.cached = at;
         pill.played = true;
         pill.ended_at = None;
         if status.key.as_deref() == Some(key) {
-            voice_player::engine().seek(at);
+            crate::sounds::voice_player().seek(at);
         }
     }
 
     pub(super) fn drag_start(&mut self, key: &str) {
-        let status = voice_player::engine().status();
+        let status = crate::sounds::voice_player().status();
         let resume = status.key.as_deref() == Some(key) && status.playing;
         if resume {
-            voice_player::engine().pause();
+            crate::sounds::voice_player().pause();
         }
         self.pill(key).drag = Some(Drag { resume });
     }
@@ -360,7 +360,7 @@ impl Hub {
 
     fn cycle_speed(&mut self) {
         self.speed = voice_wave::next_speed(self.speed);
-        voice_player::engine().set_speed(self.speed);
+        crate::sounds::voice_player().set_speed(self.speed);
         info!(speed = self.speed, "voice message speed");
     }
 
@@ -368,7 +368,7 @@ impl Hub {
         self.volume = volume.clamp(0., 1.);
         self.muted = self.volume <= 0.;
         store_volume(self.volume, self.muted);
-        let engine = voice_player::engine();
+        let engine = crate::sounds::voice_player();
         engine.set_volume(self.volume);
         engine.set_muted(self.muted);
     }
@@ -380,7 +380,7 @@ impl Hub {
             self.volume = unmute_restore_volume();
         }
         store_volume(self.volume, self.muted);
-        let engine = voice_player::engine();
+        let engine = crate::sounds::voice_player();
         engine.set_volume(self.volume);
         engine.set_muted(self.muted);
     }
@@ -388,7 +388,7 @@ impl Hub {
     /// What this frame shows for `key`; also carries the pill through the end of a playback.
     fn view(&mut self, key: &str, duration: f64) -> View {
         self.sync_stored_volume();
-        let status = voice_player::engine().status();
+        let status = crate::sounds::voice_player().status();
         let now = motion::now();
         let me = status.key.as_deref() == Some(key);
         let loading = self.pills.get(key).is_some_and(|pill| pill.want_play)
@@ -742,10 +742,10 @@ impl Root {
                         let next = super::plugin_hooks::media_playback_speed::cycle_for(
                             &speed_key, cfg.voice,
                         );
-                        if voice_player::engine().status().key.as_deref()
+                        if crate::sounds::voice_player().status().key.as_deref()
                             == Some(speed_key.as_str())
                         {
-                            voice_player::engine().set_speed(next);
+                            crate::sounds::voice_player().set_speed(next);
                         }
                     } else {
                         hub.borrow_mut().cycle_speed();
@@ -1232,7 +1232,7 @@ impl Root {
                 format!("voice: muted {}", hub.borrow().muted)
             }
             ["state"] => {
-                let status = voice_player::engine().status();
+                let status = crate::sounds::voice_player().status();
                 let hub = hub.borrow();
                 format!(
                     "voice: key {:?} playing {} ended {} position {:.3} rendered {} error {:?} speed {} volume {} muted {}",
@@ -1716,7 +1716,7 @@ impl Root {
                             .overflow_hidden()
                             .bg(color("--background-base-lower"))
                             .when_some(picture, |this, picture| {
-                                this.child(gpui::img(picture).size(px(32.)))
+                                this.child(gpui::img(picture).size(px(32.)).rounded_full())
                             }),
                     )
                     .child(
@@ -1942,8 +1942,8 @@ impl Root {
         }
         if let Some(channel) = self.voice_rec.borrow().channel {
             let key = RecState::draft_key(channel);
-            if voice_player::engine().status().key.as_deref() == Some(key.as_str()) {
-                voice_player::engine().stop();
+            if crate::sounds::voice_player().status().key.as_deref() == Some(key.as_str()) {
+                crate::sounds::voice_player().stop();
             }
         }
         cx.notify();
@@ -1966,10 +1966,10 @@ impl Root {
             self.voice_rec.borrow_mut().phase = phase;
             return "voice: nothing to send".to_owned();
         };
-        if voice_player::engine().status().key.as_deref()
+        if crate::sounds::voice_player().status().key.as_deref()
             == Some(RecState::draft_key(channel).as_str())
         {
-            voice_player::engine().stop();
+            crate::sounds::voice_player().stop();
         }
         let reply = self.take_channel_reply(channel);
         let _ = self.requests.send(crate::net::Request::SendVoice {
@@ -2211,7 +2211,7 @@ impl Root {
         } else {
             let key = RecState::draft_key(channel);
             let seconds = elapsed as f64 / 1000.;
-            let status = voice_player::engine().status();
+            let status = crate::sounds::voice_player().status();
             let playing = status.key.as_deref() == Some(key.as_str()) && status.playing;
             self.rec_button(
                 "voice-rec-play",
@@ -2559,20 +2559,19 @@ mod tests {
 
     #[test]
     fn a_pill_plays_pauses_and_seeks_through_the_hub() {
-        voice_player::set_silent(true);
         let bytes = include_bytes!("../../../tests/fixtures/voice_message.ogg");
         let clip = Arc::new(Clip::from_ogg(bytes).expect("decodes"));
         let mut hub = Hub::new();
         hub.preload("t:1", clip);
         hub.toggle("t:1", "", 6.);
         // The engine runs on its own thread: the command is taken up a moment after `play`.
-        let mut status = voice_player::engine().status();
+        let mut status = crate::sounds::voice_player().status();
         for _ in 0..200 {
             if status.key.as_deref() == Some("t:1") {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
-            status = voice_player::engine().status();
+            status = crate::sounds::voice_player().status();
         }
         assert_eq!(status.key.as_deref(), Some("t:1"));
         hub.seek("t:1", 0.5, 6.);
@@ -2580,7 +2579,7 @@ mod tests {
         hub.cycle_speed();
         assert_eq!(hub.speed, 1.5);
         hub.toggle_if("t:1", 6., false);
-        assert!(!voice_player::engine().status().playing || hub.pill("t:1").played);
+        assert!(!crate::sounds::voice_player().status().playing || hub.pill("t:1").played);
     }
 
     #[test]

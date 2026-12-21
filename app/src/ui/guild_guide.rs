@@ -493,21 +493,22 @@ impl Root {
                             div()
                                 .flex()
                                 .items_center()
+                                .gap(px(4.))
                                 .h(px(18.))
                                 .text_size(px(14.))
                                 .line_height(px(18.))
                                 .font_weight(FontWeight(600.))
                                 .text_color(color("--text-strong"))
-                                .child("Get Started")
-                                .child(div().flex_1())
+                                .child(div().flex_1().min_w_0().truncate().child("Get Started"))
                                 .child(
                                     div()
+                                        .flex_none()
                                         .text_size(px(12.))
                                         .line_height(px(16.))
                                         .font_weight(FontWeight(500.))
                                         .child(format!("{completed} of {total}")),
                                 )
-                                .child(icon("menu_caret_right", 16., "--text-strong")),
+                                .child(icon("menu_caret_right", 16., "--text-strong").flex_none()),
                         )
                         .child(
                             div()
@@ -537,15 +538,23 @@ impl Root {
                         .bg(color("--background-mod-subtle")),
                 );
         }
+        let density = self.ui_density();
+        let row_h = density.channel_row_height();
+        let space_xs = density.space_xs();
         Some(
             rows.child(
-                div().flex_none().h(px(34.)).pt(px(1.)).pl(px(8.)).child(
+                div()
+                    .flex_none()
+                    .h(px(row_h))
+                    .pt(px(1.))
+                    .pl(px(space_xs))
+                    .child(
                     div()
                         .id("guild-guide-link")
                         .parity("guild-guide-link")
-                        .h(px(32.))
-                        .w(px(self.sidebar_row_width()))
-                        .px(px(8.))
+                        .h(px(row_h - 2.))
+                        .w(px(self.sidebar_row_width() + 8. - space_xs))
+                        .px(px(space_xs))
                         .rounded(px(8.))
                         .when(self.guild_guide_open, |row| {
                             row.bg(color("--background-mod-normal"))
@@ -554,19 +563,25 @@ impl Root {
                         .cursor_pointer()
                         .flex()
                         .items_center()
-                        .gap(px(8.))
+                        .gap(px(space_xs))
                         .on_click(cx.listener(|this, _, _, cx| this.open_guild_guide(cx)))
-                        .child(icon(
-                            "ob_signpost",
-                            20.,
-                            if self.guild_guide_open {
-                                "--text-strong"
-                            } else {
-                                "--channels-default"
-                            },
-                        ))
+                        .child(
+                            icon(
+                                "ob_signpost",
+                                20.,
+                                if self.guild_guide_open {
+                                    "--text-strong"
+                                } else {
+                                    "--channels-default"
+                                },
+                            )
+                            .flex_none(),
+                        )
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
                                 .text_size(px(16.))
                                 .line_height(px(24.))
                                 .font_weight(FontWeight(500.))
