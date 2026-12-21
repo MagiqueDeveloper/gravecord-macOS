@@ -9425,7 +9425,7 @@ async fn resolve_redirect(url: &str) -> String {
 #[cfg(test)]
 mod sheet_tests {
     use super::{
-        PackReadOutcome, SHEET_CELL, encode_rgba_bmp, legacy_cell_pack_url, parse_cell_key,
+        PackReadOutcome, encode_rgba_bmp, legacy_cell_pack_url, parse_cell_key,
         read_cell_pack_table, read_pack_cells_from, sheet_cells, write_sheet_cell_pack,
     };
     use std::io::Cursor;

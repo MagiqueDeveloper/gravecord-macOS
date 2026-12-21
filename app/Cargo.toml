@@ -43,7 +43,7 @@ dc-voice.workspace = true
 realfft.workspace = true
 dc-webhost.workspace = true
 dc-webauthn.workspace = true
-gpui = { path = "../vendor/zed/crates/gpui", default-features = false, features = ["windows-manifest"] }
+gpui = { path = "../vendor/zed/crates/gpui", default-features = false }
 gpui_platform = { path = "../vendor/zed/crates/gpui_platform" }
 crc32fast = "1.5"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "ico", "webp", "gif"] }
@@ -89,6 +89,7 @@ wuff = "0.2"
 zstd.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+gpui = { path = "../vendor/zed/crates/gpui", default-features = false, features = ["windows-manifest"] }
 raw-window-handle = "0.6"
 windows = { version = "0.62", features = ["Data_Xml_Dom", "Foundation", "Wdk_System_SystemServices", "Win32_Graphics_Dwm", "UI_Notifications", "Win32_System_WinRT", "Win32_Foundation", "Win32_System_Com", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_StationsAndDesktops", "Win32_System_ProcessStatus", "Win32_System_Memory", "Win32_System_DataExchange", "Win32_System_SystemInformation", "Win32_System_Diagnostics_ToolHelp", "Win32_Security", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_Globalization", "Win32_Storage_FileSystem", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_System_Power"] }
 
@@ -118,7 +119,7 @@ ksni = { version = "0.3.6", default-features = false, features = ["async-io", "b
 # gpui's X11 and Wayland back ends (gpui_linux); without them only the headless platform is built.
 gpui_platform = { path = "../vendor/zed/crates/gpui_platform", features = ["x11", "wayland"] }
 
-[build-dependencies]
+[target.'cfg(windows)'.build-dependencies]
 embed-resource = "3"
 
 [dev-dependencies]
