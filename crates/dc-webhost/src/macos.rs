@@ -4,7 +4,7 @@
 use super::{
     ACTIVITY_RELAY_URL, CAPTCHA_URL, Command, Error, HostEvent, PLAYER_URL, Page, Placement, Px,
     RELAY_SCRIPT, Rgb, STILL_EVERY, Shown, StillSlot, TRANSPARENT_STYLE_SCRIPT, Waker, WebHost,
-    layout, relay_event,
+    layout, relay_event, youtube,
 };
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchTime};
@@ -170,14 +170,17 @@ pub(super) fn start(
     let mut local_page = None;
     let is_relay = matches!(&page, Page::ActivityRelay { .. });
     let captures_stills = matches!(&page, Page::Url { .. } | Page::Framed { .. });
+    let mut youtube_policy = youtube::YoutubeEmbedPolicy::default();
     builder = match page {
-        Page::ActivityRelay { html, .. } => {
+        Page::ActivityRelay { html, youtube } => {
             // Discord's Embedded App SDK accepts this origin, and its iframe sends only the origin as the referrer.
             local_page = Some((ACTIVITY_RELAY_URL.to_owned(), html));
+            youtube_policy = youtube;
             builder.with_initialization_script(RELAY_SCRIPT)
         }
-        Page::Framed { html, .. } => {
+        Page::Framed { html, youtube } => {
             local_page = Some((PLAYER_URL.to_owned(), html));
+            youtube_policy = youtube;
             builder.with_initialization_script(TRANSPARENT_STYLE_SCRIPT)
         }
         Page::Captcha { html, user_agent } => {
@@ -188,7 +191,12 @@ pub(super) fn start(
             }
         }
         Page::Site(url) => builder.with_url(url),
-        Page::Url { url, referer, .. } => {
+        Page::Url {
+            url,
+            referer,
+            youtube,
+        } => {
+            youtube_policy = youtube;
             let mut headers = wry::http::HeaderMap::new();
             if let Some(referer) =
                 referer.and_then(|value| wry::http::HeaderValue::from_str(&value).ok())
@@ -200,6 +208,9 @@ pub(super) fn start(
                 .with_initialization_script(TRANSPARENT_STYLE_SCRIPT)
         }
     };
+    if let Some(script) = youtube::webkit_script(youtube_policy) {
+        builder = builder.with_initialization_script_for_main_only(script, false);
+    }
     if let Some((ipc_url, _)) = &local_page {
         let ipc_url = ipc_url.clone();
         let ipc = sender.clone();

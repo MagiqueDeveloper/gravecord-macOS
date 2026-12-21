@@ -15,6 +15,163 @@ impl YoutubeEmbedPolicy {
     }
 }
 
+/// Builds a document-start user script injected into all frames on macOS (`WKWebView`)
+/// to enforce [`YoutubeEmbedPolicy`] without Chromium DevTools Protocol.
+pub fn webkit_script(policy: YoutubeEmbedPolicy) -> Option<String> {
+    if !policy.any_enabled() {
+        return None;
+    }
+    let fix_blocked = if policy.fix_blocked_embeds {
+        "true"
+    } else {
+        "false"
+    };
+    let block_ads = if policy.block_ads { "true" } else { "false" };
+    Some(format!(
+        r#"(function(){{
+if(window.__gcYtPolicyApplied)return;
+window.__gcYtPolicyApplied=true;
+const h=(location.hostname||'').toLowerCase();
+const isYt=h==='www.youtube.com'||h==='youtube.com'||h==='m.youtube.com'||h==='music.youtube.com'||h==='www.youtube-nocookie.com'||h==='youtube-nocookie.com';
+if(!isYt)return;
+if({fix_blocked}&&h==='www.youtube.com'&&location.pathname.startsWith('/embed/')){{
+  const redirect=()=>{{
+    const next='https://www.youtube-nocookie.com'+location.pathname+location.search+location.hash;
+    try{{
+      const key='gc_yt_redir:'+next;
+      if(sessionStorage.getItem(key))return;
+      sessionStorage.setItem(key,'1');
+    }}catch(_){{}}
+    location.replace(next);
+  }};
+  const isBlockedText=(s)=>{{
+    if(typeof s!=='string'||!s)return false;
+    if(s.includes('PLAYABILITY_ERROR_CODE_EMBEDDER_IDENTITY_DENIED'))return true;
+    const unplayable=s.includes('"UNPLAYABLE"')||s.includes('\\"UNPLAYABLE\\"');
+    const woyt=s.includes('feature=emb_err_woyt')||s.includes('feature\\u003demb_err_woyt')||s.includes('feature\\\\u003demb_err_woyt');
+    return unplayable&&woyt;
+  }};
+  const check=()=>{{
+    try{{
+      const cfg=window.ytcfg&&window.ytcfg.data_&&window.ytcfg.data_.PLAYER_VARS;
+      if(cfg&&isBlockedText(cfg.embedded_player_response)){{redirect();return true;}}
+      if(document.querySelector('a[href*="feature=emb_err_woyt"]')){{redirect();return true;}}
+      const scripts=document.scripts;
+      for(let i=0;i<scripts.length;i++){{
+        if(isBlockedText(scripts[i].textContent)){{redirect();return true;}}
+      }}
+    }}catch(_){{}}
+    return false;
+  }};
+  if(!check()){{
+    const run=()=>{{
+      if(check())return;
+      const mo=new MutationObserver(()=>{{if(check())mo.disconnect();}});
+      if(document.documentElement){{
+        mo.observe(document.documentElement,{{childList:true,subtree:true}});
+        setTimeout(()=>mo.disconnect(),10000);
+      }}
+    }};
+    if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',run,{{once:true}});
+    else run();
+  }}
+}}
+if({block_ads}){{
+  const AD_KEYS=['adPlacements','playerAds','adSlots'];
+  const stripObj=(o)=>{{
+    if(!o||typeof o!=='object')return false;
+    let changed=false;
+    for(const k of AD_KEYS){{if(k in o){{delete o[k];changed=true;}}}}
+    return changed;
+  }};
+  const stripText=(text)=>{{
+    try{{
+      const data=JSON.parse(text);
+      if(stripObj(data))return JSON.stringify(data);
+    }}catch(_){{}}
+    return null;
+  }};
+  const isPlayerUrl=(u)=>{{
+    const s=typeof u==='string'?u:(u&&typeof u.url==='string'?u.url:'');
+    return s.includes('/youtubei/v1/player');
+  }};
+  if(typeof window.fetch==='function'){{
+    const origFetch=window.fetch;
+    window.fetch=function(input){{
+      const p=origFetch.apply(this,arguments);
+      if(!isPlayerUrl(input))return p;
+      return p.then(async(resp)=>{{
+        if(!resp||!resp.ok)return resp;
+        try{{
+          const text=await resp.clone().text();
+          const cleaned=stripText(text);
+          if(cleaned===null)return resp;
+          const headers=new Headers(resp.headers);
+          headers.delete('content-length');
+          headers.delete('content-encoding');
+          return new Response(cleaned,{{status:resp.status,statusText:resp.statusText,headers}});
+        }}catch(_){{return resp;}}
+      }});
+    }};
+  }}
+  if(typeof XMLHttpRequest==='function'){{
+    const proto=XMLHttpRequest.prototype;
+    const origOpen=proto.open;
+    const urlMap=new WeakMap();
+    const cacheMap=new WeakMap();
+    proto.open=function(method,url){{
+      if(isPlayerUrl(url))urlMap.set(this,true);
+      else urlMap.delete(this);
+      cacheMap.delete(this);
+      return origOpen.apply(this,arguments);
+    }};
+    const textDesc=Object.getOwnPropertyDescriptor(proto,'responseText');
+    if(textDesc&&textDesc.get){{
+      Object.defineProperty(proto,'responseText',{{
+        configurable:true,
+        get(){{
+          const raw=textDesc.get.call(this);
+          if(!urlMap.get(this)||this.readyState!==4)return raw;
+          if(cacheMap.has(this))return cacheMap.get(this);
+          const cleaned=stripText(raw)??raw;
+          cacheMap.set(this,cleaned);
+          return cleaned;
+        }},
+      }});
+    }}
+    const respDesc=Object.getOwnPropertyDescriptor(proto,'response');
+    if(respDesc&&respDesc.get){{
+      Object.defineProperty(proto,'response',{{
+        configurable:true,
+        get(){{
+          const raw=respDesc.get.call(this);
+          if(!urlMap.get(this)||this.readyState!==4)return raw;
+          if(typeof raw==='string'){{
+            if(cacheMap.has(this))return cacheMap.get(this);
+            const cleaned=stripText(raw)??raw;
+            cacheMap.set(this,cleaned);
+            return cleaned;
+          }}
+          if(raw&&typeof raw==='object')stripObj(raw);
+          return raw;
+        }},
+      }});
+    }}
+  }}
+  try{{
+    let initResp=window.ytInitialPlayerResponse;
+    if(initResp)stripObj(initResp);
+    Object.defineProperty(window,'ytInitialPlayerResponse',{{
+      configurable:true,
+      get(){{return initResp;}},
+      set(v){{stripObj(v);initResp=v;}},
+    }});
+  }}catch(_){{}}
+}}
+}})();"#
+    ))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CdpHeader {
     pub name: String,
@@ -481,5 +638,28 @@ mod tests {
         assert_eq!(hdrs[0].name, "Content-Type");
         assert_eq!(hdrs[1].name, "Content-Length");
         assert_eq!(hdrs[1].value, raw.len().to_string());
+    }
+
+    #[test]
+    fn webkit_script_matches_policy_flags() {
+        assert!(webkit_script(YoutubeEmbedPolicy::default()).is_none());
+
+        let blocked_only = webkit_script(YoutubeEmbedPolicy {
+            fix_blocked_embeds: true,
+            block_ads: false,
+        })
+        .expect("blocked-embed script");
+        assert!(blocked_only.contains("if(true&&h==='www.youtube.com'"));
+        assert!(blocked_only.contains("if(false){"));
+        assert!(blocked_only.contains("www.youtube-nocookie.com"));
+
+        let ads_only = webkit_script(YoutubeEmbedPolicy {
+            fix_blocked_embeds: false,
+            block_ads: true,
+        })
+        .expect("ad-block script");
+        assert!(ads_only.contains("if(false&&h==='www.youtube.com'"));
+        assert!(ads_only.contains("if(true){"));
+        assert!(ads_only.contains("/youtubei/v1/player"));
     }
 }
