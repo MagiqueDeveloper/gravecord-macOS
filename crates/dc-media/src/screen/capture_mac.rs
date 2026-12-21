@@ -9,13 +9,16 @@ use crate::{Error, Picture, Result};
 use std::ffi::{CStr, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::NonNull;
-use std::sync::Mutex;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Instant;
 
 type SourceCallback = extern "C" fn(*mut c_void, u32, bool, *const c_char, u32, u32, u32, u32);
 type AudioCallback = extern "C" fn(*mut c_void, *const f32, *const f32, usize);
-type ConcealedCallback = extern "C" fn(*mut c_void);
-type ClosedCallback = extern "C" fn(*mut c_void, *const c_char);
+type ConcealedCallback = extern "C" fn(*mut c_void, bool);
+type ClosedCallback = extern "C" fn(*mut c_void, *const c_char, bool);
 
 unsafe extern "C" {
     fn gc_screen_sources(
@@ -27,6 +30,8 @@ unsafe extern "C" {
     ) -> bool;
     fn gc_screen_window_dimensions(id: u32, width: *mut u32, height: *mut u32) -> bool;
     fn gc_screen_window_exists(id: u32) -> bool;
+    fn gc_screen_window_is_onscreen(id: u32) -> bool;
+    fn gc_screen_display_exists(id: u32) -> bool;
     fn gc_screen_thumbnail(
         id: u32,
         window: bool,
@@ -147,6 +152,14 @@ pub(super) fn window_dimensions(id: u64) -> Option<(u32, u32)> {
     found.then_some((width, height))
 }
 
+pub(super) fn window_is_onscreen(id: u64) -> bool {
+    let Ok(id) = u32::try_from(id) else {
+        return false;
+    };
+    // SAFETY: Pure read-only CoreGraphics window list query.
+    unsafe { gc_screen_window_is_onscreen(id) }
+}
+
 fn native_id(id: SourceId) -> Result<(u32, bool)> {
     let (id, window) = match id {
         SourceId::Display(id) => (id, false),
@@ -232,12 +245,20 @@ pub(super) fn thumbnail(id: SourceId, max_width: u32, max_height: u32) -> Result
 
 type Sound = Box<dyn FnMut(AudioChunk) + Send>;
 
+#[derive(Default)]
+struct EndedState {
+    ended: AtomicBool,
+    user_stopped: AtomicBool,
+    reason: Mutex<Option<String>>,
+}
+
 struct Callbacks {
     want: Box<dyn Fn() -> bool + Send + Sync>,
     video: Box<dyn Fn(Frame) + Send + Sync>,
     audio: Mutex<Sound>,
-    concealed: Box<dyn Fn() + Send + Sync>,
-    closed: Box<dyn Fn(String) + Send + Sync>,
+    concealed: Box<dyn Fn(bool) + Send + Sync>,
+    closed: Box<dyn Fn() + Send + Sync>,
+    ended: Arc<EndedState>,
 }
 
 fn callback<T>(context: *mut c_void, invoke: impl FnOnce(&Callbacks) -> T) -> Option<T> {
@@ -247,7 +268,11 @@ fn callback<T>(context: *mut c_void, invoke: impl FnOnce(&Callbacks) -> T) -> Op
         Ok(value) => Some(value),
         Err(_) => {
             let _ = catch_unwind(AssertUnwindSafe(|| {
-                (callbacks.closed)("The screen capture callback failed".into());
+                *callbacks.ended.reason.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some("The screen capture callback failed".into());
+                callbacks.ended.user_stopped.store(false, Ordering::Release);
+                callbacks.ended.ended.store(true, Ordering::Release);
+                (callbacks.closed)();
             }));
             None
         }
@@ -313,26 +338,36 @@ extern "C" fn audio(context: *mut c_void, first: *const f32, second: *const f32,
     });
 }
 
-extern "C" fn closed(context: *mut c_void, reason: *const c_char) {
-    if !reason.is_null() {
-        callback(context, |callbacks| {
+extern "C" fn closed(context: *mut c_void, reason: *const c_char, user_stopped: bool) {
+    callback(context, |callbacks| {
+        let reason = if reason.is_null() {
+            "The shared window or display was closed".to_owned()
+        } else {
             // SAFETY: The bridge supplies a NUL-terminated message valid for the call.
-            let reason = unsafe { CStr::from_ptr(reason) }
+            unsafe { CStr::from_ptr(reason) }
                 .to_string_lossy()
-                .into_owned();
-            (callbacks.closed)(reason);
-        });
-    }
+                .into_owned()
+        };
+        *callbacks.ended.reason.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
+        callbacks
+            .ended
+            .user_stopped
+            .store(user_stopped, Ordering::Release);
+        callbacks.ended.ended.store(true, Ordering::Release);
+        (callbacks.closed)();
+    });
 }
 
-extern "C" fn concealed(context: *mut c_void) {
-    callback(context, |callbacks| (callbacks.concealed)());
+extern "C" fn concealed(context: *mut c_void, is_concealed: bool) {
+    callback(context, |callbacks| (callbacks.concealed)(is_concealed));
 }
 
 pub(super) struct Capture {
     native: NonNull<c_void>,
-    window_id: Option<u32>,
+    source_id: u32,
+    is_window: bool,
     last_alive_check: Mutex<Instant>,
+    ended: Arc<EndedState>,
     _callbacks: Box<Callbacks>,
 }
 
@@ -340,11 +375,20 @@ impl Capture {
     /// macOS delivers capture events on its own queue; there is no window message queue to pump.
     pub(super) fn pump_events(&self) {}
 
+    /// Reason reported by ScreenCaptureKit's `stream:didStopWithError:`, if the stream ended natively.
+    pub(super) fn ended_reason(&self) -> Option<String> {
+        self.ended
+            .reason
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
     /// Periodically verifies a shared window still exists in case ScreenCaptureKit does not fire `didStopWithError:`.
     pub(super) fn is_source_alive(&self) -> bool {
-        let Some(window_id) = self.window_id else {
+        if !self.is_window {
             return true;
-        };
+        }
         let mut last = self
             .last_alive_check
             .lock()
@@ -354,12 +398,33 @@ impl Capture {
         }
         *last = Instant::now();
         // SAFETY: Pure read-only CoreGraphics window list query.
-        unsafe { gc_screen_window_exists(window_id) }
+        unsafe { gc_screen_window_exists(self.source_id) }
     }
 
-    /// Maps window liveness to the worker's `SourceState` contract.
+    /// Maps ScreenCaptureKit termination and window/display liveness to the worker's `SourceState` contract.
     pub(super) fn source_state(&self, stopping: bool) -> super::worker::SourceState {
-        if stopping || !self.is_source_alive() {
+        if stopping {
+            return super::worker::SourceState::Closed;
+        }
+        if self.ended.ended.load(Ordering::Acquire) {
+            if self.ended.user_stopped.load(Ordering::Acquire) {
+                return super::worker::SourceState::Closed;
+            }
+            // SAFETY: Pure read-only CoreGraphics window/display liveness queries.
+            let exists = unsafe {
+                if self.is_window {
+                    gc_screen_window_exists(self.source_id)
+                } else {
+                    gc_screen_display_exists(self.source_id)
+                }
+            };
+            return if exists {
+                super::worker::SourceState::Failed
+            } else {
+                super::worker::SourceState::Closed
+            };
+        }
+        if !self.is_source_alive() {
             super::worker::SourceState::Closed
         } else {
             super::worker::SourceState::Alive
@@ -370,17 +435,19 @@ impl Capture {
         settings: Settings,
         want: impl Fn() -> bool + Send + Sync + 'static,
         frame: impl Fn(Frame) + Send + Sync + 'static,
-        on_concealed: impl Fn() + Send + Sync + 'static,
-        on_closed: impl Fn(String) + Send + Sync + 'static,
+        on_concealed: impl Fn(bool) + Send + Sync + 'static,
+        on_closed: impl Fn() + Send + Sync + 'static,
         on_audio: impl FnMut(AudioChunk) + Send + 'static,
     ) -> Result<(Self, bool)> {
         let (id, window) = native_id(settings.source)?;
+        let ended = Arc::new(EndedState::default());
         let callbacks = Box::new(Callbacks {
             want: Box::new(want),
             video: Box::new(frame),
             audio: Mutex::new(Box::new(on_audio)),
             concealed: Box::new(on_concealed),
             closed: Box::new(on_closed),
+            ended: ended.clone(),
         });
         let mut audio_failed = false;
         let mut permission_denied = false;
@@ -414,8 +481,10 @@ impl Capture {
         Ok((
             Self {
                 native,
-                window_id: window.then_some(id),
+                source_id: id,
+                is_window: window,
                 last_alive_check: Mutex::new(Instant::now()),
+                ended,
                 _callbacks: callbacks,
             },
             audio_failed,

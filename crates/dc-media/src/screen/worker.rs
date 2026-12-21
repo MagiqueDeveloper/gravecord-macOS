@@ -173,6 +173,8 @@ struct State {
     soundshare_failed: AtomicBool,
     /// Milliseconds since `origin` when the last fresh frame arrived from the capturer.
     last_fresh_ms: AtomicU64,
+    /// Whether the platform capturer explicitly reported an idle or suspended static source (macOS ScreenCaptureKit).
+    source_idle: AtomicBool,
     #[cfg(windows)]
     capture_method: AtomicU8,
     origin: Instant,
@@ -190,6 +192,7 @@ struct ScreenFrames {
 #[derive(Default)]
 struct PendingFrame {
     hidden: bool,
+    ended: bool,
     frame: Option<Frame>,
 }
 
@@ -228,12 +231,18 @@ impl ScreenFrames {
         }
     }
 
+    fn end(&self) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.ended = true;
+        self.ready.notify_one();
+    }
+
     fn receive(&self, epoch: u64, timeout: Duration) -> ScreenInput {
         let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         let (mut pending, _) = self
             .ready
             .wait_timeout_while(pending, timeout, |pending| {
-                self.epoch() == epoch && pending.frame.is_none()
+                !pending.ended && self.epoch() == epoch && pending.frame.is_none()
             })
             .unwrap_or_else(|e| e.into_inner());
         let current = self.epoch();
@@ -408,6 +417,7 @@ impl Worker {
             drop_every: AtomicU32::new(0),
             soundshare_failed: AtomicBool::new(false),
             last_fresh_ms: AtomicU64::new(0),
+            source_idle: AtomicBool::new(false),
             #[cfg(windows)]
             capture_method: AtomicU8::new(0),
             origin: Instant::now(),
@@ -626,6 +636,11 @@ impl Worker {
         let now_ms = self.state.origin.elapsed().as_millis() as u64;
         let last_ms = self.state.last_fresh_ms.load(Ordering::Acquire);
         Duration::from_millis(now_ms.saturating_sub(last_ms))
+    }
+
+    /// Whether the platform capturer explicitly reported that the source is idle/suspended rather than stalled.
+    pub fn is_source_idle(&self) -> bool {
+        self.state.source_idle.load(Ordering::Acquire)
     }
 
     /// Frames tonemapped from an HDR capture source.
@@ -1118,16 +1133,16 @@ fn run(
         };
         let delivered = state.clone();
         let deliver = move |frame: Frame| {
+            delivered.source_idle.store(false, Ordering::Release);
             delivered.captured.fetch_add(1, Ordering::AcqRel);
             if frame.hdr {
                 delivered.hdr_frames.fetch_add(1, Ordering::AcqRel);
             }
             delivered.frames.show(frame);
         };
-        let closed = state.clone();
-        let set_closed = move |reason: String| {
-            *closed.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
-            closed.stop.store(true, Ordering::Release);
+        let ended = state.clone();
+        let set_closed = move || {
+            ended.frames.end();
         };
         (want, deliver, set_closed)
     };
@@ -1167,7 +1182,12 @@ fn run(
             settings,
             want,
             deliver,
-            move || concealed.frames.conceal(),
+            move |is_concealed| {
+                concealed.source_idle.store(true, Ordering::Release);
+                if is_concealed {
+                    concealed.frames.conceal();
+                }
+            },
             set_closed,
             audio,
         )?
@@ -1351,22 +1371,32 @@ fn run(
             }
             SourceState::Closed => {
                 if !state.stop.load(Ordering::Acquire) {
-                    *state.error.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some("The shared window or display was closed".into());
+                    #[cfg(target_os = "macos")]
+                    let reason = capture
+                        .ended_reason()
+                        .unwrap_or_else(|| "The shared window or display was closed".to_owned());
+                    #[cfg(not(target_os = "macos"))]
+                    let reason = "The shared window or display was closed".to_owned();
+                    *state.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
                     state.source_closed.store(true, Ordering::Release);
                 }
                 break;
             }
             SourceState::Failed => {
+                #[cfg(target_os = "macos")]
+                let reason = capture.ended_reason().unwrap_or_else(|| {
+                    "Screen capture ended while the shared source still exists".to_owned()
+                });
+                #[cfg(not(target_os = "macos"))]
+                let reason = "Screen capture ended while the shared source still exists".to_owned();
                 tracing::warn!(
                     source = source_kind(settings.source),
                     captured = state.captured.load(Ordering::Relaxed),
                     encoded = state.encoded.load(Ordering::Relaxed),
+                    reason = %reason,
                     "screen capture ended while the shared source still exists"
                 );
-                return Err(Error::unavailable(
-                    "Screen capture ended while the shared source still exists",
-                ));
+                return Err(Error::unavailable(reason));
             }
         }
         let timeout = if keyframe_wait.is_some() {
@@ -1406,21 +1436,31 @@ fn run(
                 continue;
             }
             SourceState::Closed => {
-                *state.error.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some("The shared window or display was closed".into());
+                #[cfg(target_os = "macos")]
+                let reason = capture
+                    .ended_reason()
+                    .unwrap_or_else(|| "The shared window or display was closed".to_owned());
+                #[cfg(not(target_os = "macos"))]
+                let reason = "The shared window or display was closed".to_owned();
+                *state.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
                 state.source_closed.store(true, Ordering::Release);
                 break;
             }
             SourceState::Failed => {
+                #[cfg(target_os = "macos")]
+                let reason = capture.ended_reason().unwrap_or_else(|| {
+                    "Screen capture ended while the shared source still exists".to_owned()
+                });
+                #[cfg(not(target_os = "macos"))]
+                let reason = "Screen capture ended while the shared source still exists".to_owned();
                 tracing::warn!(
                     source = source_kind(settings.source),
                     captured = state.captured.load(Ordering::Relaxed),
                     encoded = state.encoded.load(Ordering::Relaxed),
+                    reason = %reason,
                     "screen capture ended while the shared source still exists"
                 );
-                return Err(Error::unavailable(
-                    "Screen capture ended while the shared source still exists",
-                ));
+                return Err(Error::unavailable(reason));
             }
         }
         #[cfg(windows)]

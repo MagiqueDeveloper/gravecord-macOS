@@ -9,6 +9,11 @@ static dispatch_time_t gc_deadline(void) {
     return dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC);
 }
 
+static dispatch_time_t gc_consent_deadline(void) {
+    // macOS 15+ Screen & System Audio Recording consent sheets can remain open while the user clicks Allow.
+    return dispatch_time(DISPATCH_TIME_NOW, 25 * NSEC_PER_SEC);
+}
+
 static void gc_permission_error(bool *permission_denied, NSError *error) {
     if (permission_denied && [error.domain isEqualToString:SCStreamErrorDomain] &&
         error.code == SCStreamErrorUserDeclined) {
@@ -27,7 +32,7 @@ static SCShareableContent *gc_content(char *error, size_t capacity, bool *permis
         failure = err;
         dispatch_semaphore_signal(done);
     }];
-    if (dispatch_semaphore_wait(done, gc_deadline()) != 0) {
+    if (dispatch_semaphore_wait(done, gc_consent_deadline()) != 0) {
         gc_error(error, capacity, @"Could not list shareable screens in time");
         return nil;
     }
@@ -97,6 +102,23 @@ bool gc_screen_window_exists(uint32_t source_id) {
             CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, source_id));
         return windows.count > 0;
     }
+}
+
+bool gc_screen_window_is_onscreen(uint32_t source_id) {
+    @autoreleasepool {
+        NSArray<NSDictionary *> *windows = CFBridgingRelease(
+            CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, source_id));
+        NSDictionary *info = windows.firstObject;
+        if (!info) {
+            return false;
+        }
+        NSNumber *onScreen = info[(__bridge NSString *)kCGWindowIsOnscreen];
+        return onScreen && onScreen.boolValue;
+    }
+}
+
+bool gc_screen_display_exists(uint32_t display_id) {
+    return CGDisplayIsOnline((CGDirectDisplayID)display_id) != 0;
 }
 
 bool gc_screen_sources(GCScreenSource emit, void *context, char *error, size_t error_len, bool *permission_denied) {
@@ -358,7 +380,14 @@ static void gc_audio(CMSampleBufferRef sample, GCAudioFrame callback, void *cont
         case SCFrameStatusBlank:
         case SCFrameStatusSuspended:
         case SCFrameStatusStopped:
-            self.concealed(self.context);
+            if (self.concealed) {
+                self.concealed(self.context, true);
+            }
+            return;
+        case SCFrameStatusIdle:
+            if (self.concealed) {
+                self.concealed(self.context, false);
+            }
             return;
         case SCFrameStatusComplete:
             break;
@@ -373,22 +402,26 @@ static void gc_audio(CMSampleBufferRef sample, GCAudioFrame callback, void *cont
             contentRect.size.width >= 2 && contentRect.size.height >= 2) {
             NSNumber *scaleNum = metadata[SCStreamFrameInfoScaleFactor];
             double scale = (scaleNum && scaleNum.doubleValue > 0) ? scaleNum.doubleValue : 1.0;
-            CGSize source = CGSizeMake(round(contentRect.size.width * scale),
-                                       round(contentRect.size.height * scale));
+            NSNumber *contentScaleNum = metadata[SCStreamFrameInfoContentScale];
+            double contentScale = (contentScaleNum && contentScaleNum.doubleValue > 0) ?
+                contentScaleNum.doubleValue : 1.0;
+            CGSize source = CGSizeMake(round(contentRect.size.width * scale / contentScale),
+                                       round(contentRect.size.height * scale / contentScale));
             size_t nextW = 2;
             size_t nextH = 2;
             gc_fit_size(source, self.maxWidth, self.maxHeight, &nextW, &nextH);
             if (nextW != self.configuredWidth || nextH != self.configuredHeight) {
                 self.updatingConfig = YES;
-                self.configuredWidth = nextW;
-                self.configuredHeight = nextH;
                 SCStreamConfiguration *updated = gc_configuration_for_size(
                     source, self.maxWidth, self.maxHeight, self.isWindow, self.cursor, self.capturesAudio);
                 updated.queueDepth = 3;
                 updated.minimumFrameInterval = CMTimeMake(1, self.fps);
                 [self.stream updateConfiguration:updated completionHandler:^(NSError *err) {
-                    (void)err;
                     dispatch_async(self.queue, ^{
+                        if (!err) {
+                            self.configuredWidth = nextW;
+                            self.configuredHeight = nextH;
+                        }
                         self.updatingConfig = NO;
                     });
                 }];
@@ -407,9 +440,14 @@ static void gc_audio(CMSampleBufferRef sample, GCAudioFrame callback, void *cont
     (void)stream;
     dispatch_async(self.queue, ^{
         if (self.closed) {
-            self.concealed(self.context);
+            if (self.concealed) {
+                self.concealed(self.context, true);
+            }
+            bool userStopped = error &&
+                [error.domain isEqualToString:SCStreamErrorDomain] &&
+                error.code == SCStreamErrorUserStopped;
             NSString *message = error.localizedDescription ?: @"The shared window or display was closed";
-            self.closed(self.context, message.UTF8String);
+            self.closed(self.context, message.UTF8String, userStopped);
         }
     });
 }
@@ -430,7 +468,11 @@ static GCScreen *gc_start_stream(SCContentFilter *filter, SCStreamConfiguration 
                                  uint32_t fps, bool cursor,
                                  GCWantFrame want, GCVideoFrame frame, GCAudioFrame audio,
                                  GCScreenConcealed concealed,
-                                 void *context, char *error, size_t error_len, bool *permission_denied) {
+                                 void *context, char *error, size_t error_len,
+                                 bool *permission_denied, bool *timed_out) {
+    if (timed_out) {
+        *timed_out = false;
+    }
     GCScreen *capture = [GCScreen new];
     capture.queue = dispatch_queue_create("gravecord.media.screen", DISPATCH_QUEUE_SERIAL);
     capture.isWindow = is_window;
@@ -465,7 +507,10 @@ static GCScreen *gc_start_stream(SCContentFilter *filter, SCStreamConfiguration 
         failure = err;
         dispatch_semaphore_signal(done);
     }];
-    bool timedOut = dispatch_semaphore_wait(done, gc_deadline()) != 0;
+    bool timedOut = dispatch_semaphore_wait(done, gc_consent_deadline()) != 0;
+    if (timed_out) {
+        *timed_out = timedOut;
+    }
     if (timedOut || failure) {
         gc_disable_callbacks(capture);
         if (!timedOut) {
@@ -498,15 +543,16 @@ void *gc_screen_start(uint32_t id, bool window, uint32_t width, uint32_t height,
         config.minimumFrameInterval = CMTimeMake(1, fps);
         // Set the delegate's close callback only after startup succeeds. A failed audio attempt must
         // not mark the Rust worker as closed while its video-only fallback is opening.
+        bool timed_out = false;
         GCScreen *capture = gc_start_stream(filter, config, window, width, height, fps, cursor,
                                             want, frame, audio, concealed, context,
-                                            error, error_len, permission_denied);
-        if (!capture && audio && (!permission_denied || !*permission_denied)) {
+                                            error, error_len, permission_denied, &timed_out);
+        if (!capture && audio && !timed_out && (!permission_denied || !*permission_denied)) {
             *audio_failed = true;
             config.capturesAudio = NO;
             capture = gc_start_stream(filter, config, window, width, height, fps, cursor,
                                       want, frame, NULL, concealed, context,
-                                      error, error_len, permission_denied);
+                                      error, error_len, permission_denied, NULL);
         }
         if (!capture) {
             return NULL;

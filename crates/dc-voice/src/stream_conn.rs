@@ -407,7 +407,7 @@ impl Capture {
 
     fn stop_for_replacement(self) -> bool {
         match self {
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
             Self::Screen(worker) => worker.stop_for_replacement(CaptureStop::LIMIT),
             Self::Device(device) => {
                 drop(device.audio);
@@ -803,6 +803,7 @@ fn start_device_with_busy_retry<T>(
     }
 }
 
+#[cfg_attr(target_os = "macos", allow(clippy::too_many_arguments))]
 fn start_capture(
     source: StreamSource,
     active_codec: VideoCodec,

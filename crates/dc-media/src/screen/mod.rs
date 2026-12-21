@@ -112,6 +112,12 @@ pub fn window_dimensions(id: u64) -> Option<(u32, u32)> {
     capture::window_dimensions(id)
 }
 
+/// Whether `id` is currently visible on the active Space (not minimized, hidden, or on another Space).
+#[cfg(target_os = "macos")]
+pub fn window_is_onscreen(id: u64) -> bool {
+    capture::window_is_onscreen(id)
+}
+
 #[cfg(not(any(windows, target_os = "macos")))]
 pub fn window_dimensions(_hwnd: u64) -> Option<(u32, u32)> {
     None
@@ -258,6 +264,9 @@ impl Worker {
         true
     }
     pub fn source_closed(&self) -> bool {
+        false
+    }
+    pub fn is_source_idle(&self) -> bool {
         false
     }
     pub fn error(&self) -> Option<String> {
