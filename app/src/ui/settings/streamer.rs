@@ -143,8 +143,9 @@ impl Root {
         }
     }
 
-    /// `setContentProtection(enableContentProtection)`: the window is left out of screen captures (`WDA_EXCLUDEFROMCAPTURE`
-    /// on Windows) while Streamer Mode and the option are on. A harness run never changes the real window.
+    /// `setContentProtection(enableContentProtection)`: the window is left out of screen captures
+    /// (`WDA_EXCLUDEFROMCAPTURE` on Windows, `NSWindowSharingNone` on macOS) while Streamer Mode and the option are
+    /// on. A harness run never changes the real window.
     pub(in crate::ui) fn streamer_apply(&mut self, window: &gpui::Window) {
         let wanted = !crate::storage::is_capture_run() && self.streamer_content_protection();
         if wanted == self.settings_extra.content_protected {
@@ -175,7 +176,20 @@ fn set_content_protection(window: &gpui::Window, on: bool) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn set_content_protection(window: &gpui::Window, on: bool) {
+    use objc2_app_kit::NSWindowSharingType;
+    let Some(native) = crate::notifications::macos::native_window(window) else {
+        return;
+    };
+    native.setSharingType(if on {
+        NSWindowSharingType::None
+    } else {
+        NSWindowSharingType::ReadOnly
+    });
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn set_content_protection(_: &gpui::Window, _: bool) {}
 
 #[cfg(test)]
