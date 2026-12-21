@@ -51,6 +51,11 @@ pub fn service_for(profile: Option<&str>) -> String {
 
 /// The entry of the account the app opens with.
 pub const ACTIVE: &str = "session";
+// macOS Keychain ACL/unlock dialogs block `SecItemCopyMatching` until the user responds; give interactive prompts
+// room instead of wedging the worker after 5 seconds.
+#[cfg(target_os = "macos")]
+const TIMEOUT: Duration = Duration::from_secs(60);
+#[cfg(not(target_os = "macos"))]
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -272,19 +277,28 @@ mod native {
         match get_generic_password(target, ACCOUNT) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(error) if error.code() == ITEM_NOT_FOUND => Ok(None),
-            Err(_) => Err(CredentialError::Unavailable),
+            Err(error) => {
+                tracing::warn!(status = error.code(), %error, "macOS Keychain read failed");
+                Err(CredentialError::Unavailable)
+            }
         }
     }
 
     pub fn write(target: &str, secret: &[u8]) -> Result<(), CredentialError> {
-        set_generic_password(target, ACCOUNT, secret).map_err(|_| CredentialError::Unavailable)
+        set_generic_password(target, ACCOUNT, secret).map_err(|error| {
+            tracing::warn!(status = error.code(), %error, "macOS Keychain write failed");
+            CredentialError::Unavailable
+        })
     }
 
     pub fn delete(target: &str) -> Result<(), CredentialError> {
         match delete_generic_password(target, ACCOUNT) {
             Ok(()) => Ok(()),
             Err(error) if error.code() == ITEM_NOT_FOUND => Ok(()),
-            Err(_) => Err(CredentialError::Unavailable),
+            Err(error) => {
+                tracing::warn!(status = error.code(), %error, "macOS Keychain delete failed");
+                Err(CredentialError::Unavailable)
+            }
         }
     }
 }
