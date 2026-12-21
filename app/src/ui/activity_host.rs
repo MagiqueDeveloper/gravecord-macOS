@@ -33,6 +33,7 @@ pub(crate) struct ActivityHost {
     started: std::time::Instant,
     visible: bool,
     bounds: Placement,
+    viewport: (i32, i32),
     /// Commands waiting for an answer: nonce to (command, the token the page handed over).
     pending: HashMap<String, (String, Option<String>)>,
     /// The commands the page sent, for the harness.
@@ -1096,8 +1097,12 @@ impl Root {
         } else {
             !self.oauth_open() && self.web_surface_shown(STAGE_ANCHOR)
         };
-        let scale = window.scale_factor()
-            * if cfg!(target_os = "macos") { window.ui_zoom() } else { 1. };
+        let scale = window.scale_factor();
+        let viewport_size = window.viewport_size();
+        let viewport = (
+            (f32::from(viewport_size.width) * scale).round() as i32,
+            (f32::from(viewport_size.height) * scale).round() as i32,
+        );
         let stage = if pip {
             Some(pip_bounds(window))
         } else {
@@ -1141,6 +1146,7 @@ impl Root {
                         started: std::time::Instant::now(),
                         visible,
                         bounds,
+                        viewport,
                         pending: HashMap::new(),
                         seen: Vec::new(),
                         _poll: task,
@@ -1171,9 +1177,12 @@ impl Root {
         let Some(host) = self.activities.host.as_mut() else {
             return;
         };
-        if let Some(bounds) = stage.filter(|bounds| *bounds != host.bounds) {
+        if let Some(bounds) =
+            stage.filter(|bounds| *bounds != host.bounds || viewport != host.viewport)
+        {
             host.web.set_placement(bounds);
             host.bounds = bounds;
+            host.viewport = viewport;
         }
         if visible != host.visible {
             host.web.set_visible(visible);
