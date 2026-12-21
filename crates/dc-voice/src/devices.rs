@@ -395,8 +395,22 @@ pub fn watch() -> &'static DeviceWatch {
                         std::thread::sleep(POLL);
                     }
                     let list = DeviceList::read();
+                    #[cfg(target_os = "macos")]
+                    let default_input_changed = shared
+                        .lock()
+                        .map(|slot| slot.default_input != list.default_input)
+                        .unwrap_or(false);
                     if let Ok(mut slot) = shared.lock() {
                         *slot = list;
+                    }
+                    #[cfg(target_os = "macos")]
+                    if default_input_changed && crate::audio::prefs().input_device().is_none() {
+                        tracing::debug!(
+                            "macOS default input device changed; reopening default microphone"
+                        );
+                        crate::audio::prefs()
+                            .input_generation
+                            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                     }
                 }
             });

@@ -430,10 +430,14 @@ fn run(
     mut driver: PlaybackDriver,
     call: bool,
 ) {
+    #[cfg(target_os = "macos")]
+    let _ = crate::devices::watch();
     let mut streams: Option<Streams> = None;
     let mut open_at = Instant::now();
+    let mut output_retry_at = Instant::now();
     let mut input_retry_at = Instant::now();
     let mut devices = prefs().generation.load(Ordering::Acquire);
+    let mut input_devices = prefs().input_generation.load(Ordering::Acquire);
     // Echo cancellation and noise suppression run here, between the device rings and the voice loop.
     // The worker hands frames to the voice loop every 5 ms: on a high-resolution timer, since `park_timeout` waits
     // out the 15.6 ms Windows tick, and out of power throttling while a game is in front (as the media clock is).
@@ -459,35 +463,42 @@ fn run(
         let chosen = prefs().generation.load(Ordering::Acquire);
         if chosen != devices {
             devices = chosen;
+            input_devices = prefs().input_generation.load(Ordering::Acquire);
             streams = None;
             open_at = now;
         }
-        if gate.output_failed.swap(false, Ordering::AcqRel) && streams.is_some() {
-            debug!("voice speaker stream failed; reopening devices");
-            streams = None;
-            open_at = now + RECOVERY_DELAY;
+        if gate.output_failed.swap(false, Ordering::AcqRel) {
+            if cfg!(target_os = "macos") {
+                // Keep the input stream open while reopening speaker playback on macOS so
+                // Bluetooth headsets (e.g. AirPods) stay in HFP mode instead of bouncing
+                // back to A2DP 48 kHz and triggering an infinite StreamInvalidated loop.
+                if let Some(active) = &mut streams
+                    && active.output_stream.is_some()
+                {
+                    debug!("voice speaker stream invalidated; reopening speaker only");
+                    active.output_stream = None;
+                    active.output = None;
+                    if let PlaybackDriver::Call {
+                        render_tap,
+                        loopback_send,
+                        headless_next,
+                        ..
+                    } = &mut driver
+                    {
+                        *render_tap = None;
+                        *loopback_send = None;
+                        *headless_next = now;
+                    }
+                    output_retry_at = now + RECOVERY_DELAY;
+                }
+            } else if streams.is_some() {
+                debug!("voice speaker stream failed; reopening devices");
+                streams = None;
+                open_at = now + RECOVERY_DELAY;
+            }
         }
         if streams.is_none() && now >= open_at {
-            let opened = match &mut driver {
-                PlaybackDriver::Call {
-                    playout,
-                    render_tap,
-                    loopback_send,
-                    ..
-                } => {
-                    let (reader, tap) = playout.open_reader();
-                    match Streams::open_call(gate, reader) {
-                        Ok(s) => {
-                            *render_tap = Some(tap);
-                            *loopback_send = Some(playout.open_loopback());
-                            Ok(s)
-                        }
-                        Err(e) => Err(e),
-                    }
-                }
-                PlaybackDriver::Preview { .. } => Streams::open_loopback(gate),
-            };
-            match opened {
+            match Streams::open(gate, &mut driver) {
                 Ok(opened) => streams = Some(opened),
                 Err(error) => {
                     warn!("voice audio devices unavailable: {error}");
@@ -537,6 +548,49 @@ fn run(
             waiter.sleep(Duration::from_millis(10));
             continue;
         };
+        if active.output_stream.is_none() && now >= output_retry_at {
+            match open_output_for(&active.host, gate, &mut driver) {
+                Ok((stream, output)) => {
+                    active.output_stream = Some(stream);
+                    active.output = output;
+                }
+                Err(error) => {
+                    warn!("voice speaker unavailable: {error}");
+                    output_retry_at = now + RETRY_DELAY;
+                }
+            }
+        }
+        if active.output_stream.is_none() {
+            match &mut driver {
+                PlaybackDriver::Preview { playback } => while playback.try_recv().is_ok() {},
+                PlaybackDriver::Call {
+                    playout,
+                    headless_next,
+                    ..
+                } => {
+                    if now >= *headless_next {
+                        *headless_next = (*headless_next + Duration::from_millis(20)).max(now);
+                        let mono = if let Some(frame) = playout.pull_20ms(gate.playback()) {
+                            let mono = crate::to_mono(&frame);
+                            if let Some(recorder) = &mut recorder {
+                                recorder.record(crate::recorder::Track::Speaker, &mono);
+                            }
+                            played += 1;
+                            mono
+                        } else {
+                            [0.0; 960]
+                        };
+                        processor.render(&mono, &prefs().processing);
+                    }
+                }
+            }
+        }
+        let chosen_input = prefs().input_generation.load(Ordering::Acquire);
+        if chosen_input != input_devices {
+            input_devices = chosen_input;
+            active.input_stream = None;
+            input_retry_at = now;
+        }
         if gate.input_failed.swap(false, Ordering::AcqRel) && active.input_stream.is_some() {
             debug!("voice microphone stream failed; retrying");
             active.input_stream = None;
@@ -863,61 +917,73 @@ pub(crate) fn process_frame_inner(
 struct Streams {
     host: cpal::Host,
     input_stream: Option<cpal::Stream>,
-    _output_stream: cpal::Stream,
+    output_stream: Option<cpal::Stream>,
     input: rtrb::Consumer<Frame>,
     output: Option<rtrb::Producer<Stereo>>,
 }
+
+fn open_output_stream(
+    host: &cpal::Host,
+    device: &cpal::Device,
+    config: &cpal::SupportedStreamConfig,
+    render: Playback,
+    gate: &Arc<Gate>,
+) -> Result<cpal::Stream, &'static str> {
+    let stream_config = pulse_buffer(host, config.config());
+    let stream = match config.sample_format() {
+        cpal::SampleFormat::F32 => output_stream::<f32>(device, &stream_config, render, gate),
+        cpal::SampleFormat::I16 => output_stream::<i16>(device, &stream_config, render, gate),
+        cpal::SampleFormat::I32 => output_stream::<i32>(device, &stream_config, render, gate),
+        cpal::SampleFormat::U16 => output_stream::<u16>(device, &stream_config, render, gate),
+        _ => Err("Speaker sample format is not supported"),
+    }?;
+    stream
+        .play()
+        .map_err(|_| "Could not start speaker playback")?;
+    Ok(stream)
+}
+
+fn open_output_for(
+    host: &cpal::Host,
+    gate: &Arc<Gate>,
+    driver: &mut PlaybackDriver,
+) -> Result<(cpal::Stream, Option<rtrb::Producer<Stereo>>), &'static str> {
+    let device = pick(host.output_devices().ok(), prefs().output_device())
+        .or_else(|| host.default_output_device())
+        .ok_or("No default speaker is available")?;
+    let config = output_config(&device)?;
+    debug!(
+        rate = config.sample_rate(),
+        channels = config.channels(),
+        "voice speaker opened"
+    );
+    match driver {
+        PlaybackDriver::Call {
+            playout,
+            render_tap,
+            loopback_send,
+            ..
+        } => {
+            let (reader, tap) = playout.open_reader();
+            let render = Playback::new_call(config.sample_rate(), reader);
+            let stream = open_output_stream(host, &device, &config, render, gate)?;
+            *render_tap = Some(tap);
+            *loopback_send = Some(playout.open_loopback());
+            Ok((stream, None))
+        }
+        PlaybackDriver::Preview { .. } => {
+            let (output, output_read) = rtrb::RingBuffer::new(RING);
+            let render = Playback::new(config.sample_rate(), output_read);
+            let stream = open_output_stream(host, &device, &config, render, gate)?;
+            Ok((stream, Some(output)))
+        }
+    }
+}
+
 impl Streams {
-    fn open_call(gate: &Arc<Gate>, reader: PlayoutReader) -> Result<Self, &'static str> {
+    fn open(gate: &Arc<Gate>, driver: &mut PlaybackDriver) -> Result<Self, &'static str> {
         let host = cpal::default_host();
-        let device = pick(host.output_devices().ok(), prefs().output_device())
-            .or_else(|| host.default_output_device())
-            .ok_or("No default speaker is available")?;
-        let config = output_config(&device)?;
-        debug!(
-            rate = config.sample_rate(),
-            channels = config.channels(),
-            "voice speaker opened"
-        );
-        let render = Playback::new_call(config.sample_rate(), reader);
-        Self::open_with(host, device, config, gate, render, None)
-    }
-
-    fn open_loopback(gate: &Arc<Gate>) -> Result<Self, &'static str> {
-        let host = cpal::default_host();
-        let device = pick(host.output_devices().ok(), prefs().output_device())
-            .or_else(|| host.default_output_device())
-            .ok_or("No default speaker is available")?;
-        let config = output_config(&device)?;
-        debug!(
-            rate = config.sample_rate(),
-            channels = config.channels(),
-            "voice speaker opened"
-        );
-        let (output, output_read) = rtrb::RingBuffer::new(RING);
-        let render = Playback::new(config.sample_rate(), output_read);
-        Self::open_with(host, device, config, gate, render, Some(output))
-    }
-
-    fn open_with(
-        host: cpal::Host,
-        device: cpal::Device,
-        config: cpal::SupportedStreamConfig,
-        gate: &Arc<Gate>,
-        render: Playback,
-        output: Option<rtrb::Producer<Stereo>>,
-    ) -> Result<Self, &'static str> {
-        let stream_config = pulse_buffer(&host, config.config());
-        let stream = match config.sample_format() {
-            cpal::SampleFormat::F32 => output_stream::<f32>(&device, &stream_config, render, gate),
-            cpal::SampleFormat::I16 => output_stream::<i16>(&device, &stream_config, render, gate),
-            cpal::SampleFormat::I32 => output_stream::<i32>(&device, &stream_config, render, gate),
-            cpal::SampleFormat::U16 => output_stream::<u16>(&device, &stream_config, render, gate),
-            _ => Err("Speaker sample format is not supported"),
-        }?;
-        stream
-            .play()
-            .map_err(|_| "Could not start speaker playback")?;
+        let (output_stream, output) = open_output_for(&host, gate, driver)?;
         // A missing microphone leaves the call listen-only; the worker keeps retrying.
         let (input_stream, input) = match open_input(&host, gate) {
             Ok((stream, ring)) => (Some(stream), ring),
@@ -929,7 +995,7 @@ impl Streams {
         Ok(Self {
             host,
             input_stream,
-            _output_stream: stream,
+            output_stream: Some(output_stream),
             input,
             output,
         })
@@ -980,18 +1046,22 @@ fn usable(config: &cpal::SupportedStreamConfig) -> bool {
         && supported_format(config.sample_format())
 }
 
-/// 48 kHz with the fewest channels when offered, else the device default.
+/// macOS keeps the device's current nominal format so CoreAudio never mutates hardware clock
+/// rates or fights Bluetooth HFP switches. Elsewhere 48 kHz with the fewest channels when offered,
+/// else the device default.
 fn input_config(device: &cpal::Device) -> Result<cpal::SupportedStreamConfig, &'static str> {
-    let supported: Vec<_> = device
-        .supported_input_configs()
-        .map_err(|_| "Microphone formats are unavailable")?
-        .take(64)
-        .collect();
-    if let Some(config) = supported
-        .into_iter()
-        .filter(|c| (1..=8).contains(&c.channels()) && supported_format(c.sample_format()))
-        .filter_map(|c| c.try_with_sample_rate(48_000))
-        .min_by_key(|c| c.channels())
+    if cfg!(target_os = "macos")
+        && let Ok(config) = device.default_input_config()
+        && usable(&config)
+    {
+        return Ok(config);
+    }
+    if let Ok(supported) = device.supported_input_configs()
+        && let Some(config) = supported
+            .take(64)
+            .filter(|c| (1..=8).contains(&c.channels()) && supported_format(c.sample_format()))
+            .filter_map(|c| c.try_with_sample_rate(48_000))
+            .min_by_key(|c| c.channels())
     {
         return Ok(config);
     }
@@ -1004,11 +1074,28 @@ fn input_config(device: &cpal::Device) -> Result<cpal::SupportedStreamConfig, &'
 }
 
 /// Windows keeps the shared-mode default (Serein: some drivers advertise converted WASAPI
-/// formats they then reject). Elsewhere 48 kHz with the fewest channels, else the default.
+/// formats they then reject). macOS also keeps the device's current nominal format so CoreAudio
+/// never mutates system DAC clock rates or fights Bluetooth HFP rate switches. Elsewhere 48 kHz
+/// with the fewest channels, else the default.
 pub(crate) fn output_config(
     device: &cpal::Device,
 ) -> Result<cpal::SupportedStreamConfig, &'static str> {
-    if !cfg!(target_os = "windows")
+    if !cfg!(any(target_os = "windows", target_os = "macos"))
+        && let Ok(supported) = device.supported_output_configs()
+        && let Some(config) = supported
+            .take(64)
+            .filter(|c| (1..=8).contains(&c.channels()) && supported_format(c.sample_format()))
+            .filter_map(|c| c.try_with_sample_rate(48_000))
+            .min_by_key(|c| c.channels())
+    {
+        return Ok(config);
+    }
+    if let Ok(config) = device.default_output_config()
+        && usable(&config)
+    {
+        return Ok(config);
+    }
+    if cfg!(target_os = "macos")
         && let Ok(supported) = device.supported_output_configs()
         && let Some(config) = supported
             .take(64)
@@ -1513,7 +1600,7 @@ impl StereoCapture {
 fn device_audio_input_config(
     device: &cpal::Device,
 ) -> Result<cpal::SupportedStreamConfig, &'static str> {
-    if cfg!(target_os = "windows")
+    if cfg!(any(target_os = "windows", target_os = "macos"))
         && let Ok(config) = device.default_input_config()
         && usable(&config)
     {
