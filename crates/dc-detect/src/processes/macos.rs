@@ -4,7 +4,7 @@ use core_graphics::{
     geometry::CGRect,
     window::{
         copy_window_info, kCGNullWindowID, kCGWindowListExcludeDesktopElements,
-        kCGWindowListOptionIncludingWindow, kCGWindowListOptionOnScreenOnly,
+        kCGWindowListOptionAll, kCGWindowListOptionIncludingWindow,
     },
 };
 use objc2::rc::autoreleasepool;
@@ -115,7 +115,7 @@ pub fn process_age(pid: u32) -> Option<Duration> {
 /// Window owners and dimensions are available without screen recording access.
 fn windows() -> Vec<(u32, u64, u64)> {
     let Some(windows) = copy_window_info(
-        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements,
         kCGNullWindowID,
     ) else {
         return Vec::new();

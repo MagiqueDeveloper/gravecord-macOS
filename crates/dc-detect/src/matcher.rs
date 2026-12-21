@@ -663,6 +663,14 @@ fn ends_with_name(path: &str, name: &str) -> bool {
     start == 0 || path.as_bytes()[start - 1] == b'/'
 }
 
+/// Extracts the enclosing macOS `.app` bundle path from a normalized executable path inside
+/// `<bundle>.app/contents/macos/<binary>` (e.g. `"/applications/obs.app/contents/macos/obs"` ->
+/// `Some("/applications/obs.app")`).
+fn macos_app_bundle_path(path: &str) -> Option<&str> {
+    let idx = path.rfind(".app/contents/macos/")?;
+    Some(&path[..idx + ".app".len()])
+}
+
 /// `eU`: the observed app for a process, by its name, then its file name, then a path suffix.
 fn observed_app(name: &str, exe_name: &str, exe_path: &str) -> Option<&'static ObservedApp> {
     let lowered = name.to_lowercase();
@@ -686,11 +694,18 @@ fn observed_app(name: &str, exe_name: &str, exe_path: &str) -> Option<&'static O
     if let Some(app) = by_name(&file) {
         return Some(app);
     }
-    let path = exe_path.to_lowercase();
+    let path = normalize_path(exe_path);
+    let bundle = macos_app_bundle_path(&path);
+    if let Some(bundle) = bundle
+        && let Some(app) = by_name(file_name(bundle))
+    {
+        return Some(app);
+    }
     OBSERVED_APPS.iter().find(|app| {
-        app.executables
-            .iter()
-            .any(|executable| ends_with_name(&path, executable))
+        app.executables.iter().any(|executable| {
+            ends_with_name(&path, executable)
+                || bundle.is_some_and(|bundle| ends_with_name(bundle, executable))
+        })
     })
 }
 
@@ -720,24 +735,23 @@ impl Detectables {
             return false;
         }
         let path = normalize_path(exe_path);
+        let bundle = macos_app_bundle_path(&path);
         if let Some(id) = id
             && let Some(game) = self.games.iter().find(|game| game.id.as_ref() == id)
-            && game
-                .executables
-                .iter()
-                .any(|executable| executable.os.as_ref() == os && ends_with_name(&path, &executable.name))
+            && game.executables.iter().any(|executable| {
+                executable.os.as_ref() == os
+                    && (ends_with_name(&path, &executable.name)
+                        || bundle.is_some_and(|bundle| ends_with_name(bundle, &executable.name)))
+            })
         {
             return false;
         }
-        self.blocklist
-            .executables
-            .iter()
-            .any(|fragment| path.contains(fragment.as_str()))
-            || self
-                .blocklist
-                .patterns
-                .iter()
-                .any(|(_, pattern)| pattern.is_match(exe_path))
+        self.blocklist.executables.iter().any(|fragment| {
+            path.contains(fragment.as_str())
+                || bundle.is_some_and(|bundle| bundle.contains(fragment.as_str()))
+        }) || self.blocklist.patterns.iter().any(|(_, pattern)| {
+            pattern.is_match(exe_path) || bundle.is_some_and(|bundle| pattern.is_match(bundle))
+        })
     }
 
     /// Identifies matching games with optional command-line arguments so `executable.arguments` entries can match
@@ -758,39 +772,46 @@ impl Detectables {
         };
         let allow_bare_fallback = !exe_path.contains('/');
         let cmdline_lower = cmdline.map(str::to_ascii_lowercase);
-        for &(non_game, position) in index.by_file.get(file).into_iter().flatten() {
-            let game = if non_game {
-                &self.non_games[position]
-            } else {
-                &self.games[position]
-            };
-            for executable in &game.executables {
-                if executable.os != os {
-                    continue;
-                }
-                if let Some(required_args) = executable.arguments.as_deref() {
-                    let trimmed = required_args.trim();
-                    if !trimmed.is_empty()
-                        && !cmdline_lower
-                            .as_deref()
-                            .is_some_and(|cmd| cmd.contains(&trimmed.to_ascii_lowercase()))
-                    {
+        let bundle = macos_app_bundle_path(exe_path);
+        let candidates = [
+            Some((exe_path, file, allow_bare_fallback)),
+            bundle.map(|bundle_path| (bundle_path, file_name(bundle_path), false)),
+        ];
+        for (candidate_path, candidate_file, bare_fallback) in candidates.into_iter().flatten() {
+            for &(non_game, position) in index.by_file.get(candidate_file).into_iter().flatten() {
+                let game = if non_game {
+                    &self.non_games[position]
+                } else {
+                    &self.games[position]
+                };
+                for executable in &game.executables {
+                    if executable.os != os {
                         continue;
                     }
-                }
-                let matched = ends_with_name(exe_path, &executable.name)
-                    || (allow_bare_fallback && file_name(&executable.name) == file);
-                if !matched {
-                    continue;
-                }
-                let length = executable.name.len();
-                if best.as_ref().is_none_or(|known| length > known.length) {
-                    best = Some(Match {
-                        game,
-                        launcher: executable.is_launcher,
-                        length,
-                        non_game,
-                    });
+                    if let Some(required_args) = executable.arguments.as_deref() {
+                        let trimmed = required_args.trim();
+                        if !trimmed.is_empty()
+                            && !cmdline_lower
+                                .as_deref()
+                                .is_some_and(|cmd| cmd.contains(&trimmed.to_ascii_lowercase()))
+                        {
+                            continue;
+                        }
+                    }
+                    let matched = ends_with_name(candidate_path, &executable.name)
+                        || (bare_fallback && file_name(&executable.name) == candidate_file);
+                    if !matched {
+                        continue;
+                    }
+                    let length = executable.name.len();
+                    if best.as_ref().is_none_or(|known| length > known.length) {
+                        best = Some(Match {
+                            game,
+                            launcher: executable.is_launcher,
+                            length,
+                            non_game,
+                        });
+                    }
                 }
             }
         }
@@ -803,6 +824,7 @@ impl Detectables {
         let pid_paths = crate::processes::build_pid_paths(processes);
         for process in processes {
             let exe_path = normalize_path(&process.path);
+            let bundle_path = macos_app_bundle_path(&exe_path);
             let bare_name = normalize_path(&process.name);
             let exe_name = if exe_path.is_empty() {
                 bare_name.clone()
@@ -831,7 +853,8 @@ impl Detectables {
                 id,
                 name,
                 is_launcher: found.as_ref().is_some_and(|found| found.launcher)
-                    || index.launchers.contains(exe_name.as_str()),
+                    || index.launchers.contains(exe_name.as_str())
+                    || bundle_path.is_some_and(|bundle| index.launchers.contains(file_name(bundle))),
                 elevated: process.elevated,
             };
             if found.as_ref().is_some_and(|found| found.non_game) {
@@ -850,7 +873,11 @@ impl Detectables {
             // Only a recognised game is a running game here: the official list of running games is what the
             // native observer matched; unknown processes are candidates, not games.
             if found.is_none() {
-                if let Some((_, name)) = self.overrides.iter().find(|(path, _)| *path == exe_path) {
+                if let Some((_, name)) = self
+                    .overrides
+                    .iter()
+                    .find(|(path, _)| *path == exe_path || bundle_path == Some(path.as_str()))
+                {
                     let mut detected = detected;
                     detected.name = name.clone();
                     scan.games.push(detected);
@@ -921,11 +948,14 @@ impl Detectables {
 }
 
 fn is_system_path(path: &str) -> bool {
-    path.get(1..).is_some_and(|rest| {
-        rest.starts_with(":/windows/")
-            || rest.starts_with(":/program files/windowsapps/")
-            || rest.starts_with(":/programdata/")
-    })
+    path.starts_with("/system/")
+        || path.starts_with("/library/apple/")
+        || path.starts_with("/usr/")
+        || path.get(1..).is_some_and(|rest| {
+            rest.starts_with(":/windows/")
+                || rest.starts_with(":/program files/windowsapps/")
+                || rest.starts_with(":/programdata/")
+        })
 }
 
 /// Executable file name to the games listing it, so a scan does not compare every process with every game.
@@ -1392,5 +1422,95 @@ mod tests {
         let matched = list.scan(&[right_cmd], WINDOWS);
         assert_eq!(matched.games.len(), 1);
         assert_eq!(matched.games[0].id.as_deref(), Some("cs2_arg"));
+    }
+
+    #[test]
+    fn macos_app_bundle_executables_match_games_observed_apps_overrides_and_blocklist() {
+        let mut list = lists();
+        list.overrides = vec![("/applications/customgame.app".into(), "Custom Game".into())];
+        list.blocklist = Blocklist::new(&["/applications/minecraft.app".into()], &["blocked\\.app$".into()]);
+
+        let processes = [
+            process(1, "/Applications/Minecraft.app/Contents/MacOS/launcher"),
+            process(2, "/Applications/OBS.app/Contents/MacOS/obs-studio"),
+            process(
+                3,
+                "/Applications/Streamlabs Desktop.app/Contents/MacOS/Electron",
+            ),
+            process(4, "/Applications/Spotify.app/Contents/MacOS/spotify-helper"),
+            process(5, "/Applications/CustomGame.app/Contents/MacOS/CustomBin"),
+            process(6, "/Applications/Blocked.app/Contents/MacOS/BlockedBin"),
+        ];
+        let scan = list.scan(&processes, "darwin");
+
+        // Minecraft matches via `.app` bundle and is exempt from the blocklist because it lists `minecraft.app`.
+        // CustomGame matches via `.app` bundle override.
+        assert_eq!(scan.games.len(), 2);
+        assert_eq!(scan.games[0].pid, 1);
+        assert_eq!(scan.games[0].id.as_deref(), Some("356875221078245376"));
+        assert_eq!(scan.games[0].name, "Minecraft");
+        assert_eq!(scan.games[1].pid, 5);
+        assert_eq!(scan.games[1].name, "Custom Game");
+        assert_eq!(scan.games[1].id, None);
+
+        // OBS, Streamlabs Desktop, and Spotify match OBSERVED_APPS through their enclosing `.app` bundle.
+        assert_eq!(scan.observed.len(), 3);
+        assert_eq!(scan.observed[0].0.pid, 2);
+        assert_eq!(
+            scan.observed[0].1,
+            Kind::Observed {
+                streamer_tool: true
+            }
+        );
+        assert_eq!(scan.observed[1].0.pid, 3);
+        assert_eq!(
+            scan.observed[1].1,
+            Kind::Observed {
+                streamer_tool: true
+            }
+        );
+        assert_eq!(scan.observed[2].0.pid, 4);
+        assert_eq!(
+            scan.observed[2].1,
+            Kind::Observed {
+                streamer_tool: false
+            }
+        );
+
+        // `should_block` checks the enclosing `.app` bundle path for both allow-overrides and regex patterns.
+        assert!(!list.should_block(
+            Some("356875221078245376"),
+            "/Applications/Minecraft.app/Contents/MacOS/launcher",
+            "darwin"
+        ));
+        assert!(list.should_block(
+            None,
+            "/Applications/Blocked.app/Contents/MacOS/BlockedBin",
+            "darwin"
+        ));
+    }
+
+    #[test]
+    fn macos_system_paths_are_excluded_from_candidates() {
+        let list = lists();
+        let processes = [
+            process(1, "/System/Applications/Finder.app/Contents/MacOS/Finder"),
+            process(
+                2,
+                "/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock",
+            ),
+            process(
+                3,
+                "/Library/Apple/System/Library/CoreServices/XProtect.app/Contents/MacOS/XProtect",
+            ),
+            process(4, "/usr/libexec/some-agent"),
+            process(5, "/Applications/IndieGame.app/Contents/MacOS/IndieGame"),
+        ];
+        let scan = list.scan(&processes, "darwin");
+        let windows: HashSet<u32> = [1, 2, 3, 4, 5].into_iter().collect();
+        let candidates = list.candidates(&processes, &windows, &scan, "darwin");
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].pid, 5);
+        assert_eq!(candidates[0].name, "IndieGame");
     }
 }

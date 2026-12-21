@@ -600,11 +600,25 @@ impl StreamApp {
     }
 }
 
+fn strip_exe_suffix(name: &str) -> &str {
+    let bytes = name.as_bytes();
+    if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".exe") {
+        &name[..name.len() - 4]
+    } else {
+        name
+    }
+}
+
+fn is_league_game_exe(name: &str) -> bool {
+    strip_exe_suffix(name).eq_ignore_ascii_case("league of legends")
+}
+
 fn is_league_app(app: &StreamApp) -> bool {
+    let base = strip_exe_suffix(&app.exe_name);
     app.application_id.as_deref() == Some(LEAGUE_OF_LEGENDS_APP_ID)
-        || app.exe_name.eq_ignore_ascii_case("league of legends.exe")
-        || app.exe_name.eq_ignore_ascii_case("leagueclientux.exe")
-        || app.exe_name.eq_ignore_ascii_case("leagueclient.exe")
+        || base.eq_ignore_ascii_case("league of legends")
+        || base.eq_ignore_ascii_case("leagueclientux")
+        || base.eq_ignore_ascii_case("leagueclient")
 }
 
 /// Chooses the target application window for a game stream (`GD` in module 596339 `StreamDirector`),
@@ -639,11 +653,11 @@ pub fn resolve_stream_target(applications: &[StreamApp], current: &StreamApp) ->
             return None;
         }
         // `GD` in module 596339: prefer windowed entries first so a newly spawned game process without a
-        // window yet does not drop or pause the stream, then prefer `league of legends.exe` over the launcher.
+        // window yet does not drop or pause the stream, then prefer League of Legends over the launcher.
         group.sort_by_key(|app| {
             (
                 app.window_handle.is_none(),
-                !app.exe_name.eq_ignore_ascii_case("league of legends.exe"),
+                !is_league_game_exe(&app.exe_name),
                 app.is_launcher,
             )
         });
@@ -1100,5 +1114,31 @@ mod tests {
         );
         assert!(should_follow_game(Some(LEAGUE_OF_LEGENDS_APP_ID)));
         assert!(!should_follow_game(Some("356943187589201930")));
+    }
+
+    #[test]
+    fn stream_director_matches_macos_league_executables_without_exe_suffix() {
+        let launcher = StreamApp {
+            application_id: None,
+            name: "League of Legends".to_owned(),
+            pid: 400,
+            pid_path: vec![100, 400],
+            window_handle: Some(0x10),
+            exe_name: "leagueclientux".to_owned(),
+            is_launcher: true,
+        };
+        let game = StreamApp {
+            application_id: None,
+            name: "League of Legends".to_owned(),
+            pid: 500,
+            pid_path: vec![100, 500],
+            window_handle: Some(0x20),
+            exe_name: "league of legends".to_owned(),
+            is_launcher: false,
+        };
+        assert_eq!(
+            resolve_stream_target(&[launcher.clone(), game.clone()], &launcher),
+            Some(game)
+        );
     }
 }
