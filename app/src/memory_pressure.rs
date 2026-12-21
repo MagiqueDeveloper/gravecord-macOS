@@ -82,7 +82,7 @@ pub(crate) fn start() -> UnboundedReceiver<Level> {
             let mut sent: Option<std::time::Instant> = None;
             loop {
                 std::thread::sleep(POLL);
-                let now = level(reading());
+                let now = current_sample();
                 set_current(now);
                 let since = sent.map(|at| at.elapsed().as_millis() as u64);
                 if sends(previous, now, since) {
@@ -97,6 +97,18 @@ pub(crate) fn start() -> UnboundedReceiver<Level> {
     receiver
 }
 
+fn current_sample() -> Level {
+    let sampled = level(reading());
+    #[cfg(target_os = "macos")]
+    {
+        let kernel = macos::kernel_pressure_level();
+        if (kernel as u8) > (sampled as u8) {
+            return kernel;
+        }
+    }
+    sampled
+}
+
 /// Available and total physical memory, in bytes.
 #[cfg(windows)]
 fn reading() -> Option<(u64, u64)> {
@@ -109,8 +121,152 @@ fn reading() -> Option<(u64, u64)> {
     Some((status.ullAvailPhys, status.ullTotalPhys))
 }
 
+/// Available and total physical memory, in bytes, via Mach `host_statistics64` and `sysctlbyname("hw.memsize")`.
+#[cfg(target_os = "macos")]
+fn reading() -> Option<(u64, u64)> {
+    macos::reading()
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use super::Level;
+    use std::ffi::{c_char, c_void};
+    use std::mem::{MaybeUninit, size_of};
+    use std::sync::OnceLock;
+
+    const HOST_VM_INFO64: i32 = 4;
+    const KERN_SUCCESS: i32 = 0;
+    // XNU `NOTE_MEMORYSTATUS_PRESSURE_{NORMAL,WARN,CRITICAL}` (1, 2, 4).
+    const PRESSURE_WARN: i32 = 2;
+    const PRESSURE_CRITICAL: i32 = 4;
+
+    // Matches `struct vm_statistics64` rev1 from `<mach/vm_statistics.h>` (38 `integer_t` words).
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct VmStatistics64 {
+        free_count: u32,
+        active_count: u32,
+        inactive_count: u32,
+        wire_count: u32,
+        zero_fill_count: u64,
+        reactivations: u64,
+        pageins: u64,
+        pageouts: u64,
+        faults: u64,
+        cow_faults: u64,
+        lookups: u64,
+        hits: u64,
+        purges: u64,
+        purgeable_count: u32,
+        speculative_count: u32,
+        decompressions: u64,
+        compressions: u64,
+        swapins: u64,
+        swapouts: u64,
+        compressor_page_count: u32,
+        throttled_count: u32,
+        external_page_count: u32,
+        internal_page_count: u32,
+        total_uncompressed_pages_in_compressor: u64,
+    }
+
+    const HOST_VM_INFO64_REV1_COUNT: u32 = (size_of::<VmStatistics64>() / size_of::<u32>()) as u32;
+    const _: () = assert!(HOST_VM_INFO64_REV1_COUNT == 38);
+
+    unsafe extern "C" {
+        fn mach_host_self() -> u32;
+        fn host_page_size(host: u32, out_page_size: *mut usize) -> i32;
+        fn host_statistics64(
+            host: u32,
+            flavor: i32,
+            host_info_out: *mut i32,
+            host_info_out_cnt: *mut u32,
+        ) -> i32;
+        fn sysctlbyname(
+            name: *const c_char,
+            oldp: *mut c_void,
+            oldlenp: *mut usize,
+            newp: *const c_void,
+            newlen: usize,
+        ) -> i32;
+    }
+
+    pub(super) fn reading() -> Option<(u64, u64)> {
+        // Cache the Mach host port once so repeated polls never leak Mach send rights.
+        static HOST: OnceLock<u32> = OnceLock::new();
+        let host = *HOST.get_or_init(|| unsafe { mach_host_self() });
+
+        let mut total: u64 = 0;
+        let mut total_len = size_of::<u64>();
+        let ok = unsafe {
+            sysctlbyname(
+                c"hw.memsize".as_ptr(),
+                (&raw mut total).cast(),
+                &mut total_len,
+                std::ptr::null(),
+                0,
+            )
+        };
+        if ok != 0 || total == 0 {
+            return None;
+        }
+
+        let mut page_size: usize = 0;
+        if unsafe { host_page_size(host, &mut page_size) } != KERN_SUCCESS || page_size == 0 {
+            return None;
+        }
+
+        let mut stats = MaybeUninit::<VmStatistics64>::zeroed();
+        let mut count = HOST_VM_INFO64_REV1_COUNT;
+        let status = unsafe {
+            host_statistics64(
+                host,
+                HOST_VM_INFO64,
+                stats.as_mut_ptr().cast(),
+                &mut count,
+            )
+        };
+        if status != KERN_SUCCESS {
+            return None;
+        }
+        // SAFETY: `host_statistics64` initialized the `VmStatistics64` struct on `KERN_SUCCESS`.
+        let stats = unsafe { stats.assume_init() };
+        // Non-reclaimable memory (Activity Monitor "Memory Used"): anonymous minus purgeable + wired + compressed.
+        let used_pages = u64::from(stats.internal_page_count.saturating_sub(stats.purgeable_count))
+            .saturating_add(u64::from(stats.wire_count))
+            .saturating_add(u64::from(stats.compressor_page_count));
+        let used_bytes = used_pages.saturating_mul(page_size as u64);
+        let available = total.saturating_sub(used_bytes);
+        Some((available, total))
+    }
+
+    pub(super) fn kernel_pressure_level() -> Level {
+        let mut value: i32 = 0;
+        let mut len = size_of::<i32>();
+        let ok = unsafe {
+            sysctlbyname(
+                c"kern.memorystatus_vm_pressure_level".as_ptr(),
+                (&raw mut value).cast(),
+                &mut len,
+                std::ptr::null(),
+                0,
+            )
+        };
+        if ok != 0 {
+            return Level::Normal;
+        }
+        if value >= PRESSURE_CRITICAL {
+            Level::Critical
+        } else if value >= PRESSURE_WARN {
+            Level::Moderate
+        } else {
+            Level::Normal
+        }
+    }
+}
+
 /// Available and total physical memory, in bytes (`MemAvailable` and `MemTotal`).
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn reading() -> Option<(u64, u64)> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     let field = |name: &str| {
@@ -165,5 +321,13 @@ mod tests {
         assert!(sends(Moderate, Moderate, Some(60_000)));
         assert!(!sends(Critical, Normal, Some(120_000)));
         assert!(!sends(Normal, Normal, None));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_reading_returns_physical_memory_bounds() {
+        let (available, total) = reading().expect("macOS memory reading succeeds");
+        assert!(total > 0);
+        assert!(available <= total);
     }
 }
