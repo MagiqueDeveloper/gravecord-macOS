@@ -171,6 +171,10 @@ panic = "unwind"
 opt-level = 3
 [profile.release.package.gpui_windows]
 opt-level = 3
+[profile.release.package.gpui_macos]
+opt-level = 3
+[profile.release.package.gpui_apple]
+opt-level = 3
 [profile.release.package.rasterlottie]
 opt-level = 3
 [profile.release.package."tiny-skia@0.12.0"]
