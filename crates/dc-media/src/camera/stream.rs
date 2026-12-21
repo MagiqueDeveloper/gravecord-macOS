@@ -280,7 +280,7 @@ impl StreamWorker {
         video: impl FnMut(EncodedFrame) + Send + 'static,
     ) -> Result<Self> {
         settings.validate()?;
-        if !cfg!(any(windows, target_os = "linux")) {
+        if !cfg!(any(windows, target_os = "macos", target_os = "linux")) {
             return Err(Error::Unsupported("capture device streaming"));
         }
         let device_id = settings.device_id.clone();
@@ -554,7 +554,29 @@ fn run_os_device(
     )
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+fn run_os_device(
+    stop: &AtomicBool,
+    device_id: &str,
+    target: Target,
+    opened: &mut dyn FnMut(u32, u32),
+    emit: &mut dyn FnMut(CapturedFrame) -> Result<()>,
+) -> Result<()> {
+    let device = match parse_device_id(device_id)? {
+        device @ super::DeviceRef::AvFoundation(_) => device,
+        _ => return Err(Error::invalid("not a macOS camera id")),
+    };
+    super::mac::run(
+        stop,
+        Some(device),
+        target,
+        super::frame::FrameSizing::FitNative,
+        opened,
+        &mut |width, height, rgba| emit(CapturedFrame { width, height, rgba }),
+    )
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn run_os_device(
     _stop: &AtomicBool,
     _device_id: &str,

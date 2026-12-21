@@ -21,6 +21,9 @@ unsafe extern "C" {
     fn gc_list_cameras(callback: DeviceCallback, context: *mut c_void);
     fn gc_camera_start(
         uid: *const c_char,
+        width: u32,
+        height: u32,
+        fps: u32,
         want: WantFrame,
         frame: VideoFrame,
         context: *mut c_void,
@@ -170,6 +173,9 @@ pub(super) fn run(
     let native = unsafe {
         gc_camera_start(
             uid.as_ref().map_or(std::ptr::null(), |uid| uid.as_ptr()),
+            target.width as u32,
+            target.height as u32,
+            target.fps,
             want,
             frame,
             context,

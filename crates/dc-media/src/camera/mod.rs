@@ -301,8 +301,8 @@ impl Camera {
                 let mut index = 0u32;
                 while !worker.stop.load(Ordering::Acquire) {
                     let rgba = crate::sim::camera_rgba(&pattern, index, target.fps);
-                    match pipeline.process(rgba, &worker) {
-                        Ok(frame) => on_frame(frame),
+                    match pipeline.process_into(rgba, &worker, &mut on_frame) {
+                        Ok(()) => {}
                         Err(error) => {
                             *worker.error.lock().unwrap_or_else(|e| e.into_inner()) =
                                 Some(error.to_string());
@@ -418,7 +418,66 @@ impl Pipeline {
         })
     }
 
-    fn process(&mut self, mut rgba: Vec<u8>, state: &State) -> Result<CameraFrame> {
+    #[cfg(test)]
+    fn process(&mut self, rgba: Vec<u8>, state: &State) -> Result<CameraFrame> {
+        let (frame, _extra) = self.process_batch(rgba, state)?;
+        Ok(frame)
+    }
+
+    fn process_into(
+        &mut self,
+        rgba: Vec<u8>,
+        state: &State,
+        on_frame: &mut impl FnMut(CameraFrame),
+    ) -> Result<()> {
+        let (mut frame, extra) = self.process_batch(rgba, state)?;
+        if state.stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if frame.encoded.is_none() && !extra.is_empty() {
+            let mut iter = extra.into_iter();
+            frame.encoded = iter.next();
+            let remaining: Vec<_> = iter.collect();
+            if remaining.is_empty() {
+                on_frame(frame);
+            } else {
+                let preview = frame.preview.clone();
+                on_frame(frame);
+                for encoded in remaining {
+                    if state.stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    on_frame(CameraFrame {
+                        preview: preview.clone(),
+                        encoded: Some(encoded),
+                    });
+                }
+            }
+            return Ok(());
+        }
+        if extra.is_empty() {
+            on_frame(frame);
+        } else {
+            let preview = frame.preview.clone();
+            on_frame(frame);
+            for encoded in extra {
+                if state.stop.load(Ordering::Acquire) {
+                    break;
+                }
+                on_frame(CameraFrame {
+                    preview: preview.clone(),
+                    encoded: Some(encoded),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn process_batch(
+        &mut self,
+        mut rgba: Vec<u8>,
+        state: &State,
+    ) -> Result<(CameraFrame, Vec<EncodedFrame>)> {
         let (width, height) = (self.width, self.height);
         if rgba.len() == width * height * 4 {
             self.background.apply(&mut rgba, width, height);
@@ -427,10 +486,13 @@ impl Pipeline {
             Error::failed(format!("camera did not provide a {width}x{height} picture"))
         })?;
         if !(state.may_encode)() {
-            return Ok(CameraFrame {
-                preview,
-                encoded: None,
-            });
+            return Ok((
+                CameraFrame {
+                    preview,
+                    encoded: None,
+                },
+                Vec::new(),
+            ));
         }
         let encoding = Instant::now();
         let chroma = self.encoder.chroma();
@@ -455,7 +517,17 @@ impl Pipeline {
             self.encoder.set_bitrate(wanted)?;
         }
         let force = state.keyframe.swap(false, Ordering::AcqRel);
-        let output = self.encoder.encode(&self.yuv, chroma, force)?;
+        let at = self.origin.elapsed();
+        let output = self.encoder.encode_at(&self.yuv, chroma, force, at)?;
+        let mut extra = Vec::new();
+        while let Some(pending) = self.encoder.take_pending_output()? {
+            extra.push(EncodedFrame {
+                timestamp: rtp_ticks(pending.at),
+                keyframe: pending.keyframe,
+                data: pending.data,
+                codec: crate::VideoCodec::H264,
+            });
+        }
         state
             .encode_busy_us
             .fetch_add(encoding.elapsed().as_micros() as u64, Ordering::AcqRel);
@@ -467,16 +539,21 @@ impl Pipeline {
             Ordering::Release,
         );
         let encoded = output.map(|output| EncodedFrame {
-            timestamp: rtp_ticks(self.origin.elapsed()),
+            timestamp: rtp_ticks(output.at),
             keyframe: output.keyframe,
             data: output.data,
             codec: crate::VideoCodec::H264,
         });
-        // A requested keyframe that did not come out as one is asked for again.
-        if force && !encoded.as_ref().is_some_and(|frame| frame.keyframe) {
+        // A requested keyframe that did not come out as one is asked for again, only for synchronous
+        // software encoders. Async hardware encoders (VideoToolbox, Media Foundation) may return
+        // Ok(None) or the previous delta frame N-1 while frame N's forced IDR is still in flight.
+        if force
+            && self.encoder.backend() == Backend::Software
+            && !encoded.as_ref().is_some_and(|frame| frame.keyframe)
+        {
             state.keyframe.store(true, Ordering::Release);
         }
-        Ok(CameraFrame { preview, encoded })
+        Ok((CameraFrame { preview, encoded }, extra))
     }
 }
 
@@ -502,11 +579,7 @@ fn run(
             if state.stop.load(Ordering::Acquire) {
                 return Ok(());
             }
-            let frame = pipeline.process(rgba, state)?;
-            if !state.stop.load(Ordering::Acquire) {
-                on_frame(frame);
-            }
-            Ok(())
+            pipeline.process_into(rgba, state, &mut on_frame)
         },
     )
 }
@@ -537,11 +610,7 @@ fn run(
             if state.stop.load(Ordering::Acquire) {
                 return Ok(());
             }
-            let frame = pipeline.process(rgba, state)?;
-            if !state.stop.load(Ordering::Acquire) {
-                on_frame(frame);
-            }
-            Ok(())
+            pipeline.process_into(rgba, state, &mut on_frame)
         },
     )
 }

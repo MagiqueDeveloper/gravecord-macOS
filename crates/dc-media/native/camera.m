@@ -67,22 +67,81 @@ static AVCaptureDevice *gc_select_camera(const char *uid) {
     return nil;
 }
 
-static void gc_camera_configure_rate(AVCaptureDevice *device) {
+static void gc_camera_select_preset(AVCaptureSession *session, uint32_t width, uint32_t height) {
+    NSMutableArray<AVCaptureSessionPreset> *candidates = [NSMutableArray array];
+    if (width >= 3840 || height >= 2160) {
+        [candidates addObject:AVCaptureSessionPreset3840x2160];
+        [candidates addObject:AVCaptureSessionPreset1920x1080];
+        [candidates addObject:AVCaptureSessionPreset1280x720];
+    } else if (width >= 1920 || height >= 1080) {
+        [candidates addObject:AVCaptureSessionPreset1920x1080];
+        [candidates addObject:AVCaptureSessionPreset1280x720];
+        [candidates addObject:AVCaptureSessionPreset960x540];
+    } else if (width >= 1280 || height >= 720) {
+        [candidates addObject:AVCaptureSessionPreset1280x720];
+        [candidates addObject:AVCaptureSessionPreset960x540];
+        [candidates addObject:AVCaptureSessionPreset640x480];
+    } else if (width >= 960 || height >= 540) {
+        [candidates addObject:AVCaptureSessionPreset960x540];
+        [candidates addObject:AVCaptureSessionPreset1280x720];
+        [candidates addObject:AVCaptureSessionPreset640x480];
+    } else {
+        [candidates addObject:AVCaptureSessionPreset640x480];
+        [candidates addObject:AVCaptureSessionPreset960x540];
+        [candidates addObject:AVCaptureSessionPreset1280x720];
+    }
+    [candidates addObject:AVCaptureSessionPresetHigh];
+    [candidates addObject:AVCaptureSessionPresetMedium];
+    for (AVCaptureSessionPreset preset in candidates) {
+        if ([session canSetSessionPreset:preset]) {
+            session.sessionPreset = preset;
+            return;
+        }
+    }
+}
+
+static void gc_camera_configure_rate(AVCaptureDevice *device, uint32_t fps) {
     if (![device lockForConfiguration:nil]) {
         return;
     }
-    CMTime duration = CMTimeMake(1, 15);
+    int32_t targetFps = (fps > 0 && fps <= 240) ? (int32_t)fps : 30;
+    double target = (double)targetFps;
+    AVFrameRateRange *bestRange = nil;
+    double bestDistance = INFINITY;
     for (AVFrameRateRange *range in device.activeFormat.videoSupportedFrameRateRanges) {
-        if (range.minFrameRate <= 15 && range.maxFrameRate >= 15) {
+        double clamped = fmin(fmax(target, range.minFrameRate), range.maxFrameRate);
+        double distance = fabs(clamped - target);
+        if (!bestRange || distance < bestDistance ||
+            (distance == bestDistance && range.maxFrameRate > bestRange.maxFrameRate)) {
+            bestRange = range;
+            bestDistance = distance;
+        }
+    }
+    if (bestRange) {
+        CMTime duration;
+        if (target <= bestRange.minFrameRate) {
+            duration = bestRange.maxFrameDuration;
+        } else if (target >= bestRange.maxFrameRate) {
+            duration = bestRange.minFrameDuration;
+        } else {
+            duration = CMTimeMake(1, targetFps);
+            if (CMTimeCompare(duration, bestRange.minFrameDuration) < 0) {
+                duration = bestRange.minFrameDuration;
+            }
+            if (CMTimeCompare(duration, bestRange.maxFrameDuration) > 0) {
+                duration = bestRange.maxFrameDuration;
+            }
+        }
+        if (CMTIME_IS_VALID(duration)) {
             device.activeVideoMinFrameDuration = duration;
             device.activeVideoMaxFrameDuration = duration;
-            break;
         }
     }
     [device unlockForConfiguration];
 }
 
-void *gc_camera_start(const char *uid, GCWantFrame want, GCVideoFrame frame, void *context,
+void *gc_camera_start(const char *uid, uint32_t width, uint32_t height, uint32_t fps,
+                      GCWantFrame want, GCVideoFrame frame, void *context,
                       char *error, size_t error_len) {
     @autoreleasepool {
         AVCaptureDevice *device = gc_select_camera(uid);
@@ -118,18 +177,14 @@ void *gc_camera_start(const char *uid, GCWantFrame want, GCVideoFrame frame, voi
             return NULL;
         }
         [capture.session addOutput:capture.output];
-        if ([capture.session canSetSessionPreset:AVCaptureSessionPreset640x480]) {
-            capture.session.sessionPreset = AVCaptureSessionPreset640x480;
-        } else if ([capture.session canSetSessionPreset:AVCaptureSessionPresetMedium]) {
-            capture.session.sessionPreset = AVCaptureSessionPresetMedium;
-        }
+        gc_camera_select_preset(capture.session, width, height);
         [capture.session commitConfiguration];
         AVCaptureConnection *connection = [capture.output connectionWithMediaType:AVMediaTypeVideo];
         if (connection.isVideoMirroringSupported) {
             connection.automaticallyAdjustsVideoMirroring = NO;
             connection.videoMirrored = NO;
         }
-        gc_camera_configure_rate(device);
+        gc_camera_configure_rate(device, fps);
         capture.wantFrame = want;
         capture.frame = frame;
         capture.context = context;
