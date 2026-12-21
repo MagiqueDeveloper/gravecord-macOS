@@ -207,14 +207,25 @@ impl State {
     }
 }
 
-/// Whether this copy updates itself: on Windows, and on Linux when it runs from the AppImage.
+/// Whether this copy updates itself: on Windows, on macOS when it runs from an installed `.app` bundle, and on Linux
+/// when it runs from the AppImage.
 fn has_updater() -> bool {
     #[cfg(target_os = "linux")]
     {
         static APPIMAGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *APPIMAGE.get_or_init(|| crate::updater::appimage_path().is_some())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *INSTALLED.get_or_init(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| crate::updater::installed_dir(&exe))
+                .is_some()
+        })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         cfg!(windows)
     }

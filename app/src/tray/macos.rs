@@ -5,9 +5,10 @@ use objc2::rc::{Retained, Weak};
 use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSControlStateValueOff, NSControlStateValueOn, NSImage, NSMenu, NSMenuItem, NSStatusBar,
-    NSStatusItem, NSVariableStatusItemLength, NSWindow,
+    NSStatusItem, NSVariableStatusItemLength, NSWindow, NSWindowDidExitFullScreenNotification,
+    NSWindowStyleMask,
 };
-use objc2_foundation::{NSData, NSObject, NSSize, NSString};
+use objc2_foundation::{NSData, NSNotification, NSNotificationCenter, NSObject, NSSize, NSString};
 use std::cell::Cell;
 use std::rc::Rc;
 use tokio::sync::mpsc::UnboundedSender;
@@ -28,6 +29,9 @@ const ACTIONS: [Action; 9] = [
 struct TargetIvars {
     window: Weak<NSWindow>,
     sender: UnboundedSender<Update>,
+    /// Set when close-to-tray is triggered in native fullscreen so `orderOut(None)` runs once the fullscreen Space
+    /// finishes exiting instead of orphaning a blank Space.
+    pending_hide: Rc<Cell<bool>>,
 }
 
 define_class!(
@@ -44,10 +48,21 @@ define_class!(
             if (tag == OPEN_WINDOW_TAG || tag == Action::VoiceSettings as isize)
                 && let Some(window) = self.ivars().window.load()
             {
+                self.ivars().pending_hide.set(false);
                 restore(&window);
             }
             if let Some(action) = ACTIONS.iter().find(|action| **action as isize == tag) {
                 let _ = self.ivars().sender.send(Update::Tray(*action));
+            }
+        }
+
+        #[unsafe(method(gravecordDidExitFullScreen:))]
+        fn did_exit_full_screen(&self, _notification: &NSNotification) {
+            if !self.ivars().pending_hide.replace(false) {
+                return;
+            }
+            if let Some(window) = self.ivars().window.load() {
+                window.orderOut(None);
             }
         }
     }
@@ -71,12 +86,24 @@ impl Binding {
         let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
         let button = item.button(mtm)?;
         button.setToolTip(Some(&NSString::from_str(crate::branding::PRODUCT_NAME)));
+        let pending_hide = Rc::new(Cell::new(false));
         let target = GravecordTrayTarget::alloc(mtm).set_ivars(TargetIvars {
             window: Weak::from_retained(&native),
             sender,
+            pending_hide: Rc::clone(&pending_hide),
         });
         // SAFETY: This subclass of NSObject uses its superclass's standard initializer.
-        let target = unsafe { msg_send![super(target), init] };
+        let target: Retained<GravecordTrayTarget> = unsafe { msg_send![super(target), init] };
+        // SAFETY: `target` implements `gravecordDidExitFullScreen:`, is retained by `Binding`, and is
+        // unregistered in `Binding::drop`.
+        unsafe {
+            NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+                &target,
+                sel!(gravecordDidExitFullScreen:),
+                Some(NSWindowDidExitFullScreenNotification),
+                Some(&native),
+            );
+        }
 
         let binding = Self {
             item,
@@ -87,6 +114,7 @@ impl Binding {
 
         // A different session can replace this binding. When it goes away the old closure allows the close.
         let state = Rc::downgrade(&binding.state);
+        let pending_hide = Rc::downgrade(&pending_hide);
         window.on_window_should_close(cx, move |window, _| {
             if state
                 .upgrade()
@@ -94,7 +122,20 @@ impl Binding {
                 .is_some_and(|state| state.hide_on_close(true))
                 && let Some(window) = native_window(window)
             {
-                window.orderOut(None);
+                if window.styleMask().contains(NSWindowStyleMask::FullScreen) {
+                    if let Some(pending) = pending_hide.upgrade() {
+                        if !pending.replace(true) {
+                            window.toggleFullScreen(None);
+                        }
+                    } else {
+                        window.toggleFullScreen(None);
+                    }
+                } else {
+                    if let Some(pending) = pending_hide.upgrade() {
+                        pending.set(false);
+                    }
+                    window.orderOut(None);
+                }
                 false
             } else {
                 true
@@ -181,6 +222,10 @@ impl Binding {
 
 impl Drop for Binding {
     fn drop(&mut self) {
+        // SAFETY: `self.target` was registered with the default notification center in `Binding::new`.
+        unsafe {
+            NSNotificationCenter::defaultCenter().removeObserver(&self.target);
+        }
         NSStatusBar::systemStatusBar().removeStatusItem(&self.item);
     }
 }
