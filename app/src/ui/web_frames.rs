@@ -234,6 +234,12 @@ struct Frame {
     spotify_volume: Option<u32>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct SentPlacement {
+    placement: Placement,
+    viewport: (i32, i32),
+}
+
 /// What the paint of a frame says about the boxes web views sit over. Shared with the boxes' paint callbacks.
 #[derive(Default)]
 pub(super) struct Painted {
@@ -241,8 +247,11 @@ pub(super) struct Painted {
     built: HashMap<String, Option<String>>,
     /// Where each box was painted this frame.
     placed: HashMap<String, Placement>,
-    /// The open views: anchor to its placer and the placement last sent to it.
-    links: HashMap<String, (Placer, Option<Placement>)>,
+    /// The open views: anchor to its placer and the placement (plus window client size) last sent to it.
+    links: HashMap<String, (Placer, Option<SentPlacement>)>,
+    /// Current window client size in device pixels, included in placement dedup so vertical window resizes
+    /// re-apply bottom-edge clipping on non-flipped AppKit views even when top-left placement is unchanged.
+    viewport: (i32, i32),
     /// The last finished frame's boxes and places, read by the next render.
     last_built: HashMap<String, Option<String>>,
     last_placed: HashMap<String, Placement>,
@@ -285,11 +294,15 @@ impl Painted {
                 self.placed.insert(anchor.to_owned(), placement);
             }
         }
+        let sent = SentPlacement {
+            placement,
+            viewport: self.viewport,
+        };
         if let Some((placer, last)) = self.links.get_mut(anchor)
-            && *last != Some(placement)
+            && *last != Some(sent)
         {
             placer.place(placement);
-            *last = Some(placement);
+            *last = Some(sent);
         }
     }
 
@@ -310,6 +323,16 @@ impl Painted {
                     self.built.insert(anchor.clone(), page.clone());
                     if let Some(&placement) = self.last_placed.get(anchor) {
                         self.placed.entry(anchor.clone()).or_insert(placement);
+                        let sent = SentPlacement {
+                            placement,
+                            viewport: self.viewport,
+                        };
+                        if let Some((placer, last)) = self.links.get_mut(anchor)
+                            && *last != Some(sent)
+                        {
+                            placer.place(placement);
+                            *last = Some(sent);
+                        }
                     }
                     if let Some(hit) = self.last_hits.get(anchor) {
                         self.hits
@@ -323,10 +346,13 @@ impl Painted {
             if self.placed.contains_key(anchor) {
                 continue;
             }
-            if let Some(placement) = last.filter(|placement| placement.shown.is_some()) {
-                let hidden = Placement::hidden(placement.frame);
+            if let Some(sent) = last.filter(|sent| sent.placement.shown.is_some()) {
+                let hidden = Placement::hidden(sent.placement.frame);
                 placer.place(hidden);
-                *last = Some(hidden);
+                *last = Some(SentPlacement {
+                    placement: hidden,
+                    viewport: self.viewport,
+                });
             }
         }
         std::mem::swap(&mut self.built, &mut self.last_built);
@@ -397,8 +423,11 @@ impl Painted {
 
     /// The view of `anchor` opened: it follows the box from now on, starting where the box was last painted.
     pub(super) fn link(&mut self, anchor: &str, placer: Placer, placement: Placement) {
-        self.links
-            .insert(anchor.to_owned(), (placer, Some(placement)));
+        let viewport = self.viewport;
+        self.links.insert(
+            anchor.to_owned(),
+            (placer, Some(SentPlacement { placement, viewport })),
+        );
     }
 
     pub(super) fn unlink(&mut self, anchor: &str) {
@@ -549,9 +578,16 @@ impl WebFrames {
                 }
             },
             move |bounds, _, window, _| {
-                let placement =
-                    placement_of(bounds, window.content_mask().bounds, window.scale_factor());
-                painted.borrow_mut().place(&anchor, placement);
+                let scale = window.scale_factor();
+                let size = window.viewport_size();
+                let viewport = (
+                    (f32::from(size.width) * scale).round() as i32,
+                    (f32::from(size.height) * scale).round() as i32,
+                );
+                let placement = placement_of(bounds, window.content_mask().bounds, scale);
+                let mut painted = painted.borrow_mut();
+                painted.viewport = viewport;
+                painted.place(&anchor, placement);
             },
         )
         .absolute()
@@ -570,6 +606,12 @@ impl WebFrames {
             |_, _, _| TIP_COVERS.with(|covers| covers.borrow_mut().clear()),
             move |_, _, window, _| {
                 let mut record = painted.borrow_mut();
+                let scale = window.scale_factor();
+                let size = window.viewport_size();
+                record.viewport = (
+                    (f32::from(size.width) * scale).round() as i32,
+                    (f32::from(size.height) * scale).round() as i32,
+                );
                 let reused = super::regions::reused_views_this_frame();
                 record.finish(&reused);
                 let needs_open = window.is_window_active() && record.has_unlinked_frame();
@@ -1206,6 +1248,10 @@ mod tests {
         frame(&mut painted, None);
         assert!(sent.take().is_empty());
         // Back in view: placed again.
+        frame(&mut painted, Some(200.));
+        assert_eq!(sent.take(), vec![at(200.)]);
+        // Window vertical resize with unchanged top-left placement still re-sends placement for bottom-edge clipping.
+        painted.viewport = (1280, 640);
         frame(&mut painted, Some(200.));
         assert_eq!(sent.take(), vec![at(200.)]);
     }

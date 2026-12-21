@@ -21,7 +21,7 @@ dispatch2 = { version = "0.3.1", default-features = false, features = ["std"] }
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSBitmapImageRep", "NSImage", "NSImageRep", "NSView", "NSWindow"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSData", "NSDictionary", "NSString", "NSURL", "NSURLRequest"] }
-objc2-web-kit = { version = "0.3.2", default-features = false, features = ["WKSnapshotConfiguration"] }
+objc2-web-kit = { version = "0.3.2", default-features = false, features = ["WKNavigation", "WKSnapshotConfiguration", "WKWebView", "block2"] }
 uuid = { workspace = true, features = ["v5"] }
 
 [target.'cfg(windows)'.dependencies]

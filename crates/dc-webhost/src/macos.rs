@@ -12,7 +12,9 @@ use objc2::{
     MainThreadMarker,
     rc::{Retained, Weak},
 };
-use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSImage, NSView};
+use objc2_app_kit::{
+    NSAutoresizingMaskOptions, NSBitmapImageFileType, NSBitmapImageRep, NSImage, NSView,
+};
 use objc2_foundation::{
     NSDictionary, NSError, NSPoint, NSRect, NSSize, NSString, NSURL, NSURLRequest,
 };
@@ -90,6 +92,7 @@ struct Surface {
     shown: Arc<Mutex<Shown>>,
     still: StillSlot,
     local_page: Option<(String, String)>,
+    is_relay: bool,
 }
 
 fn profile_store_identifier(data_dir: &Path) -> [u8; 16] {
@@ -132,6 +135,9 @@ pub(super) fn start(
     clip.0.setWantsLayer(true);
     clip.0.setClipsToBounds(true);
     clip.0.setAutoresizesSubviews(false);
+    // Keep the clip view anchored to the top-left of non-flipped GPUIView during vertical window resize.
+    clip.0
+        .setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
     clip.0.setHidden(true);
     parent.addSubview(&clip.0);
 
@@ -162,6 +168,7 @@ pub(super) fn start(
         builder = builder.with_background_color((r, g, b, 255));
     }
     let mut local_page = None;
+    let is_relay = matches!(&page, Page::ActivityRelay { .. });
     let captures_stills = matches!(&page, Page::Url { .. } | Page::Framed { .. });
     builder = match page {
         Page::ActivityRelay { html, .. } => {
@@ -228,6 +235,7 @@ pub(super) fn start(
                 shown: shown.clone(),
                 still: still.clone(),
                 local_page,
+                is_relay,
             },
         );
     });
@@ -401,6 +409,20 @@ impl Surface {
 impl Drop for Surface {
     fn drop(&mut self) {
         self.restore_parent_focus();
+        if self.is_relay {
+            let _ = self.view.evaluate_script("if(window.relay)relay.close()");
+        }
+        let webview = self.view.webview();
+        // SAFETY: Called on the AppKit main thread before `self.view` drops (wry 0.57 retains the
+        // WKWebView on drop). Stopping loads, suspending/closing media, and loading an empty
+        // document terminates active audio/video, timers, and the origin's WebContent session.
+        unsafe {
+            webview.stopLoading();
+            webview.closeAllMediaPresentationsWithCompletionHandler(None);
+            webview.setAllMediaPlaybackSuspended_completionHandler(true, None);
+            let _ = webview.loadHTMLString_baseURL(&NSString::from_str(""), None);
+        }
+        self.clip.0.setHidden(true);
     }
 }
 
