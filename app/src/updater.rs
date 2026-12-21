@@ -1159,18 +1159,35 @@ async fn stream(
     Ok(())
 }
 
+/// Guards active macOS `apply-*` staging directories against background `sweep()` cleanup.
+#[cfg(target_os = "macos")]
+static APPLYING_MACOS: AtomicBool = AtomicBool::new(false);
+
 /// Removes everything in `dir` except `keep` (a finished file and its partial one) and the notes the launch reads
-/// (`launch::is_note`).
+/// (`launch::is_note`), plus stale `apply-*` staging directories left behind by failed macOS updates.
 fn sweep(dir: &Path, keep: &[PathBuf]) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
+    #[cfg(target_os = "macos")]
+    let sweep_apply = !APPLYING_MACOS.load(AtomicOrdering::Acquire);
+    #[cfg(not(target_os = "macos"))]
+    let sweep_apply = true;
     for entry in entries.flatten() {
-        if !keep.contains(&entry.path())
-            && !launch::is_note(&entry.path())
-            && entry.path().is_file()
+        let path = entry.path();
+        if keep.contains(&path) || launch::is_note(&path) {
+            continue;
+        }
+        if path.is_file() {
+            let _ = std::fs::remove_file(&path);
+        } else if sweep_apply
+            && path.is_dir()
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("apply-"))
         {
-            let _ = std::fs::remove_file(entry.path());
+            let _ = std::fs::remove_dir_all(&path);
         }
     }
 }
@@ -1248,10 +1265,42 @@ fn sh_quote(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', "'\"'\"'"))
 }
 
+/// Moves a staged `.app` bundle into place, falling back to `ditto` when `from` and `to` live on different volumes
+/// (`EXDEV`).
+#[cfg(target_os = "macos")]
+fn move_bundle(from: &Path, to: &Path) -> Result<()> {
+    match std::fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
+            let status = std::process::Command::new("/usr/bin/ditto")
+                .arg(from)
+                .arg(to)
+                .status()
+                .context("could not start ditto to copy the new app bundle")?;
+            if !status.success() {
+                let _ = std::fs::remove_dir_all(to);
+                bail!("ditto could not copy the new app bundle ({status})");
+            }
+            let _ = std::fs::remove_dir_all(from);
+            Ok(())
+        }
+        Err(error) => Err(error).context("could not stage the new app bundle"),
+    }
+}
+
 /// Extracts the signed macOS zip (body only), stages the new `.app`, and starts a helper that swaps it after this
 /// process exits and opens the updated app.
 #[cfg(target_os = "macos")]
 fn apply_macos(ready: &Ready, install_app: &Path) -> Result<()> {
+    struct ApplyingGuard;
+    impl Drop for ApplyingGuard {
+        fn drop(&mut self) {
+            APPLYING_MACOS.store(false, AtomicOrdering::Release);
+        }
+    }
+    APPLYING_MACOS.store(true, AtomicOrdering::Release);
+    let _guard = ApplyingGuard;
+
     let file = std::fs::read(&ready.path).context("could not read the downloaded update")?;
     let (body, _, _) =
         dc_release::split_signed(&file).context("the update carries no signed update manifest")?;
@@ -1259,49 +1308,63 @@ fn apply_macos(ready: &Ready, install_app: &Path) -> Result<()> {
         .context("no data folder")?
         .join("update")
         .join(format!("apply-{}", ready.manifest.version));
-    let _ = std::fs::remove_dir_all(&staging);
-    std::fs::create_dir_all(&staging)?;
-    let zip_path = staging.join("package.zip");
-    std::fs::write(&zip_path, body).context("could not write the update archive")?;
-    let extract = staging.join("extract");
-    std::fs::create_dir_all(&extract)?;
-    let status = std::process::Command::new("/usr/bin/ditto")
-        .args(["-x", "-k"])
-        .arg(&zip_path)
-        .arg(&extract)
-        .status()
-        .context("could not start ditto to extract the update")?;
-    if !status.success() {
-        bail!("ditto could not extract the update ({status})");
-    }
-    let new_app = find_app_bundle(&extract).context("the update archive has no gravecord.app")?;
     let staged = install_app.with_extension("app.gc-new");
     let backup = install_app.with_extension("app.gc-old");
-    let _ = std::fs::remove_dir_all(&staged);
-    // Move onto the install volume so the later swap is a rename, not a copy.
-    std::fs::rename(&new_app, &staged).context("could not stage the new app bundle")?;
-    let pid = std::process::id();
-    let script = format!(
-        "while /bin/kill -0 {pid} 2>/dev/null; do /bin/sleep 0.2; done\n\
-         /bin/rm -rf {backup}\n\
-         if ! /bin/mv {install} {backup}; then exit 1; fi\n\
-         if ! /bin/mv {staged} {install}; then /bin/mv {backup} {install}; exit 1; fi\n\
-         /usr/bin/open {install}\n\
-         /bin/rm -rf {backup}\n\
-         /bin/rm -rf {staging}\n",
-        backup = sh_quote(&backup),
-        install = sh_quote(install_app),
-        staged = sh_quote(&staged),
-        staging = sh_quote(&staging),
-    );
-    std::process::Command::new("/bin/sh")
-        .args(["-c", &script])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .context("could not start the macOS update helper")
-        .map(drop)
+    let mut staged_touched = false;
+
+    let result = (|| -> Result<()> {
+        let _ = std::fs::remove_dir_all(&staging);
+        std::fs::create_dir_all(&staging)?;
+        let zip_path = staging.join("package.zip");
+        std::fs::write(&zip_path, body).context("could not write the update archive")?;
+        let extract = staging.join("extract");
+        std::fs::create_dir_all(&extract)?;
+        let status = std::process::Command::new("/usr/bin/ditto")
+            .args(["-x", "-k"])
+            .arg(&zip_path)
+            .arg(&extract)
+            .status()
+            .context("could not start ditto to extract the update")?;
+        if !status.success() {
+            bail!("ditto could not extract the update ({status})");
+        }
+        let new_app =
+            find_app_bundle(&extract).context("the update archive has no gravecord.app")?;
+        let _ = std::fs::remove_dir_all(&staged);
+        staged_touched = true;
+        // Move onto the install volume so the later swap is a rename, not a copy.
+        move_bundle(&new_app, &staged)?;
+        let pid = std::process::id();
+        let script = format!(
+            "while /bin/kill -0 {pid} 2>/dev/null; do /bin/sleep 0.2; done\n\
+             /bin/rm -rf {backup}\n\
+             if ! /bin/mv {install} {backup}; then /bin/rm -rf {staged} {staging}; exit 1; fi\n\
+             if ! /bin/mv {staged} {install}; then /bin/mv {backup} {install}; /bin/rm -rf {staged} {staging}; exit 1; fi\n\
+             /usr/bin/open {install}\n\
+             /bin/rm -rf {backup}\n\
+             /bin/rm -rf {staging}\n",
+            backup = sh_quote(&backup),
+            install = sh_quote(install_app),
+            staged = sh_quote(&staged),
+            staging = sh_quote(&staging),
+        );
+        std::process::Command::new("/bin/sh")
+            .args(["-c", &script])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .context("could not start the macOS update helper")?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        if staged_touched {
+            let _ = std::fs::remove_dir_all(&staged);
+        }
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    result
 }
 
 #[cfg(target_os = "macos")]
@@ -1929,7 +1992,7 @@ async fn refresh_with_notes(
     };
     keep.extend([
         wanted.clone(),
-        wanted.with_extension("exe.part"),
+        partial_name(&wanted),
         PathBuf::from(format!("{}.zsync-tmp", wanted.display())),
     ]);
     sweep(source.dir, &keep);
@@ -2238,6 +2301,62 @@ fn relaunch_when_closed(appimage: &Path) -> std::io::Result<()> {
 pub mod launch;
 pub mod notes;
 pub use notes::ReleaseNotes;
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use super::*;
+
+    #[test]
+    fn sweep_removes_stale_apply_dirs_and_keeps_macos_zip_part() {
+        let dir = std::env::temp_dir().join(format!(
+            "gc-updater-macos-sweep-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let wanted = dir.join(final_name(&Version::parse("0.6.3").unwrap()));
+        let wanted_part = partial_name(&wanted);
+        assert!(
+            wanted_part
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".zip.part"))
+        );
+        let stale_apply = dir.join("apply-0.6.2");
+        let other_dir = dir.join("keep-dir");
+        std::fs::write(&wanted_part, b"partial").unwrap();
+        std::fs::create_dir_all(stale_apply.join("extract")).unwrap();
+        std::fs::write(stale_apply.join("package.zip"), b"stale").unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+
+        sweep(&dir, &[wanted, wanted_part.clone()]);
+
+        assert!(wanted_part.exists());
+        assert!(!stale_apply.exists());
+        assert!(other_dir.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_bundle_moves_staged_app_directory() {
+        let dir = std::env::temp_dir().join(format!(
+            "gc-updater-macos-move-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let from = dir.join("extract/gravecord.app");
+        let to = dir.join("gravecord.app.gc-new");
+        std::fs::create_dir_all(from.join("Contents/MacOS")).unwrap();
+        std::fs::write(from.join("Contents/MacOS/gravecord"), b"bin").unwrap();
+
+        move_bundle(&from, &to).unwrap();
+
+        assert!(!from.exists());
+        assert!(to.join("Contents/MacOS/gravecord").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
 
 #[cfg(test)]
 mod tests;

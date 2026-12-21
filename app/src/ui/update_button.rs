@@ -102,28 +102,34 @@ impl Root {
         }
     }
 
-    /// `AUTO_UPDATER_QUIT_AND_INSTALL`: starts the verified setup file, then holds briefly so the
-    /// installer's own splash can open (even while antivirus scans it) and send `QuitForSetup` + `WM_CLOSE`.
+    /// `AUTO_UPDATER_QUIT_AND_INSTALL`: verifies and starts the update off the UI thread, then quits.
+    /// On Windows, holds briefly so the installer's splash can open (even while antivirus scans it)
+    /// and send `QuitForSetup` + `WM_CLOSE`.
     fn update_install(&mut self, cx: &mut Context<Self>) {
         CONFIRMING.store(false, Ordering::Relaxed);
         if INSTALLING.swap(true, Ordering::AcqRel) {
             return;
         }
-        match updater::quit_and_install() {
+        self.put_app_toast("Starting updater\u{2026}".to_owned(), true, cx);
+        let install = cx
+            .background_executor()
+            .spawn(async { updater::quit_and_install() });
+        cx.spawn(async move |this, cx| match install.await {
             Ok(()) => {
-                self.put_app_toast("Starting updater\u{2026}".to_owned(), true, cx);
-                cx.spawn(async move |_, cx| {
+                if !cfg!(target_os = "macos") {
                     cx.background_executor().timer(Duration::from_secs(4)).await;
-                    cx.update(|cx| cx.quit());
-                })
-                .detach();
+                }
+                cx.update(|cx| cx.quit());
             }
             Err(error) => {
                 INSTALLING.store(false, Ordering::Release);
                 tracing::warn!(error = %format!("{error:#}"), "the update could not be started");
-                self.put_app_toast("The update could not be started.".to_owned(), false, cx);
+                let _ = this.update(cx, |this, cx| {
+                    this.put_app_toast("The update could not be started.".to_owned(), false, cx);
+                });
             }
-        }
+        })
+        .detach();
     }
 
     /// The question asked while connected to voice.
