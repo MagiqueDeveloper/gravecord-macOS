@@ -31,9 +31,35 @@ const COMMUNITY_STAGE_MAX: u64 = 10_000;
 /// Other guilds below Boost level 3 may grow past this many (`S<=150`).
 const PLAIN_STAGE_MAX: u64 = 150;
 
-/// Windows reports the same failure for a denied permission and a system policy.
+/// Platform-specific copy shown when OS screen capture permission is denied.
 fn capture_permission_text(locale: &str) -> &'static str {
-    match locale.split('-').next().unwrap_or(locale) {
+    let lang = locale.split('-').next().unwrap_or(locale);
+    if cfg!(target_os = "macos") {
+        return match lang {
+            "tr" => {
+                "macOS bu ekranın veya pencerenin paylaşılmasına izin vermedi. Sistem Ayarları > Gizlilik ve Güvenlik > Ekran ve Sistem Sesi Kaydı bölümünde izinleri kontrol edip tekrar dene."
+            }
+            "ru" => {
+                "macOS не разрешила захват экрана или окна. Проверьте разрешения в разделе «Системные настройки» > «Конфиденциальность и безопасность» > «Запись экрана и системного аудио» и повторите попытку."
+            }
+            "de" => {
+                "macOS hat die Aufnahme dieses Bildschirms oder Fensters blockiert. Prüfe die Berechtigungen unter Systemeinstellungen > Datenschutz & Sicherheit > Bildschirm- & Systemaudioaufnahme und versuche es erneut."
+            }
+            "fr" => {
+                "macOS a bloqué la capture de cet écran ou de cette fenêtre. Vérifie les autorisations dans Réglages Système > Confidentialité et sécurité > Enregistrement de l’écran et de l’audio du système, puis réessaie."
+            }
+            "es" => {
+                "macOS ha bloqueado la captura de esta pantalla o ventana. Revisa los permisos en Ajustes del Sistema > Privacidad y seguridad > Grabación de pantalla y audio del sistema e inténtalo de nuevo."
+            }
+            "pt" => {
+                "O macOS bloqueou a captura desta tela ou janela. Verifique as permissões em Ajustes do Sistema > Privacidade e Segurança > Gravação de Tela e Áudio do Sistema e tente novamente."
+            }
+            _ => {
+                "macOS blocked access to this screen or window. Allow Gravecord in System Settings > Privacy & Security > Screen & System Audio Recording, then try sharing again."
+            }
+        };
+    }
+    match lang {
         "tr" => {
             "Windows bu ekranın veya pencerenin paylaşılmasına izin vermedi. Windows ayarlarında ekran yakalama izinlerini kontrol edip tekrar dene."
         }
@@ -798,7 +824,12 @@ impl Root {
                         |this, _, cx| {
                             this.voice_alert = None;
                             if !cfg!(test) && !crate::storage::is_capture_run() {
-                                cx.open_url("ms-settings:privacy-graphicscaptureprogrammatic");
+                                let url = if cfg!(target_os = "macos") {
+                                    "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+                                } else {
+                                    "ms-settings:privacy-graphicscaptureprogrammatic"
+                                };
+                                cx.open_url(url);
                             }
                         },
                     ),

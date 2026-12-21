@@ -605,7 +605,14 @@ impl Root {
                                 .cursor_pointer()
                                 .text_color(color("--text-link"))
                                 .hover(|style| style.underline())
-                                .on_click(|_, _, cx| cx.open_url("ms-settings:camera"))
+                                .on_click(|_, _, cx| {
+                                    let url = if cfg!(target_os = "macos") {
+                                        "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"
+                                    } else {
+                                        "ms-settings:camera"
+                                    };
+                                    cx.open_url(url);
+                                })
                                 .child("Check out your system camera settings."),
                         ),
                 )
