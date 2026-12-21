@@ -889,8 +889,8 @@ impl Decoder {
                         return self.rebuild();
                     }
                 }
-                Inner::Software(decoder) => {
-                    let _ = decoder.flush_remaining();
+                Inner::Software(_) => {
+                    return self.rebuild();
                 }
             }
         }
@@ -1469,6 +1469,10 @@ impl VodDecoder {
         }
     }
 
+    #[cfg_attr(
+        not(any(windows, target_os = "linux")),
+        allow(clippy::only_used_in_recursion)
+    )]
     pub fn decode(
         &mut self,
         packet: &[u8],

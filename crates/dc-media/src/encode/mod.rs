@@ -789,7 +789,7 @@ impl Encoder {
     /// `software` hands the stream to openh264. For an encoder that stopped answering keyframe requests.
     pub(crate) fn restart(&mut self, software: bool) -> Result<()> {
         self.oversized_keyframe = true;
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         if self.hardware.is_some() {
             if software {
                 #[cfg(windows)]
