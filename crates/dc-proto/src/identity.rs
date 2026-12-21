@@ -97,7 +97,12 @@ fn os_versions() -> (String, String, String) {
 
 #[cfg(not(windows))]
 fn os_versions() -> (String, String, String) {
-    (String::new(), String::new(), String::new())
+    // Match the emulated Windows client fingerprint (`System::detect` reports `os: "Windows"`).
+    (
+        "10.0.26200".to_owned(),
+        "26200".to_owned(),
+        "9445".to_owned(),
+    )
 }
 
 /// The bits libdiscore's `generateLaunchSignature` never sets in the official client: 200 signatures it made in a
@@ -391,7 +396,6 @@ mod tests {
         assert_eq!(value["qos_token"], "CgIIAQ==");
     }
 
-    #[cfg(windows)]
     #[test]
     fn detects_a_plausible_windows_version() {
         let system = System::detect();
@@ -401,5 +405,6 @@ mod tests {
             system.os_version
         );
         assert!(system.os_sdk_version.parse::<u32>().unwrap() > 10000);
+        assert!(!system.os_build_revision.is_empty());
     }
 }
