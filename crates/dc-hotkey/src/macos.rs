@@ -60,9 +60,9 @@ fn fallback_key_codes(vk: u32) -> &'static [u16] {
         8 => &[51],
         9 => &[48],
         13 => &[36, 76],
-        16 | 160 | 161 => SHIFT_KEYS,
-        17 | 162 | 163 => &[59, 62],
-        18 | 164 | 165 => &[58, 61],
+        16 => SHIFT_KEYS,
+        17 => &[59, 62],
+        18 => &[58, 61],
         20 => &[57],
         27 => &[53],
         32 => &[49],
@@ -81,7 +81,9 @@ fn fallback_key_codes(vk: u32) -> &'static [u16] {
             0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46, 45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7,
             16, 6,
         ][(vk - 65) as usize..][..1],
-        91..=93 => &[55, 54],
+        91 => &[55],
+        92 => &[54],
+        93 => &[55, 54],
         96..=105 => &[82, 83, 84, 85, 86, 87, 88, 89, 91, 92][(vk - 96) as usize..][..1],
         106 => &[67],
         107 => &[69],
@@ -93,6 +95,12 @@ fn fallback_key_codes(vk: u32) -> &'static [u16] {
             90,
         ][(vk - 112) as usize..][..1],
         144 => &[71],
+        160 => &[56],
+        161 => &[60],
+        162 => &[59],
+        163 => &[62],
+        164 => &[58],
+        165 => &[61],
         186 => &[41],
         187 => &[24],
         188 => &[43],
@@ -293,14 +301,58 @@ fn down(part: &NativePart) -> bool {
     }
 }
 
-/// A part that starts a modifier+main combo: a letter, a function key or a mouse button. The recording marks
-/// modifiers explicitly, so a keyboard part without that mark is the main key even when its code is a modifier.
-fn is_main_part([kind, _, _]: &Part) -> bool {
-    matches!(*kind, KEYBOARD_KEY | MOUSE_BUTTON)
+/// Shift, control, alt/option, and command/windows virtual-key codes (matching `matcher.rs`, plus `93` for
+/// right Command on macOS).
+fn is_modifier_code(code: u32) -> bool {
+    matches!(code, 16..=18 | 91..=93 | 160..=165)
 }
 
-fn is_modifier_part([kind, _, _]: &Part) -> bool {
-    *kind == KEYBOARD_MODIFIER_KEY
+/// A part that is not a modifier key: a letter, a function key, or a mouse button.
+fn is_main_part(&[kind, code, _]: &Part) -> bool {
+    match kind {
+        KEYBOARD_KEY | KEYBOARD_MODIFIER_KEY => !is_modifier_code(code),
+        MOUSE_BUTTON => true,
+        _ => false,
+    }
+}
+
+fn is_modifier_part(&[kind, code, _]: &Part) -> bool {
+    matches!(kind, KEYBOARD_KEY | KEYBOARD_MODIFIER_KEY) && is_modifier_code(code)
+}
+
+#[derive(Default)]
+struct PollState {
+    held: bool,
+    main_down_before: bool,
+}
+
+impl PollState {
+    fn reset_main(&mut self) {
+        self.main_down_before = false;
+    }
+
+    fn step(
+        &mut self,
+        shortcut: &[Part],
+        native: &[NativePart],
+        trigger_on_main: bool,
+        is_down: impl Fn(&NativePart) -> bool,
+    ) -> Option<bool> {
+        let combo = shortcut.iter().any(is_modifier_part) && shortcut.iter().any(is_main_part);
+        let main_down = combo
+            && shortcut
+                .iter()
+                .zip(native)
+                .filter(|(part, _)| is_main_part(part))
+                .all(|(_, native)| is_down(native));
+        let main_pressed = main_down && !self.main_down_before;
+        self.main_down_before = main_down;
+        let all = !native.is_empty() && native.iter().all(&is_down);
+        // With trigger-on-main set, a modifier+main combo starts only on a fresh main press, so holding or
+        // bouncing the modifier while the main key stays down cannot refire it.
+        let next = all && (!combo || !trigger_on_main || self.held || main_pressed);
+        (std::mem::replace(&mut self.held, next) != next).then_some(next)
+    }
 }
 
 pub struct Hook {
@@ -352,8 +404,7 @@ pub fn start(
     let worker = thread::Builder::new()
         .name("gravecord-hotkey".to_owned())
         .spawn(move || {
-            let mut held = false;
-            let mut main_down_before = false;
+            let mut poll = PollState::default();
             let mut revision = LAYOUT_REVISION.load(Ordering::Acquire);
             let mut native = current_shortcut(&shortcut);
             loop {
@@ -362,37 +413,26 @@ pub fn start(
                     revision = current;
                     native = current_shortcut(&shortcut);
                 }
-                let combo =
-                    shortcut.iter().any(is_modifier_part) && shortcut.iter().any(is_main_part);
-                let main_down = shortcut
-                    .iter()
-                    .zip(&native)
-                    .any(|(part, native)| is_main_part(part) && down(native));
-                let main_pressed = main_down && !main_down_before;
-                main_down_before = main_down;
-                let all = !native.is_empty() && native.iter().all(down);
-                // With trigger-on-main set, a modifier+main combo starts only on a fresh main press, so holding or
-                // bouncing the modifier while the main key stays down cannot refire it.
-                let next = all
-                    && (!combo
-                        || !worker_trigger_on_main.load(Ordering::Relaxed)
-                        || held
-                        || main_pressed);
-                if std::mem::replace(&mut held, next) != next {
+                if let Some(next) = poll.step(
+                    &shortcut,
+                    &native,
+                    worker_trigger_on_main.load(Ordering::Relaxed),
+                    down,
+                ) {
                     on_change(next);
                 }
                 match changes.recv_timeout(Duration::from_millis(12)) {
                     Ok(updated) if updated != shortcut => {
                         shortcut = updated;
                         native = current_shortcut(&shortcut);
-                        main_down_before = false;
+                        poll.reset_main();
                     }
                     Ok(_) => {}
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
-            if held {
+            if poll.held {
                 on_change(false);
             }
         })
@@ -543,14 +583,86 @@ mod tests {
         );
         assert_eq!(
             resolve_shortcut(&[key(91), s], Some(&dvorak_qwerty)),
-            [
-                NativePart::Keyboard {
-                    keys: vec![55, 54],
-                    needs_shift: false
-                },
-                keyboard(1, false)
-            ],
+            [keyboard(55, false), keyboard(1, false)],
         );
+    }
+
+    #[test]
+    fn side_specific_modifiers_stay_distinct_while_generic_codes_match_either_side() {
+        assert_eq!(fallback_key_codes(160), &[56]);
+        assert_eq!(fallback_key_codes(161), &[60]);
+        assert_eq!(fallback_key_codes(16), &[56, 60]);
+        assert_eq!(fallback_key_codes(162), &[59]);
+        assert_eq!(fallback_key_codes(163), &[62]);
+        assert_eq!(fallback_key_codes(17), &[59, 62]);
+        assert_eq!(fallback_key_codes(164), &[58]);
+        assert_eq!(fallback_key_codes(165), &[61]);
+        assert_eq!(fallback_key_codes(18), &[58, 61]);
+        assert_eq!(fallback_key_codes(91), &[55]);
+        assert_eq!(fallback_key_codes(92), &[54]);
+        assert_eq!(fallback_key_codes(93), &[55, 54]);
+
+        let down_from = |pressed: &[u16]| {
+            let pressed = pressed.to_vec();
+            move |part: &NativePart| match part {
+                NativePart::Keyboard { keys, needs_shift } => {
+                    (!needs_shift || SHIFT_KEYS.iter().any(|k| pressed.contains(k)))
+                        && keys.iter().any(|k| pressed.contains(k))
+                }
+                NativePart::Mouse(_) | NativePart::Unsupported => false,
+            }
+        };
+
+        // Binding Right Shift (`161`) must not fire on Left Shift (`56`).
+        let right_shift = [key(161)];
+        let right_native = resolve_shortcut(&right_shift, None);
+        let mut poll = PollState::default();
+        assert_eq!(poll.step(&right_shift, &right_native, false, down_from(&[56])), None);
+        assert_eq!(poll.step(&right_shift, &right_native, false, down_from(&[60])), Some(true));
+        assert_eq!(poll.step(&right_shift, &right_native, false, down_from(&[])), Some(false));
+
+        // Binding Left Shift + Right Shift requires both physical keys, not a single Shift key.
+        let both_shifts = [key(160), key(161)];
+        let both_native = resolve_shortcut(&both_shifts, None);
+        let mut both_poll = PollState::default();
+        assert_eq!(both_poll.step(&both_shifts, &both_native, false, down_from(&[56])), None);
+        assert_eq!(both_poll.step(&both_shifts, &both_native, false, down_from(&[60])), None);
+        assert_eq!(
+            both_poll.step(&both_shifts, &both_native, false, down_from(&[56, 60])),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn trigger_on_main_works_for_keyboard_key_modifier_combos() {
+        // UI recorders store modifiers with `KEYBOARD_KEY` (0), not `KEYBOARD_MODIFIER_KEY` (2).
+        let shortcut = [key(164), key(u32::from(b'C'))]; // Left Option (58) + C (8)
+        let native = resolve_shortcut(&shortcut, None);
+        assert_eq!(native, [keyboard(58, false), keyboard(8, false)]);
+
+        let down_from = |pressed: &[u16]| {
+            let pressed = pressed.to_vec();
+            move |part: &NativePart| match part {
+                NativePart::Keyboard { keys, .. } => keys.iter().any(|k| pressed.contains(k)),
+                NativePart::Mouse(_) | NativePart::Unsupported => false,
+            }
+        };
+
+        let mut poll = PollState::default();
+        // Holding C first and tapping Option must NOT fire when `trigger_on_main` is enabled.
+        assert_eq!(poll.step(&shortcut, &native, true, down_from(&[8])), None);
+        assert_eq!(poll.step(&shortcut, &native, true, down_from(&[8, 58])), None);
+        assert_eq!(poll.step(&shortcut, &native, true, down_from(&[8])), None);
+        assert_eq!(poll.step(&shortcut, &native, true, down_from(&[8, 58])), None);
+
+        // Releasing C, holding Option, then pressing C fires once.
+        assert_eq!(poll.step(&shortcut, &native, true, down_from(&[58])), None);
+        assert_eq!(poll.step(&shortcut, &native, true, down_from(&[58, 8])), Some(true));
+        assert_eq!(poll.step(&shortcut, &native, true, down_from(&[58, 8])), None);
+
+        // Releasing and bouncing Option while C stays down ends the combo and does not refire.
+        assert_eq!(poll.step(&shortcut, &native, true, down_from(&[8])), Some(false));
+        assert_eq!(poll.step(&shortcut, &native, true, down_from(&[8, 58])), None);
     }
 
     #[test]

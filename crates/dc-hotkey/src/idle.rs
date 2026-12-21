@@ -101,7 +101,7 @@ pub fn system_idle_ms() -> Option<u64> {
     }
     // The combined login session's last keyboard, mouse or tablet input.
     let seconds = unsafe { CGEventSourceSecondsSinceLastEventType(0, u32::MAX) };
-    seconds.is_finite().then(|| (seconds * 1000.0) as u64)
+    seconds.is_finite().then_some((seconds * 1000.0) as u64)
 }
 
 /// ext-idle-notify-v1 on a Wayland connection of its own, read by a thread that waits on its events.
