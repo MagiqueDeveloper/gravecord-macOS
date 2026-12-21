@@ -79,7 +79,12 @@ fn brands(bytes: &[u8]) -> Option<impl Iterator<Item = &[u8]>> {
     // Real file-type boxes hold only a handful of brands. Keep this scan cheap on the UI thread.
     let contents = bytes.get(header..size.min(4096))?;
     let major = contents.get(..4)?;
-    let compatible = contents.get(8..)?.chunks_exact(4);
+    let compatible = contents
+        .get(8..)?
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(<[u8; 4]>::as_slice);
     Some(std::iter::once(major).chain(compatible))
 }
 
@@ -248,7 +253,7 @@ fn render(image: &CGImage, width: u32, height: u32) -> Option<RgbaImage> {
     drop(context);
 
     // Core Graphics draws premultiplied RGBA. The existing image pipeline takes straight RGBA.
-    for pixel in pixels.chunks_exact_mut(4) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
         let alpha = u16::from(pixel[3]);
         if (1..255).contains(&alpha) {
             for channel in &mut pixel[..3] {

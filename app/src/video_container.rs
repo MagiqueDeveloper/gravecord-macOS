@@ -1941,15 +1941,19 @@ impl WebmStream {
         if self.fallback || self.total.is_some_and(|t| len != t) || self.at != len {
             return Scan::Whole;
         }
-        let Some(last) = track.samples.last() else {
+        if track.samples.is_empty() {
             return Scan::Whole;
-        };
+        }
         if self.has_reorder {
             track.reorder_depth = compute_reorder_depth(&track.samples);
         }
+        // Match `parse_webm`: `Info.Duration` covers the whole segment and can overstate playable video.
         track.total_100ns = track
-            .total_100ns
-            .max(last.pts_100ns.saturating_add(last.duration_100ns))
+            .samples
+            .iter()
+            .map(|s| s.pts_100ns.saturating_add(s.duration_100ns))
+            .max()
+            .unwrap_or(0)
             .max(1);
         Scan::Finished
     }

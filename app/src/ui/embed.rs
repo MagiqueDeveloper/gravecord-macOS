@@ -2483,7 +2483,7 @@ mod tests {
         let pictures = wanted(&message, true);
         assert_eq!(pictures.len(), 1);
         assert_eq!(pictures[0].0, image_key(message.id, 0, "image"));
-        assert!(pictures[0].1.starts_with("https://media.example/loop-poster.webp?"));
+        assert_eq!(pictures[0].1, "https://media.example/loop-poster.webp");
 
         payload["embeds"][0]["video"]["height"] = json!(0);
         let invalid = Message::from_value(&payload).unwrap();

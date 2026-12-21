@@ -533,6 +533,7 @@ fn first_enabled_sound_track_skips_disabled_audio_tracks() {
 }
 
 #[test]
+#[ignore = "requires ffmpeg on PATH"]
 fn progressive_playback_starts_before_download_completes_for_every_streamable_format() {
     voice_player::set_silent(true);
     let dir = ffmpeg_fixtures();
@@ -636,6 +637,7 @@ fn progressive_playback_starts_before_download_completes_for_every_streamable_fo
 }
 
 #[test]
+#[ignore = "requires ffmpeg on PATH"]
 fn buffering_pauses_at_downloaded_edge_and_resumes_once_buffered_ahead() {
     voice_player::set_silent(true);
     let dir = ffmpeg_fixtures();
@@ -715,6 +717,7 @@ fn buffering_pauses_at_downloaded_edge_and_resumes_once_buffered_ahead() {
 }
 
 #[test]
+#[ignore = "requires ffmpeg on PATH"]
 fn forward_seek_past_download_edge_requests_ranged_bytes_without_waiting_for_middle() {
     voice_player::set_silent(true);
     let dir = ffmpeg_fixtures();
@@ -788,6 +791,7 @@ fn forward_seek_past_download_edge_requests_ranged_bytes_without_waiting_for_mid
 }
 
 #[test]
+#[ignore = "requires ffmpeg on PATH"]
 fn buffered_bar_follows_downloaded_bytes_across_all_streamable_formats() {
     voice_player::set_silent(true);
     let dir = ffmpeg_fixtures();
@@ -904,6 +908,7 @@ fn download_complete(player: &VodPlayer) -> bool {
 }
 
 #[test]
+#[ignore = "requires ffmpeg on PATH"]
 fn fragmented_mp4_sound_decodes_from_the_fragments_already_in() {
     voice_player::set_silent(true);
     let config = ServerConfig::new();
@@ -939,6 +944,7 @@ fn fragmented_mp4_sound_decodes_from_the_fragments_already_in() {
 }
 
 #[test]
+#[ignore = "requires ffmpeg on PATH"]
 fn streams_without_a_length_in_their_header_play_on_past_the_download_edge() {
     voice_player::set_silent(true);
     for name in ["fragmented.mp4", "webm_no_cues.webm"] {
@@ -1003,6 +1009,7 @@ fn streams_without_a_length_in_their_header_play_on_past_the_download_edge() {
 }
 
 #[test]
+#[ignore = "requires ffmpeg on PATH"]
 fn a_gap_left_by_a_range_seek_downloads_first_once_playback_reaches_it() {
     voice_player::set_silent(true);
     let config = ServerConfig::new();
@@ -1074,6 +1081,7 @@ fn a_gap_left_by_a_range_seek_downloads_first_once_playback_reaches_it() {
 }
 
 #[test]
+#[ignore = "requires ffmpeg on PATH"]
 fn a_range_answered_with_the_whole_file_goes_on_downloading_in_order() {
     voice_player::set_silent(true);
     let config = ServerConfig::new();

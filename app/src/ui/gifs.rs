@@ -358,11 +358,9 @@ fn picture_extension(url: &str) -> Option<String> {
 
 /// When a result only provides a video, draw its poster and play the clip over it on supported decoders.
 fn is_video_picture(url: &str) -> bool {
-    match picture_extension(url).as_deref() {
-        Some("mp4") => true,
-        Some("webm" | "mkv") => cfg!(target_os = "macos"),
-        _ => false,
-    }
+    let ext = picture_extension(url);
+    matches!(ext.as_deref(), Some("mp4"))
+        || (cfg!(target_os = "macos") && matches!(ext.as_deref(), Some("webm" | "mkv")))
 }
 
 /// The address a tile's picture is fetched from: the image proxy's GIFs as animated WebP (module 884037 `b`), and with
