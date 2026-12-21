@@ -192,7 +192,8 @@ pub(crate) fn native_message(title: &str, text: &str) {
     if let Some(mtm) = MainThreadMarker::new()
         && NSBundle::mainBundle().bundleIdentifier().is_some()
     {
-        NSApplication::sharedApplication(mtm).activate();
+        #[allow(deprecated)]
+        NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
         let alert = NSAlert::new(mtm);
         alert.setAlertStyle(NSAlertStyle::Critical);
         alert.setMessageText(&NSString::from_str(title));

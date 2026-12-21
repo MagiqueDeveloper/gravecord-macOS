@@ -24,7 +24,8 @@ pub(crate) fn native_window(window: &gpui::Window) -> Option<Retained<NSWindow>>
 pub(crate) fn restore(window: &NSWindow) {
     let app = NSApplication::sharedApplication(window.mtm());
     app.unhide(None);
-    app.activate();
+    #[allow(deprecated)]
+    app.activateIgnoringOtherApps(true);
     if window.isMiniaturized() {
         window.deminiaturize(None);
     }
