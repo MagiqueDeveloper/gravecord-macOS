@@ -147,7 +147,7 @@ fn default_names() -> Vec<String> {
 /// `app/com.discordapp.Discord` under the socket folder, where Discord's Flatpak serves and where Flatpak games are
 /// given access (`xdg-run/app/com.discordapp.Discord`), and `snap.discord` where Discord's Snap serves, when that
 /// folder exists (snapd makes it). The RPC libraries games use look in both after the folder itself.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn sandbox_names() -> Vec<Vec<String>> {
     let base = socket::base_dir();
     let mut folders = vec![base.join("app/com.discordapp.Discord")];
@@ -170,7 +170,7 @@ pub fn sandbox_names() -> Vec<Vec<String>> {
         .collect()
 }
 
-#[cfg(not(unix))]
+#[cfg(not(target_os = "linux"))]
 pub fn sandbox_names() -> Vec<Vec<String>> {
     Vec::new()
 }

@@ -684,6 +684,7 @@ mod socket {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_sandbox_sockets_live_where_flatpak_games_look() {
         let groups = dc_rpc::sandbox_names();
@@ -696,6 +697,7 @@ mod socket {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_game_in_a_sandbox_folder_reaches_the_same_server() {
         let (dir, names) = names("sandbox");
@@ -732,5 +734,11 @@ mod socket {
         assert_eq!(game.closed_with().await, (1000, "User logged out".into()));
         assert!(!std::path::Path::new(&sandbox_names[0]).exists());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_does_not_create_linux_sandbox_sockets() {
+        assert!(dc_rpc::sandbox_names().is_empty());
     }
 }

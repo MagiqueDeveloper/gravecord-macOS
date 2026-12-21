@@ -12,10 +12,15 @@ use tokio::net::UnixListener;
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 
-/// The folder the sockets live in (`RPCIPC.js`: `XDG_RUNTIME_DIR || TMPDIR || TMP || TEMP || '/tmp'`).
+/// The folder the sockets live in: on macOS `TMPDIR || TMP || TEMP || '/tmp'` (matching macOS Discord RPC
+/// clients and avoiding long `XDG_RUNTIME_DIR` paths near Darwin's 104-byte `sun_path` limit); on other Unix
+/// systems `XDG_RUNTIME_DIR || TMPDIR || TMP || TEMP || '/tmp'`.
 pub fn base_dir() -> PathBuf {
-    ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"]
-        .iter()
+    #[cfg(target_os = "macos")]
+    let vars: &[&str] = &["TMPDIR", "TMP", "TEMP"];
+    #[cfg(not(target_os = "macos"))]
+    let vars: &[&str] = &["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"];
+    vars.iter()
         .filter_map(std::env::var_os)
         .find(|value| !value.is_empty())
         .map(PathBuf::from)
