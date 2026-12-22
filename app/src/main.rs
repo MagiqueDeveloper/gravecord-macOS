@@ -780,6 +780,8 @@ fn mac_app_menu(
         };
         let main = close_main.get();
         cx.defer(move |cx| {
+            // `close_active_tab` returns true both when it closed a tab and when an open modal
+            // or settings layer consumes Cmd+W so it never closes/quits the window underneath.
             if let Some(main) = main
                 && gpui::AnyWindowHandle::from(main).window_id() == active.window_id()
                 && main

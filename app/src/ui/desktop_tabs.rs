@@ -39,6 +39,25 @@ pub(super) struct Tab {
     history: History,
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MacCloseDecision {
+    ClosedTab,
+    Blocked,
+    CloseWindow,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn mac_close_tab_decision(modal_or_layer_open: bool, multiple_tabs: bool) -> MacCloseDecision {
+    if modal_or_layer_open {
+        MacCloseDecision::Blocked
+    } else if multiple_tabs {
+        MacCloseDecision::ClosedTab
+    } else {
+        MacCloseDecision::CloseWindow
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Close {
     One,
@@ -579,18 +598,24 @@ impl Root {
         self.finish_desktop_tab(selected, cx);
     }
 
+    /// Handles macOS `Cmd+W` on the main window. Returns `true` when the keystroke is consumed
+    /// (a tab was closed, or a modal/settings layer blocks closing the window), and `false` only
+    /// when it should fall through to closing the native window.
     #[cfg(target_os = "macos")]
     pub(crate) fn close_active_tab_for_mac(&mut self, cx: &mut Context<Self>) -> bool {
         if self.layers_open() || self.modal_open() > 0 {
-            return false;
+            return mac_close_tab_decision(true, false) != MacCloseDecision::CloseWindow;
         }
         if self.native_tabs_enabled() {
             self.sync_desktop_tabs();
-            if self.channel_tabs.tabs.len() > 1 {
-                self.close_desktop_tab(None, Close::One, cx);
-                return true;
-            }
-            return false;
+            return match mac_close_tab_decision(false, self.channel_tabs.tabs.len() > 1) {
+                MacCloseDecision::ClosedTab => {
+                    self.close_desktop_tab(None, Close::One, cx);
+                    true
+                }
+                MacCloseDecision::Blocked => true,
+                MacCloseDecision::CloseWindow => false,
+            };
         }
         self.channel_tabs_close_active_if_multiple(cx)
     }
@@ -1432,5 +1457,19 @@ mod tests {
         }
         assert_eq!(shifted_digit_index_for(true, false, "1"), None);
         assert_eq!(shifted_digit_index_for(true, true, "0"), None);
+    }
+
+    #[test]
+    fn macos_cmd_w_blocks_window_close_when_modal_or_layer_is_open() {
+        assert_eq!(mac_close_tab_decision(true, false), MacCloseDecision::Blocked);
+        assert_eq!(mac_close_tab_decision(true, true), MacCloseDecision::Blocked);
+        assert_eq!(
+            mac_close_tab_decision(false, true),
+            MacCloseDecision::ClosedTab
+        );
+        assert_eq!(
+            mac_close_tab_decision(false, false),
+            MacCloseDecision::CloseWindow
+        );
     }
 }
