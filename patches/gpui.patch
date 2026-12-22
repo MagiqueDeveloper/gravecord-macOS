@@ -4768,7 +4768,7 @@ index 3741851..0f6d669 100644
                      },
                  )
 diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
-index 4e2e1a7..b9d4e67 100644
+index 4e2e1a7..d6ef7ec 100644
 --- a/crates/gpui/src/window.rs
 +++ b/crates/gpui/src/window.rs
 @@ -8,8 +8,8 @@ use crate::subscription::SingleSubscriberSet;
@@ -5397,9 +5397,9 @@ index 4e2e1a7..b9d4e67 100644
 +            let previous = begin_notify(std::panic::Location::caller());
              self.invalidator.set_dirty(true);
 +            end_notify(previous);
-+        }
-+    }
-+
+         }
+     }
+ 
 +    /// The pointing-hand hitboxes of the last rendered frame that the pointer can reach at their centre: each is
 +    /// `(bounds, id)`. Used by the harness crawler.
 +    pub fn pointer_hitboxes(&self) -> Vec<(Bounds<Pixels>, u64)> {
@@ -5520,7 +5520,7 @@ index 4e2e1a7..b9d4e67 100644
 +                    }
 +                }
 +            };
-         }
++        }
 +        feed!(&scene.quads);
 +        feed!(&scene.shadows);
 +        feed!(&scene.underlines);
@@ -5528,8 +5528,8 @@ index 4e2e1a7..b9d4e67 100644
 +        feed!(&scene.subpixel_sprites);
 +        // Pictures (polychrome sprites, paths, surfaces) are left out: animated stickers and GIFs change by themselves.
 +        hasher.finish()
-     }
- 
++    }
++
      /// Close this window.
      pub fn remove_window(&mut self) {
 +        #[cfg(any(test, feature = "test-support"))]
@@ -6213,13 +6213,8 @@ index 4e2e1a7..b9d4e67 100644
 +        }
 +        let steps = Self::GLYPH_PAINT_SCALE_STEPS;
 +        self.scale_factor() * (scale * steps).round().max(1.) / steps
-     }
- 
--    /// Creates a new painting layer for the specified bounds. A "layer" is a batch
--    /// of geometry that are non-overlapping and have the same draw order. This is typically used
--    /// for performance reasons.
--    ///
--    /// This method should only be called as part of the paint phase of element drawing.
++    }
++
 +    #[inline]
 +    fn paint_scale_point(&self, point: Point<Pixels>) -> Point<Pixels> {
 +        match self.paint_scale_stack.last() {
@@ -6229,8 +6224,13 @@ index 4e2e1a7..b9d4e67 100644
 +                point.y * t.scale + t.offset.y,
 +            ),
 +        }
-+    }
-+
+     }
+ 
+-    /// Creates a new painting layer for the specified bounds. A "layer" is a batch
+-    /// of geometry that are non-overlapping and have the same draw order. This is typically used
+-    /// for performance reasons.
+-    ///
+-    /// This method should only be called as part of the paint phase of element drawing.
 +    /// `bounds` (layout space) where the current paint scale draws them, the space content masks are kept in.
 +    #[inline]
 +    pub(crate) fn paint_scale_bounds(&self, bounds: Bounds<Pixels>) -> Bounds<Pixels> {
@@ -6800,7 +6800,28 @@ index 4e2e1a7..b9d4e67 100644
              PlatformInput::Touch(_) => InputModality::Touch,
              _ => self.last_input_modality,
          };
-@@ -6918,6 +8225,13 @@ impl Window {
+@@ -6005,6 +7312,20 @@ impl Window {
+             self.dispatch_mouse_event(any_mouse_event, cx);
+         } else if let Some(any_key_event) = event.keyboard_event() {
+             self.dispatch_key_event(any_key_event, cx);
++            // If a dead key propagated after focusing a text field whose platform input handler
++            // has not been registered yet (e.g. type-to-focus or first-frame focus), draw now so
++            // the platform IME receives the live input handler before handling this event.
++            if cx.propagate_event
++                && let PlatformInput::KeyDown(key_down) = &event
++                && key_down.prefer_character_input
++                && key_down.keystroke.key_char.is_none()
++                && self.focus.is_some()
++                && self.focused_text_input != self.focus
++                && self.invalidator.is_dirty()
++            {
++                self.draw(cx).clear(cx);
++                self.refresh();
++            }
+         } else if let Some(touch_event) = event.touch_event() {
+             self.dispatch_touch_event(touch_event, cx);
+         }
+@@ -6918,6 +8239,13 @@ impl Window {
          self.platform_window.activate();
      }
  
@@ -6814,7 +6835,7 @@ index 4e2e1a7..b9d4e67 100644
      /// Requests that the operating system draw attention to this window.
      pub fn request_attention(&self) {
          self.platform_window.request_attention();
-@@ -6925,14 +8239,31 @@ impl Window {
+@@ -6925,14 +8253,31 @@ impl Window {
  
      /// Minimize the current window at the platform level.
      pub fn minimize_window(&self) {
@@ -6846,7 +6867,7 @@ index 4e2e1a7..b9d4e67 100644
      /// Toggle simple (borderless) fullscreen, where the window covers the entire
      /// screen including the menu bar and, on notched displays, the area around the
      /// notch. Unlike [`Window::toggle_fullscreen`], this does not move the window
-@@ -7157,6 +8488,21 @@ impl Window {
+@@ -7157,6 +8502,21 @@ impl Window {
          }
      }
  
@@ -6868,7 +6889,7 @@ index 4e2e1a7..b9d4e67 100644
      /// Register a callback that can interrupt the closing of the current window based the returned boolean.
      /// If the callback returns false, the window won't be closed.
      pub fn on_window_should_close(
-@@ -8163,6 +9509,37 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
+@@ -8163,6 +9523,37 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
      }
  }
  
@@ -6906,7 +6927,7 @@ index 4e2e1a7..b9d4e67 100644
  #[cfg(test)]
  mod tests {
      use std::{
-@@ -8184,6 +9561,20 @@ mod tests {
+@@ -8184,6 +9575,20 @@ mod tests {
          size,
      };
  
@@ -6927,7 +6948,7 @@ index 4e2e1a7..b9d4e67 100644
      #[gpui::test]
      async fn test_focus_handle_release(cx: &mut TestAppContext) {
          let (handle, survivor) = cx.update(|cx| (cx.focus_handle(), cx.focus_handle()));
-@@ -8979,6 +10370,30 @@ mod tests {
+@@ -8979,6 +10384,30 @@ mod tests {
          );
      }
  
@@ -6958,7 +6979,7 @@ index 4e2e1a7..b9d4e67 100644
      /// A frame request that arrives while next-frame callbacks are pending
      /// must never strand them: either the frame runs them, or (when the
      /// inactive-window frame-rate throttle defers the frame) the waker fires
-@@ -10517,6 +11932,69 @@ mod tests {
+@@ -10517,6 +11946,69 @@ mod tests {
      }
  }
  
@@ -7028,7 +7049,7 @@ index 4e2e1a7..b9d4e67 100644
  #[cfg(all(test, any(feature = "inspector", debug_assertions)))]
  mod inspector_tests {
      use super::*;
-@@ -10677,4 +12155,121 @@ mod inspector_tests {
+@@ -10677,4 +12169,121 @@ mod inspector_tests {
          })
          .expect("closed inspector has no bookkeeping and no style overrides");
      }
@@ -7500,6 +7521,144 @@ index 9835786..530144d 100644
  
          log::trace!(
              "read clipboard as format {:?}",
+diff --git a/crates/gpui_macos/src/events.rs b/crates/gpui_macos/src/events.rs
+index 89ae111..97d2b64 100644
+--- a/crates/gpui_macos/src/events.rs
++++ b/crates/gpui_macos/src/events.rs
+@@ -143,11 +143,14 @@ pub(crate) unsafe fn platform_input_from_native(
+                     },
+                 }))
+             }
+-            NSEventType::KeyDown => Some(PlatformInput::KeyDown(KeyDownEvent {
+-                keystroke: parse_keystroke(native_event),
+-                is_held: native_event.isARepeat(),
+-                prefer_character_input: false,
+-            })),
++            NSEventType::KeyDown => {
++                let (keystroke, is_dead_key) = parse_keystroke_with_dead_key(native_event);
++                Some(PlatformInput::KeyDown(KeyDownEvent {
++                    keystroke,
++                    is_held: native_event.isARepeat(),
++                    prefer_character_input: is_dead_key,
++                }))
++            }
+             NSEventType::KeyUp => Some(PlatformInput::KeyUp(KeyUpEvent {
+                 keystroke: parse_keystroke(native_event),
+             })),
+@@ -346,11 +349,16 @@ pub(crate) unsafe fn platform_input_from_native(
+ }
+ 
+ fn parse_keystroke(native_event: &NSEvent) -> Keystroke {
++    parse_keystroke_with_dead_key(native_event).0
++}
++
++fn parse_keystroke_with_dead_key(native_event: &NSEvent) -> (Keystroke, bool) {
+     let characters = unsafe {
+         let characters: *mut AnyObject = msg_send![native_event, charactersIgnoringModifiers];
+         characters.to_str().to_string()
+     };
+     let mut key_char = None;
++    let mut is_dead_key = false;
+     let first_char = characters.chars().next().map(|ch| u32::from(ch as u16));
+     let modifiers = native_event.modifierFlags();
+ 
+@@ -470,7 +478,11 @@ fn parse_keystroke(native_event: &NSEvent) -> Keystroke {
+                     mods |= OPTION_MOD;
+                 }
+ 
+-                key_char = Some(chars_for_modified_key(native_event.keyCode(), mods));
++                let (chars, dead) = translate_modified_key(native_event.keyCode(), mods);
++                is_dead_key = dead;
++                if !dead {
++                    key_char = Some(chars);
++                }
+             }
+ 
+             if shift
+@@ -488,17 +500,20 @@ fn parse_keystroke(native_event: &NSEvent) -> Keystroke {
+         }
+     };
+ 
+-    Keystroke {
+-        modifiers: Modifiers {
+-            control,
+-            alt,
+-            shift,
+-            platform: command,
+-            function,
++    (
++        Keystroke {
++            modifiers: Modifiers {
++                control,
++                alt,
++                shift,
++                platform: command,
++                function,
++            },
++            key,
++            key_char,
+         },
+-        key,
+-        key_char,
+-    }
++        is_dead_key,
++    )
+ }
+ 
+ fn always_use_command_layout() -> bool {
+@@ -515,6 +530,10 @@ const SHIFT_MOD: u32 = 2;
+ const OPTION_MOD: u32 = 8;
+ 
+ fn chars_for_modified_key(code: CGKeyCode, modifiers: u32) -> String {
++    translate_modified_key(code, modifiers).0
++}
++
++fn translate_modified_key(code: CGKeyCode, modifiers: u32) -> (String, bool) {
+     // Values from: https://github.com/phracker/MacOSX-SDKs/blob/master/MacOSX10.6.sdk/System/Library/Frameworks/Carbon.framework/Versions/A/Frameworks/HIToolbox.framework/Versions/A/Headers/Events.h#L126
+     // shifted >> 8 for UCKeyTranslate
+     const CG_SPACE_KEY: u16 = 49;
+@@ -532,7 +551,7 @@ fn chars_for_modified_key(code: CGKeyCode, modifiers: u32) -> String {
+ 
+     let keyboard = unsafe { TISCopyCurrentKeyboardLayoutInputSource() };
+     if keyboard.is_null() {
+-        return "".to_string();
++        return ("".to_string(), false);
+     }
+     let layout_data = unsafe {
+         TISGetInputSourceProperty(keyboard, kTISPropertyUnicodeKeyLayoutData as *const c_void)
+@@ -542,10 +561,11 @@ fn chars_for_modified_key(code: CGKeyCode, modifiers: u32) -> String {
+         unsafe {
+             let _: () = msg_send![keyboard, release];
+         }
+-        return "".to_string();
++        return ("".to_string(), false);
+     }
+     let keyboard_layout = unsafe { CFDataGetBytePtr(layout_data) };
+ 
++    let is_dead_key;
+     unsafe {
+         UCKeyTranslate(
+             keyboard_layout as *const c_void,
+@@ -559,7 +579,8 @@ fn chars_for_modified_key(code: CGKeyCode, modifiers: u32) -> String {
+             &mut buffer_size as *mut usize,
+             &mut buffer as *mut u16,
+         );
+-        if dead_key_state != 0 {
++        is_dead_key = dead_key_state != 0;
++        if is_dead_key {
+             UCKeyTranslate(
+                 keyboard_layout as *const c_void,
+                 CG_SPACE_KEY,
+@@ -575,5 +596,8 @@ fn chars_for_modified_key(code: CGKeyCode, modifiers: u32) -> String {
+         }
+         let _: () = msg_send![keyboard, release];
+     }
+-    String::from_utf16(&buffer[..buffer_size]).unwrap_or_default()
++    (
++        String::from_utf16(&buffer[..buffer_size]).unwrap_or_default(),
++        is_dead_key,
++    )
+ }
 diff --git a/crates/gpui_macos/src/platform.rs b/crates/gpui_macos/src/platform.rs
 index f22510f..36bf9e8 100644
 --- a/crates/gpui_macos/src/platform.rs
@@ -7563,7 +7722,7 @@ index 4bfd952..9802638 100644
              );
      }
 diff --git a/crates/gpui_macos/src/window.rs b/crates/gpui_macos/src/window.rs
-index 32a6a54..b0addd5 100644
+index 32a6a54..2e865a7 100644
 --- a/crates/gpui_macos/src/window.rs
 +++ b/crates/gpui_macos/src/window.rs
 @@ -2609,6 +2609,18 @@ extern "C" fn reset_cursor_rects(this: &AnyObject, _: Sel) {
@@ -7585,6 +7744,38 @@ index 32a6a54..b0addd5 100644
          };
  
          let bounds: NSRect = msg_send![this, bounds];
+@@ -2736,6 +2748,9 @@ extern "C" fn handle_key_event(
+ 
+             drop(lock);
+ 
++            let has_input_handler = window_state.as_ref().lock().input_handler.is_some();
++            let is_dead_key = key_down_event.prefer_character_input
++                && key_down_event.keystroke.key_char.is_none();
+             let is_composing =
+                 with_input_handler(this, |input_handler| input_handler.marked_text_range())
+                     .flatten()
+@@ -2773,7 +2788,8 @@ extern "C" fn handle_key_event(
+ 
+             if is_composing
+                 || is_ime_printable_key
+-                || (key_down_event.keystroke.key_char.is_none()
++                || (has_input_handler
++                    && key_down_event.keystroke.key_char.is_none()
+                     && !key_down_event.keystroke.modifiers.control
+                     && !key_down_event.keystroke.modifiers.function
+                     && !key_down_event.keystroke.modifiers.platform)
+@@ -2830,6 +2846,11 @@ extern "C" fn handle_key_event(
+                 return Bool::NO;
+             }
+ 
++            // Avoid arming an orphan macOS TSM dead-key state when no GPUI text input owns focus.
++            if is_dead_key && window_state.as_ref().lock().input_handler.is_none() {
++                return Bool::NO;
++            }
++
+             unsafe {
+                 let input_context: *mut AnyObject = msg_send![this, inputContext];
+                 if input_context.is_null() {
 diff --git a/crates/gpui_platform/benches/atlas_upload.rs b/crates/gpui_platform/benches/atlas_upload.rs
 index 8ede1a5..44b256d 100644
 --- a/crates/gpui_platform/benches/atlas_upload.rs

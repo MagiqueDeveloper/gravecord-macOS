@@ -17,6 +17,18 @@ use crate::ui::Root;
 use dc_state::Id;
 use gpui::{Context, FocusHandle, Focusable, KeyDownEvent, Keystroke, Window};
 
+/// Whether a key-down event begins dead-key composition (e.g. Option+E/U/N/I/` or international
+/// dead keys on macOS), where the platform marks `prefer_character_input` with `key_char: None`
+/// so `NSTextInputContext` composes the accent instead of committing a raw spacing character.
+pub(super) fn is_dead_key_event(event: &KeyDownEvent) -> bool {
+    let held = &event.keystroke.modifiers;
+    event.prefer_character_input
+        && event.keystroke.key_char.is_none()
+        && !held.control
+        && !held.platform
+        && !held.function
+}
+
 /// Whether a key press with nothing focused starts typing in the composer (module 82038).
 pub(super) fn starts_typing(keystroke: &Keystroke) -> bool {
     let held = &keystroke.modifiers;
@@ -1195,7 +1207,7 @@ impl Root {
     /// A key arrives with nothing focused (or a control that does not use it): it starts typing in the composer.
     fn type_to_composer(
         &mut self,
-        keystroke: &Keystroke,
+        event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -1204,6 +1216,14 @@ impl Root {
             return false;
         }
         self.focus_composer(window, cx);
+        if is_dead_key_event(event) {
+            // Focus the composer and propagate so GPUI draws its input handler and AppKit's
+            // NSTextInputContext starts dead-key composition on this same keystroke.
+            cx.notify();
+            window.refresh();
+            return false;
+        }
+        let keystroke = &event.keystroke;
         // The platform delivers the character after this key down, but the composer's input handler only exists once
         // the next frame is drawn, so the character is put in here instead.
         let text = typed_text(keystroke);
@@ -1456,18 +1476,28 @@ impl Root {
         if self.quick_reply_key(keystroke, facts.layers || facts.modal, window, cx) {
             return true;
         }
+        let dead_key = is_dead_key_event(event);
         // Read only for a key that matches a bind.
         let bound = |entry: &super::Entry, combo: &super::Combo| {
-            self.kb_layout_binds().bound(
-                entry.source,
-                combo.mod_key,
-                combo.ctrl,
-                combo.alt,
-                combo.shift,
-                &combo.key,
-            )
+            !(dead_key
+                && combo.alt
+                && !combo.ctrl
+                && !combo.mod_key
+                && combo.key.chars().count() == 1)
+                && self.kb_layout_binds().bound(
+                    entry.source,
+                    combo.mod_key,
+                    combo.ctrl,
+                    combo.alt,
+                    combo.shift,
+                    &combo.key,
+                )
         };
-        match route_where(keystroke, facts, bound) {
+        let route = match route_where(keystroke, facts, bound) {
+            Route::Pass if dead_key && !facts.layers => Route::Typing,
+            other => other,
+        };
+        match route {
             Route::Global(hit) => {
                 // Plain Escape reaches the chain after the overlays have had it (the end of the root handler).
                 if hit.bind == "esc" {
@@ -1487,6 +1517,11 @@ impl Root {
                 if self.picker.is_some() {
                     if let Some(field) = self.picker_input() {
                         window.focus(&field.read(cx).focus_handle(cx), cx);
+                        if dead_key {
+                            cx.notify();
+                            window.refresh();
+                            return false;
+                        }
                         if keystroke.key != "enter"
                             && let Some(text) = typed_text(keystroke)
                         {
@@ -1497,7 +1532,7 @@ impl Root {
                     }
                     return true;
                 }
-                self.type_to_composer(keystroke, window, cx)
+                self.type_to_composer(event, window, cx)
             }
             Route::Typing | Route::Overlay | Route::Input | Route::Pass => false,
         }
@@ -1941,6 +1976,39 @@ mod tests {
 
         let ctrl_only = Keystroke::parse("ctrl-a").unwrap();
         assert!(!starts_typing(&ctrl_only));
+    }
+
+    #[test]
+    fn dead_key_events_are_recognized_for_type_to_focus_composition() {
+        let option_e = KeyDownEvent {
+            keystroke: Keystroke::parse("alt-e").unwrap(),
+            is_held: false,
+            prefer_character_input: true,
+        };
+        assert!(is_dead_key_event(&option_e));
+
+        let non_dead_alt = KeyDownEvent {
+            keystroke: Keystroke::parse("alt-e").unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        };
+        assert!(!is_dead_key_event(&non_dead_alt));
+
+        let cmd_e = KeyDownEvent {
+            keystroke: Keystroke::parse("cmd-e").unwrap(),
+            is_held: false,
+            prefer_character_input: true,
+        };
+        assert!(!is_dead_key_event(&cmd_e));
+
+        let mut altgr = Keystroke::parse("ctrl-alt-q").unwrap();
+        altgr.key_char = Some("@".to_owned());
+        let altgr_event = KeyDownEvent {
+            keystroke: altgr,
+            is_held: false,
+            prefer_character_input: true,
+        };
+        assert!(!is_dead_key_event(&altgr_event));
     }
 
     #[test]

@@ -21667,8 +21667,8 @@ impl Render for Root {
             ))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let keys = &event.keystroke;
-                // `keypress`: a key that types a character.
-                if keys.key_char.is_some() {
+                // `keypress`: a key that types a character or starts dead-key composition.
+                if keys.key_char.is_some() || event.prefer_character_input {
                     this.note_input(cx);
                 }
                 this.confirm_chat_input(window, cx);

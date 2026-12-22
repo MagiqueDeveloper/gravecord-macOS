@@ -3686,6 +3686,75 @@ mod navigation_tests {
     }
 
     #[gpui::test]
+    fn dead_key_type_to_focus_registers_input_handler_before_ime_handoff(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct Host {
+            root: gpui::FocusHandle,
+            editor: gpui::Entity<Editor>,
+        }
+
+        impl gpui::Render for Host {
+            fn render(
+                &mut self,
+                _window: &mut gpui::Window,
+                _cx: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                let editor = self.editor.clone();
+                gpui::div()
+                    .track_focus(&self.root)
+                    .capture_key_down(move |event: &KeyDownEvent, window, cx| {
+                        if event.prefer_character_input && event.keystroke.key_char.is_none() {
+                            let focus = editor.read(cx).focus.clone();
+                            window.focus(&focus, cx);
+                            window.refresh();
+                        }
+                    })
+                    .child(self.editor.clone())
+            }
+        }
+
+        let window = cx.add_window(|window, cx| {
+            let root = cx.focus_handle();
+            window.focus(&root, cx);
+            let editor = cx.new(|cx| {
+                let mut editor = Editor::new(style(), cx);
+                editor.set_single_line(true);
+                editor
+            });
+            Host { root, editor }
+        });
+        cx.run_until_parked();
+
+        let editor = window.read_with(cx, |host, _| host.editor.clone()).unwrap();
+        let focus = editor.read_with(cx, |e, _| e.focus.clone());
+        let result = cx
+            .update_window(window.into(), |_, window, cx| {
+                assert!(!window.has_focused_text_input(&focus));
+                let result = window.dispatch_event(
+                    gpui::PlatformInput::KeyDown(KeyDownEvent {
+                        keystroke: gpui::Keystroke {
+                            modifiers: gpui::Modifiers {
+                                alt: true,
+                                ..Default::default()
+                            },
+                            key: "e".to_owned(),
+                            key_char: None,
+                        },
+                        is_held: false,
+                        prefer_character_input: true,
+                    }),
+                    cx,
+                );
+                assert!(window.has_focused_text_input(&focus));
+                result
+            })
+            .unwrap();
+        assert!(result.propagate);
+        assert_eq!(editor.read_with(cx, |e, _| e.text().to_owned()), "");
+    }
+
+    #[gpui::test]
     fn a_search_field_reports_delete_and_undo_and_can_keep_its_query(
         cx: &mut gpui::TestAppContext,
     ) {
