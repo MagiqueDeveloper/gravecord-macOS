@@ -588,7 +588,7 @@ Plugin names are the ones the Plugins page shows. Plugins marked † can reach a
 
 ## Status
 
-gravecord-macOS is **pre-1.0**. It is a fork of [gravecord](https://github.com/LoreanXavier/gravecord) for macOS 15 and later on Apple Silicon. The current release is 0.6.1.
+gravecord-macOS is **pre-1.0**. It is a fork of [gravecord](https://github.com/LoreanXavier/gravecord) for macOS 15 and later on Apple Silicon. The current release is 0.6.2.
 
 - **Parity:** no screen is formally green yet. Pixel differences and layout probes are measured per screen; matching
   probes alone do not count as full parity.
