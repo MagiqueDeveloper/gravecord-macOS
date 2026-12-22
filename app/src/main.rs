@@ -836,6 +836,33 @@ fn mac_app_menu(
     ]);
 }
 
+static EXIT_TEARDOWN_DONE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn run_once(done: &std::sync::atomic::AtomicBool, work: impl FnOnce()) {
+    if !done.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        work();
+    }
+}
+
+/// Idempotent exit teardown: runs from `cx.on_app_quit` (essential on macOS where
+/// `[NSApplication terminate:]` never returns from `app.run`) and again after `app.run` returns on
+/// Windows/Linux.
+fn finish_exit_teardown(instance: &RefCell<Option<instance::Instance>>) {
+    run_once(&EXIT_TEARDOWN_DONE, || {
+        // Release the claim before media teardown, which can wait for a device driver.
+        drop(instance.borrow_mut().take());
+        // Ensure any debounced settings writes hit storage.json before exit.
+        storage::flush();
+        // The latency report of the last stretch, when it is logged.
+        latency::flush();
+        // The window closed: whatever Global Attenuation lowered goes back, and the call's recordings are written.
+        dc_voice::shutdown();
+        // A call still open leaves with the gateway's close.
+        net::close_gateway_at_exit();
+    });
+}
+
 fn run() -> Result<()> {
     // GPUI reads this when its renderer starts. Set it before spawning any threads.
     if std::env::var_os("GRAVECORD_TEXT_GAMMA").is_none() {
@@ -1045,8 +1072,21 @@ fn run() -> Result<()> {
         });
         window
     };
+    let instance = Rc::new(RefCell::new(instance));
+    let quit_instance = instance.clone();
     app.with_assets(Assets { root: assets_root })
         .run(move |cx: &mut App| {
+            // Register top-level exit teardown inside `on_app_quit`'s async future so it runs
+            // after `Root`'s synchronous quit/release work (drafts, clips, audio sync) and still
+            // executes on macOS where `[NSApplication terminate:]` exits without returning from
+            // `app.run(...)`.
+            cx.on_app_quit(move |_| {
+                let quit_instance = quit_instance.clone();
+                async move {
+                    finish_exit_teardown(&quit_instance);
+                }
+            })
+            .detach();
             #[cfg(target_os = "macos")]
             {
                 mac_app_menu(cx, mac_main_window.clone());
@@ -1476,16 +1516,7 @@ fn run() -> Result<()> {
                 }
             }
         });
-    // Release the claim before media teardown, which can wait for a device driver.
-    drop(instance);
-    // Ensure any debounced settings writes hit storage.json before exit.
-    storage::flush();
-    // The latency report of the last stretch, when it is logged.
-    latency::flush();
-    // The window closed: whatever Global Attenuation lowered goes back, and the call's recordings are written.
-    dc_voice::shutdown();
-    // A call still open leaves with the gateway's close.
-    net::close_gateway_at_exit();
+    finish_exit_teardown(&instance);
     Ok(())
 }
 
@@ -1637,5 +1668,14 @@ mod tests {
         assert!(log.contains("fatal startup error: app/assets not found: disk gone"));
         assert!(log.trim_end().ends_with("second"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_teardown_guard_runs_once() {
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let mut count = 0;
+        run_once(&done, || count += 1);
+        run_once(&done, || count += 1);
+        assert_eq!(count, 1);
     }
 }
