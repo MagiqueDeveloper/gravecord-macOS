@@ -1260,6 +1260,12 @@ fn run() -> Result<()> {
                         move |window, cx| {
                             #[cfg(windows)]
                             editor::install_ime_input(window);
+                            #[cfg(target_os = "macos")]
+                            window
+                                .observe_window_appearance(|_, cx| {
+                                    cx.refresh_windows();
+                                })
+                                .detach();
                             notifications::observe_window(window);
                             start_trace::mark("window_created");
                             let cached = cache_task.and_then(|task| task.join().ok()).flatten();

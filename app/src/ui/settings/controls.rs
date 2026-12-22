@@ -313,8 +313,9 @@ impl Root {
     }
 }
 
-/// Whether the system is set to its light theme: on Windows the `AppsUseLightTheme` registry value, on Linux the
-/// desktop's `color-scheme` from the Settings portal (GNOME, KDE and others; none for "no preference"), read every few
+/// Whether the system is set to its light theme: on Windows the `AppsUseLightTheme` registry value, on macOS
+/// `NSApplication.effectiveAppearance` (or `AppleInterfaceStyle` off the main thread), on Linux the desktop's
+/// `color-scheme` from the Settings portal (GNOME, KDE and others; none for "no preference"), read every few
 /// seconds by a thread that starts with the first call. `GRAVECORD_DEVICE_THEME=light|dark` stands in for it in a
 /// harness run.
 pub(super) fn device_light() -> Option<bool> {
@@ -323,6 +324,11 @@ pub(super) fn device_light() -> Option<bool> {
     static STARTED: std::sync::Once = std::sync::Once::new();
     if let Ok(forced) = std::env::var("GRAVECORD_DEVICE_THEME") {
         return Some(forced == "light");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = &STARTED;
+        STATE.store(u8::from(read_macos_device_light()), Ordering::Relaxed);
     }
     #[cfg(windows)]
     STARTED.call_once(|| {
@@ -345,13 +351,59 @@ pub(super) fn device_light() -> Option<bool> {
             }
         });
     });
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     let _ = &STARTED;
     match STATE.load(Ordering::Relaxed) {
         0 => Some(false),
         1 => Some(true),
         _ => None,
     }
+}
+
+#[cfg(target_os = "macos")]
+const APPLE_INTERFACE_STYLE: &str = "AppleInterfaceStyle";
+
+/// Reads macOS Light/Dark appearance: `NSApplication.effectiveAppearance` on the main thread
+/// (which tracks live Light/Dark/Auto changes immediately), falling back to thread-safe
+/// `NSUserDefaults`'s `AppleInterfaceStyle` when called from a background thread.
+#[cfg(target_os = "macos")]
+fn read_macos_device_light() -> bool {
+    use objc2::MainThreadMarker;
+    use objc2::rc::Retained;
+    use objc2_app_kit::{
+        NSAppearanceName, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
+    };
+    use objc2_foundation::{NSArray, NSString, NSUserDefaults};
+
+    if let Some(mtm) = MainThreadMarker::new() {
+        let appearance = NSApplication::sharedApplication(mtm).effectiveAppearance();
+        thread_local! {
+            static NAMES: Retained<NSArray<NSAppearanceName>> = NSArray::from_slice(&[
+                unsafe { NSAppearanceNameAqua },
+                unsafe { NSAppearanceNameDarkAqua },
+            ]);
+        }
+        let matched = NAMES.with(|names| appearance.bestMatchFromAppearancesWithNames(names));
+        if let Some(best) = matched {
+            return !best.isEqualToString(unsafe { NSAppearanceNameDarkAqua });
+        }
+        return macos_appearance_is_light(&appearance.name().to_string());
+    }
+    let key = NSString::from_str(APPLE_INTERFACE_STYLE);
+    let style = NSUserDefaults::standardUserDefaults()
+        .stringForKey(&key)
+        .map(|value| value.to_string());
+    macos_interface_style_is_light(style.as_deref())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_appearance_is_light(name: &str) -> bool {
+    !name.to_ascii_lowercase().contains("dark")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_interface_style_is_light(style: Option<&str>) -> bool {
+    !style.is_some_and(|value| value.trim().eq_ignore_ascii_case("dark"))
 }
 
 /// The Settings portal's `org.freedesktop.appearance` `color-scheme`: 1 prefers dark, 2 prefers light, 0 neither.
@@ -440,6 +492,25 @@ mod tests {
         assert_eq!(super::scheme_light(2), Some(true));
         assert_eq!(super::scheme_light(0), None);
         assert_eq!(super::scheme_light(7), None);
+    }
+
+    #[test]
+    fn macos_appearance_and_interface_style_classify_light_and_dark() {
+        assert!(super::macos_appearance_is_light("NSAppearanceNameAqua"));
+        assert!(super::macos_appearance_is_light("NSAppearanceNameVibrantLight"));
+        assert!(super::macos_appearance_is_light(
+            "NSAppearanceNameAccessibilityHighContrastAqua"
+        ));
+        assert!(!super::macos_appearance_is_light("NSAppearanceNameDarkAqua"));
+        assert!(!super::macos_appearance_is_light("NSAppearanceNameVibrantDark"));
+        assert!(!super::macos_appearance_is_light(
+            "NSAppearanceNameAccessibilityHighContrastDarkAqua"
+        ));
+
+        assert!(super::macos_interface_style_is_light(None));
+        assert!(super::macos_interface_style_is_light(Some("")));
+        assert!(!super::macos_interface_style_is_light(Some("Dark")));
+        assert!(!super::macos_interface_style_is_light(Some(" dark ")));
     }
 
     use super::*;
