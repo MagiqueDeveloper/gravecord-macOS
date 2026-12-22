@@ -1957,10 +1957,15 @@ impl Root {
             "library_install_shortcut_desktop" => {
                 &[("When installing games from the Discord Store.", false)]
             }
-            _ => &[(
+            #[cfg(not(target_os = "macos"))]
+            "library_install_shortcut_start_menu" => &[(
                 "When installing games from the Discord Store. Also makes your games discoverable via windows search.",
                 false,
             )],
+            _ => {
+                debug_assert!(false, "unexpected switch_row_for key: {key}");
+                &[("When installing games from the Discord Store.", false)]
+            }
         };
         debug_assert_eq!(runs[0].0, description);
         self.switch_row(key, label, false, runs, on, false, 660., window, cx)

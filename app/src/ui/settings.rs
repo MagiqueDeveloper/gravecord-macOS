@@ -290,6 +290,10 @@ fn label_of(page: Page) -> &'static str {
         .map_or("", |entry| entry.label)
 }
 
+fn page_available_on_platform(page: Page, is_macos: bool) -> bool {
+    !(is_macos && page == Page::GameOverlay)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PaneKind {
     Sidebar,
@@ -1278,6 +1282,11 @@ impl Root {
         cx.notify();
     }
 
+    fn settings_page_available(&self, page: Page) -> bool {
+        page_available_on_platform(page, cfg!(target_os = "macos"))
+            && (page != Page::Clips || self.clips_listed())
+    }
+
     /// Opens settings on the page with this sidebar label ("Data & Privacy", "Server Boost"), or a nested Gravecord
     /// section ("Updates", "Report a Bug", "Backup & Restore").
     pub(super) fn open_settings_section(&mut self, label: &str, cx: &mut Context<Self>) {
@@ -1291,7 +1300,7 @@ impl Root {
             _ => (
                 sections()
                     .flat_map(|(_, entries)| entries.iter())
-                    .filter(|entry| entry.page != Page::Clips || self.clips_listed())
+                    .filter(|entry| self.settings_page_available(entry.page))
                     .find(|entry| entry.label == label)
                     .map(|entry| entry.page),
                 None,
@@ -1318,7 +1327,7 @@ impl Root {
         self.open_settings(cx);
         let entry = sections()
             .flat_map(|(_, entries)| entries.iter())
-            .filter(|entry| entry.page != Page::Clips || self.clips_listed())
+            .filter(|entry| self.settings_page_available(entry.page))
             .find(|entry| entry.label == page_label);
         if let (Some(open), Some(entry)) = (self.settings.as_mut(), entry) {
             *open = Open::new(entry.page);
@@ -1352,7 +1361,7 @@ impl Root {
             _ => (
                 sections()
                     .flat_map(|(_, entries)| entries.iter())
-                    .filter(|entry| entry.page != Page::Clips || self.clips_listed())
+                    .filter(|entry| self.settings_page_available(entry.page))
                     .find(|entry| page_slug(entry.label) == slug)
                     .map(|entry| entry.page),
                 None,
@@ -2272,7 +2281,7 @@ impl Root {
         let query = self.settings_query(cx);
         // The search keeps the items whose panel matches, and the section labels above them (module 122088).
         let kept = |entry: &&Entry| {
-            (entry.page != Page::Clips || self.clips_listed())
+            self.settings_page_available(entry.page)
                 && search::page_matches(entry.page, entry.label, &query)
         };
         let visible: Vec<_> = sections()
@@ -3826,6 +3835,13 @@ mod tests {
     fn device_counts_use_the_plural_rule() {
         assert_eq!(devices(1), "1 device");
         assert_eq!(devices(3), "3 devices");
+    }
+
+    #[test]
+    fn game_overlay_page_is_hidden_on_macos() {
+        assert!(!super::page_available_on_platform(super::Page::GameOverlay, true));
+        assert!(super::page_available_on_platform(super::Page::GameOverlay, false));
+        assert!(super::page_available_on_platform(super::Page::Appearance, true));
     }
 }
 

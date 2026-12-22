@@ -520,6 +520,7 @@ const NOTIFICATIONS: &[Node] = &[
                 description: &[("Disables desktop notifications & message sounds.", false)],
                 on: false,
             },
+            #[cfg(not(target_os = "macos"))]
             Node::Switch {
                 key: "task_bar_flashing",
                 label: "Enable Taskbar Flashing",
@@ -2463,6 +2464,17 @@ const ACCESSIBILITY: &[Node] = &[
     },
 ];
 
+#[cfg(target_os = "macos")]
+const MINIMIZE_TO_TRAY_LABEL: &str = "Minimize Discord to Menu Bar";
+#[cfg(not(target_os = "macos"))]
+const MINIMIZE_TO_TRAY_LABEL: &str = "Minimize Discord to System Tray";
+#[cfg(target_os = "macos")]
+const MINIMIZE_TO_TRAY_DESCRIPTION: &str =
+    "Closing the window hides Discord to the menu bar instead of quitting completely.";
+#[cfg(not(target_os = "macos"))]
+const MINIMIZE_TO_TRAY_DESCRIPTION: &str =
+    "Clicking X minimizes Discord instead of closing it completely.";
+
 /// The System page's General rows, with the platform's own after the official ones.
 macro_rules! system_general {
     ($($extra:expr),*) => {
@@ -2483,12 +2495,9 @@ macro_rules! system_general {
             },
             Node::Switch {
                 key: "os_minimize_to_tray",
-                label: "Minimize Discord to System Tray",
+                label: MINIMIZE_TO_TRAY_LABEL,
                 badge: false,
-                description: &[(
-                    "Clicking X minimizes Discord instead of closing it completely.",
-                    false,
-                )],
+                description: &[(MINIMIZE_TO_TRAY_DESCRIPTION, false)],
                 on: true,
             },
             Node::Switch {

@@ -1228,7 +1228,6 @@ impl Root {
     fn library_settings(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let locations = self.library_locations();
         let desktop = self.pref_on("library_install_shortcut_desktop", false);
-        let start_menu = self.pref_on("library_install_shortcut_start_menu", true);
         let divider = || div().h(px(2.)).bg(color("--border-subtle"));
         let hidden_entries: Vec<Value> = self
             .library_entries()
@@ -1245,41 +1244,47 @@ impl Root {
                 _ => self.library_location_row(path, &locations, cx),
             })
             .collect();
+        let column = div()
+            .w(px(660.))
+            .mx_auto()
+            // The scroller keeps a 16px gutter for its bar: the column centres in what is left.
+            .relative()
+            .left(px(-8.))
+            .pt(px(40.))
+            .pb(px(40.))
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .child(self.switch_row_for(
+                "library_install_shortcut_desktop",
+                "Create Desktop Shortcut",
+                "When installing games from the Discord Store.",
+                desktop,
+                window,
+                cx,
+            ))
+            .child(divider());
+        #[cfg(not(target_os = "macos"))]
+        let column = {
+            let start_menu = self.pref_on("library_install_shortcut_start_menu", true);
+            column
+                .child(self.switch_row_for(
+                    "library_install_shortcut_start_menu",
+                    "Create Start Menu Shortcut",
+                    "When installing games from the Discord Store. Also makes your games discoverable via windows search.",
+                    start_menu,
+                    window,
+                    cx,
+                ))
+                .child(divider())
+        };
         div()
             .id("library-settings")
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll()
             .child(
-                div()
-                    .w(px(660.))
-                    .mx_auto()
-                    // The scroller keeps a 16px gutter for its bar: the column centres in what is left.
-                    .relative()
-                    .left(px(-8.))
-                    .pt(px(40.))
-                    .pb(px(40.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(16.))
-                    .child(self.switch_row_for(
-                        "library_install_shortcut_desktop",
-                        "Create Desktop Shortcut",
-                        "When installing games from the Discord Store.",
-                        desktop,
-                        window,
-                        cx,
-                    ))
-                    .child(divider())
-                    .child(self.switch_row_for(
-                        "library_install_shortcut_start_menu",
-                        "Create Start Menu Shortcut",
-                        "When installing games from the Discord Store. Also makes your games discoverable via windows search.",
-                        start_menu,
-                        window,
-                        cx,
-                    ))
-                    .child(divider())
+                column
                     .child(
                         div()
                             .mt(px(60.))
