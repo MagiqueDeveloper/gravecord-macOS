@@ -148,6 +148,15 @@ fn clipboard_inputs(item: &ClipboardItem) -> ClipboardInputs {
         ClipboardEntry::Image(picture) => picture_file(picture.format, &picture.bytes),
         _ => None,
     });
+    // `gpui_macos::Pasteboard::read()` returns early on plain text when both text and an image
+    // are on `NSPasteboard` (e.g. "Copy Image" from Safari/Firefox/Chrome/Notes/Mail).
+    #[cfg(target_os = "macos")]
+    let decoded = if listed.is_empty() && decoded.is_none() {
+        crate::clipboard_image::read_macos_image()
+            .and_then(|(format, bytes)| picture_file(format, &bytes))
+    } else {
+        decoded
+    };
     let source = pasted_source(decoded.is_some(), &listed);
     ClipboardInputs {
         listed,

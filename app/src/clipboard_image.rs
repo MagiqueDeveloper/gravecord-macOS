@@ -43,9 +43,69 @@ pub(crate) fn png(picture: &RgbaImage) -> Option<Vec<u8>> {
 
 /// Decodes a cached picture (any format the image crate reads; an animation gives its first frame).
 pub(crate) fn decode(bytes: &[u8]) -> Option<RgbaImage> {
+    #[cfg(target_os = "macos")]
+    if crate::avif::is_avif(bytes) {
+        return crate::avif::Decoder::new(bytes)?
+            .frame(0, (4096, 4096))
+            .map(|(_, img)| img);
+    }
     image::load_from_memory(bytes)
         .ok()
         .map(|picture| picture.to_rgba8())
+}
+
+/// Reads an image directly from macOS `NSPasteboard::generalPasteboard()` when no file URL is
+/// present. Works around `gpui_macos::Pasteboard::read()` returning early on plain text when a
+/// browser or app places both text (e.g. URL/alt text) and image data on the clipboard.
+#[cfg(target_os = "macos")]
+pub(crate) fn read_macos_image() -> Option<(gpui::ImageFormat, Vec<u8>)> {
+    if cfg!(test) || crate::inert::on() {
+        return None;
+    }
+    let pasteboard = objc2_app_kit::NSPasteboard::generalPasteboard();
+    read_image_from_pasteboard(&pasteboard)
+}
+
+#[cfg(target_os = "macos")]
+fn read_image_from_pasteboard(
+    pasteboard: &objc2_app_kit::NSPasteboard,
+) -> Option<(gpui::ImageFormat, Vec<u8>)> {
+    use gpui::ImageFormat;
+    use objc2_app_kit::{NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeTIFF};
+    use objc2_foundation::NSString;
+
+    let types = pasteboard.types()?;
+    // Preserve Finder / file-URL copies so a file's preview icon is never pasted as an image.
+    let file_url = unsafe { NSPasteboardTypeFileURL };
+    let filenames = NSString::from_str("NSFilenamesPboardType");
+    if types.containsObject(file_url) || types.containsObject(&filenames) {
+        return None;
+    }
+
+    let jpeg = NSString::from_str("public.jpeg");
+    let webp_org = NSString::from_str("org.webmproject.webp");
+    let webp_pub = NSString::from_str("public.webp");
+    let gif = NSString::from_str("com.compuserve.gif");
+    let candidates: [(&NSString, ImageFormat); 6] = [
+        (unsafe { NSPasteboardTypePNG }, ImageFormat::Png),
+        (&jpeg, ImageFormat::Jpeg),
+        (&webp_org, ImageFormat::Webp),
+        (&webp_pub, ImageFormat::Webp),
+        (&gif, ImageFormat::Gif),
+        (unsafe { NSPasteboardTypeTIFF }, ImageFormat::Tiff),
+    ];
+
+    for (kind, format) in candidates {
+        if types.containsObject(kind)
+            && let Some(data) = pasteboard.dataForType(kind)
+        {
+            let bytes = data.to_vec();
+            if !bytes.is_empty() {
+                return Some((format, bytes));
+            }
+        }
+    }
+    None
 }
 
 /// Puts `picture` on the clipboard as `CF_DIB` and "PNG". In inert capture runs nothing is written: the system
@@ -168,5 +228,83 @@ mod tests {
         let bytes = png(&picture).unwrap();
         assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert_eq!(decode(&bytes).unwrap(), picture);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn decode_handles_avif_images_on_macos() {
+        let still = decode(include_bytes!("../../tests/fixtures/avif_still.avif")).unwrap();
+        assert_eq!(still.dimensions(), (32, 16));
+        let animated = decode(include_bytes!("../../tests/fixtures/avif_two_frames.avif")).unwrap();
+        assert_eq!(animated.dimensions(), (32, 16));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_pasteboard_helper_reads_mixed_text_and_image_and_skips_file_urls() {
+        use objc2_app_kit::{
+            NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeString,
+            NSPasteboardTypeTIFF,
+        };
+        use objc2_foundation::{NSData, NSString};
+
+        let pb = NSPasteboard::pasteboardWithUniqueName();
+
+        // Plain text only -> None.
+        pb.clearContents();
+        pb.setString_forType(
+            &NSString::from_str("https://example.com/image.png"),
+            unsafe { NSPasteboardTypeString },
+        );
+        assert_eq!(read_image_from_pasteboard(&pb), None);
+
+        // Browser "Copy Image": plain text + PNG -> returns PNG.
+        let mut picture = RgbaImage::new(2, 2);
+        picture.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
+        let png_bytes = png(&picture).unwrap();
+        pb.clearContents();
+        pb.setString_forType(
+            &NSString::from_str("https://example.com/image.png"),
+            unsafe { NSPasteboardTypeString },
+        );
+        pb.setData_forType(Some(&NSData::with_bytes(&png_bytes)), unsafe {
+            NSPasteboardTypePNG
+        });
+        assert_eq!(
+            read_image_from_pasteboard(&pb),
+            Some((gpui::ImageFormat::Png, png_bytes.clone()))
+        );
+
+        // Plain text + TIFF -> returns TIFF.
+        let mut tiff_bytes = Vec::new();
+        picture
+            .write_to(
+                &mut std::io::Cursor::new(&mut tiff_bytes),
+                image::ImageFormat::Tiff,
+            )
+            .unwrap();
+        pb.clearContents();
+        pb.setString_forType(&NSString::from_str("alt text"), unsafe {
+            NSPasteboardTypeString
+        });
+        pb.setData_forType(Some(&NSData::with_bytes(&tiff_bytes)), unsafe {
+            NSPasteboardTypeTIFF
+        });
+        assert_eq!(
+            read_image_from_pasteboard(&pb),
+            Some((gpui::ImageFormat::Tiff, tiff_bytes))
+        );
+
+        // Finder file copy (file URL + preview image) -> None.
+        pb.clearContents();
+        pb.setString_forType(&NSString::from_str("file:///tmp/photo.png"), unsafe {
+            NSPasteboardTypeFileURL
+        });
+        pb.setData_forType(Some(&NSData::with_bytes(&png_bytes)), unsafe {
+            NSPasteboardTypePNG
+        });
+        assert_eq!(read_image_from_pasteboard(&pb), None);
+
+        pb.clearContents();
     }
 }
