@@ -9574,7 +9574,7 @@ impl Root {
         }
         // Pasting a picture or file attaches it. The field handles plain text.
         if keys.key == "v"
-            && keys.modifiers.secondary(cx)
+            && is_secondary_mod(keys.modifiers, cx)
             && !keys.modifiers.alt
             && !keys.modifiers.shift
             && !is_held
@@ -10565,8 +10565,9 @@ impl Root {
     fn on_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         if keystroke.key == "c"
-            && (keystroke.modifiers.control
-                || (cfg!(target_os = "macos") && keystroke.modifiers.platform))
+            && is_secondary_mod(keystroke.modifiers, cx)
+            && !keystroke.modifiers.alt
+            && !keystroke.modifiers.shift
             && !crate::editor::is_altgr_text(keystroke)
         {
             let text = self.selected_text();
@@ -10763,6 +10764,18 @@ pub(super) fn macos_traffic_light_inset(is_macos: bool, fullscreen: bool) -> f32
     } else {
         0.
     }
+}
+
+fn is_secondary_mod_for(is_mac: bool, modifiers: gpui::Modifiers) -> bool {
+    if is_mac {
+        modifiers.platform && !modifiers.control && !modifiers.function
+    } else {
+        modifiers.control && !modifiers.platform && !modifiers.function
+    }
+}
+
+fn is_secondary_mod(modifiers: gpui::Modifiers, cx: &gpui::App) -> bool {
+    modifiers.secondary(cx) && is_secondary_mod_for(cx.platform_info().is_mac(), modifiers)
 }
 
 fn exited_native_fullscreen(was_fullscreen: bool, now_fullscreen: bool) -> bool {
@@ -16147,7 +16160,7 @@ impl Root {
                         }
                     }
                     if let Some(Some(channel)) = channels.get(piece).copied() {
-                        if (modifiers.control || modifiers.platform)
+                        if is_secondary_mod(modifiers, cx)
                             && let channel_mention::Look::Pill {
                                 open: Some((guild, channel)),
                                 ..
@@ -21675,8 +21688,8 @@ impl Render for Root {
                     cx.stop_propagation();
                     return;
                 }
-                // Module 383055's dialog listens on the document: Ctrl+A selects its text, not the page's.
-                if (keys.modifiers.control || keys.modifiers.platform)
+                // Module 383055's dialog listens on the document: Ctrl/Cmd+A selects its text, not the page's.
+                if is_secondary_mod(keys.modifiers, cx)
                     && !keys.modifiers.alt
                     && !keys.modifiers.shift
                     && keys.key.eq_ignore_ascii_case("a")
@@ -21718,7 +21731,7 @@ impl Render for Root {
                 if this.recent_dm_key_down(keys, cx)
                     || this.command_palette_key_down(keys, window, cx)
                     || this.keyboard_navigation_key_down(keys, window, cx)
-                    || this.quick_theme_key_down(keys, event.is_held, cx)
+                    || this.quick_theme_key_down(keys, event.is_held, window, cx)
                     || this.random_voice_key_down(keys, event.is_held, cx)
                 {
                     cx.stop_propagation();
@@ -21860,9 +21873,10 @@ impl Render for Root {
                     cx.stop_propagation();
                     return;
                 }
-                let zoom_mod = keys.modifiers.control
-                    || (cfg!(target_os = "macos") && keys.modifiers.platform);
-                if zoom_mod && !keys.modifiers.alt && this.zoom_key(&keys.key, cx) {
+                if is_secondary_mod(keys.modifiers, cx)
+                    && !keys.modifiers.alt
+                    && this.zoom_key(&keys.key, cx)
+                {
                     cx.stop_propagation();
                     return;
                 }
@@ -22230,10 +22244,8 @@ impl Render for Root {
                 // `QUICKSWITCHER_SHOW`: Ctrl+K (or Cmd+K on macOS) anywhere but under a settings layer, where only
                 // the layer's own binds are registered (module 596339 `S4`: `enableTemp` with Escape and the zoom keys
                 // of module 390435).
-                let quick_mod = keys.modifiers.control
-                    || (cfg!(target_os = "macos") && keys.modifiers.platform);
                 if keys.key == "k"
-                    && quick_mod
+                    && is_secondary_mod(keys.modifiers, cx)
                     && !keys.modifiers.shift
                     && !keys.modifiers.alt
                     && !this.layers_open()
@@ -22350,7 +22362,7 @@ impl Render for Root {
                     cx.stop_propagation();
                     return;
                 }
-                if (keys.modifiers.control || keys.modifiers.platform)
+                if is_secondary_mod(keys.modifiers, cx)
                     && !keys.modifiers.alt
                     && !keys.modifiers.shift
                     && keys.key.eq_ignore_ascii_case("c")
@@ -22390,37 +22402,6 @@ impl Render for Root {
                 if this.checkpoint_key_down(event, cx) {
                     cx.stop_propagation();
                     return;
-                }
-                // `NAVIGATE_BACK`/`NAVIGATE_FORWARD`: global combos, so they work from the composer too.
-                if cfg!(target_os = "macos") {
-                    let cmd_only = keys.modifiers.platform
-                        && !keys.modifiers.control
-                        && !keys.modifiers.shift
-                        && !keys.modifiers.alt;
-                    if cmd_only && matches!(keys.key.as_str(), "[" | "]") && !this.layers_open() {
-                        if keys.key == "[" {
-                            this.go_back(cx);
-                        } else {
-                            this.go_forward(cx);
-                        }
-                        cx.stop_propagation();
-                        return;
-                    }
-                } else {
-                    let alt_only = keys.modifiers.alt
-                        && !keys.modifiers.control
-                        && !keys.modifiers.shift
-                        && !keys.modifiers.platform;
-                    if alt_only && (keys.key == "left" || keys.key == "right") && !this.layers_open()
-                    {
-                        if keys.key == "left" {
-                            this.go_back(cx);
-                        } else {
-                            this.go_forward(cx);
-                        }
-                        cx.stop_propagation();
-                        return;
-                    }
                 }
                 // Module 113367's listener only records the time (the overdue notice ends); the key goes on.
                 if event.keystroke.key == "escape" && this.overdue_notice_escape() {
@@ -24991,6 +24972,26 @@ mod tests {
 
     #[test]
     fn macos_secondary_modifier_fullscreen_exit_and_titlebar_collapse_guards() {
+        let cmd = gpui::Modifiers {
+            platform: true,
+            ..Default::default()
+        };
+        let ctrl = gpui::Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        let both = gpui::Modifiers {
+            control: true,
+            platform: true,
+            ..Default::default()
+        };
+        assert!(super::is_secondary_mod_for(true, cmd));
+        assert!(!super::is_secondary_mod_for(true, ctrl));
+        assert!(!super::is_secondary_mod_for(true, both));
+        assert!(super::is_secondary_mod_for(false, ctrl));
+        assert!(!super::is_secondary_mod_for(false, cmd));
+        assert!(!super::is_secondary_mod_for(false, both));
+
         assert!(super::exited_native_fullscreen(true, false));
         assert!(!super::exited_native_fullscreen(false, false));
         assert!(!super::exited_native_fullscreen(false, true));

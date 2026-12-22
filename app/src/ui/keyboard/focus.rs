@@ -1357,8 +1357,11 @@ impl Root {
             let key = &event.keystroke;
             let m = key.modifiers;
             let tab_switch = key.key == "tab" && m.control && !m.platform;
-            let primary = (m.control && !m.platform)
-                || (cfg!(target_os = "macos") && m.platform && !m.control);
+            let primary = if cfg!(target_os = "macos") {
+                m.platform && !m.control
+            } else {
+                m.control && !m.platform
+            };
             let digit_switch = primary
                 && (matches!(key.key.as_bytes(), [b'1'..=b'9'])
                     || super::super::desktop_tabs::shifted_digit_index(key).is_some());
@@ -1453,22 +1456,16 @@ impl Root {
         if self.quick_reply_key(keystroke, facts.layers || facts.modal, window, cx) {
             return true;
         }
-        // On macOS, Option+Left/Right moves the caret by word in text fields (`editor.rs`),
-        // while Cmd+[/] handles Back/Forward history navigation.
-        if cfg!(target_os = "macos")
-            && facts.typing
-            && keystroke.modifiers.alt
-            && !keystroke.modifiers.control
-            && !keystroke.modifiers.shift
-            && !keystroke.modifiers.platform
-            && matches!(keystroke.key.as_str(), "left" | "right")
-        {
-            return false;
-        }
         // Read only for a key that matches a bind.
         let bound = |entry: &super::Entry, combo: &super::Combo| {
-            self.kb_layout_binds()
-                .bound(entry.source, combo.ctrl, combo.alt, combo.shift, &combo.key)
+            self.kb_layout_binds().bound(
+                entry.source,
+                combo.mod_key,
+                combo.ctrl,
+                combo.alt,
+                combo.shift,
+                &combo.key,
+            )
         };
         match route_where(keystroke, facts, bound) {
             Route::Global(hit) => {
@@ -2441,7 +2438,11 @@ mod root_tests {
         cx.run_until_parked();
         assert!(composer_focused(&root, cx), "{}", state(&root, cx));
         cx.write_to_clipboard(ClipboardItem::new_string(copied.to_owned()));
-        cx.simulate_keystrokes("ctrl-v");
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-v"
+        } else {
+            "ctrl-v"
+        });
         assert!(composer_focused(&root, cx), "{}", state(&root, cx));
         assert_eq!(composer_text(&root, cx), copied.replace("\r\n", "\n"));
         cx.simulate_keystrokes("enter");
@@ -2550,7 +2551,11 @@ mod root_tests {
             });
             cx.run_until_parked();
             let first = pending_dm_request(&mut queue, 21);
-            cx.simulate_keystrokes("ctrl-2");
+            cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+                "cmd-2"
+            } else {
+                "ctrl-2"
+            });
             cx.run_until_parked();
             root.update(cx, |root, cx| {
                 assert_eq!((root.guild, root.channel), (Some(GUILD), Some(CHAT)));
@@ -3034,7 +3039,11 @@ mod root_tests {
                 window.focus(&field, cx);
                 field
             });
-            cx.simulate_keystrokes("ctrl-2");
+            cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+                "cmd-2"
+            } else {
+                "ctrl-2"
+            });
             cx.run_until_parked();
             root.update(cx, |root, _| {
                 assert_eq!((root.guild, root.channel), (Some(GUILD), Some(CHAT)));

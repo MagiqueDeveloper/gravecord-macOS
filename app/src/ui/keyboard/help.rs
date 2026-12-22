@@ -111,11 +111,16 @@ pub(in crate::ui) enum Cap {
 
 /// `475358`: a bind string is split on `+`; each part is a named key, or itself.
 pub(in crate::ui) fn caps(bind: &str) -> Vec<Cap> {
+    caps_for(cfg!(target_os = "macos"), bind)
+}
+
+fn caps_for(is_macos: bool, bind: &str) -> Vec<Cap> {
     bind.split('+')
         .map(|part| match part {
-            "ctrl" | "mod" => Cap::Text("ctrl".into()),
+            "mod" => Cap::Text(if is_macos { "cmd" } else { "ctrl" }.into()),
+            "ctrl" => Cap::Text("ctrl".into()),
             "cmd" => Cap::Text("cmd".into()),
-            "alt" => Cap::Text("alt".into()),
+            "alt" => Cap::Text(if is_macos { "opt" } else { "alt" }.into()),
             "shift" => Cap::Text("Shift".into()),
             "up" => Cap::Arrow(Arrow::Up),
             "down" => Cap::Arrow(Arrow::Down),
@@ -802,11 +807,27 @@ mod tests {
             .collect()
     }
 
-    /// The text of each card of the golden DOM dump, in order (`keyboard-shortcuts-darker-cozy.json`).
+    /// The text of each card of the golden DOM dump, in order (`keyboard-shortcuts-darker-cozy.json`),
+    /// localized to macOS `cmd`/`opt` and `cmd+[`/`cmd+]` history binds on macOS.
     #[test]
     fn the_sections_match_the_official_dump() {
         let all = sections();
         assert_eq!(all.len(), 5);
+        let m = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        let a = if cfg!(target_os = "macos") {
+            "opt"
+        } else {
+            "alt"
+        };
+        let history: &[&str] = if cfg!(target_os = "macos") {
+            &["cmd", "[", "cmd", "]"]
+        } else {
+            &["alt", "Left", "alt", "Right"]
+        };
         assert_eq!(
             rendered(&all[0]),
             expect(&[
@@ -817,49 +838,40 @@ mod tests {
                 ("Reply", &["r"]),
                 ("Forward Message", &["f"]),
                 ("Speak Message", &["s"]),
-                ("Copy Text", &["ctrl", "c"]),
-                ("Mark Unread", &["alt", "Enter"]),
+                ("Copy Text", &[m, "c"]),
+                ("Mark Unread", &[a, "Enter"]),
                 ("Focus text area", &["Esc"]),
             ])
         );
         assert_eq!(
             rendered(&all[1]),
             expect(&[
-                (
-                    "Navigate between servers",
-                    &["ctrl", "alt", "Up", "ctrl", "alt", "Down"]
-                ),
-                ("Navigate between channels", &["alt", "Up", "alt", "Down"]),
-                (
-                    "Navigate forward and backward in page history",
-                    &["alt", "Left", "alt", "Right"]
-                ),
+                ("Navigate between servers", &[m, a, "Up", m, a, "Down"]),
+                ("Navigate between channels", &[a, "Up", a, "Down"]),
+                ("Navigate forward and backward in page history", history),
                 (
                     "Navigate between unread channels",
-                    &["alt", "Shift", "Up", "alt", "Shift", "Down"]
+                    &[a, "Shift", "Up", a, "Shift", "Down"]
                 ),
                 (
                     "Navigate between unread channels with mentions",
-                    &["ctrl", "Shift", "alt", "Up", "ctrl", "Shift", "alt", "Down"]
+                    &[m, "Shift", a, "Up", m, "Shift", a, "Down"]
                 ),
-                ("Navigate to current call", &["ctrl", "Shift", "alt", "v"]),
-                (
-                    "Toggle between last server and DMs",
-                    &["ctrl", "alt", "Right"]
-                ),
-                ("Toggle QuickSwitcher", &["ctrl", "k"]),
-                ("Create or join a server", &["ctrl", "Shift", "n"]),
+                ("Navigate to current call", &[m, "Shift", a, "v"]),
+                ("Toggle between last server and DMs", &[m, a, "Right"]),
+                ("Toggle QuickSwitcher", &[m, "k"]),
+                ("Create or join a server", &[m, "Shift", "n"]),
             ])
         );
         assert_eq!(
             rendered(&all[2]),
             expect(&[
-                ("Toggle mute", &["ctrl", "Shift", "m"]),
-                ("Toggle deafen", &["ctrl", "Shift", "d"]),
-                ("Answer incoming call", &["ctrl", "Enter"]),
+                ("Toggle mute", &[m, "Shift", "m"]),
+                ("Toggle deafen", &[m, "Shift", "d"]),
+                ("Answer incoming call", &[m, "Enter"]),
                 ("Decline incoming call", &["Esc"]),
-                ("Start call in private message or group", &["ctrl", "'"]),
-                ("Toggle soundboard", &["ctrl", "Shift", "b"]),
+                ("Start call in private message or group", &[m, "'"]),
+                ("Toggle soundboard", &[m, "Shift", "b"]),
             ])
         );
         assert_eq!(
@@ -867,38 +879,59 @@ mod tests {
             expect(&[
                 ("Mark server read", &["Shift", "Esc"]),
                 ("Mark channel as read", &["Esc"]),
-                ("Create a private group", &["ctrl", "Shift", "t"]),
-                ("Create a thread", &["ctrl", "Shift", "alt", "n"]),
-                ("Toggle pins popout", &["ctrl", "p"]),
-                ("Toggle inbox popout", &["ctrl", "i"]),
-                ("Mark top inbox channel read", &["ctrl", "Shift", "e"]),
-                (
-                    "Toggle channel member list or voice text chat",
-                    &["ctrl", "u"]
-                ),
-                ("Toggle emoji picker", &["ctrl", "e"]),
-                ("Toggle GIF picker", &["ctrl", "g"]),
-                ("Toggle sticker picker", &["ctrl", "s"]),
+                ("Create a private group", &[m, "Shift", "t"]),
+                ("Create a thread", &[m, "Shift", a, "n"]),
+                ("Toggle pins popout", &[m, "p"]),
+                ("Toggle inbox popout", &[m, "i"]),
+                ("Mark top inbox channel read", &[m, "Shift", "e"]),
+                ("Toggle channel member list or voice text chat", &[m, "u"]),
+                ("Toggle emoji picker", &[m, "e"]),
+                ("Toggle GIF picker", &[m, "g"]),
+                ("Toggle sticker picker", &[m, "s"]),
                 ("Scroll chat up or down", &["Page Up", "Page Down"]),
                 ("Jump to oldest unread message", &["Shift", "Page Up"]),
                 ("Focus text area", &["Any Key"]),
-                ("Record a voice message", &["alt", "r"]),
-                ("Upload a file", &["ctrl", "Shift", "u"]),
-                ("Copy channel link", &["ctrl", "Shift", "l"]),
+                ("Record a voice message", &[a, "r"]),
+                ("Upload a file", &[m, "Shift", "u"]),
+                ("Copy channel link", &[m, "Shift", "l"]),
             ])
         );
         assert_eq!(
             rendered(&all[4]),
             expect(&[
-                ("Get help", &["ctrl", "Shift", "h"]),
-                ("Search", &["ctrl", "f"]),
+                ("Get help", &[m, "Shift", "h"]),
+                ("Search", &[m, "f"]),
                 ("Open context menu", &["Shift", "f10"]),
                 ("Raging Demon", &["h", "h", "Right", "n", "k"]),
                 (
                     "Listen to Lofi Beats with Wumpus",
-                    &["ctrl", "alt", "Shift", "w"]
+                    &[m, a, "Shift", "w"]
                 ),
             ])
+        );
+    }
+
+    #[test]
+    fn caps_maps_mod_and_alt_per_platform() {
+        assert_eq!(
+            caps_for(true, "mod+alt+down"),
+            vec![
+                Cap::Text("cmd".into()),
+                Cap::Text("opt".into()),
+                Cap::Arrow(Arrow::Down),
+            ]
+        );
+        assert_eq!(
+            caps_for(true, "ctrl+tab"),
+            vec![Cap::Text("ctrl".into()), Cap::Text("tab".into())]
+        );
+        assert_eq!(
+            caps_for(false, "mod+alt+down"),
+            vec![
+                Cap::Text("ctrl".into()),
+                Cap::Text("alt".into()),
+                Cap::Arrow(Arrow::Down),
+            ]
         );
     }
 

@@ -551,9 +551,10 @@ fn superseded(shortcut: &[[u32; 3]], others: &[&[[u32; 3]]]) -> bool {
 /// Whether a bind of the default in-window shortcuts (module 775121, `mod+shift+m` for instance) is left out because a
 /// keybind has the same keys: `getRegistrableBinds` drops the binds the keybind list names (`setGetKeybindList`, every
 /// stored keybind) and `validateKeybind` unbinds one when a keybind with its keys is registered, so the keybind alone
-/// acts on them. Sides do not matter (`hasBind` drops `left `/`right `); a keybind with a mouse button, a Windows key
-/// or more than one main key never matches a bind.
+/// acts on them. Sides do not matter (`hasBind` drops `left `/`right `); on macOS `meta` (Command, codes 91/92/93)
+/// matches `mod` binds while a keybind with a mouse button or more than one main key never matches a bind.
 pub(in crate::ui) fn shadows_bind(
+    meta: bool,
     ctrl: bool,
     alt: bool,
     shift: bool,
@@ -569,7 +570,8 @@ pub(in crate::ui) fn shadows_bind(
         return false;
     };
     list.iter().any(|keybind| {
-        let (mut has_ctrl, mut has_alt, mut has_shift) = (false, false, false);
+        let (mut has_meta, mut has_ctrl, mut has_alt, mut has_shift) =
+            (false, false, false, false);
         let mut mains = Vec::new();
         for &[kind, code, _] in &keybind.shortcut {
             if !matches!(kind, KEYBOARD_KEY | dc_hotkey::KEYBOARD_MODIFIER_KEY) {
@@ -579,11 +581,15 @@ pub(in crate::ui) fn shadows_bind(
                 16 | 160 | 161 => has_shift = true,
                 17 | 162 | 163 => has_ctrl = true,
                 18 | 164 | 165 => has_alt = true,
-                91 | 92 => return false,
+                91..=93 => has_meta = true,
                 main => mains.push(main),
             }
         }
-        mains == [key_code] && has_ctrl == ctrl && has_alt == alt && has_shift == shift
+        mains == [key_code]
+            && has_meta == meta
+            && has_ctrl == ctrl
+            && has_alt == alt
+            && has_shift == shift
     })
 }
 
@@ -599,13 +605,14 @@ impl LayoutBinds {
     pub(in crate::ui) fn bound(
         &self,
         source: &str,
+        meta: bool,
         ctrl: bool,
         alt: bool,
         shift: bool,
         key: &str,
     ) -> bool {
         source == "desktop menu"
-            || !(self.disabled || shadows_bind(ctrl, alt, shift, key, &self.keybinds))
+            || !(self.disabled || shadows_bind(meta, ctrl, alt, shift, key, &self.keybinds))
     }
 }
 
@@ -2217,7 +2224,7 @@ mod tests {
         let mut numpad = keybind("0", "TOGGLE_MUTE", false);
         numpad.shortcut = vec![[0, CTRL, 1], [0, 99, 1]];
         let bound = vec![numpad.shortcut.clone()];
-        assert!(!shadows_bind(true, false, false, "3", &[numpad]));
+        assert!(!shadows_bind(false, true, false, false, "3", &[numpad]));
         assert!(window_keeps_key("3", false, false, &[CTRL, 99], &bound));
         assert!(!window_keeps_key("3", false, false, &[CTRL, 51], &bound));
         assert!(!window_keeps_key("3", false, false, &[CTRL, 99], &[]));
@@ -2317,40 +2324,55 @@ mod tests {
     }
 
     /// The default in-window Toggle Mute (`mod+shift+m`, module 14214) and a Toggle Mute keybind on Ctrl+Shift+M
-    /// would both toggle on one press while the window is focused, undoing each other.
+    /// (or Cmd+Shift+M on macOS) would both toggle on one press while the window is focused, undoing each other.
     #[test]
     fn a_keybind_on_a_default_shortcut_takes_its_keys() {
         const SHIFT: u32 = 160;
         let mut ctrl_shift_m = keybind("0", "TOGGLE_MUTE", false);
         ctrl_shift_m.shortcut = vec![[0, CTRL, 1], [0, SHIFT, 1], [0, M, 1]];
         let list = vec![ctrl_shift_m.clone()];
-        assert!(shadows_bind(true, false, true, "m", &list));
+        assert!(shadows_bind(false, true, false, true, "m", &list));
         // Right-hand modifiers and the generic codes are the same keys (`hasBind` drops the side).
         let mut right = ctrl_shift_m.clone();
         right.shortcut = vec![[0, 163, 1], [0, 161, 1], [0, M, 1]];
-        assert!(shadows_bind(true, false, true, "m", &[right]));
+        assert!(shadows_bind(false, true, false, true, "m", &[right]));
         let mut generic = ctrl_shift_m.clone();
         generic.shortcut = vec![[0, 17, 1], [2, 16, 1], [0, M, 1]];
-        assert!(shadows_bind(true, false, true, "m", &[generic]));
-        // Other keys, more or fewer modifiers, a Windows key or a mouse button leave the bind alone.
-        assert!(!shadows_bind(true, false, true, "d", &list));
-        assert!(!shadows_bind(true, false, false, "m", &list));
-        assert!(!shadows_bind(true, true, true, "m", &list));
+        assert!(shadows_bind(false, true, false, true, "m", &[generic]));
+        // Command (91, 92, 93) shadows `mod+...` (`meta == true`) binds without shadowing Ctrl binds.
+        for cmd_code in [91, 92, 93] {
+            let mut cmd_shift_m = keybind("10", "TOGGLE_MUTE", false);
+            cmd_shift_m.shortcut = vec![[0, cmd_code, 1], [0, SHIFT, 1], [0, M, 1]];
+            assert!(
+                shadows_bind(true, false, false, true, "m", std::slice::from_ref(&cmd_shift_m)),
+                "code {cmd_code} must shadow mod+shift+m"
+            );
+            assert!(
+                !shadows_bind(false, true, false, true, "m", &[cmd_shift_m]),
+                "code {cmd_code} must not shadow ctrl+shift+m"
+            );
+        }
+        // Ctrl+Shift+M does not shadow a Command `mod+shift+m` bind.
+        assert!(!shadows_bind(true, false, false, true, "m", &list));
+        // Other keys, more or fewer modifiers, an extra Command/Windows key or a mouse button leave the bind alone.
+        assert!(!shadows_bind(false, true, false, true, "d", &list));
+        assert!(!shadows_bind(false, true, false, false, "m", &list));
+        assert!(!shadows_bind(false, true, true, true, "m", &list));
         let mut with_win = ctrl_shift_m.clone();
         with_win.shortcut.push([0, 91, 1]);
-        assert!(!shadows_bind(true, false, true, "m", &[with_win]));
+        assert!(!shadows_bind(false, true, false, true, "m", &[with_win]));
         let mut with_mouse = ctrl_shift_m.clone();
         with_mouse.shortcut.push([MOUSE_BUTTON, 3, 1]);
-        assert!(!shadows_bind(true, false, true, "m", &[with_mouse]));
-        assert!(!shadows_bind(true, false, true, "m", &[]));
+        assert!(!shadows_bind(false, true, false, true, "m", &[with_mouse]));
+        assert!(!shadows_bind(false, true, false, true, "m", &[]));
         // `setGetKeybindList` names every stored keybind, a disabled one too.
         let mut disabled = ctrl_shift_m;
         disabled.enabled = false;
-        assert!(shadows_bind(true, false, true, "m", &[disabled]));
+        assert!(shadows_bind(false, true, false, true, "m", &[disabled]));
         // The plus bind is the equals key.
         let mut ctrl_equals = keybind("1", "TOGGLE_DEAFEN", false);
         ctrl_equals.shortcut = vec![[0, CTRL, 1], [0, 187, 1]];
-        assert!(shadows_bind(true, false, false, "plus", &[ctrl_equals]));
+        assert!(shadows_bind(false, true, false, false, "plus", &[ctrl_equals]));
     }
 
     #[test]
@@ -2358,12 +2380,16 @@ mod tests {
         const SHIFT: u32 = 160;
         let mut deafen = keybind("0", "TOGGLE_DEAFEN", false);
         deafen.shortcut = vec![[0, CTRL, 1], [0, SHIFT, 1], [0, 68, 1]];
+        let mut mac_mute = keybind("2", "TOGGLE_MUTE", false);
+        mac_mute.shortcut = vec![[0, 91, 1], [0, SHIFT, 1], [0, M, 1]];
         let layout = LayoutBinds {
-            keybinds: vec![deafen],
+            keybinds: vec![deafen, mac_mute],
             disabled: false,
         };
-        assert!(!layout.bound("14214", true, false, true, "d"));
-        assert!(layout.bound("14214", true, false, true, "m"));
+        assert!(!layout.bound("14214", false, true, false, true, "d"));
+        assert!(layout.bound("14214", false, true, false, true, "m"));
+        assert!(!layout.bound("14214", true, false, false, true, "m"));
+        assert!(layout.bound("14214", true, false, false, true, "d"));
         // The desktop menu's accelerators are not module 775121's.
         let mut reload = keybind("1", "TOGGLE_MUTE", false);
         reload.shortcut = vec![[0, CTRL, 1], [0, 82, 1]];
@@ -2371,8 +2397,8 @@ mod tests {
             keybinds: vec![reload],
             disabled: true,
         };
-        assert!(layout.bound("desktop menu", true, false, false, "r"));
-        assert!(!layout.bound("14214", true, false, true, "m"), "disabled");
+        assert!(layout.bound("desktop menu", false, true, false, false, "r"));
+        assert!(!layout.bound("14214", false, true, false, true, "m"), "disabled");
     }
 
     #[test]
@@ -2558,10 +2584,21 @@ mod tests {
         let mut decoded = parse(&encoded);
         decoded.sort_by(|a, b| a.id.cmp(&b.id));
         assert_eq!(decoded, list);
-        assert_eq!(shortcut_text(&decoded[0].shortcut), "RIGHT ALT + `");
+        assert_eq!(
+            shortcut_text(&decoded[0].shortcut),
+            if cfg!(target_os = "macos") {
+                "RIGHT OPTION + `"
+            } else {
+                "RIGHT ALT + `"
+            }
+        );
         assert_eq!(
             shortcut_text(&decoded[1].shortcut),
-            "RIGHT META + RIGHT CTRL"
+            if cfg!(target_os = "macos") {
+                "RIGHT CMD + RIGHT CTRL"
+            } else {
+                "RIGHT META + RIGHT CTRL"
+            }
         );
         assert_eq!(
             shortcut_text(&decoded[2].shortcut),

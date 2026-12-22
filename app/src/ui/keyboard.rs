@@ -193,10 +193,13 @@ pub(super) const TABLE: &[Entry] = &[
         "980372",
     ),
     entry(A::ChannelPrev, "CHANNEL_PREV", &["alt+up"], Open, "980372"),
-    // `mod+[` and `mod+]` are the macOS and Linux binds; Windows uses the arrows.
+    // `mod+[` and `mod+]` are the macOS binds; Windows and Linux use the arrows.
     always(entry(
         A::NavigateBack,
         "NAVIGATE_BACK",
+        #[cfg(target_os = "macos")]
+        &["mod+["],
+        #[cfg(not(target_os = "macos"))]
         &["alt+left"],
         Open,
         "980372",
@@ -204,6 +207,9 @@ pub(super) const TABLE: &[Entry] = &[
     always(entry(
         A::NavigateForward,
         "NAVIGATE_FORWARD",
+        #[cfg(target_os = "macos")]
+        &["mod+]"],
+        #[cfg(not(target_os = "macos"))]
         &["alt+right"],
         Open,
         "980372",
@@ -447,7 +453,7 @@ pub(super) const TABLE: &[Entry] = &[
     always(entry(
         A::CallStart,
         "CALL_START",
-        &["ctrl+'", "ctrl+shift+'"],
+        &["mod+'", "mod+shift+'"],
         Open,
         "774603",
     )),
@@ -523,7 +529,7 @@ pub(super) const TABLE: &[Entry] = &[
     layer_too(always(entry(
         A::OpenSettings,
         "MENU_OPEN_SETTINGS",
-        &["ctrl+,"],
+        &["mod+,"],
         Open,
         "desktop menu",
     ))),
@@ -537,7 +543,7 @@ pub(super) const TABLE: &[Entry] = &[
     layer_too(always(entry(
         A::Reload,
         "MENU_RELOAD",
-        &["ctrl+r"],
+        &["mod+r"],
         Open,
         "desktop menu",
     ))),
@@ -546,20 +552,29 @@ pub(super) const TABLE: &[Entry] = &[
 /// A parsed bind: its modifiers and the key it needs.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(super) struct Combo {
+    /// The platform primary shortcut modifier (`mod` on macOS -> Command/platform).
+    pub mod_key: bool,
+    /// Literal Control (`ctrl`, and `mod` on non-macOS).
     pub ctrl: bool,
     pub alt: bool,
     pub shift: bool,
     pub key: String,
 }
 
-/// Parses an official bind string (`mod+alt+down`). `mod` is Ctrl. A bind that repeats a modifier (the result of
-/// replacing `mod` in `mod+ctrl+a`) is dropped: Mousetrap compares the modifier lists, and a key press never has the
-/// duplicate.
+/// Parses an official bind string (`mod+alt+down`). `mod` is Command on macOS and Ctrl elsewhere;
+/// `ctrl` is always literal Control. A bind that repeats a modifier (such as `mod+ctrl+a` on
+/// Windows/Linux where `mod` becomes Ctrl) is dropped: Mousetrap compares the modifier lists, and
+/// a key press never has the duplicate.
 pub(super) fn parse(bind: &str) -> Option<Combo> {
+    parse_for(cfg!(target_os = "macos"), bind)
+}
+
+fn parse_for(is_macos: bool, bind: &str) -> Option<Combo> {
     let mut combo = Combo::default();
     let mut key = None;
     for part in bind.split('+') {
         let slot = match part {
+            "mod" if is_macos => Some(&mut combo.mod_key),
             "mod" | "ctrl" => Some(&mut combo.ctrl),
             "alt" => Some(&mut combo.alt),
             "shift" => Some(&mut combo.shift),
@@ -588,14 +603,33 @@ pub(super) fn parse(bind: &str) -> Option<Combo> {
     Some(combo)
 }
 
+/// On macOS, Option (without Ctrl, Cmd, or Fn) with a printable `key_char` types accented/symbol
+/// text (e.g. `Option+R` -> `®`/`¶`/`ř`) rather than invoking a single-char `alt+<char>` shortcut.
+fn is_macos_option_text(keystroke: &Keystroke) -> bool {
+    is_macos_option_text_for(cfg!(target_os = "macos"), keystroke)
+}
+
+fn is_macos_option_text_for(is_macos: bool, keystroke: &Keystroke) -> bool {
+    let held = &keystroke.modifiers;
+    is_macos
+        && held.alt
+        && !held.control
+        && !held.platform
+        && !held.function
+        && keystroke.key.chars().count() == 1
+        && keystroke
+            .key_char
+            .as_deref()
+            .is_some_and(|s| !s.is_empty() && !s.chars().all(char::is_control))
+}
+
 impl Combo {
     pub fn matches(&self, keystroke: &Keystroke) -> bool {
         let held = &keystroke.modifiers;
-        let command_as_control = cfg!(target_os = "macos") && held.platform && !held.control;
-        if (held.platform && !command_as_control)
-            || held.function
-            || (held.control || command_as_control) != self.ctrl
+        if held.platform != self.mod_key
+            || held.control != self.ctrl
             || held.alt != self.alt
+            || held.function
         {
             return false;
         }
@@ -699,8 +733,16 @@ pub(super) fn route_where(
     bound: impl Fn(&Entry, &Combo) -> bool,
 ) -> Route {
     // Under a settings layer the page's layout is not registered: its keys reach the layer and the focused field.
-    if let Some(hit) =
-        lookup_where(keystroke, bound).filter(|hit| !facts.layers || hit.entry.in_layers)
+    let skip_option_text = facts.typing && is_macos_option_text(keystroke);
+    if let Some(hit) = lookup_where(keystroke, |entry, combo| {
+        !(skip_option_text
+            && combo.alt
+            && !combo.ctrl
+            && !combo.mod_key
+            && combo.key.chars().count() == 1)
+            && bound(entry, combo)
+    })
+    .filter(|hit| !facts.layers || hit.entry.in_layers)
     {
         if facts.modal && !hit.entry.under_modal {
             return Route::Overlay;
@@ -787,6 +829,16 @@ mod tests {
         Keystroke::parse(source).unwrap()
     }
 
+    fn primary_stroke(rest: &str) -> Keystroke {
+        let prefix = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        let full: &'static str = Box::leak(format!("{prefix}-{rest}").into_boxed_str());
+        stroke(full)
+    }
+
     #[test]
     fn every_action_has_keys() {
         for entry in TABLE {
@@ -804,7 +856,7 @@ mod tests {
 
     #[test]
     fn an_altgr_letter_is_no_ctrl_alt_bind() {
-        let parsed = parse("mod+shift+alt+n").unwrap();
+        let parsed = parse_for(false, "mod+shift+alt+n").unwrap();
         let mut press = stroke("ctrl-alt-shift-n");
         assert!(parsed.matches(&press));
         press.key_char = Some("Ń".to_owned());
@@ -872,12 +924,13 @@ mod tests {
             Action::ServerPrev
         );
         for digit in 1..=9 {
-            let source: &'static str = Box::leak(format!("ctrl-{digit}").into_boxed_str());
-            let hit = lookup(&stroke(source)).unwrap();
+            let hit = lookup(&primary_stroke(&digit.to_string())).unwrap();
             assert_eq!(hit.entry.action, Action::JumpToGuild);
             assert_eq!(hit.bind, format!("mod+{digit}"));
         }
-        assert!(lookup(&stroke("ctrl-0")).is_some_and(|hit| hit.entry.action == Action::ZoomReset));
+        assert!(
+            lookup(&primary_stroke("0")).is_some_and(|hit| hit.entry.action == Action::ZoomReset)
+        );
     }
 
     #[test]
@@ -890,7 +943,7 @@ mod tests {
                 .is_some_and(|hit| hit.entry.action == Action::UnreadNext)
         );
         assert!(
-            lookup(&stroke("ctrl-alt-shift-down"))
+            lookup(&primary_stroke("alt-shift-down"))
                 .is_some_and(|hit| hit.entry.action == Action::MentionChannelNext)
         );
         assert!(lookup(&stroke("ctrl-down")).is_none());
@@ -899,26 +952,34 @@ mod tests {
 
     #[test]
     fn ctrl_r_is_the_desktop_menu_reload() {
-        let hit = lookup(&stroke("ctrl-r")).unwrap();
+        let hit = lookup(&primary_stroke("r")).unwrap();
         assert_eq!(hit.entry.action, Action::Reload);
         assert!(hit.entry.under_modal && hit.entry.in_layers);
-        assert!(lookup(&stroke("ctrl-shift-r")).is_none());
+        assert!(lookup(&primary_stroke("shift-r")).is_none());
         assert!(lookup(&stroke("r")).is_none());
     }
 
     #[test]
     fn a_repeated_modifier_never_matches() {
-        assert!(parse("mod+ctrl+a").is_none());
+        assert!(parse_for(false, "mod+ctrl+a").is_none());
+        assert!(parse_for(true, "mod+mod+a").is_none());
+        assert!(parse_for(true, "ctrl+ctrl+a").is_none());
         assert!(lookup(&stroke("ctrl-a")).is_none());
+        assert!(lookup(&stroke("cmd-a")).is_none());
     }
 
     #[test]
     fn the_plus_bind_ignores_shift() {
-        assert!(lookup(&stroke("ctrl-=")).is_some_and(|hit| hit.entry.action == Action::ZoomIn));
         assert!(
-            lookup(&stroke("ctrl-shift-=")).is_some_and(|hit| hit.entry.action == Action::ZoomIn)
+            lookup(&primary_stroke("=")).is_some_and(|hit| hit.entry.action == Action::ZoomIn)
         );
-        assert!(lookup(&stroke("ctrl--")).is_some_and(|hit| hit.entry.action == Action::ZoomOut));
+        assert!(
+            lookup(&primary_stroke("shift-="))
+                .is_some_and(|hit| hit.entry.action == Action::ZoomIn)
+        );
+        assert!(
+            lookup(&primary_stroke("-")).is_some_and(|hit| hit.entry.action == Action::ZoomOut)
+        );
     }
 
     #[test]
@@ -931,7 +992,7 @@ mod tests {
         assert!(matches!(route(&stroke("a"), modal), Route::Overlay));
         // Mute and deafen are not about the dialog.
         assert!(matches!(
-            route(&stroke("ctrl-shift-m"), modal),
+            route(&primary_stroke("shift-m"), modal),
             Route::Global(hit) if hit.entry.action == Action::ToggleMute
         ));
     }
@@ -941,18 +1002,23 @@ mod tests {
     fn a_bind_left_out_of_the_layout_reaches_nobody_in_the_table() {
         let idle = Facts::default();
         let without_mute = |entry: &Entry, combo: &Combo| {
-            !(entry.action == Action::ToggleMute && combo.ctrl && combo.shift && combo.key == "m")
+            let primary = if cfg!(target_os = "macos") {
+                combo.mod_key
+            } else {
+                combo.ctrl
+            };
+            !(entry.action == Action::ToggleMute && primary && combo.shift && combo.key == "m")
         };
         assert!(matches!(
-            route_where(&stroke("ctrl-shift-m"), idle, without_mute),
+            route_where(&primary_stroke("shift-m"), idle, without_mute),
             Route::Pass
         ));
         assert!(matches!(
-            route_where(&stroke("ctrl-shift-d"), idle, without_mute),
+            route_where(&primary_stroke("shift-d"), idle, without_mute),
             Route::Global(hit) if hit.entry.action == Action::ToggleDeafen
         ));
         assert!(matches!(
-            route(&stroke("ctrl-shift-m"), idle),
+            route(&primary_stroke("shift-m"), idle),
             Route::Global(hit) if hit.entry.action == Action::ToggleMute
         ));
     }
@@ -1033,24 +1099,35 @@ mod tests {
             modal: true,
             ..Facts::default()
         };
+        let back_stroke = if cfg!(target_os = "macos") {
+            stroke("cmd-[")
+        } else {
+            stroke("alt-left")
+        };
         for page_key in [
-            "ctrl-k",
-            "ctrl-e",
-            "ctrl-tab",
-            "alt-left",
-            "ctrl-shift-m",
-            "ctrl-/",
-            "pageup",
+            primary_stroke("k"),
+            primary_stroke("e"),
+            stroke("ctrl-tab"),
+            back_stroke,
+            primary_stroke("shift-m"),
+            primary_stroke("/"),
+            stroke("pageup"),
         ] {
             assert!(
-                matches!(route(&stroke(page_key), layers), Route::Overlay),
-                "{page_key}"
+                matches!(route(&page_key, layers), Route::Overlay),
+                "{page_key:?}"
             );
         }
-        for layer_key in ["ctrl-=", "ctrl--", "ctrl-0", "ctrl-,", "f11"] {
+        for layer_key in [
+            primary_stroke("="),
+            primary_stroke("-"),
+            primary_stroke("0"),
+            primary_stroke(","),
+            stroke("f11"),
+        ] {
             assert!(
-                matches!(route(&stroke(layer_key), layers), Route::Global(_)),
-                "{layer_key}"
+                matches!(route(&layer_key, layers), Route::Global(_)),
+                "{layer_key:?}"
             );
         }
         // A field in the layer keeps what the page would have taken.
@@ -1058,12 +1135,12 @@ mod tests {
             layers: true,
             ..Facts::default()
         };
-        assert!(matches!(route(&stroke("ctrl-k"), typing), Route::Pass));
+        assert!(matches!(route(&primary_stroke("k"), typing), Route::Pass));
     }
 
     #[test]
     fn the_quick_switcher_is_a_page_key_with_a_layer_guard() {
-        let hit = lookup(&stroke("ctrl-k")).unwrap();
+        let hit = lookup(&primary_stroke("k")).unwrap();
         assert_eq!(hit.entry.guard, Guard::NoLayers);
         assert!(!hit.entry.in_layers);
     }
@@ -1092,5 +1169,92 @@ mod tests {
             lookup(&cmd_folded("?")).map(|hit| hit.entry.action),
             Some(Action::ToggleHotkeys)
         );
+        assert_eq!(
+            lookup(&cmd_folded("\"")).map(|hit| hit.entry.action),
+            Some(Action::CallStart)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_separates_command_mod_binds_from_literal_ctrl_binds_and_history() {
+        // Cocoa/Emacs Ctrl shortcuts must not trigger `mod+...` actions on macOS.
+        for ctrl_key in [
+            "ctrl-e", "ctrl-k", "ctrl-p", "ctrl-f", "ctrl-t", "ctrl-r", "ctrl-,", "ctrl-'",
+            "ctrl-1", "ctrl-0", "ctrl-=", "ctrl--",
+        ] {
+            assert!(
+                lookup(&stroke(ctrl_key)).is_none(),
+                "{ctrl_key} must not match mod+... on macOS"
+            );
+        }
+        // `mod+...` binds match Command on macOS.
+        assert_eq!(
+            lookup(&stroke("cmd-k")).map(|hit| hit.entry.action),
+            Some(Action::QuickSwitcherShow)
+        );
+        assert_eq!(
+            lookup(&stroke("cmd-,")).map(|hit| hit.entry.action),
+            Some(Action::OpenSettings)
+        );
+        assert_eq!(
+            lookup(&stroke("cmd-r")).map(|hit| hit.entry.action),
+            Some(Action::Reload)
+        );
+        assert_eq!(
+            lookup(&stroke("cmd-'")).map(|hit| hit.entry.action),
+            Some(Action::CallStart)
+        );
+        // Literal `ctrl+tab` / `ctrl+shift+tab` stay on Control, not Command.
+        assert_eq!(
+            lookup(&stroke("ctrl-tab")).map(|hit| hit.entry.action),
+            Some(Action::ServerNext)
+        );
+        assert_eq!(
+            lookup(&stroke("ctrl-shift-tab")).map(|hit| hit.entry.action),
+            Some(Action::ServerPrev)
+        );
+        assert!(lookup(&stroke("cmd-tab")).is_none());
+        // History navigation uses Cmd+[ and Cmd+] on macOS, leaving Option+Left/Right free for word navigation.
+        assert_eq!(
+            lookup(&stroke("cmd-[")).map(|hit| hit.entry.action),
+            Some(Action::NavigateBack)
+        );
+        assert_eq!(
+            lookup(&stroke("cmd-]")).map(|hit| hit.entry.action),
+            Some(Action::NavigateForward)
+        );
+        assert!(lookup(&stroke("alt-left")).is_none());
+        assert!(lookup(&stroke("alt-right")).is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_option_r_types_character_while_typing_instead_of_recording_voice() {
+        let typing = Facts {
+            typing: true,
+            ..Facts::default()
+        };
+        let idle = Facts::default();
+        for ch in ["®", "¶", "ř"] {
+            let mut press = stroke("alt-r");
+            press.key_char = Some(ch.to_owned());
+            assert!(
+                matches!(route(&press, typing), Route::Input),
+                "Option+R ({ch}) while typing must go to the focused input"
+            );
+            assert!(
+                matches!(
+                    route(&press, idle),
+                    Route::Global(hit) if hit.entry.action == Action::RecordVoiceMessage
+                ),
+                "Option+R ({ch}) outside a text field keeps RecordVoiceMessage"
+            );
+        }
+        // Option+Up/Down still navigates channels while typing.
+        assert!(matches!(
+            route(&stroke("alt-down"), typing),
+            Route::Global(hit) if hit.entry.action == Action::ChannelNext
+        ));
     }
 }
