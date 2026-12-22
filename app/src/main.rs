@@ -687,6 +687,12 @@ gpui::actions!(
         ShowAll,
         OpenSettings,
         CheckUpdates,
+        Undo,
+        Redo,
+        Cut,
+        Copy,
+        Paste,
+        SelectAll,
         ToggleFullScreen,
         MinimizeWindow,
         ZoomWindow,
@@ -716,7 +722,7 @@ fn mac_app_menu(
     cx: &mut App,
     main_window: std::rc::Rc<std::cell::Cell<Option<gpui::WindowHandle<shell::Shell>>>>,
 ) {
-    use gpui::{KeyBinding, Menu, MenuItem};
+    use gpui::{KeyBinding, Menu, MenuItem, OsAction};
 
     let close_main = main_window.clone();
     cx.on_action(|_: &Quit, cx| cx.quit());
@@ -803,6 +809,14 @@ fn mac_app_menu(
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-h", Hide, None),
         KeyBinding::new("cmd-alt-h", HideOthers, None),
+        // Standard Edit shortcuts stay unhandled as GPUI actions so GPUI views handle them via
+        // key-down while native NSOpenPanel / NSSavePanel dialogs route them through First Responder.
+        KeyBinding::new("cmd-z", Undo, None),
+        KeyBinding::new("cmd-shift-z", Redo, None),
+        KeyBinding::new("cmd-x", Cut, None),
+        KeyBinding::new("cmd-c", Copy, None),
+        KeyBinding::new("cmd-v", Paste, None),
+        KeyBinding::new("cmd-a", SelectAll, None),
         KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
         KeyBinding::new("cmd-m", MinimizeWindow, None),
         KeyBinding::new("cmd-w", CloseTab, None),
@@ -824,6 +838,15 @@ fn mac_app_menu(
                 format!("Quit {}", crate::branding::PRODUCT_NAME),
                 Quit,
             ),
+        ]),
+        Menu::new("Edit").items([
+            MenuItem::os_action("Undo", Undo, OsAction::Undo),
+            MenuItem::os_action("Redo", Redo, OsAction::Redo),
+            MenuItem::separator(),
+            MenuItem::os_action("Cut", Cut, OsAction::Cut),
+            MenuItem::os_action("Copy", Copy, OsAction::Copy),
+            MenuItem::os_action("Paste", Paste, OsAction::Paste),
+            MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
         ]),
         Menu::new("View").items([MenuItem::action("Toggle Full Screen", ToggleFullScreen)]),
         Menu::new("Window").items([
