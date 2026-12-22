@@ -17,6 +17,11 @@ use std::cell::Cell;
 use std::collections::HashSet;
 
 const ID: &str = "RandomVoice";
+const DEFAULT_KEYBIND: &str = if cfg!(target_os = "macos") {
+    "Cmd+Shift+R"
+} else {
+    "Ctrl+Shift+R"
+};
 
 #[derive(Clone, Debug)]
 struct Config {
@@ -42,7 +47,7 @@ fn read_in(state: &State) -> Option<Config> {
     let keybind = state
         .value(ID, "keybind")
         .as_str()
-        .unwrap_or("Ctrl+Shift+R")
+        .unwrap_or(DEFAULT_KEYBIND)
         .to_owned();
     let keybind_enabled = state.value(ID, "keybindEnabled").as_bool().unwrap_or(false);
     let criteria = FilterCriteria {
@@ -302,7 +307,7 @@ mod tests {
         assert!(read_in(&state).is_none());
         state.set_enabled(ID, true);
         let cfg = read_in(&state).unwrap();
-        assert_eq!(cfg.keybind, "Ctrl+Shift+R");
+        assert_eq!(cfg.keybind, DEFAULT_KEYBIND);
         assert!(!cfg.keybind_enabled);
         assert_eq!(cfg.criteria.user_amount, 3);
         assert!(!cfg.self_mute);

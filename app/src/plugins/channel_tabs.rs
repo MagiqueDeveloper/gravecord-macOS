@@ -89,12 +89,9 @@ pub(crate) fn should_replace_current_tab(
     now_ms - last_nav_ms <= threshold_ms
 }
 
-/// Checks if a key event matches a ChannelTabs binding string like `"CTRL+SHIFT+TAB"`.
-pub(crate) fn matches_keybind(
-    control: bool,
-    shift: bool,
-    alt: bool,
-    platform: bool,
+fn matches_keybind_for(
+    is_macos: bool,
+    (control, shift, alt, platform): (bool, bool, bool, bool),
     key: &str,
     binding: &str,
 ) -> bool {
@@ -110,20 +107,48 @@ pub(crate) fn matches_keybind(
     for part in trimmed.split('+').map(|s| s.trim().to_ascii_lowercase()) {
         match part.as_str() {
             "ctrl" | "control" => want_ctrl = true,
+            "mod" => {
+                if is_macos {
+                    want_meta = true;
+                } else {
+                    want_ctrl = true;
+                }
+            }
             "shift" => want_shift = true,
-            "alt" => want_alt = true,
-            "meta" | "cmd" | "win" | "super" => want_meta = true,
+            "alt" | "option" | "opt" => want_alt = true,
+            "meta" | "cmd" | "command" | "win" | "super" => want_meta = true,
             other => target_key = Some(other.to_owned()),
         }
     }
     let Some(expected) = target_key else {
         return false;
     };
-    control == want_ctrl
-        && shift == want_shift
-        && alt == want_alt
-        && platform == want_meta
-        && key.to_ascii_lowercase() == expected
+    let primary_ok = if is_macos && want_ctrl && !want_meta {
+        // Default ChannelTabs binds are persisted as `"CTRL+..."` (`CTRL+W`, `CTRL+T`, `CTRL+TAB`).
+        // On macOS accept either Command or Control (not both) so `Cmd+W`/`Cmd+T` and `Ctrl+Tab` work
+        // while explicit `CMD+...`/`META+...` binds strictly require Command.
+        control ^ platform
+    } else {
+        control == want_ctrl && platform == want_meta
+    };
+    primary_ok && shift == want_shift && alt == want_alt && key.to_ascii_lowercase() == expected
+}
+
+/// Checks if a key event matches a ChannelTabs binding string like `"CTRL+SHIFT+TAB"`.
+pub(crate) fn matches_keybind(
+    control: bool,
+    shift: bool,
+    alt: bool,
+    platform: bool,
+    key: &str,
+    binding: &str,
+) -> bool {
+    matches_keybind_for(
+        cfg!(target_os = "macos"),
+        (control, shift, alt, platform),
+        key,
+        binding,
+    )
 }
 
 /// Parses an account bookmark array stored as JSON text (`storage.json`).
@@ -207,6 +232,50 @@ mod tests {
         ));
         assert!(!matches_keybind(
             true, true, false, false, "tab", "CTRL+TAB"
+        ));
+        // Explicit CMD/META binds match platform (`Cmd`) on macOS and never Control.
+        assert!(matches_keybind_for(
+            true,
+            (false, false, false, true),
+            "w",
+            "CMD+W"
+        ));
+        assert!(!matches_keybind_for(
+            true,
+            (true, false, false, false),
+            "w",
+            "CMD+W"
+        ));
+        assert!(matches_keybind_for(
+            true,
+            (false, false, false, true),
+            "t",
+            "META+T"
+        ));
+        // Default CTRL+W matches Cmd+W on macOS and strictly Ctrl+W off macOS.
+        assert!(matches_keybind_for(
+            true,
+            (false, false, false, true),
+            "w",
+            "CTRL+W"
+        ));
+        assert!(!matches_keybind_for(
+            false,
+            (false, false, false, true),
+            "w",
+            "CTRL+W"
+        ));
+        assert!(matches_keybind_for(
+            true,
+            (false, false, false, true),
+            "w",
+            "MOD+W"
+        ));
+        assert!(matches_keybind_for(
+            false,
+            (true, false, false, false),
+            "w",
+            "MOD+W"
         ));
     }
 }

@@ -145,8 +145,18 @@ impl Root {
                 id: "nav.quickswitcher".into(),
                 label: "Open Quick Switcher".into(),
                 category: "Navigation",
-                keywords: "ctrl k switch channel dm server".into(),
-                badge: Some("Ctrl+K".into()),
+                keywords: if cfg!(target_os = "macos") {
+                    "cmd k command k switch channel dm server"
+                } else {
+                    "ctrl k switch channel dm server"
+                }
+                .into(),
+                badge: Some(if cfg!(target_os = "macos") {
+                    "Cmd+K"
+                } else {
+                    "Ctrl+K"
+                }
+                .into()),
                 kind: ActionKind::OpenQuickSwitcher,
             },
             ActionItem {

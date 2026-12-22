@@ -8,8 +8,8 @@ use crate::plugins::quick_theme_switcher::{
     CustomThemePreset, ThemeTarget, sort_targets, step_index,
 };
 use gpui::{
-    AnyElement, Context, IntoElement, Keystroke, ParentElement, StatefulInteractiveElement, Styled,
-    div, px,
+    AnyElement, Context, IntoElement, Keystroke, Modifiers, ParentElement,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
 use std::cell::RefCell;
 
@@ -115,6 +115,19 @@ fn build_target_list(cfg: &Config) -> Vec<ThemeTarget> {
     out
 }
 
+fn matches_quick_theme_modifiers(is_macos: bool, modifiers: Modifiers, typing: bool) -> bool {
+    if !modifiers.shift {
+        return false;
+    }
+    if is_macos {
+        if modifiers.control && !modifiers.platform {
+            return true;
+        }
+        return modifiers.platform && !modifiers.control && !typing;
+    }
+    modifiers.control && !modifiers.platform
+}
+
 impl Root {
     fn refresh_quick_themes(&self, cfg: &Config) -> Vec<ThemeTarget> {
         let list = build_target_list(cfg);
@@ -165,6 +178,7 @@ impl Root {
         &mut self,
         ks: &Keystroke,
         is_held: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
         if is_held || crate::plugins::bypassed() {
@@ -173,8 +187,10 @@ impl Root {
         let Some(cfg) = crate::plugins::with(read_in) else {
             return false;
         };
-        let ctrl_or_cmd = ks.modifiers.control || ks.modifiers.platform;
-        if !ctrl_or_cmd || !ks.modifiers.shift {
+        let typing = window
+            .focused(cx)
+            .is_some_and(|handle| crate::editor::is_field(&handle));
+        if !matches_quick_theme_modifiers(cfg!(target_os = "macos"), ks.modifiers, typing) {
             return false;
         }
         if ks.modifiers.alt && matches!(ks.key.as_str(), "right" | "left" | "up" | "down" | "r") {
@@ -229,9 +245,15 @@ impl Root {
                 div()
                     .text_size(px(12.))
                     .text_color(color("--text-muted"))
-                    .child(format!(
-                        "Ctrl+Shift+Left/Right cycles themes; Ctrl+Shift+Down resets to Dark; Ctrl+Shift+Alt reloads ({local_count} local JSON files loaded)."
-                    )),
+                    .child(if cfg!(target_os = "macos") {
+                        format!(
+                            "Cmd+Shift+Left/Right (or Ctrl+Shift+Left/Right while typing) cycles themes; Cmd+Shift+Down resets to Dark; Cmd+Shift+Option reloads ({local_count} local JSON files loaded)."
+                        )
+                    } else {
+                        format!(
+                            "Ctrl+Shift+Left/Right cycles themes; Ctrl+Shift+Down resets to Dark; Ctrl+Shift+Alt reloads ({local_count} local JSON files loaded)."
+                        )
+                    }),
             )
             .child(
                 div()
@@ -274,5 +296,32 @@ mod tests {
         assert_eq!(cfg.sort_order, "alphabetical");
         assert!(cfg.auto_refresh);
         assert!(cfg.show_notifications);
+    }
+
+    #[test]
+    fn macos_cmd_shift_yields_while_typing_while_ctrl_shift_still_cycles() {
+        let cmd_shift = Modifiers {
+            platform: true,
+            shift: true,
+            ..Default::default()
+        };
+        let ctrl_shift = Modifiers {
+            control: true,
+            shift: true,
+            ..Default::default()
+        };
+        let both = Modifiers {
+            control: true,
+            platform: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert!(matches_quick_theme_modifiers(true, cmd_shift, false));
+        assert!(!matches_quick_theme_modifiers(true, cmd_shift, true));
+        assert!(matches_quick_theme_modifiers(true, ctrl_shift, false));
+        assert!(matches_quick_theme_modifiers(true, ctrl_shift, true));
+        assert!(!matches_quick_theme_modifiers(true, both, false));
+        assert!(matches_quick_theme_modifiers(false, ctrl_shift, true));
+        assert!(!matches_quick_theme_modifiers(false, cmd_shift, false));
     }
 }

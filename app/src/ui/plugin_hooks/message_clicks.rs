@@ -259,13 +259,12 @@ pub(super) struct Clicks {
 }
 
 impl Clicks {
-    /// `isModifierPressed`, with `live` the Shift, Ctrl and Alt held now.
-    fn held(&self, wanted: Key, live: Modifiers) -> bool {
+    fn held_for(&self, is_macos: bool, wanted: Key, live: Modifiers) -> bool {
         let mut keys = self.pressed.clone();
         if live.shift {
             keys.insert(Key::Shift);
         }
-        if live.control {
+        if if is_macos { live.platform } else { live.control } {
             keys.insert(Key::Ctrl);
         }
         if live.alt {
@@ -275,6 +274,11 @@ impl Clicks {
             Key::None => keys.is_empty(),
             key => keys.contains(&key),
         }
+    }
+
+    /// `isModifierPressed`, with `live` the Shift, Ctrl/Cmd and Alt held now.
+    fn held(&self, wanted: Key, live: Modifiers) -> bool {
+        self.held_for(cfg!(target_os = "macos"), wanted, live)
     }
 
     /// `resetClickState`.
@@ -1294,5 +1298,24 @@ mod tests {
         ] {
             assert_eq!(ClickAction::parse(text), action);
         }
+    }
+
+    #[test]
+    fn ctrl_modifier_maps_to_command_on_macos() {
+        let clicks = Clicks::default();
+        let cmd = Modifiers {
+            platform: true,
+            ..Modifiers::default()
+        };
+        let ctrl = Modifiers {
+            control: true,
+            ..Modifiers::default()
+        };
+        assert!(clicks.held_for(true, Key::Ctrl, cmd));
+        assert!(!clicks.held_for(true, Key::Ctrl, ctrl));
+        assert!(clicks.held_for(true, Key::None, ctrl));
+        assert!(!clicks.held_for(true, Key::None, cmd));
+        assert!(clicks.held_for(false, Key::Ctrl, ctrl));
+        assert!(!clicks.held_for(false, Key::Ctrl, cmd));
     }
 }

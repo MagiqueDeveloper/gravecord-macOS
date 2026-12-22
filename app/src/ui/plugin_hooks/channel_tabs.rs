@@ -542,9 +542,15 @@ impl Root {
             return false;
         };
         let m = &ks.modifiers;
-        let ctrl = m.control || m.platform;
         if cfg.enable_close_tab_shortcut
-            && matches_keybind(ctrl, m.shift, m.alt, false, &ks.key, &cfg.close_tab_keybind)
+            && matches_keybind(
+                m.control,
+                m.shift,
+                m.alt,
+                m.platform,
+                &ks.key,
+                &cfg.close_tab_keybind,
+            )
             && let Some(active) = STATE.with(|c| c.borrow().active_tab_id)
         {
             crate::plugins::note(ID);
@@ -552,7 +558,14 @@ impl Root {
             return true;
         }
         if cfg.enable_new_tab_shortcut
-            && matches_keybind(ctrl, m.shift, m.alt, false, &ks.key, &cfg.new_tab_keybind)
+            && matches_keybind(
+                m.control,
+                m.shift,
+                m.alt,
+                m.platform,
+                &ks.key,
+                &cfg.new_tab_keybind,
+            )
             && let (Some(acc), Some(ch)) = (
                 self.stores.current_user.as_ref().map(|u| u.id),
                 self.channel,
@@ -565,18 +578,18 @@ impl Root {
         }
         if cfg.enable_tab_cycle_shortcut {
             let forward = matches_keybind(
-                ctrl,
+                m.control,
                 m.shift,
                 m.alt,
-                false,
+                m.platform,
                 &ks.key,
                 &cfg.cycle_tab_forward_keybind,
             );
             let backward = matches_keybind(
-                ctrl,
+                m.control,
                 m.shift,
                 m.alt,
-                false,
+                m.platform,
                 &ks.key,
                 &cfg.cycle_tab_backward_keybind,
             );
@@ -607,8 +620,13 @@ impl Root {
                 }
             }
         }
+        let num_mod = if cfg!(target_os = "macos") {
+            m.platform && !m.control
+        } else {
+            m.control && !m.platform
+        };
         if cfg.enable_number_key_switching
-            && ctrl
+            && num_mod
             && !m.alt
             && !m.shift
             && ks.key.len() == 1

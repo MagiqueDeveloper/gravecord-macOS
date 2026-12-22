@@ -3164,7 +3164,11 @@ pub(crate) const DEFS: &[Def] = &[
             Setting {
                 key: "enableNumberKeySwitching",
                 label: "Number Key Switching",
-                description: "Enable number keys (Ctrl+1..9) to switch tabs.",
+                description: if cfg!(target_os = "macos") {
+                    "Enable number keys (Cmd+1..9) to switch tabs."
+                } else {
+                    "Enable number keys (Ctrl+1..9) to switch tabs."
+                },
                 kind: Kind::Switch { default: true },
             },
             Setting {
@@ -9925,9 +9929,17 @@ pub(crate) const DEFS: &[Def] = &[
             Setting {
                 key: "keybind",
                 label: "Keybind",
-                description: "Shortcut to join a random voice channel (e.g. Ctrl+Shift+R).",
+                description: if cfg!(target_os = "macos") {
+                    "Shortcut to join a random voice channel (e.g. Cmd+Shift+R)."
+                } else {
+                    "Shortcut to join a random voice channel (e.g. Ctrl+Shift+R)."
+                },
                 kind: Kind::Text {
-                    default: "Ctrl+Shift+R",
+                    default: if cfg!(target_os = "macos") {
+                        "Cmd+Shift+R"
+                    } else {
+                        "Ctrl+Shift+R"
+                    },
                     max_len: 64,
                 },
             },
@@ -10365,7 +10377,11 @@ pub(crate) const DEFS: &[Def] = &[
     Def {
         id: "RevealAllSpoilers",
         name: "RevealAllSpoilers",
-        description: "Ctrl-click a spoiler to open every spoiler in its message, Ctrl+Shift-click for the whole channel.",
+        description: if cfg!(target_os = "macos") {
+            "Cmd-click a spoiler to open every spoiler in its message, Cmd+Shift-click for the whole channel."
+        } else {
+            "Ctrl-click a spoiler to open every spoiler in its message, Ctrl+Shift-click for the whole channel."
+        },
         origin: Origin::Vencord,
         source: "src/plugins/revealAllSpoilers/index.ts",
         authors: &["whqwert"],

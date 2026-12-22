@@ -124,13 +124,11 @@ pub(crate) fn filter_candidates<'a>(
     matches
 }
 
-pub(crate) fn matches_keystroke(
+fn matches_keystroke_for(
+    is_macos: bool,
     bind: &str,
     pressed_key: &str,
-    ctrl: bool,
-    shift: bool,
-    alt: bool,
-    cmd: bool,
+    (ctrl, shift, alt, cmd): (bool, bool, bool, bool),
 ) -> bool {
     let parts: Vec<String> = bind
         .split('+')
@@ -142,12 +140,14 @@ pub(crate) fn matches_keystroke(
     }
     let want_ctrl = parts
         .iter()
-        .any(|p| matches!(p.as_str(), "ctrl" | "control" | "mod"));
+        .any(|p| matches!(p.as_str(), "ctrl" | "control") || (!is_macos && p == "mod"));
     let want_shift = parts.iter().any(|p| p == "shift");
-    let want_alt = parts.iter().any(|p| matches!(p.as_str(), "alt" | "option"));
-    let want_cmd = parts
+    let want_alt = parts
         .iter()
-        .any(|p| matches!(p.as_str(), "meta" | "cmd" | "command" | "super"));
+        .any(|p| matches!(p.as_str(), "alt" | "option" | "opt"));
+    let want_cmd = parts.iter().any(|p| {
+        matches!(p.as_str(), "meta" | "cmd" | "command" | "super") || (is_macos && p == "mod")
+    });
     if want_ctrl != ctrl || want_shift != shift || want_alt != alt || want_cmd != cmd {
         return false;
     }
@@ -160,6 +160,7 @@ pub(crate) fn matches_keystroke(
                 | "shift"
                 | "alt"
                 | "option"
+                | "opt"
                 | "meta"
                 | "cmd"
                 | "command"
@@ -169,6 +170,22 @@ pub(crate) fn matches_keystroke(
         return false;
     };
     pressed_key.trim().eq_ignore_ascii_case(main_key)
+}
+
+pub(crate) fn matches_keystroke(
+    bind: &str,
+    pressed_key: &str,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    cmd: bool,
+) -> bool {
+    matches_keystroke_for(
+        cfg!(target_os = "macos"),
+        bind,
+        pressed_key,
+        (ctrl, shift, alt, cmd),
+    )
 }
 
 #[cfg(test)]
@@ -245,6 +262,24 @@ mod tests {
             false,
             false,
             false
+        ));
+        assert!(matches_keystroke_for(
+            true,
+            "Mod+Shift+R",
+            "r",
+            (false, true, false, true)
+        ));
+        assert!(!matches_keystroke_for(
+            true,
+            "Mod+Shift+R",
+            "r",
+            (true, true, false, false)
+        ));
+        assert!(matches_keystroke_for(
+            false,
+            "Mod+Shift+R",
+            "r",
+            (true, true, false, false)
         ));
     }
 }

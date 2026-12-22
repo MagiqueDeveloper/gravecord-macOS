@@ -2408,7 +2408,7 @@ impl Root {
                     .font_weight(FontWeight(500.))
                     .text_color(color("--interactive-text-default"))
                     .child(if cfg!(target_os = "macos") {
-                        "Cmd+C"
+                        "⌘C"
                     } else {
                         "Ctrl+C"
                     }),
