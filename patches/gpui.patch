@@ -7500,6 +7500,36 @@ index 9835786..530144d 100644
  
          log::trace!(
              "read clipboard as format {:?}",
+diff --git a/crates/gpui_macos/src/platform.rs b/crates/gpui_macos/src/platform.rs
+index f22510f..36bf9e8 100644
+--- a/crates/gpui_macos/src/platform.rs
++++ b/crates/gpui_macos/src/platform.rs
+@@ -1374,16 +1374,16 @@ extern "C-unwind" fn should_handle_reopen(
+     this: &AnyObject,
+     _: Sel,
+     _: *mut AnyObject,
+-    has_open_windows: Bool,
++    _has_open_windows: Bool,
+ ) -> Bool {
+-    if !has_open_windows.as_bool() {
+-        let platform = unsafe { get_mac_platform(this) };
+-        let mut lock = platform.0.lock();
+-        if let Some(mut callback) = lock.reopen.take() {
+-            drop(lock);
+-            callback();
+-            platform.0.lock().reopen.get_or_insert(callback);
+-        }
++    // Always invoke `on_reopen` even when secondary windows (popouts, PiP) are visible so the app
++    // can decide whether to restore a hidden or miniaturized main window on Dock clicks.
++    let platform = unsafe { get_mac_platform(this) };
++    let mut lock = platform.0.lock();
++    if let Some(mut callback) = lock.reopen.take() {
++        drop(lock);
++        callback();
++        platform.0.lock().reopen.get_or_insert(callback);
+     }
+     Bool::YES
+ }
 diff --git a/crates/gpui_macos/src/system_notifications.rs b/crates/gpui_macos/src/system_notifications.rs
 index 4bfd952..9802638 100644
 --- a/crates/gpui_macos/src/system_notifications.rs

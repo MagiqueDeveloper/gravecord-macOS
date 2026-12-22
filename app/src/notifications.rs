@@ -133,6 +133,19 @@ pub fn restore_window(window: &gpui::Window) {
     window.activate_window();
 }
 
+/// Restores the main window on a macOS Dock reopen click when it is hidden (close-to-tray) or
+/// miniaturized, without stealing focus from a foreground secondary window when the main window is
+/// already visible.
+#[cfg(target_os = "macos")]
+pub fn restore_window_if_hidden(window: &gpui::Window) {
+    if storage::is_capture_run() {
+        return;
+    }
+    if let Some(window) = macos::native_window(window) {
+        macos::restore_if_hidden(&window);
+    }
+}
+
 /// Hides the main window without destroying it (used when a background launch update check discovers an
 /// available update and hands off to the update splash window).
 pub fn hide_window(window: &gpui::Window) {

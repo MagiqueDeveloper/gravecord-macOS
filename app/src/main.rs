@@ -1092,7 +1092,9 @@ fn run() -> Result<()> {
         let reopened = window.clone();
         app.on_reopen(move |cx| {
             if let Some(window) = reopened.get() {
-                let _ = window.update(cx, |_, window, _| notifications::restore_window(window));
+                let _ = window.update(cx, |_, window, _| {
+                    notifications::restore_window_if_hidden(window)
+                });
             }
         });
         window

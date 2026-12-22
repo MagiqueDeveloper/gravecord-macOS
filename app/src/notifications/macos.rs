@@ -38,6 +38,12 @@ pub(crate) fn restore(window: &NSWindow) {
     clear_unseen_notifications();
 }
 
+pub(crate) fn restore_if_hidden(window: &NSWindow) {
+    if !window.isVisible() || window.isMiniaturized() {
+        restore(window);
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct BadgeState {
     /// The unread/mention count from `dc-state` (`< 0` = unread dot, `0` = none, `> 0` = count).
