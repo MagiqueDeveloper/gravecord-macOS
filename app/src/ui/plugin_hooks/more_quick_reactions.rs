@@ -56,9 +56,36 @@ pub(in crate::ui) fn grid() -> Option<Grid> {
     crate::plugins::with(settings_of)
 }
 
+/// Trackpad pixel threshold before stepping one grid row (~36 px).
+const PIXEL_STEP: f32 = 36.;
+
 thread_local! {
     /// The grid's first shown reaction, for the message whose menu is open (`useState(0)` per menu).
     static OFFSET: Cell<(Id, usize)> = const { Cell::new((0, 0)) };
+    /// Sub-step trackpad pixel accumulator for the current menu's grid.
+    static PIXEL_ACCUM: Cell<(Id, f32)> = const { Cell::new((0, 0.)) };
+}
+
+/// Accumulates trackpad pixel deltas and returns whole row steps once `threshold` is reached,
+/// resetting on direction reversal.
+fn accumulate_pixel_steps(accum: &mut f32, delta_px: f32, threshold: f32) -> i32 {
+    if delta_px == 0. || !delta_px.is_finite() {
+        return 0;
+    }
+    if *accum != 0. && accum.signum() != delta_px.signum() {
+        *accum = 0.;
+    }
+    *accum += delta_px;
+    let mut steps = 0;
+    while *accum >= threshold {
+        *accum -= threshold;
+        steps += 1;
+    }
+    while *accum <= -threshold {
+        *accum += threshold;
+        steps -= 1;
+    }
+    steps
 }
 
 /// `onWheelWrapper`: a notch moves a row; it stays within the list.
@@ -88,9 +115,38 @@ pub(in crate::ui) fn scroll(message: Id, delta_y: f32, shift: bool, len: usize) 
     if delta_y == 0. || shift {
         return false;
     }
+    PIXEL_ACCUM.with(|cell| cell.set((message, 0.)));
     let next = scrolled(offset(message), delta_y, grid, len);
     OFFSET.with(|cell| cell.set((message, next)));
     true
+}
+
+/// A pixel trackpad scroll over the grid: returns `Some(changed)` when the grid owns the gesture.
+fn scroll_pixels(message: Id, delta_y: f32, shift: bool, len: usize) -> Option<bool> {
+    let grid = grid().filter(|grid| grid.scroll)?;
+    if delta_y == 0. || shift {
+        return None;
+    }
+    let steps = PIXEL_ACCUM.with(|cell| {
+        let (known, mut accum) = cell.get();
+        if known != message {
+            accum = 0.;
+        }
+        let steps = accumulate_pixel_steps(&mut accum, delta_y, PIXEL_STEP);
+        cell.set((message, accum));
+        steps
+    });
+    if steps == 0 {
+        return Some(false);
+    }
+    let current = offset(message);
+    let mut next = current;
+    let dir = steps.signum() as f32;
+    for _ in 0..steps.unsigned_abs() {
+        next = scrolled(next, dir, grid, len);
+    }
+    OFFSET.with(|cell| cell.set((message, next)));
+    Some(next != current)
 }
 
 /// The grid's cell: 44px, 33px compact.
@@ -180,13 +236,23 @@ impl Root {
                 .inset_0(),
             )
             .on_scroll(cx.listener(move |_, event: &gpui::ScrollEvent, _, cx| {
-                let delta = match event.delta {
-                    gpui::ScrollDelta::Lines(lines) => -lines.y,
-                    gpui::ScrollDelta::Pixels(pixels) => -f32::from(pixels.y),
-                };
-                if scroll(message, delta, event.modifiers.shift, len) {
-                    cx.stop_propagation();
-                    cx.notify();
+                match event.delta {
+                    gpui::ScrollDelta::Lines(lines) => {
+                        if scroll(message, -lines.y, event.modifiers.shift, len) {
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }
+                    gpui::ScrollDelta::Pixels(pixels) => {
+                        if let Some(changed) =
+                            scroll_pixels(message, -f32::from(pixels.y), event.modifiers.shift, len)
+                        {
+                            cx.stop_propagation();
+                            if changed {
+                                cx.notify();
+                            }
+                        }
+                    }
                 }
             }))
             .into_any_element()
@@ -211,5 +277,22 @@ mod tests {
         assert_eq!(scrolled(12, 1., grid, 20), 12);
         assert_eq!(scrolled(4, -1., grid, 20), 0);
         assert_eq!(scrolled(0, 1., grid, 5), 0);
+    }
+
+    #[test]
+    fn pixel_scroll_accumulates_until_threshold_and_resets_on_reversal() {
+        let mut accum = 0.;
+        for _ in 0..11 {
+            assert_eq!(accumulate_pixel_steps(&mut accum, 3., PIXEL_STEP), 0);
+        }
+        // 12 * 3 = 36 px -> exactly one step.
+        assert_eq!(accumulate_pixel_steps(&mut accum, 3., PIXEL_STEP), 1);
+        assert_eq!(accum, 0.);
+        // Accumulate partial positive delta, then reverse direction -> resets before accumulating.
+        assert_eq!(accumulate_pixel_steps(&mut accum, 20., PIXEL_STEP), 0);
+        assert_eq!(accumulate_pixel_steps(&mut accum, -10., PIXEL_STEP), 0);
+        assert_eq!(accum, -10.);
+        assert_eq!(accumulate_pixel_steps(&mut accum, -30., PIXEL_STEP), -1);
+        assert_eq!(accum, -4.);
     }
 }

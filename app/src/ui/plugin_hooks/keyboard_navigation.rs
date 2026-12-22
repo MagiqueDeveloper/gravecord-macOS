@@ -20,6 +20,29 @@ use serde_json::Value;
 use std::cell::RefCell;
 
 const QUICK_FETCH_KEY: &str = "keyboard-navigation:quick-fetch";
+const PIXEL_SCROLL_STEP: f32 = 36.;
+
+/// Accumulates trackpad pixel deltas and returns whole row steps once `PIXEL_SCROLL_STEP` is
+/// reached, resetting on direction reversal.
+fn accumulate_scroll_steps(accum: &mut f32, delta_px: f32) -> i32 {
+    if delta_px == 0. || !delta_px.is_finite() {
+        return 0;
+    }
+    if *accum != 0. && accum.signum() != delta_px.signum() {
+        *accum = 0.;
+    }
+    *accum += delta_px;
+    let mut steps = 0;
+    while *accum >= PIXEL_SCROLL_STEP {
+        *accum -= PIXEL_SCROLL_STEP;
+        steps += 1;
+    }
+    while *accum <= -PIXEL_SCROLL_STEP {
+        *accum += PIXEL_SCROLL_STEP;
+        steps -= 1;
+    }
+    steps
+}
 
 #[derive(Clone)]
 enum PaletteAction {
@@ -59,6 +82,7 @@ struct PaletteModal {
     mode: PaletteMode,
     focused_index: usize,
     start_index: usize,
+    scroll_accum: f32,
     _sub: Subscription,
 }
 
@@ -249,6 +273,7 @@ impl Root {
                     if let Some(m) = h.borrow_mut().modal.as_mut() {
                         m.focused_index = 0;
                         m.start_index = 0;
+                        m.scroll_accum = 0.;
                     }
                 });
                 cx.notify();
@@ -265,6 +290,7 @@ impl Root {
                 mode: PaletteMode::Main,
                 focused_index: 0,
                 start_index: 0,
+                scroll_accum: 0.,
                 _sub: sub,
             });
             h.recording = false;
@@ -403,6 +429,7 @@ impl Root {
                 m.mode = mode;
                 m.focused_index = 0;
                 m.start_index = 0;
+                m.scroll_accum = 0.;
                 m.search.update(cx, |ed, _| {
                     ed.set_text("");
                     ed.set_placeholder(ph.clone());
@@ -567,21 +594,41 @@ impl Root {
                 if !mouse_ok || total <= VISIBLE_WINDOW {
                     return;
                 }
-                let dy = match ev.delta {
-                    gpui::ScrollDelta::Lines(p) => -p.y,
-                    gpui::ScrollDelta::Pixels(p) => -f32::from(p.y) / 24.,
-                };
-                HOLDER.with(|h| {
-                    if let Some(m) = h.borrow_mut().modal.as_mut() {
-                        let max_s = total.saturating_sub(VISIBLE_WINDOW);
-                        if dy > 0. {
-                            m.start_index = (m.start_index + 2).min(max_s);
-                        } else if dy < 0. {
-                            m.start_index = m.start_index.saturating_sub(2);
+                let changed = HOLDER.with(|h| {
+                    let mut holder = h.borrow_mut();
+                    let Some(m) = holder.modal.as_mut() else {
+                        return false;
+                    };
+                    let max_s = total.saturating_sub(VISIBLE_WINDOW);
+                    let prev = m.start_index;
+                    match ev.delta {
+                        gpui::ScrollDelta::Lines(p) => {
+                            m.scroll_accum = 0.;
+                            let dy = -p.y;
+                            if dy > 0. {
+                                m.start_index = (m.start_index + 2).min(max_s);
+                            } else if dy < 0. {
+                                m.start_index = m.start_index.saturating_sub(2);
+                            }
+                        }
+                        gpui::ScrollDelta::Pixels(p) => {
+                            let steps =
+                                accumulate_scroll_steps(&mut m.scroll_accum, -f32::from(p.y));
+                            if steps > 0 {
+                                m.start_index =
+                                    m.start_index.saturating_add(steps as usize).min(max_s);
+                            } else if steps < 0 {
+                                m.start_index = m
+                                    .start_index
+                                    .saturating_sub(steps.unsigned_abs() as usize);
+                            }
                         }
                     }
+                    m.start_index != prev
                 });
-                cx.notify();
+                if changed {
+                    cx.notify();
+                }
             }));
 
         if let PaletteMode::PromptUrl { quick_fetch } = mode {
@@ -766,5 +813,20 @@ mod tests {
         assert!(!on());
         assert!(!allow_mouse_control());
         assert!(!is_open());
+    }
+
+    #[test]
+    fn pixel_scroll_accumulates_and_resets_on_direction_reversal() {
+        let mut accum = 0.;
+        for _ in 0..8 {
+            assert_eq!(accumulate_scroll_steps(&mut accum, 4.), 0);
+        }
+        assert_eq!(accumulate_scroll_steps(&mut accum, 4.), 1);
+        assert_eq!(accum, 0.);
+        assert_eq!(accumulate_scroll_steps(&mut accum, 18.), 0);
+        assert_eq!(accumulate_scroll_steps(&mut accum, -6.), 0);
+        assert_eq!(accum, -6.);
+        assert_eq!(accumulate_scroll_steps(&mut accum, -30.), -1);
+        assert_eq!(accum, 0.);
     }
 }

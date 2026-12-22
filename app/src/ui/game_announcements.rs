@@ -897,7 +897,9 @@ impl Root {
                                 .on_scroll(cx.listener(
                                     move |this, event: &gpui::ScrollEvent, _, cx| {
                                         let delta = event.delta.pixel_delta(px(16.));
-                                        let sideways = if event.modifiers.shift {
+                                        let sideways = if event.modifiers.shift
+                                            && f32::from(delta.x) == 0.
+                                        {
                                             delta.y
                                         } else {
                                             delta.x
