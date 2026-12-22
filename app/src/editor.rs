@@ -81,6 +81,87 @@ pub(crate) fn is_altgr_text(stroke: &gpui::Keystroke) -> bool {
     stroke.modifiers.control && stroke.modifiers.alt && stroke.key_char.is_some()
 }
 
+/// Primary editor shortcut modifier (`Cmd` on macOS, `Ctrl` elsewhere) without extraneous modifiers.
+fn is_editor_shortcut(stroke: &gpui::Keystroke, mac: bool) -> bool {
+    let m = stroke.modifiers;
+    let primary = if mac {
+        m.platform && !m.control
+    } else {
+        m.control && !m.platform
+    };
+    primary && !m.alt && !m.function && !is_altgr_text(stroke)
+}
+
+/// macOS Cocoa/Emacs control editing chord (`Ctrl+...` without `Cmd`, `Option`, or `Fn`).
+fn is_mac_emacs_control(stroke: &gpui::Keystroke, mac: bool) -> bool {
+    let m = stroke.modifiers;
+    mac && m.control && !m.platform && !m.alt && !m.function
+}
+
+fn delete_backward(
+    buffer: &mut TextBuffer,
+    voids: &[Atom],
+    token: Option<Range<usize>>,
+    word: bool,
+    line: bool,
+) {
+    if let Some(range) = token {
+        buffer.set_caret(range.end);
+        buffer.select_to(range.start);
+    }
+    if (word || line) && buffer.selection().is_empty() {
+        let target = if line {
+            buffer.line_start()
+        } else {
+            buffer.word_left()
+        };
+        let at = atoms::snap(voids, target, Bias::Start);
+        buffer.select_to(at);
+    }
+    if let Some(void) = buffer
+        .selection()
+        .is_empty()
+        .then(|| atoms::ending_at(voids, buffer.caret()))
+        .flatten()
+    {
+        buffer.set_caret(void.end);
+        buffer.select_to(void.start);
+    }
+    buffer.backspace();
+}
+
+fn delete_forward(
+    buffer: &mut TextBuffer,
+    voids: &[Atom],
+    token: Option<Range<usize>>,
+    word: bool,
+    line: bool,
+) {
+    if let Some(range) = token {
+        buffer.set_caret(range.start);
+        buffer.select_to(range.end);
+    }
+    if (word || line) && buffer.selection().is_empty() {
+        let target = if line {
+            buffer.line_end()
+        } else {
+            buffer.word_right()
+        };
+        let at = atoms::snap(voids, target, Bias::End);
+        buffer.select_to(at);
+    }
+    if let Some(void) = buffer
+        .selection()
+        .is_empty()
+        .then(|| atoms::starting_at(voids, buffer.caret()))
+        .flatten()
+    {
+        buffer.set_caret(void.start);
+        buffer.select_to(void.end);
+    }
+    buffer.delete();
+}
+
 /// The composer's text: 16px on 22px lines. Other fields (the quick switcher's 22px) set their own.
 pub const LINE_HEIGHT: f32 = 22.;
 pub const FONT_SIZE: f32 = 16.;
@@ -1336,32 +1417,40 @@ impl Editor {
         }
         let stroke = &event.keystroke;
         let modifiers = stroke.modifiers;
-        // AltGr+Z is `ż` on a Polish keyboard, not an undo.
-        let shortcut = modifiers.secondary(cx) && !is_altgr_text(stroke);
         let mac = cx.platform_info().is_mac();
-        let word = if mac { modifiers.alt } else { modifiers.control };
-        let line = mac && modifiers.platform;
+        // AltGr+Z is `ż` on a Polish keyboard, not an undo.
+        let shortcut = is_editor_shortcut(stroke, mac);
+        let emacs = is_mac_emacs_control(stroke, mac);
+        let word = if mac {
+            modifiers.alt && !modifiers.control && !modifiers.platform
+        } else {
+            modifiers.control && !modifiers.alt && !modifiers.platform
+        };
+        let line = mac && modifiers.platform && !modifiers.control && !modifiers.alt;
         let shift = modifiers.shift;
         // While the input method composes, it owns these keys.
         if self.is_composing() {
             return;
         }
-        let vertical = matches!(stroke.key.as_str(), "up" | "down")
+        let vertical = (matches!(stroke.key.as_str(), "up" | "down")
             && !modifiers.control
             && !modifiers.alt
-            && !modifiers.platform;
+            && !modifiers.platform)
+            || (emacs && matches!(stroke.key.as_str(), "p" | "n"));
         if !vertical {
             self.vertical = None;
         }
-        if matches!(
+        if (matches!(
             stroke.key.as_str(),
             "left" | "right" | "up" | "down" | "home" | "end"
-        ) && let Some(spell) = self.spell.as_mut()
+        ) || (emacs && matches!(stroke.key.as_str(), "a" | "e" | "b" | "f" | "p" | "n")))
+            && let Some(spell) = self.spell.as_mut()
         {
             spell.typing_hold = false;
         }
         if vertical && !self.buffer.is_single_line() {
-            self.move_vertical(stroke.key == "down", shift, window);
+            let down = matches!(stroke.key.as_str(), "down" | "n");
+            self.move_vertical(down, shift, window);
             cx.stop_propagation();
             cx.notify();
             return;
@@ -1377,6 +1466,8 @@ impl Editor {
             .then(|| match stroke.key.as_str() {
                 "backspace" => self.token_to_delete(false),
                 "delete" => self.token_to_delete(true),
+                "h" if emacs && !shift => self.token_to_delete(false),
+                "d" if emacs && !shift => self.token_to_delete(true),
                 _ => None,
             })
             .flatten();
@@ -1401,43 +1492,8 @@ impl Editor {
             }
             "escape" => cx.emit(EditorEvent::Cancel),
             // A void goes as one unit (Slate deletes a void node whole).
-            "backspace" => {
-                if let Some(range) = token {
-                    buffer.set_caret(range.end);
-                    buffer.select_to(range.start);
-                }
-                if (word || line) && buffer.selection().is_empty() {
-                    let target = if line { buffer.line_start() } else { buffer.word_left() };
-                    let at = atoms::snap(&voids, target, Bias::Start);
-                    buffer.select_to(at);
-                }
-                if let Some(void) = buffer
-                    .selection()
-                    .is_empty()
-                    .then(|| atoms::ending_at(&voids, buffer.caret()))
-                    .flatten()
-                {
-                    buffer.set_caret(void.end);
-                    buffer.select_to(void.start);
-                }
-                buffer.backspace();
-            }
-            "delete" => {
-                if let Some(range) = token {
-                    buffer.set_caret(range.start);
-                    buffer.select_to(range.end);
-                }
-                if let Some(void) = buffer
-                    .selection()
-                    .is_empty()
-                    .then(|| atoms::starting_at(&voids, buffer.caret()))
-                    .flatten()
-                {
-                    buffer.set_caret(void.start);
-                    buffer.select_to(void.end);
-                }
-                buffer.delete();
-            }
+            "backspace" => delete_backward(buffer, &voids, token, word, line),
+            "delete" => delete_forward(buffer, &voids, token, word, line),
             "left" => {
                 let at = match (line, word, shift) {
                     (true, _, _) => buffer.line_start(),
@@ -1466,19 +1522,48 @@ impl Editor {
             }
             "up" if line => move_to(buffer, 0),
             "down" if line => move_to(buffer, buffer.text().len()),
-            "a" if shortcut => buffer.select_all(),
+            // Standard macOS Cocoa/Emacs control editing bindings.
+            "a" if emacs => {
+                let at = buffer.line_start();
+                move_to(buffer, at);
+            }
+            "e" if emacs => {
+                let at = buffer.line_end();
+                move_to(buffer, at);
+            }
+            "b" if emacs => {
+                let at = if shift {
+                    buffer.char_left()
+                } else {
+                    buffer.left()
+                };
+                move_to(buffer, atoms::snap(&voids, at, Bias::Start));
+            }
+            "f" if emacs => {
+                let at = if shift {
+                    buffer.char_right()
+                } else {
+                    buffer.right()
+                };
+                move_to(buffer, atoms::snap(&voids, at, Bias::End));
+            }
+            "p" | "n" if emacs => {}
+            "h" if emacs && !shift => delete_backward(buffer, &voids, token, false, false),
+            "d" if emacs && !shift => delete_forward(buffer, &voids, token, false, false),
+            "k" if emacs && !shift => delete_forward(buffer, &voids, None, false, true),
+            "a" if shortcut && !shift => buffer.select_all(),
             "z" if shortcut && shift => buffer.redo(),
             "z" if shortcut => buffer.undo(),
-            "y" if shortcut => buffer.redo(),
-            "c" | "x" if shortcut && masked => {}
-            "c" if shortcut && !buffer.selection().is_empty() => {
+            "y" if shortcut && !shift => buffer.redo(),
+            "c" | "x" if shortcut && !shift && masked => {}
+            "c" if shortcut && !shift && !buffer.selection().is_empty() => {
                 cx.write_to_clipboard(ClipboardItem::new_string(copied.unwrap_or_default()));
             }
-            "x" if shortcut && !buffer.selection().is_empty() => {
+            "x" if shortcut && !shift && !buffer.selection().is_empty() => {
                 cx.write_to_clipboard(ClipboardItem::new_string(copied.unwrap_or_default()));
                 buffer.backspace();
             }
-            "v" if shortcut => {
+            "v" if shortcut && !shift => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                     buffer.insert(&text);
                 }
@@ -3622,7 +3707,12 @@ mod navigation_tests {
                 })
             })
             .unwrap();
-        for key in ["backspace", "ctrl-z", "left", "delete", "enter"] {
+        let undo = if cfg!(target_os = "macos") {
+            "cmd-z"
+        } else {
+            "ctrl-z"
+        };
+        for key in ["backspace", undo, "left", "delete", "enter"] {
             window
                 .update(cx, |editor, window, cx| {
                     editor.on_key(
@@ -3667,11 +3757,16 @@ mod navigation_tests {
             })
             .unwrap();
         cx.write_to_clipboard(ClipboardItem::new_string("1578977575617699973".to_owned()));
+        let paste = if cfg!(target_os = "macos") {
+            "cmd-v"
+        } else {
+            "ctrl-v"
+        };
         window
             .update(cx, |editor, window, cx| {
                 editor.on_key(
                     &KeyDownEvent {
-                        keystroke: gpui::Keystroke::parse("ctrl-v").unwrap(),
+                        keystroke: gpui::Keystroke::parse(paste).unwrap(),
                         is_held: false,
                         prefer_character_input: false,
                     },
@@ -3713,7 +3808,12 @@ mod navigation_tests {
             (1, "ệ", true),
             (0, "t Nam", false),
         ];
-        for shortcut in ["shift-insert", "ctrl-v"] {
+        let primary_paste = if cfg!(target_os = "macos") {
+            "cmd-v"
+        } else {
+            "ctrl-v"
+        };
+        for shortcut in ["shift-insert", primary_paste] {
             let window = cx.add_window(|_, cx| Editor::new(style(), cx));
             for &(erase, text, via_clipboard) in steps {
                 if via_clipboard {
@@ -3918,6 +4018,80 @@ mod navigation_tests {
             .unwrap();
         assert_eq!(*seen.borrow(), vec![(1, "sdasdasd".to_owned())]);
     }
+
+    #[gpui::test]
+    fn macos_cocoa_emacs_and_forward_delete_and_extra_modifier_guards(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.set_platform_info(gpui::PlatformInfo {
+            os: gpui::OperatingSystem::Mac,
+            target: gpui::PlatformTarget::Native,
+        });
+        let window = cx.open_window(size(px(300.), px(200.)), |_, cx| Editor::new(style(), cx));
+        cx.run_until_parked();
+        cx.write_to_clipboard(ClipboardItem::new_string("clip".to_owned()));
+        let press = |editor: &mut Editor, key: &'static str, window: &mut Window, cx: &mut Context<Editor>| {
+            editor.on_key(
+                &KeyDownEvent {
+                    keystroke: gpui::Keystroke::parse(key).unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                },
+                window,
+                cx,
+            );
+        };
+        window
+            .update(cx, |editor, window, cx| {
+                editor.set_text("hello world\nsecond line");
+                editor.buffer.set_caret(5);
+                // Ctrl+A / Ctrl+E / Ctrl+F / Ctrl+B / Ctrl+N / Ctrl+P
+                press(editor, "ctrl-a", window, cx);
+                assert_eq!(editor.buffer.caret(), 0);
+                press(editor, "ctrl-f", window, cx);
+                assert_eq!(editor.buffer.caret(), 1);
+                press(editor, "ctrl-b", window, cx);
+                assert_eq!(editor.buffer.caret(), 0);
+                press(editor, "ctrl-e", window, cx);
+                assert_eq!(editor.buffer.caret(), 11);
+                press(editor, "ctrl-n", window, cx);
+                assert!(editor.buffer.caret() > 11);
+                press(editor, "ctrl-p", window, cx);
+                assert!(editor.buffer.caret() <= 11);
+
+                // Ctrl+D (forward delete), Ctrl+H (backspace), Ctrl+K (kill to line end)
+                editor.buffer.set_caret(0);
+                press(editor, "ctrl-d", window, cx);
+                assert_eq!(editor.text(), "ello world\nsecond line");
+                editor.buffer.set_caret(4);
+                press(editor, "ctrl-h", window, cx);
+                assert_eq!(editor.text(), "ell world\nsecond line");
+                press(editor, "ctrl-k", window, cx);
+                assert_eq!(editor.text(), "ell\nsecond line");
+
+                // Option+Delete (forward word) and Cmd+Delete (to line end)
+                editor.set_text("one two three\nfour");
+                editor.buffer.set_caret(0);
+                press(editor, "alt-delete", window, cx);
+                assert_eq!(editor.text(), " two three\nfour");
+                press(editor, "cmd-delete", window, cx);
+                assert_eq!(editor.text(), "\nfour");
+
+                // Extra modifiers on Cmd+A/X/V must be ignored.
+                editor.set_text("keep me");
+                editor.buffer.set_caret(0);
+                editor.buffer.select_to(4);
+                press(editor, "cmd-shift-x", window, cx);
+                assert_eq!(editor.text(), "keep me");
+                press(editor, "cmd-shift-a", window, cx);
+                assert_eq!(editor.selected_text(), "keep");
+                press(editor, "cmd-alt-v", window, cx);
+                assert_eq!(editor.text(), "keep me");
+                press(editor, "cmd-ctrl-v", window, cx);
+                assert_eq!(editor.text(), "keep me");
+            })
+            .unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -3968,5 +4142,47 @@ mod token_tests {
         assert_eq!(delete_target(&spans(), 3, true), None);
         assert_eq!(delete_target(&spans(), 12, true), Some(12..16));
         assert_eq!(delete_target(&spans(), 21, true), None);
+    }
+
+    #[test]
+    fn forward_delete_supports_word_and_line_and_snaps_atoms() {
+        let mut buffer = TextBuffer::default();
+        buffer.insert("alpha beta gamma\nsecond");
+        buffer.set_caret(0);
+        delete_forward(&mut buffer, &[], None, true, false);
+        assert_eq!(buffer.text(), " beta gamma\nsecond");
+        delete_forward(&mut buffer, &[], None, false, true);
+        assert_eq!(buffer.text(), "\nsecond");
+        // At line end, Cmd+Delete / Ctrl+K joins the next line.
+        delete_forward(&mut buffer, &[], None, false, true);
+        assert_eq!(buffer.text(), "second");
+
+        // Deleting a word that lands inside a void atom snaps to the end of the atom.
+        let mut with_void = TextBuffer::default();
+        with_void.insert("hi <@123456> end");
+        let voids = atoms::find_atoms(with_void.text());
+        assert_eq!(voids.len(), 1);
+        with_void.set_caret(3);
+        delete_forward(&mut with_void, &voids, None, true, false);
+        assert_eq!(with_void.text(), "hi  end");
+    }
+
+    #[test]
+    fn shortcut_and_macos_emacs_modifier_guards_reject_extraneous_modifiers() {
+        let ks = |s: &'static str| gpui::Keystroke::parse(s).unwrap();
+        assert!(is_editor_shortcut(&ks("cmd-v"), true));
+        assert!(!is_editor_shortcut(&ks("ctrl-v"), true));
+        assert!(!is_editor_shortcut(&ks("cmd-alt-v"), true));
+        assert!(!is_editor_shortcut(&ks("cmd-ctrl-v"), true));
+        assert!(is_editor_shortcut(&ks("ctrl-v"), false));
+        assert!(!is_editor_shortcut(&ks("cmd-v"), false));
+        assert!(!is_editor_shortcut(&ks("ctrl-alt-v"), false));
+
+        assert!(is_mac_emacs_control(&ks("ctrl-a"), true));
+        assert!(is_mac_emacs_control(&ks("ctrl-shift-e"), true));
+        assert!(!is_mac_emacs_control(&ks("ctrl-a"), false));
+        assert!(!is_mac_emacs_control(&ks("cmd-a"), true));
+        assert!(!is_mac_emacs_control(&ks("ctrl-cmd-a"), true));
+        assert!(!is_mac_emacs_control(&ks("ctrl-alt-a"), true));
     }
 }
