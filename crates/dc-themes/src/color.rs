@@ -4,14 +4,56 @@
 
 use crate::MAX_NESTING;
 
-/// Evaluates a simple arithmetic `calc(...)` expression (numbers, percentages, `+`, `-`, `*`, `/`, parentheses).
-/// Returns `(value, is_percent)` when valid.
+/// Evaluates a CSS numeric expression (`calc()`, `min()`, `max()`, `clamp()`, numbers, percentages,
+/// `+`, `-`, `*`, `/`, parentheses). Returns `(value, is_percent)` when valid.
 pub fn eval_numeric(input: &str) -> Option<(f32, bool)> {
+    eval_numeric_at(input, 0)
+}
+
+fn eval_numeric_at(input: &str, depth: usize) -> Option<(f32, bool)> {
+    if depth >= MAX_NESTING {
+        return None;
+    }
     let s = input.trim();
     if let Some(inner) = strip_func(s, "calc") {
-        return eval_calc_expr(inner);
+        return eval_calc_expr(inner, depth + 1);
+    }
+    if let Some(inner) = strip_func(s, "min") {
+        return eval_min_max(inner, true, depth + 1);
+    }
+    if let Some(inner) = strip_func(s, "max") {
+        return eval_min_max(inner, false, depth + 1);
+    }
+    if let Some(inner) = strip_func(s, "clamp") {
+        let parts = split_top_level(inner, ',');
+        if parts.len() != 3 {
+            return None;
+        }
+        let (lo, lo_pct) = eval_calc_expr(parts[0], depth + 1)?;
+        let (val, val_pct) = eval_calc_expr(parts[1], depth + 1)?;
+        let (hi, hi_pct) = eval_calc_expr(parts[2], depth + 1)?;
+        return Some((val.clamp(lo, hi), lo_pct || val_pct || hi_pct));
     }
     parse_single_number(s)
+}
+
+fn eval_min_max(inner: &str, is_min: bool, depth: usize) -> Option<(f32, bool)> {
+    let parts = split_top_level(inner, ',');
+    if parts.is_empty() {
+        return None;
+    }
+    let mut best: Option<(f32, bool)> = None;
+    for part in parts {
+        let (v, pct) = eval_calc_expr(part, depth)?;
+        best = Some(match best {
+            None => (v, pct),
+            Some((cur, cur_pct)) => {
+                let chosen = if is_min { cur.min(v) } else { cur.max(v) };
+                (chosen, cur_pct || pct)
+            }
+        });
+    }
+    best
 }
 
 fn parse_single_number(s: &str) -> Option<(f32, bool)> {
@@ -41,11 +83,22 @@ fn parse_single_number(s: &str) -> Option<(f32, bool)> {
     s.parse::<f32>().ok().map(|v| (v, false))
 }
 
-fn eval_calc_expr(expr: &str) -> Option<(f32, bool)> {
+fn eval_calc_expr(expr: &str, depth: usize) -> Option<(f32, bool)> {
+    if depth >= MAX_NESTING {
+        return None;
+    }
     let tokens = tokenize_calc(expr)?;
     let mut pos = 0;
-    let res = parse_add_sub(&tokens, &mut pos, 0)?;
+    let res = parse_add_sub(&tokens, &mut pos, depth)?;
     (pos == tokens.len()).then_some(res)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum MathFunc {
+    Calc,
+    Min,
+    Max,
+    Clamp,
 }
 
 #[derive(Clone, Debug)]
@@ -55,8 +108,10 @@ enum CalcTok {
     Minus,
     Star,
     Slash,
+    Comma,
     LParen,
     RParen,
+    Func(MathFunc),
 }
 
 fn tokenize_calc(s: &str) -> Option<Vec<CalcTok>> {
@@ -72,7 +127,15 @@ fn tokenize_calc(s: &str) -> Option<Vec<CalcTok>> {
         let unary_allowed = out.is_empty()
             || matches!(
                 out.last(),
-                Some(CalcTok::Plus | CalcTok::Minus | CalcTok::Star | CalcTok::Slash | CalcTok::LParen)
+                Some(
+                    CalcTok::Plus
+                        | CalcTok::Minus
+                        | CalcTok::Star
+                        | CalcTok::Slash
+                        | CalcTok::Comma
+                        | CalcTok::LParen
+                        | CalcTok::Func(_)
+                )
             );
         if b == b'(' {
             out.push(CalcTok::LParen);
@@ -81,6 +144,11 @@ fn tokenize_calc(s: &str) -> Option<Vec<CalcTok>> {
         }
         if b == b')' {
             out.push(CalcTok::RParen);
+            i += 1;
+            continue;
+        }
+        if b == b',' {
+            out.push(CalcTok::Comma);
             i += 1;
             continue;
         }
@@ -101,6 +169,25 @@ fn tokenize_calc(s: &str) -> Option<Vec<CalcTok>> {
                 CalcTok::Minus
             });
             i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            if bytes.get(i) != Some(&b'(') {
+                return None;
+            }
+            let func = match s[start..i].to_ascii_lowercase().as_str() {
+                "calc" => MathFunc::Calc,
+                "min" => MathFunc::Min,
+                "max" => MathFunc::Max,
+                "clamp" => MathFunc::Clamp,
+                _ => return None,
+            };
+            i += 1;
+            out.push(CalcTok::Func(func));
             continue;
         }
         if b.is_ascii_digit() || b == b'.' || ((b == b'+' || b == b'-') && unary_allowed) {
@@ -187,10 +274,10 @@ fn parse_mul_div(tokens: &[CalcTok], pos: &mut usize, depth: usize) -> Option<(f
 }
 
 fn parse_primary(tokens: &[CalcTok], pos: &mut usize, depth: usize) -> Option<(f32, bool)> {
-    match tokens.get(*pos)? {
+    match *tokens.get(*pos)? {
         CalcTok::Num(v, pct) => {
             *pos += 1;
-            Some((*v, *pct))
+            Some((v, pct))
         }
         CalcTok::LParen if depth < MAX_NESTING => {
             *pos += 1;
@@ -200,6 +287,27 @@ fn parse_primary(tokens: &[CalcTok], pos: &mut usize, depth: usize) -> Option<(f
                 Some(res)
             } else {
                 None
+            }
+        }
+        CalcTok::Func(func) if depth < MAX_NESTING => {
+            *pos += 1;
+            let mut args = vec![parse_add_sub(tokens, pos, depth + 1)?];
+            while matches!(tokens.get(*pos), Some(CalcTok::Comma)) {
+                *pos += 1;
+                args.push(parse_add_sub(tokens, pos, depth + 1)?);
+            }
+            if !matches!(tokens.get(*pos), Some(CalcTok::RParen)) {
+                return None;
+            }
+            *pos += 1;
+            match func {
+                MathFunc::Calc => (args.len() == 1).then_some(args[0]),
+                MathFunc::Min => args.into_iter().reduce(|(a, ap), (b, bp)| (a.min(b), ap || bp)),
+                MathFunc::Max => args.into_iter().reduce(|(a, ap), (b, bp)| (a.max(b), ap || bp)),
+                MathFunc::Clamp => match args.as_slice() {
+                    [(lo, p1), (v, p2), (hi, p3)] => Some((v.clamp(*lo, *hi), *p1 || *p2 || *p3)),
+                    _ => None,
+                },
             }
         }
         _ => None,
@@ -923,5 +1031,30 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn evaluates_nested_calc_min_max_and_clamp() {
+        assert_eq!(
+            super::eval_numeric("calc(calc(calc(40px * 1.25) + (2 * 12px)) - 12px + 12px)"),
+            Some((74.0, false))
+        );
+        assert_eq!(super::eval_numeric("max(0.94, 0)"), Some((0.94, false)));
+        assert_eq!(super::eval_numeric("min(12px, 8px, 16px)"), Some((8.0, false)));
+        assert_eq!(super::eval_numeric("clamp(4px, 20px, 12px)"), Some((12.0, false)));
+        assert_eq!(
+            super::eval_numeric("calc(max(0.5, 0.94) * 100%)"),
+            Some((94.0, true))
+        );
+        assert_eq!(
+            parse_color("rgb(65 65 65 / max(0.94, 0))"),
+            Some(0x4141_41f0)
+        );
+        assert_eq!(
+            parse_color("rgba(17, 17, 17, max(0.6, 0))"),
+            Some(0x1111_1199)
+        );
+        let deep = format!("{}1px{}", "calc(".repeat(80), ")".repeat(80));
+        assert_eq!(super::eval_numeric(&deep), None);
     }
 }

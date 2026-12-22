@@ -669,6 +669,7 @@ impl Root {
                     let layout = super::theme_layout();
                     let fade_to = layout
                         .map(super::theme_panel_fill)
+                        .or_else(|| super::theme_chat_card().map(|c| gpui::rgba(c.background)))
                         .unwrap_or_else(|| super::color("--background-base-lower"));
                     if fade_to.a < 1. {
                         let detached = self.detached_input(layout).is_some();

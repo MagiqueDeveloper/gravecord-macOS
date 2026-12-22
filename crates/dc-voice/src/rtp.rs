@@ -232,12 +232,13 @@ pub(crate) fn sender_report(
     let mut header = [0x80, 200, 0, 6, 0, 0, 0, 0];
     header[4..8].copy_from_slice(&ssrc.to_be_bytes());
     let mut body = [0u8; 20];
-    for (dst, word) in body
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip([ntp_sec, ntp_frac, rtp_timestamp, packets, octets])
-    {
+    for (dst, word) in body.as_chunks_mut::<4>().0.iter_mut().zip([
+        ntp_sec,
+        ntp_frac,
+        rtp_timestamp,
+        packets,
+        octets,
+    ]) {
         dst.copy_from_slice(&word.to_be_bytes());
     }
     (header, body)
@@ -344,6 +345,8 @@ pub(crate) struct Feedback {
     pub cumulative_lost: Option<u64>,
     /// A picture loss indication for this source.
     pub keyframe: bool,
+    /// RFC 5104 FIR command sender and sequence number for our media SSRC.
+    pub fir: Option<(u32, u8)>,
     /// Sequence numbers to resend, at most 128.
     pub nacks: Vec<u16>,
     /// REMB estimate in bits per second.
@@ -415,6 +418,21 @@ pub(crate) fn feedback(mut remaining: &[u8], video_ssrc: u32) -> Option<Feedback
                             && let Some(report) = crate::bwe::parse_transport_cc(content)
                         {
                             feedback.transport.push(report);
+                        }
+                    }
+                    (206, 4) => {
+                        // RFC 5104 section 4.3.1: FIR targets are in eight-byte FCI entries.
+                        let (entries, tail) = content[12..].as_chunks::<8>();
+                        if entries.is_empty() || !tail.is_empty() {
+                            return None;
+                        }
+                        if let Some(entry) =
+                            entries.iter().find(|e| e[..4] == video_ssrc.to_be_bytes())
+                        {
+                            feedback.fir = Some((
+                                u32::from_be_bytes(content[4..8].try_into().ok()?),
+                                entry[4],
+                            ));
                         }
                     }
                     (206, 1) => {
@@ -1103,6 +1121,18 @@ mod tests {
         assert_eq!(feedback(&compound, 5).unwrap().loss, Some(64));
         assert_eq!(outbound_loss(&compound, 5), Some(25.));
         assert_eq!(&body[5..8], &[0xff, 0xff, 0xfe], "signed 24-bit total");
+    }
+
+    #[test]
+    fn fir_uses_the_entry_target_and_sequence_instead_of_the_media_header() {
+        let mut packet = [
+            0x84, 206, 0, 6, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 10, 1, 0, 0, 0, 0, 0, 0, 11, 255, 0,
+            0, 0,
+        ];
+        assert_eq!(feedback(&packet, 11).unwrap().fir, Some((9, 255)));
+        assert_eq!(feedback(&packet, 12).unwrap().fir, None);
+        packet[3] = 5;
+        assert!(feedback(&packet[..24], 11).is_none());
     }
 
     #[test]

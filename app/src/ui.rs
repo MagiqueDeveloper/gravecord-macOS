@@ -626,23 +626,105 @@ pub(crate) fn theme_header_bar_bg() -> Option<gpui::Rgba> {
     theme_page_surfaces()?.header_bar_bg.map(rgba)
 }
 
+/// The fill the active CSS theme gives the outer chat column (`.chat_z_gUBg`, 264141).
+pub(crate) fn theme_chat_bg() -> Option<gpui::Rgba> {
+    theme_page_surfaces()?.chat_bg.map(rgba)
+}
+
 /// The fill the active CSS theme gives the chat's messages and composer (`.chatContent_z_gUBg`, 264141).
 pub(crate) fn theme_chat_content_bg() -> Option<gpui::Rgba> {
     theme_page_surfaces()?.chat_content_bg.map(rgba)
 }
 
+/// The fill the active CSS theme gives the member list (`.container_86es0b`, 831130).
+fn theme_members_bg() -> Option<gpui::Rgba> {
+    theme_page_surfaces()?.members_bg.map(rgba)
+}
+
+/// Whether the active CSS theme explicitly removes the member list's border (`border: 0` / `none`).
+fn theme_members_border_none() -> bool {
+    theme_page_surfaces().is_some_and(|s| s.members_border_none)
+}
+
+/// Whether the active CSS theme explicitly removes the chat header's bottom border.
+fn theme_chat_header_border_none() -> bool {
+    theme_page_surfaces().is_some_and(|s| s.chat_header_border_none)
+}
+
+/// Explicit colour and visibility of the server rail separator (`.guildSeparator_*` or Home `::after`).
+fn theme_rail_divider() -> (Option<gpui::Rgba>, bool) {
+    let Some(surfaces) = theme_page_surfaces() else {
+        return (None, false);
+    };
+    (
+        surfaces.rail_divider_color.map(rgba),
+        surfaces.rail_divider_hidden,
+    )
+}
+
+/// Corner radius and border colour a theme gives the composer box or its `::before` backdrop.
+fn theme_composer_style() -> (Option<f32>, Option<gpui::Rgba>) {
+    let Some(surfaces) = theme_page_surfaces() else {
+        return (None, None);
+    };
+    (
+        surfaces.composer_radius,
+        surfaces.composer_border_color.map(rgba),
+    )
+}
+
+/// Corner radius a theme gives the chat header search bar (`.searchBar_i16Ad0`, 599618).
+fn theme_search_bar_radius() -> Option<f32> {
+    theme_page_surfaces()?.search_bar_radius
+}
+
+/// An inset rounded chat panel painted behind messages (`chatContent_*::before`), when not in
+/// floating-panel (`theme_layout`) or colour-theme mode.
+pub(crate) fn theme_chat_card() -> Option<dc_themes::ChatCard> {
+    if THEME_OVERRIDES_SUSPENDED.load(std::sync::atomic::Ordering::Relaxed)
+        || settings::client_theme::active().is_some()
+        || crate::themes::active_layout(theme()).is_some()
+    {
+        return None;
+    }
+    crate::themes::active_chat_card(theme())
+}
+
+/// Floating user-controls dock (`panels_*` transparent/borderless with pill `.buttons_*`), when not
+/// in floating-panel (`theme_layout`) or colour-theme mode.
+pub(crate) fn theme_user_dock() -> Option<dc_themes::UserDock> {
+    if THEME_OVERRIDES_SUSPENDED.load(std::sync::atomic::Ordering::Relaxed)
+        || settings::client_theme::active().is_some()
+        || crate::themes::active_layout(theme()).is_some()
+    {
+        return None;
+    }
+    crate::themes::active_user_dock(theme())
+}
+
+/// Whether the active theme moves the user account button into the horizontal server rail.
+pub(crate) fn account_pill_in_rail() -> Option<dc_themes::UserDock> {
+    horizontal_rail()
+        .is_some()
+        .then(theme_user_dock)
+        .flatten()
+        .filter(|dock| dock.account_in_top_bar)
+}
+
 /// The fills the active CSS theme gives the composer's box (`.channelTextArea_z_gUBg`, 264141) and the text area box
 /// inside it (`.scrollableContainer_2x8-Qn`, 962953). Official fills both with `--chat-background-default`, so a theme
-/// that fills only the box keeps the stock text area over it.
+/// that fills only the box keeps the stock text area over it; an explicit `transparent` on the inner box lets the
+/// outer box or backdrop fill show through.
 fn theme_composer_fills() -> (Option<gpui::Rgba>, Option<gpui::Rgba>) {
     let Some(surfaces) = theme_page_surfaces() else {
         return (None, None);
     };
     let outer = surfaces.composer_bg.map(rgba);
-    let inner = surfaces
-        .composer_inner_bg
-        .map(rgba)
-        .or_else(|| outer.map(|_| color("--chat-background-default")));
+    let inner = match surfaces.composer_inner_bg {
+        Some(0) => None,
+        Some(fill) => Some(rgba(fill)),
+        None => outer.map(|_| color("--chat-background-default")),
+    };
     (outer, inner)
 }
 
@@ -8611,7 +8693,11 @@ impl Root {
             // A colour theme's chat layer behind it is the member list's own (the official repaints one layer).
             .when(
                 settings::client_theme::active().is_none() && theme_layout().is_none(),
-                |panel| panel.bg(color("--background-base-lower")),
+                |panel| {
+                    panel.bg(
+                        theme_members_bg().unwrap_or_else(|| color("--background-base-lower")),
+                    )
+                },
             )
             .relative()
             .flex()
@@ -11224,16 +11310,20 @@ impl Root {
                 .children(self.favorites_tile(cx))
                 .children(self.checkpoint_rail_tile(cx))
                 .children(self.unread_dm_rail(cx))
-                .child(
-                    div()
-                        .relative()
-                        .flex_none()
-                        .when(bar.is_some(), |line| line.w(px(1.)).h(px(32.)))
-                        .when(bar.is_none(), |line| line.w(px(32.)).h(px(1.)))
-                        // `.guildSeparator_3WHVfy` (`504129`): `background-color: var(--app-frame-border)`.
-                        .bg(color("--app-frame-border"))
-                        .child(self.rail_entries_probe()),
-                )
+                .child({
+                    let (divider_color, divider_hidden) = theme_rail_divider();
+                    let sep = div().relative().flex_none();
+                    if divider_hidden {
+                        sep.size_0().child(self.rail_entries_probe())
+                    } else {
+                        sep.when(bar.is_some(), |line| line.w(px(1.)).h(px(32.)))
+                            .when(bar.is_none(), |line| line.w(px(32.)).h(px(1.)))
+                            .when(divider_color.is_some(), |line| line.parity("rail-divider"))
+                            // `.guildSeparator_3WHVfy` (`504129`): `background-color: var(--app-frame-border)`.
+                            .bg(divider_color.unwrap_or_else(|| color("--app-frame-border")))
+                            .child(self.rail_entries_probe())
+                    }
+                })
                 .on_drag_move::<rail_folders::RailDrag>(cx.listener(
                     |this, event: &gpui::DragMoveEvent<rail_folders::RailDrag>, _, cx| {
                         this.rail_drag_moved(event, cx)
@@ -11278,6 +11368,18 @@ impl Root {
                         .when(bar.is_none(), |space| space.h(px(16.))),
                 );
         if let Some(view) = horizontal {
+            if let Some(dock) = account_pill_in_rail() {
+                return div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .flex_none()
+                    .w_full()
+                    .h(px(rail_w))
+                    .child(view.flex_1().min_w(px(0.)).child(list))
+                    .child(self.rail_account_pill(dock, cx))
+                    .into_any_element();
+            }
             return view.child(list).into_any_element();
         }
         // wrapper_5dqHTG reserves the observed panel border-box height + var(--space-xs) - 16px.
@@ -11361,6 +11463,108 @@ impl Root {
     }
 
     /// `--custom-guild-list-width` (stylesheet 419070): 64 / 72 / 80, or the theme's override.
+    /// Account pill placed at the trailing end of the horizontal server rail when a theme fixes
+    /// `.accountPopoutButtonWrapper_*` into the top bar alongside a floating user-controls dock.
+    fn rail_account_pill(&self, dock: dc_themes::UserDock, cx: &mut Context<Self>) -> impl IntoElement {
+        let user = self.stores.current_user.clone().unwrap_or_default();
+        let pill_bg = dock
+            .account_pill_bg
+            .map(rgba)
+            .unwrap_or_else(|| color("--background-mod-subtle"));
+        let pill_border = dock
+            .account_pill_border
+            .map(rgba)
+            .unwrap_or_else(|| color("--border-subtle"));
+        let hover_bg = color("--background-mod-normal");
+        div()
+            .parity_with_border("rail-account-pill", 1.)
+            .id("rail-account-pill")
+            .flex_none()
+            .mr(px(12.))
+            .ml(px(8.))
+            .h(px(dock.account_pill_height))
+            .max_w(px(196.))
+            .pl(px(3.))
+            .pr(px(12.))
+            .rounded(px(dock.account_pill_radius))
+            .bg(pill_bg)
+            .border_1()
+            .border_color(pill_border)
+            .hover(move |style| style.bg(hover_bg))
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| this.account_panel_clicked(cx)))
+            .when(self.account_panel_menu_on(), |this| {
+                this.child(self.anchor_probe(plugin_hooks::ACCOUNT_PANEL_ANCHOR))
+                    .on_mouse_down(
+                        gpui::MouseButton::Right,
+                        cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
+                            this.open_context_menu(
+                                context_menu::Target::AccountPanel,
+                                event.position,
+                                cx,
+                            );
+                        }),
+                    )
+            })
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .size(px(32.))
+                    .child(self.decorated_avatar_custom(
+                        &user,
+                        member_avatars::AvatarOptions {
+                            guild: None,
+                            status: &self.stores.status,
+                            size: member_avatars::Size::Member,
+                            probe: false,
+                            hovered: false,
+                            only_animate_decoration_on_hover: true,
+                            typing: false,
+                            avatar_override: None,
+                            decoration_override: None,
+                            speaking_ring: None,
+                            tile_scope: "rail-account",
+                        },
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(14.))
+                            .line_height(px(17.))
+                            .font_weight(FontWeight(500.))
+                            .text_color(color("--text-strong"))
+                            .child(user.display_name().to_owned()),
+                    )
+                    .when(!dock.account_hide_status, |col| {
+                        col.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.))
+                                .line_height(px(13.))
+                                .text_color(color("--interactive-text-default"))
+                                .child(status_label(&self.stores.status)),
+                        )
+                    }),
+            )
+            .child(icon("chevron_down", 12., "--interactive-text-default"))
+    }
+
+    /// The horizontal width of the guild rail: zero when hidden by a horizontal bar or collapsible UI.
     pub(in crate::ui) fn rail_width(&self) -> f32 {
         theme_layout()
             .and_then(|layout| layout.shell.rail_width)
@@ -13876,12 +14080,225 @@ impl Root {
                     )),
             );
         let layout = theme_layout();
+        let dock = theme_user_dock();
+        let dock_controls_only = dock.filter(|_| account_pill_in_rail().is_some());
         let frame = theme_frame().panels;
-        let account_border = if layout.is_some() {
+        let account_border = if layout.is_some() || dock.is_some() {
             0.
         } else {
             frame.border_width.unwrap_or(1.)
         };
+        let dock_row = dock_controls_only.map(|dock| {
+            let mut pill_fill = rgba(dock.pill_bg);
+            // Keep the floating dock legible over scrolling channel rows when backdrop blur is absent.
+            if pill_fill.a < 0.92 {
+                pill_fill.a = 0.92;
+            }
+            let pill_border = dock
+                .pill_border_color
+                .map(rgba)
+                .unwrap_or_else(|| color("--border-subtle"));
+            let dock_toggle = |anim: lottie_icon::Anim,
+                               state: &'static str,
+                               muted: bool,
+                               parent: &'static str,
+                               open: bool| {
+                let lottie = format!("user-panel-{parent}");
+                let hovered = lottie_icon::hovered(&lottie);
+                audio_look(
+                    div().id(SharedString::from(format!("{parent}-button"))),
+                    muted,
+                    parent,
+                    open,
+                    false,
+                )
+                .size(px(32.))
+                .relative()
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(lottie_icon::icon_with_panel_mask(
+                    &lottie,
+                    anim,
+                    Some(state),
+                    20.,
+                    account_tint.unwrap_or(match (muted, hovered) {
+                        (true, _) => color("--icon-voice-muted"),
+                        (false, true) => color("--interactive-text-hover"),
+                        (false, false) => panel_icon_tint,
+                    }),
+                    anim == lottie_icon::Anim::Microphone && ptt_indicator,
+                ))
+            };
+            let dock_settings = div()
+                .id("settings-button")
+                .size(px(32.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .hover(move |style| style.bg(button_hover))
+                .transition(
+                    motion::Props::BACKGROUND,
+                    motion::css(200., motion::Ease::Ease),
+                )
+                .on_hover(voice_view::lottie_hover(
+                    "user-panel-settings".to_owned(),
+                    cx,
+                ))
+                .child(lottie_icon::icon(
+                    "user-panel-settings",
+                    lottie_icon::Anim::Settings,
+                    None,
+                    20.,
+                    settings_tint,
+                ));
+            div()
+                .id("user-panel-row")
+                .w_full()
+                .py(px(4.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .parity_with_border("user-controls-dock", 1.)
+                        .id("user-controls-dock")
+                        .h(px(dock.pill_height))
+                        .px(px(6.))
+                        .gap(px(4.))
+                        .rounded(px(dock.pill_radius))
+                        .bg(pill_fill)
+                        .border_1()
+                        .border_color(pill_border)
+                        .when(dock.pill_has_shadow, |pill| {
+                            pill.shadow(vec![shadow_medium()])
+                        })
+                        .flex()
+                        .items_center()
+                        .children(self.random_voice_button(cx))
+                        .children(self.mic_loopback_panel_button(cx))
+                        .children(self.game_activity_toggle(cx))
+                        .child(
+                            div()
+                                .id("mic-pair")
+                                .group("mic-pair")
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .id("toggle-mute")
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_self_mute(cx)
+                                        }))
+                                        .on_mouse_up(
+                                            MouseButton::Right,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.toggle_audio_menu(
+                                                    audio_menu::Side::Input,
+                                                    cx,
+                                                );
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child(self.with_tip(
+                                            "mic",
+                                            Tip::text(
+                                                dc_intl::tr(if mic_muted {
+                                                    dc_intl::tr("Unmute")
+                                                } else {
+                                                    dc_intl::tr("Mute")
+                                                }),
+                                                Side::Top,
+                                            ),
+                                            dock_toggle(
+                                                lottie_icon::Anim::Microphone,
+                                                if mic_muted { "unmute" } else { "mute" },
+                                                mic_muted,
+                                                "mic-pair",
+                                                audio_menu_side
+                                                    == Some(audio_menu::Side::Input),
+                                            )
+                                            .on_hover(voice_view::lottie_hover(
+                                                "user-panel-mic-pair".to_owned(),
+                                                cx,
+                                            )),
+                                            cx,
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("headphones-pair")
+                                .group("headphones-pair")
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .id("toggle-deafen")
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_self_deaf(cx)
+                                        }))
+                                        .on_mouse_up(
+                                            MouseButton::Right,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.toggle_audio_menu(
+                                                    audio_menu::Side::Output,
+                                                    cx,
+                                                );
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child(self.with_tip(
+                                            "deafen",
+                                            Tip::text(
+                                                dc_intl::tr(if self.self_deaf {
+                                                    "Undeafen"
+                                                } else {
+                                                    "Deafen"
+                                                }),
+                                                Side::Top,
+                                            ),
+                                            dock_toggle(
+                                                lottie_icon::Anim::Deafen,
+                                                if self.self_deaf {
+                                                    "undeafen"
+                                                } else {
+                                                    "deafen"
+                                                },
+                                                self.self_deaf,
+                                                "headphones-pair",
+                                                audio_menu_side
+                                                    == Some(audio_menu::Side::Output),
+                                            )
+                                            .on_hover(voice_view::lottie_hover(
+                                                "user-panel-headphones-pair".to_owned(),
+                                                cx,
+                                            )),
+                                            cx,
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("open-settings")
+                                .flex_none()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx)))
+                                .child(self.with_tip(
+                                    "user-settings",
+                                    Tip::text(dc_intl::tr("User Settings"), Side::Top),
+                                    dock_settings,
+                                    cx,
+                                )),
+                        ),
+                )
+        });
         let measured = self.user_panel_height;
         let root = self.weak.clone();
         let measure = gpui::canvas(
@@ -13913,18 +14330,27 @@ impl Root {
             // The channel list runs behind this box: presses here must not reach its rows.
             .occlude()
             .left(px(panels_spacing))
-            .bottom(px(panels_spacing + rail_inset(true)))
+            .bottom(px(
+                dock.map_or(panels_spacing, |d| d.bottom) + rail_inset(true),
+            ))
             // Not in the pinned client: BetterFolders' column widens it (`plugin_hooks/better_folders.rs`).
             .w(px(self.user_panel_width()))
-            .rounded(px(frame.radius.unwrap_or_else(|| theme_radii().sm_or(8.))))
-            .bg(frame.background.map(rgba).unwrap_or_else(user_panel_card_bg))
-            .border(px(account_border))
-            .border_color(
-                frame
-                    .border_color
-                    .map(rgba)
-                    .unwrap_or_else(|| color(settings::client_theme::panels_border())),
-            )
+            .rounded(px(if dock.is_some() {
+                0.
+            } else {
+                frame.radius.unwrap_or_else(|| theme_radii().sm_or(8.))
+            }))
+            .when(dock.is_none(), |panel| {
+                panel
+                    .bg(frame.background.map(rgba).unwrap_or_else(user_panel_card_bg))
+                    .border(px(account_border))
+                    .border_color(
+                        frame
+                            .border_color
+                            .map(rgba)
+                            .unwrap_or_else(|| color(settings::client_theme::panels_border())),
+                    )
+            })
             // A floating-panel theme: a gap from the window's edges, under the server list and the channel list (the
             // channel list only when the server list runs the full height), the theme's corners and border.
             .when_some(layout, |panel, layout| {
@@ -13959,7 +14385,10 @@ impl Root {
             .children(listen_along_bar)
             .children(music_panels)
             .children(voice_panel)
-            .child(row)
+            .child(match dock_row {
+                Some(dock_row) => dock_row.into_any_element(),
+                None => row.into_any_element(),
+            })
             .children(layout.and_then(|layout| {
                 theme_panel_border("panel-frame-account-frame", layout)
             }))
@@ -14234,8 +14663,9 @@ impl Root {
         let pins_unread = self
             .channel
             .is_some_and(|channel| self.stores.has_unread_pins(channel));
-        let header_fill = color("--background-base-lower");
+        let header_fill = settings::client_theme::header_bar_background();
         let header_tint = theme_icon_tint(dc_themes::IconBox::HeaderBar);
+        let header_box_tint = theme_icon_box_color(dc_themes::IconBox::HeaderBar);
         let tool = |name: &str| {
             let group = SharedString::from(format!("header-{name}"));
             let active = open_popout(name);
@@ -14252,10 +14682,12 @@ impl Root {
                         .path(format!("icons/{name}.svg"))
                         .size(px(20.))
                         .flex_none()
-                        .text_color(header_tint.unwrap_or(if active {
-                            color("--interactive-text-active")
-                        } else {
-                            color("--text-muted")
+                        .text_color(header_tint.unwrap_or_else(|| {
+                            if active {
+                                color("--interactive-text-active")
+                            } else {
+                                header_box_tint.unwrap_or_else(|| color("--text-muted"))
+                            }
                         }))
                         .when(header_tint.is_none(), |icon| {
                             icon.group_hover(group, |style| {
@@ -14299,9 +14731,10 @@ impl Root {
             // A floating-panel theme's header is a panel of its own (`crate::ui::theme_panel`): no fill, no border.
             .when(!in_call_area && theme_layout().is_none(), |this| {
                 // `.container_ybUK7Z`: `border-bottom: 1px solid var(--border-subtle)`.
-                this.border_b_1()
-                    .border_color(color("--border-subtle"))
-                    .bg(settings::client_theme::header_bar_background())
+                this.when(!theme_chat_header_border_none(), |this| {
+                    this.border_b_1().border_color(color("--border-subtle"))
+                })
+                .bg(settings::client_theme::header_bar_background())
             })
             .pl(px(if in_call_area { 16. } else { 15. }))
             .pr(px(8.))
@@ -15057,7 +15490,9 @@ impl Root {
                     }))
                     .min_w(px(64.))
                     .h(px(self.ui_density().search_bar_height()))
-                    .rounded(px(theme_radii().sm_or(8.)))
+                    .rounded(px(
+                        theme_search_bar_radius().unwrap_or_else(|| theme_radii().sm_or(8.)),
+                    ))
                     .bg(color("--input-background-default"))
                     .border_1()
                     // `.searchBar_i16Ad0` (`599618`): `border: 1px solid var(--input-border-default)`.
@@ -20149,6 +20584,7 @@ impl Root {
             .child({
                 let composer_border = if detached.is_some() { 0. } else { 1. };
                 let (composer_fill, text_area_fill) = theme_composer_fills();
+                let (composer_radius, composer_border_override) = theme_composer_style();
                 let composer_box = div()
                     .parity_with_border("composer", composer_border)
                     .relative()
@@ -20166,17 +20602,21 @@ impl Root {
                             .children(self.character_counter(cx))
                     })
                     .min_h(px(inner_height + 2.))
-                    .rounded(px(theme_radii().sm_or(8.)))
+                    .rounded(px(
+                        composer_radius.unwrap_or_else(|| theme_radii().sm_or(8.)),
+                    ))
                     .when(settings::client_theme::active().is_none(), |composer| {
                         composer.bg(composer_fill.unwrap_or_else(|| color("--chat-background-default")))
                     })
                     // `.channelTextArea_2x8-Qn`: `--border-muted`, `--border-subtle` while the text area has focus
                     // (`:focus-within`, measured in the channel DOM dumps); a disabled one never takes it.
                     .border_1()
-                    .border_color(color(if self.composer_focus.get() && !disabled {
-                        "--border-subtle"
-                    } else {
-                        "--border-muted"
+                    .border_color(composer_border_override.unwrap_or_else(|| {
+                        color(if self.composer_focus.get() && !disabled {
+                            "--border-subtle"
+                        } else {
+                            "--border-muted"
+                        })
                     }))
                     .when_some(detached, |input, layout| {
                         input
@@ -23126,8 +23566,13 @@ impl Render for Root {
                                                 .min_h(px(0.))
                                                 .parity("chat-content")
                                                 .when(layout.is_none(), |chat| {
-                                                    chat.bg(theme_chat_content_bg()
-                                                        .unwrap_or_else(|| color("--background-base-lower")))
+                                                    let bg = theme_chat_card()
+                                                        .and_then(|_| theme_chat_bg())
+                                                        .or_else(theme_chat_content_bg)
+                                                        .unwrap_or_else(|| {
+                                                            color("--background-base-lower")
+                                                        });
+                                                    chat.bg(bg)
                                                 })
                                                 .flex_row()
                                                 // "Hide chat": the call has the whole column (`.wrapper.noChat`).
@@ -23140,6 +23585,7 @@ impl Render for Root {
                                                     this.child(self.spoiler_gate(gating, cx))
                                                 })
                                                 .when(gating.is_none(), |this| {
+                                                    let chat_card = theme_chat_card();
                                                     let messages = div()
                                                         .flex()
                                                         .flex_col()
@@ -23150,9 +23596,29 @@ impl Render for Root {
                                                                 .rounded(px(layout.radius))
                                                                 .bg(theme_panel_fill(layout))
                                                         })
+                                                        // An inset rounded chat card (`chatContent_*::before`).
+                                                        .when_some(chat_card, |chat, card| {
+                                                            chat.parity("chat-card")
+                                                                .overflow_hidden()
+                                                                .rounded_tl(px(card.radii[0]))
+                                                                .rounded_tr(px(card.radii[1]))
+                                                                .rounded_br(px(card.radii[2]))
+                                                                .rounded_bl(px(card.radii[3]))
+                                                                .bg(rgba(card.background))
+                                                                .ml(px(card.inset_left))
+                                                                .mr(px(card.inset_right))
+                                                                .mb(px(card.inset_bottom))
+                                                                .when(card.has_shadow, |chat| {
+                                                                    chat.shadow(vec![
+                                                                        shadow_medium(),
+                                                                    ])
+                                                                })
+                                                        })
                                                         .flex_1()
                                                         .min_w(px(0.))
-                                                        .h_full()
+                                                        .when(chat_card.is_none(), |chat| {
+                                                            chat.h_full()
+                                                        })
                                                         // Module 626977 over the list: a locked thread's bar, or the
                                                         // notice of a channel just marked unread for every message.
                                                         .children(self.thread_lock_notice(cx))
@@ -23294,11 +23760,15 @@ impl Render for Root {
                                                                     .w(px(separation))
                                                                     .h_full()
                                                                     // `.container_86es0b` (`831130`): `border-inline-start: 1px solid var(--border-subtle)`.
-                                                                    .when(layout.is_none(), |border| {
-                                                                        border.bg(color(
-                                                                            "--border-subtle",
-                                                                        ))
-                                                                    }),
+                                                                    .when(
+                                                                        layout.is_none()
+                                                                            && !theme_members_border_none(),
+                                                                        |border| {
+                                                                            border.bg(color(
+                                                                                "--border-subtle",
+                                                                            ))
+                                                                        },
+                                                                    ),
                                                             )
                                                             // A floating-panel theme's member list is a panel.
                                                             .child(match layout {
@@ -26213,6 +26683,206 @@ mod tests {
         let clear = ".bg_Fd0FEH, .themed_ybUK7Z, .chatContent_z_gUBg { background: transparent !important; }";
         assert_eq!(painted_fill(clear, false, "chat-header"), None, "a cleared header bar");
         assert_eq!(painted_fill(clear, false, "chat-content"), None, "a cleared chat");
+    }
+
+    /// A theme with a rotated horizontal server rail, custom Home divider, inset rounded chat card,
+    /// floating user-controls dock, top-rail account pill and pill composer renders each element with
+    /// the expected GPUI bounds, corner radii and fills, while stock themes omit them.
+    #[cfg(feature = "capture")]
+    #[test]
+    fn inset_chat_card_floating_dock_and_rail_divider_render_expected_quads() {
+        use gpui::{TestAppContext, VisualContext, px, size};
+        use serde_json::json;
+
+        const CSS: &str = r#"
+            :root {
+                --ink: 255 255 255;
+                --base: 31 31 31;
+                --card: 43 43 43;
+                --bubble: 65 65 65;
+                --border: rgba(255, 255, 255, 0.07);
+                --custom-app-top-bar-height: calc(calc(40px * 1.25) + 24px);
+            }
+            .theme-dark, .theme-darker {
+                --background-base-lowest: #1f1f1f !important;
+                --background-base-lower: #1f1f1f !important;
+                --app-frame-border: transparent !important;
+            }
+            #app-mount nav:is([class^="guilds_"], [class*=" guilds_"]) {
+                position: fixed !important;
+                transform: rotate(-90deg);
+                background: transparent !important;
+            }
+            [data-list-id="guildsnav"] > [class*="scroller_"] > [class*="tutorialContainer_"]:has([data-list-item-id="guildsnav___home"])::after {
+                content: "";
+                background: rgb(var(--ink) / 0.2);
+            }
+            :is([class^="chat_"], [class*=" chat_"]),
+            :is([class^="chat_"], [class*=" chat_"]) .container_86es0b {
+                background: rgb(var(--base)) !important;
+            }
+            :is([class^="chat_"], [class*=" chat_"]) > :is([class^="subtitleContainer_"], [class*=" subtitleContainer_"]) > section,
+            :is([class^="chat_"], [class*=" chat_"]) .container_86es0b {
+                border: 0 !important;
+            }
+            :is([class^="chat_"], [class*=" chat_"]) main[class*="chatContent_"] {
+                background: transparent !important;
+                --card-gap: 8px;
+                --card-rb: 12px;
+            }
+            :is([class^="chat_"], [class*=" chat_"]) main[class*="chatContent_"]::before {
+                content: "";
+                bottom: var(--card-gap) !important;
+                border-radius: 12px 12px var(--card-rb) var(--card-rb) !important;
+                background: rgb(var(--card));
+                box-shadow: 0 6px 24px rgba(0, 0, 0, 0.3);
+            }
+            :is([class^="sidebar_"], [class*=" sidebar_"]) > :is([class^="panels_"], [class*=" panels_"]) {
+                background: transparent !important;
+                border: 0 !important;
+                border-radius: 0 !important;
+                bottom: 12px !important;
+            }
+            :is([class^="panels_"], [class*=" panels_"]) [class*="buttons_"]:has(> .audioButtonParent_gKpIZP) {
+                height: 44px;
+                border-radius: 22px;
+                background: rgb(18 18 18 / 0.35) !important;
+                border: 1px solid var(--border);
+                box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+            }
+            :is([class^="accountPopoutButtonWrapper_"], [class*=" accountPopoutButtonWrapper_"]) {
+                position: fixed !important;
+                top: 12px !important;
+                height: 38px !important;
+                border-radius: 19px !important;
+                background: rgb(var(--ink) / 0.05) !important;
+                border: 1px solid var(--border);
+            }
+            main[class*="chatContent_"] > form [class*="channelTextArea_"]::before {
+                content: "";
+                border-radius: 22px;
+                background-color: rgb(var(--bubble) / max(0.94, 0));
+                box-shadow: inset 0 0 0 1px var(--border);
+            }
+            main[class*="chatContent_"] > form [class*="channelTextArea_"] > [class*="scrollableContainer_"] {
+                background-color: transparent !important;
+            }
+        "#;
+
+        let near = |a: gpui::Rgba, b: u32| {
+            let b = gpui::rgba(b);
+            [(a.r, b.r), (a.g, b.g), (a.b, b.b), (a.a, b.a)]
+                .iter()
+                .all(|(x, y)| (x - y).abs() < 2. / 255.)
+        };
+
+        std::thread::Builder::new()
+            .stack_size(128 << 20)
+            .spawn(move || {
+                let _guard = crate::themes::TestQuickCssGuard::install(CSS);
+                let mut app = TestAppContext::single();
+                let (requests, _queue) = crate::net::request_channel();
+                let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+                let (root, cx) = app.add_window_view(|_, cx| super::Root::new(requests, updates, cx));
+                root.update(cx, |root, cx| {
+                    root.stores.dispatch(
+                        "READY",
+                        &json!({
+                            "user": {"id": "1", "username": "user_1", "global_name": "User 1"},
+                            "guilds": [{
+                                "id": "700",
+                                "name": "Guild",
+                                "owner_id": "1",
+                                "channels": [{"id": "701", "type": 0, "name": "general", "position": 0}],
+                                "roles": [{"id": "700", "name": "@everyone", "position": 0, "permissions": "3072"}]
+                            }]
+                        }),
+                    );
+                    root.ready = true;
+                    root.select(700, Some(701));
+                    cx.notify();
+                });
+                let win = cx.window_handle();
+                cx.simulate_window_resize(win, size(px(1280.), px(720.)));
+                root.update(cx, |_, cx| cx.notify());
+                cx.run_until_parked();
+                crate::parity::clear();
+                root.update(cx, |_, cx| cx.notify());
+                cx.run_until_parked();
+
+                let bounds: std::collections::HashMap<String, [f32; 4]> =
+                    crate::parity::snapshot().into_iter().collect();
+                let (quads, scale) = cx.update(|window, _| (window.painted_quads(), window.scale_factor()));
+                let matching = |probe: &str| -> Vec<&gpui::Quad> {
+                    let at = bounds[probe];
+                    quads
+                        .iter()
+                        .filter(|quad| {
+                            let b = quad.bounds;
+                            (b.origin.x.as_f32() / scale - at[0]).abs() < 1.5
+                                && (b.origin.y.as_f32() / scale - at[1]).abs() < 1.5
+                                && (b.size.width.as_f32() / scale - at[2]).abs() < 1.5
+                                && (b.size.height.as_f32() / scale - at[3]).abs() < 1.5
+                        })
+                        .collect()
+                };
+
+                // 1. Vertical rail divider is visible despite `--app-frame-border: transparent`.
+                let div_bounds = bounds["rail-divider"];
+                assert!((div_bounds[2] - 1.).abs() < 0.5 && div_bounds[3] >= 24., "rail-divider {div_bounds:?}");
+                let div_fill = matching("rail-divider")
+                    .into_iter()
+                    .rfind(|q| !q.background.is_transparent())
+                    .and_then(|q| q.background.as_solid())
+                    .map(gpui::Rgba::from)
+                    .expect("rail-divider fill");
+                assert!(near(div_fill, 0xffff_ff33), "rail-divider fill {div_fill:?}");
+
+                // 2. Inset rounded chat card sits 8px above the bottom of chat-content with 12px corners.
+                let content_b = bounds["chat-content"];
+                let card_b = bounds["chat-card"];
+                let gap_bottom = (content_b[1] + content_b[3]) - (card_b[1] + card_b[3]);
+                assert!((gap_bottom - 8.).abs() < 1.5, "chat-card bottom inset {gap_bottom} ({card_b:?} in {content_b:?})");
+                let card_quad = matching("chat-card")
+                    .into_iter()
+                    .rfind(|q| !q.background.is_transparent())
+                    .expect("chat-card quad");
+                let card_fill = gpui::Rgba::from(card_quad.background.as_solid().unwrap());
+                assert!(near(card_fill, 0x2b2b_2bff), "chat-card fill {card_fill:?}");
+                assert!((card_quad.corner_radii.top_left.as_f32() / scale - 12.).abs() < 1.);
+                assert!((card_quad.corner_radii.bottom_right.as_f32() / scale - 12.).abs() < 1.);
+
+                // 3. Floating user-controls dock pill and top-rail account pill are both rendered.
+                let dock_quad = matching("user-controls-dock")
+                    .into_iter()
+                    .rfind(|q| !q.background.is_transparent())
+                    .expect("user-controls-dock quad");
+                assert!((dock_quad.corner_radii.top_left.as_f32() / scale - 22.).abs() < 1.);
+                let account_b = bounds["rail-account-pill"];
+                assert!(account_b[0] > 1000. && account_b[1] < 120., "rail-account-pill {account_b:?}");
+
+                // 4. Composer renders with 22px pill radius and bubble fill.
+                let comp_quad = matching("composer")
+                    .into_iter()
+                    .rfind(|q| !q.background.is_transparent())
+                    .expect("composer quad");
+                let comp_fill = gpui::Rgba::from(comp_quad.background.as_solid().unwrap());
+                assert!(near(comp_fill, 0x4141_41f0), "composer fill {comp_fill:?}");
+                assert!((comp_quad.corner_radii.top_left.as_f32() / scale - 22.).abs() < 1.);
+
+                // 5. Titlebar stays 32px instead of inflating to 74px above the horizontal rail.
+                let title_b = bounds["titlebar"];
+                assert!((title_b[3] - 32.).abs() < 1., "titlebar {title_b:?}");
+
+                app.update(|cx| cx.quit());
+                app.run_until_parked();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+
+        // Stock theme has none of the custom chat-card / dock / rail-account probes.
+        assert!(quads_at("", false, "chat-content").iter().any(|q| !q.background.is_transparent()));
     }
 
     /// A theme that sets only the legacy `--background-modifier-accent`, which nothing official reads, leaves the

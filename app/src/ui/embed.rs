@@ -1175,6 +1175,43 @@ impl Root {
             }
         });
         let (width, height) = (px(size.0), px(size.1));
+        #[cfg(target_os = "macos")]
+        let uses_gif_tile = playable
+            || picture
+                .as_deref()
+                .is_some_and(|picture| crate::avif::is_animated(picture.bytes()));
+        #[cfg(not(target_os = "macos"))]
+        let uses_gif_tile = playable;
+        let rendered = picture.as_ref().map(|picture| {
+            if playable {
+                self.media_image(picture.clone(), &key, (width, height), 4., cover, cx)
+            } else {
+                #[cfg(target_os = "macos")]
+                if crate::avif::is_animated(picture.bytes()) {
+                    return self.media_image_frozen(
+                        picture.clone(),
+                        &key,
+                        (width, height),
+                        4.,
+                        (cover, true),
+                        cx,
+                    );
+                }
+                img(picture.clone())
+                    .w(width)
+                    .h(height)
+                    .object_fit(if cover {
+                        ObjectFit::Cover
+                    } else {
+                        ObjectFit::Contain
+                    })
+                    .rounded(px(4.))
+                    .into_any_element()
+            }
+        });
+        // Module 251843 / 774702: `.imageWrapperBackground_W6wEGA` (`b.LF`) only applies when
+        // `readyState !== READY`; drop the opaque placeholder fill once the picture is ready.
+        let ready = self.media_tile_ready(picture.as_deref(), &key, uses_gif_tile);
         let picture_box = div()
             .id(SharedString::from(format!("picture-{key}")))
             .flex_none()
@@ -1183,7 +1220,7 @@ impl Root {
             .h(height)
             .rounded(px(4.))
             .overflow_hidden()
-            .bg(color("--background-base-low"))
+            .when(!ready, |this| this.bg(color("--background-base-low")))
             .on_mouse_up(
                 MouseButton::Right,
                 cx.listener(move |this, event: &gpui::MouseUpEvent, _, _| {
@@ -1214,33 +1251,7 @@ impl Root {
                         this.open_lightbox(&clicked, &open, cx);
                     }))
             })
-            .children(picture.map(|picture| {
-                if playable {
-                    self.media_image(picture, &key, (width, height), 4., cover, cx)
-                } else {
-                    #[cfg(target_os = "macos")]
-                    if crate::avif::is_animated(picture.bytes()) {
-                        return self.media_image_frozen(
-                            picture,
-                            &key,
-                            (width, height),
-                            4.,
-                            (cover, true),
-                            cx,
-                        );
-                    }
-                    img(picture)
-                        .w(width)
-                        .h(height)
-                        .object_fit(if cover {
-                            ObjectFit::Cover
-                        } else {
-                            ObjectFit::Contain
-                        })
-                        .rounded(px(4.))
-                        .into_any_element()
-                }
-            }))
+            .children(rendered)
             // The same Image component draws an embed's picture: one that did not load shows its error state
             // instead of an empty box.
             .when(

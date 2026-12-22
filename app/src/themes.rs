@@ -1171,7 +1171,7 @@ fn ensure_compiled_locked(rt: &mut ThemeRuntime, base_theme: Theme) -> Arc<Resol
         base_theme,
         resolved: resolved.clone(),
         fills: PanelFills::compile(&resolved),
-        server_list: dc_themes::layout::HorizontalServerList::resolve(
+        server_list: dc_themes::layout::HorizontalServerList::resolve_with_rotated(
             &resolved.vars,
             resolved
                 .diagnostics
@@ -1179,6 +1179,7 @@ fn ensure_compiled_locked(rt: &mut ThemeRuntime, base_theme: Theme) -> Arc<Resol
                 .iter()
                 .chain(rt.config.online_urls.iter().filter(|_| rt.config.enabled))
                 .map(String::as_str),
+            resolved.horizontal_guilds,
         ),
         pending_fetches: pending,
         imports_held_back: walk.held_back,
@@ -1323,6 +1324,24 @@ pub fn active_message_card(base_theme: Theme) -> Option<dc_themes::MessageCard> 
     }
     let mut rt = lock_rt();
     ensure_compiled_locked(&mut rt, base_theme).message_card
+}
+
+/// An inset rounded chat panel painted behind messages (`chatContent_*::before`).
+pub fn active_chat_card(base_theme: Theme) -> Option<dc_themes::ChatCard> {
+    if !ACTIVE.load(Ordering::Relaxed) {
+        return None;
+    }
+    let mut rt = lock_rt();
+    ensure_compiled_locked(&mut rt, base_theme).chat_card
+}
+
+/// Floating user-controls dock (`panels_*` transparent/borderless with pill `.buttons_*`).
+pub fn active_user_dock(base_theme: Theme) -> Option<dc_themes::UserDock> {
+    if !ACTIVE.load(Ordering::Relaxed) {
+        return None;
+    }
+    let mut rt = lock_rt();
+    ensure_compiled_locked(&mut rt, base_theme).user_dock
 }
 
 /// The icon colours the active CSS theme gives inside the boxes of [`dc_themes::IconBox`].

@@ -6,13 +6,12 @@ use crate::MAX_NESTING;
 use crate::aliases::expand_aliases;
 use crate::color::{eval_numeric, parse_color, split_top_level, split_ws_top_level};
 use crate::layout::{
-    IconBox, IconPart, IconTints, LABEL_PROPS, MessageCard, PANEL_PROPS, Panel, PanelLabel, PanelLabelSlot,
-    PanelLabels, ThemeFrame, ThemeLayout, ThemeRadii, ThemeSurfaces, derive_frame, derive_icon_tints, derive_layout,
-    derive_message_card, derive_radii,
-    icon_box_of_class,
-    derive_surfaces,
-    discord_length_default, eval_length, expand_box_shorthand, panel_of_class, parse_css_content,
-    parse_font_weight,
+    ChatCard, IconBox, IconPart, IconTints, LABEL_PROPS, MessageCard, PANEL_PROPS, Panel,
+    PanelLabel, PanelLabelSlot, PanelLabels, ThemeFrame, ThemeLayout, ThemeRadii, ThemeSurfaces,
+    UserDock, derive_chat_card, derive_frame, derive_icon_tints, derive_layout, derive_message_card,
+    derive_radii, derive_surfaces, derive_user_dock, discord_length_default, eval_length,
+    expand_box_shorthand, guilds_overlay_top_bar, guilds_rotated_horizontal, icon_box_of_class,
+    panel_of_class, parse_css_content, parse_font_weight,
 };
 use cssparser::{Parser, ParserInput, Token};
 use dc_tokens::Theme;
@@ -141,6 +140,12 @@ pub struct ResolvedTheme {
     pub frame: ThemeFrame,
     /// The card a theme draws a message's text on, from its `.messageContent_2i8Bfm` rule.
     pub message_card: Option<MessageCard>,
+    /// An inset rounded chat panel painted behind messages (`chatContent_*::before`).
+    pub chat_card: Option<ChatCard>,
+    /// Floating user-controls dock (`panels_*` transparent/borderless with pill `.buttons_*`).
+    pub user_dock: Option<UserDock>,
+    /// Whether `.guilds_*` is rotated into a horizontal top bar (`transform: rotate(-90deg)`).
+    pub horizontal_guilds: bool,
     /// Icon colours from `svg` and `path` rules inside the boxes of [`IconBox`].
     pub icons: IconTints,
     /// A theme can style the direct messages tile independently of the window.
@@ -235,6 +240,7 @@ struct ContainerBlock {
     bg_decls: Vec<BgDecl>,
     font_decls: Vec<RawDecl>,
     panel_decls: Vec<PanelDecl>,
+    panel_var_decls: Vec<PanelDecl>,
     label_decls: Vec<LabelDecl>,
     universal_radius_decls: Vec<UniversalRadiusDecl>,
 }
@@ -254,6 +260,7 @@ struct CollectState {
     bg_decls: Vec<BgDecl>,
     font_decls: Vec<RawDecl>,
     panel_decls: Vec<PanelDecl>,
+    panel_var_decls: Vec<PanelDecl>,
     label_decls: Vec<LabelDecl>,
     universal_radius_decls: Vec<UniversalRadiusDecl>,
     /// Wallpaper variables (`WALLPAPER_VARS`) a background declaration reads in a rule outside the window's
@@ -293,6 +300,7 @@ pub fn compile_stylesheets(sources: &[&str], base_theme: Theme) -> ResolvedTheme
     let mut extra_bg = state.bg_decls.clone();
     let mut extra_font = state.font_decls.clone();
     let mut extra_panel = state.panel_decls.clone();
+    let mut extra_panel_vars = state.panel_var_decls.clone();
     let mut extra_labels = state.label_decls.clone();
     let mut extra_universal_radius = state.universal_radius_decls.clone();
     let mut activated_any = false;
@@ -303,6 +311,7 @@ pub fn compile_stylesheets(sources: &[&str], base_theme: Theme) -> ResolvedTheme
             extra_bg.extend(block.bg_decls.iter().cloned());
             extra_font.extend(block.font_decls.iter().cloned());
             extra_panel.extend(block.panel_decls.iter().cloned());
+            extra_panel_vars.extend(block.panel_var_decls.iter().cloned());
             extra_labels.extend(block.label_decls.iter().cloned());
             extra_universal_radius.extend(block.universal_radius_decls.iter().cloned());
         }
@@ -363,7 +372,8 @@ pub fn compile_stylesheets(sources: &[&str], base_theme: Theme) -> ResolvedTheme
     let universal_radius_important = universal_radius.and_then(|(v, imp, _)| imp.then_some(v));
 
     // Floating-panel geometry from the rules aimed at the main window's panels.
-    let resolved_panel_props = panel_props(&extra_panel, &resolved_vars, base_theme);
+    let resolved_panel_props =
+        panel_props(&extra_panel, &extra_panel_vars, &resolved_vars, base_theme);
     let layout = derive_layout(
         &resolved_panel_props,
         crate::layout::ThemeShell::from_vars(&resolved_vars),
@@ -374,12 +384,17 @@ pub fn compile_stylesheets(sources: &[&str], base_theme: Theme) -> ResolvedTheme
     let surfaces = derive_surfaces(&resolved_panel_props);
     let frame = derive_frame(&resolved_panel_props);
     let message_card = derive_message_card(&resolved_panel_props);
+    let chat_card = derive_chat_card(&resolved_panel_props);
+    let user_dock = derive_user_dock(&resolved_panel_props);
+    let horizontal_guilds = guilds_rotated_horizontal(&resolved_panel_props);
     let icons = derive_icon_tints(&resolved_panel_props);
     // Only a theme's own value: `resolved_vars` also holds the defaults its `var()`s read. Official takes any length,
-    // midnight and system24 give 12px; a negative one is dropped and the height kept below 96px.
+    // midnight and system24 give 12px; a negative one is dropped and the height kept below 96px. When a theme fixes
+    // a rotated horizontal rail onto the top bar, `--custom-app-top-bar-height` reserves space for that rail inside
+    // Chromium's bar; gravecord keeps the horizontal rail in its own row, so the title bar stays stock height.
     let top_bar = "--custom-app-top-bar-height";
-    let top_bar_height = raw_vars
-        .contains_key(top_bar)
+    let top_bar_height = (!guilds_overlay_top_bar(&resolved_panel_props)
+        && raw_vars.contains_key(top_bar))
         .then(|| resolved_vars.get(top_bar))
         .flatten()
         .map(String::as_str)
@@ -407,6 +422,9 @@ pub fn compile_stylesheets(sources: &[&str], base_theme: Theme) -> ResolvedTheme
         surfaces,
         frame,
         message_card,
+        chat_card,
+        user_dock,
+        horizontal_guilds,
         icons,
         diagnostics: ThemeDiagnostics {
             total_rules: state.total_rules,
@@ -829,6 +847,7 @@ fn parse_at_rule(
                     bg_decls: Vec::new(),
                     font_decls: Vec::new(),
                     panel_decls: Vec::new(),
+                    panel_var_decls: Vec::new(),
                     label_decls: Vec::new(),
                     universal_radius_decls: Vec::new(),
                 };
@@ -1075,6 +1094,28 @@ fn push_panel_decls(
     active_container: &mut Option<&mut ContainerBlock>,
 ) {
     for (name, value, important) in decls {
+        if name.starts_with("--") {
+            for &(panel, specificity) in panels {
+                state.order_seq += 1;
+                let d = PanelDecl {
+                    panel,
+                    decl: RawDecl {
+                        scope: VariableScope::Root,
+                        name: name.clone(),
+                        value: value.clone(),
+                        important,
+                        specificity,
+                        order: state.order_seq,
+                    },
+                };
+                if let Some(cb) = active_container.as_deref_mut() {
+                    cb.panel_var_decls.push(d);
+                } else {
+                    state.panel_var_decls.push(d);
+                }
+            }
+            continue;
+        }
         if !PANEL_PROPS.contains(&name.as_str()) {
             continue;
         }
@@ -1098,10 +1139,17 @@ fn push_panel_decls(
                         Panel::Guilds
                             | Panel::SidebarList
                             | Panel::Panels
+                            | Panel::Chat
                             | Panel::HeaderBar
                             | Panel::ChatContent
+                            | Panel::ChatCard
+                            | Panel::Members
                             | Panel::Composer
+                            | Panel::ComposerBackdrop
                             | Panel::ComposerInner
+                            | Panel::RailDivider
+                            | Panel::UserButtons
+                            | Panel::AccountButton
                             | Panel::MessageContent
                             | Panel::DmItemSelected
                             | Panel::DmItemSelectedBefore
@@ -1495,15 +1543,394 @@ fn match_panel_label_selectors(
     out
 }
 
+/// Splits a single selector into compound segments at top-level whitespace or `>`, keeping
+/// spaces and `>` inside `[...]` and `(...)` intact (e.g. `[class*=" chat_"]`, `:has(> .x)`).
+fn split_selector_segments(sel: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut quote: Option<char> = None;
+    let mut start: Option<usize> = None;
+    for (idx, ch) in sel.char_indices() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                if start.is_none() {
+                    start = Some(idx);
+                }
+                quote = Some(ch);
+            }
+            '(' => {
+                if start.is_none() {
+                    start = Some(idx);
+                }
+                paren += 1;
+            }
+            ')' => paren = (paren - 1).max(0),
+            '[' => {
+                if start.is_none() {
+                    start = Some(idx);
+                }
+                bracket += 1;
+            }
+            ']' => bracket = (bracket - 1).max(0),
+            c if (c.is_ascii_whitespace() || c == '>') && paren == 0 && bracket == 0 => {
+                if let Some(st) = start.take() {
+                    out.push(&sel[st..idx]);
+                }
+            }
+            _ => {
+                if start.is_none() {
+                    start = Some(idx);
+                }
+            }
+        }
+    }
+    if let Some(st) = start {
+        out.push(&sel[st..]);
+    }
+    out
+}
+
+/// Extracts the class prefix from an attribute class selector such as `[class^="chat_"]`,
+/// `[class*=" chat_"]`, `main[class*="chatContent_"]`, or `:is([class^="guilds_"])`, along with
+/// its trailing pseudo-element (`::before`/`::after`), optional `:has(...)` argument, and whether
+/// it carries interactive state (`:hover`, `:active`, `:focus`, `[aria-...]`).
+struct AttrClassSeg<'a> {
+    prefix: &'a str,
+    pseudo: Option<&'a str>,
+    has_arg: Option<&'a str>,
+    not_arg: Option<&'a str>,
+    stateful: bool,
+}
+
+fn parse_attr_class_seg<'a>(raw: &'a str) -> Option<AttrClassSeg<'a>> {
+    let mut s = raw.trim();
+    // Strip trailing `::before` / `::after` / `:before` / `:after`.
+    let (body, pseudo) = if let Some(b) = s.strip_suffix("::before") {
+        (b, Some("::before"))
+    } else if let Some(b) = s.strip_suffix("::after") {
+        (b, Some("::after"))
+    } else if let Some(b) = s.strip_suffix(":before") {
+        (b, Some(":before"))
+    } else if let Some(b) = s.strip_suffix(":after") {
+        (b, Some(":after"))
+    } else {
+        (s, None)
+    };
+    s = body;
+    // Strip optional leading element tag (`nav`, `main`, `section`, `header`, `div`, `form`, `ul`, `li`).
+    if let Some(idx) = s.find([':', '[', '.']) {
+        let tag = &s[..idx];
+        if !tag.is_empty() && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            s = &s[idx..];
+        }
+    }
+    // Unwrap a single-branch `:is(...)` or `:where(...)` around the compound.
+    for prefix in [":is(", ":where("] {
+        if let Some(rest) = s.strip_prefix(prefix)
+            && let Some(close) = find_matching_paren(&s[prefix.len() - 1..])
+            && prefix.len() - 1 + close + 1 == s.len()
+        {
+            s = rest[..close - 1].trim();
+            break;
+        }
+    }
+
+    // Peel off trailing `:has(...)`, `:not(...)`, `:hover`, `[role=...]`, etc. while locating the `[class...]` matcher.
+    let mut prefix: Option<&str> = None;
+    let mut has_arg: Option<&str> = None;
+    let mut not_arg: Option<&str> = None;
+    let mut stateful = false;
+    let mut cursor = s;
+    while !cursor.is_empty() {
+        if cursor.starts_with('[') {
+            let end = cursor.find(']')?;
+            let inside = cursor[1..end].trim();
+            cursor = &cursor[end + 1..];
+            if let Some(rest) = inside
+                .strip_prefix("class^=")
+                .or_else(|| inside.strip_prefix("class*="))
+            {
+                let val = rest.trim().trim_matches(['"', '\'']).trim();
+                if !val.is_empty() {
+                    prefix = Some(val);
+                }
+            } else if inside.starts_with("aria-") {
+                stateful = true;
+            } else if inside.starts_with("role=") || inside.starts_with("data-list-id=") {
+                // Structural attribute qualifiers (`[role="list"]`, `[data-list-id="guildsnav"]`).
+            } else {
+                return None;
+            }
+            continue;
+        }
+        if let Some(rest) = cursor.strip_prefix(":has(") {
+            let close = find_matching_paren(&cursor[4..])?;
+            has_arg = Some(rest[..close - 1].trim());
+            cursor = &cursor[4 + close + 1..];
+            continue;
+        }
+        if let Some(rest) = cursor.strip_prefix(":not(") {
+            let close = find_matching_paren(&cursor[4..])?;
+            not_arg = Some(rest[..close - 1].trim());
+            cursor = &cursor[4 + close + 1..];
+            continue;
+        }
+        if let Some(rest) = cursor.strip_prefix(":is(").or_else(|| cursor.strip_prefix(":where(")) {
+            let open_off = cursor.find('(')?;
+            let close = find_matching_paren(&cursor[open_off..])?;
+            let inner = rest[..close - 1].trim();
+            let p = parse_attr_class_seg(inner)?;
+            prefix = prefix.or(Some(p.prefix));
+            stateful |= p.stateful;
+            cursor = &cursor[open_off + close + 1..];
+            continue;
+        }
+        if cursor.starts_with(':') {
+            let end = cursor[1..]
+                .find([':', '[', '.'])
+                .map_or(cursor.len(), |i| i + 1);
+            let pseudo_cls = &cursor[..end];
+            cursor = &cursor[end..];
+            if matches!(
+                pseudo_cls.to_ascii_lowercase().as_str(),
+                ":hover" | ":active" | ":focus" | ":focus-visible" | ":focus-within"
+            ) {
+                stateful = true;
+            } else {
+                return None;
+            }
+            continue;
+        }
+        return None;
+    }
+    Some(AttrClassSeg {
+        prefix: prefix?,
+        pseudo,
+        has_arg,
+        not_arg,
+        stateful,
+    })
+}
+
+/// Whether `seg` is a real Discord DOM wrapper ancestor of `panel` (e.g. `base_ > content_ > sidebar_`
+/// above `panels_`, or `chat_ > chatContent_ > form` above `channelTextArea_`). Unrelated containers
+/// like `.user-profile-popout` or `.formContainer_owUmX8` return `false`.
+fn is_structural_ancestor(panel: Panel, seg: &str) -> bool {
+    let lower = seg.trim().to_ascii_lowercase();
+    if lower == "form" {
+        return matches!(
+            panel,
+            Panel::Composer
+                | Panel::ComposerBackdrop
+                | Panel::ComposerInner
+                | Panel::Icon(IconBox::ComposerButton, _)
+        );
+    }
+    if lower == "[data-list-id=\"guildsnav\"]" || lower == "[data-list-id='guildsnav']" {
+        return matches!(panel, Panel::Guilds | Panel::GuildScroller | Panel::RailDivider);
+    }
+    if let Some(cls) = seg.strip_prefix('.') {
+        return matches!(
+            (panel, cls),
+            (Panel::Members, "chat_z_gUBg" | "content_z_gUBg" | "membersWrap_86es0b")
+                | (Panel::ChatHeader | Panel::ChatContent | Panel::ChatCard, "chat_z_gUBg")
+                | (Panel::SidebarList | Panel::Panels | Panel::UserButtons, "sidebar_pog62O")
+                | (Panel::UserButtons, "panels_pog62O")
+        );
+    }
+    let Some(attr) = parse_attr_class_seg(seg) else {
+        return false;
+    };
+    if attr.pseudo.is_some() || attr.stateful || attr.has_arg.is_some() || attr.not_arg.is_some() {
+        return false;
+    }
+    matches!(
+        (panel, attr.prefix),
+        (Panel::Sidebar | Panel::Page, "base_" | "content_")
+            | (Panel::SidebarList | Panel::Panels, "base_" | "content_" | "sidebar_")
+            | (Panel::UserButtons, "base_" | "content_" | "sidebar_" | "panels_")
+            | (Panel::Chat, "base_" | "content_" | "page_")
+            | (
+                Panel::ChatHeader | Panel::ChatContent | Panel::ChatCard | Panel::Members,
+                "base_" | "content_" | "page_" | "chat_",
+            )
+            | (Panel::Members, "membersWrap_")
+            | (
+                Panel::Composer | Panel::ComposerBackdrop | Panel::ComposerInner,
+                "base_" | "content_" | "page_" | "chat_" | "chatContent_" | "form_" | "channelBottomBarArea_",
+            )
+            | (Panel::ComposerInner, "channelTextArea_")
+            | (
+                Panel::Icon(IconBox::HeaderBar, _),
+                "base_" | "content_" | "page_" | "chat_" | "subtitleContainer_" | "toolbar_",
+            )
+            | (
+                Panel::Icon(IconBox::ComposerButton, _),
+                "base_" | "content_" | "page_" | "chat_" | "chatContent_" | "form_" | "channelTextArea_" | "buttons_" | "attachWrapper_",
+            )
+            | (
+                Panel::SearchBar,
+                "base_" | "content_" | "page_" | "chat_" | "subtitleContainer_" | "toolbar_" | "search_",
+            )
+            | (Panel::RailDivider, "guilds_" | "scroller_")
+    )
+}
+
+/// Matches attribute-class panel selectors (`[class^="chatContent_"]`, `main[class*="chatContent_"]::before`,
+/// `[class*="panels_"] [class*="buttons_"]`, `[class*="accountPopoutButtonWrapper_"]`, etc.).
+fn attr_panel_selector<'a>(segments: &'a [&'a str]) -> Option<(Panel, &'a [&'a str], u16)> {
+    let (&last, rest) = segments.split_last()?;
+    // `subtitleContainer_ > section` -> `Panel::ChatHeader`
+    if last.eq_ignore_ascii_case("section")
+        && let Some((&parent, before)) = rest.split_last()
+        && let Some(p) = parse_attr_class_seg(parent)
+        && p.prefix == "subtitleContainer_"
+        && p.pseudo.is_none()
+        && !p.stateful
+        && p.has_arg.is_none()
+    {
+        return Some((Panel::ChatHeader, before, 11));
+    }
+    // `form [class*="channelTextArea_"] :is([class*="buttons_"], [class*="attachWrapper_"]) :is(button, [role="button"])`
+    let last_unwrapped = last
+        .strip_prefix(":is(")
+        .and_then(|r| r.strip_suffix(')'))
+        .map_or(last, str::trim);
+    if matches!(last_unwrapped, "button" | "[role=\"button\"]" | "[role='button']")
+        && let Some((&parent, before)) = rest.split_last()
+        && let Some(p) = parse_attr_class_seg(parent)
+        && matches!(p.prefix, "buttons_" | "attachWrapper_")
+        && p.pseudo.is_none()
+        && !p.stateful
+        && before.iter().any(|s| {
+            parse_attr_class_seg(s).is_some_and(|a| a.prefix == "channelTextArea_")
+        })
+    {
+        return Some((Panel::Icon(IconBox::ComposerButton, IconPart::Box), before, 21));
+    }
+
+    let seg = parse_attr_class_seg(last)?;
+    if seg.stateful {
+        return None;
+    }
+    match (seg.prefix, seg.pseudo) {
+        ("guilds_", None) if seg.has_arg.is_none() && seg.not_arg.is_none() => {
+            Some((Panel::Guilds, rest, 10))
+        }
+        ("sidebar_", None) if seg.has_arg.is_none() && seg.not_arg.is_none() => {
+            Some((Panel::Sidebar, rest, 10))
+        }
+        ("sidebarList_", None) if seg.has_arg.is_none() && seg.not_arg.is_none() => {
+            Some((Panel::SidebarList, rest, 10))
+        }
+        ("panels_", None) if seg.has_arg.is_none() && seg.not_arg.is_none() => {
+            Some((Panel::Panels, rest, 10))
+        }
+        ("page_", None) if seg.has_arg.is_none() && seg.not_arg.is_none() => {
+            Some((Panel::Page, rest, 10))
+        }
+        ("chat_", None) if seg.has_arg.is_none() && seg.not_arg.is_none() => {
+            Some((Panel::Chat, rest, 10))
+        }
+        ("chatContent_", None) if seg.has_arg.is_none() && seg.not_arg.is_none() => {
+            Some((Panel::ChatContent, rest, 10))
+        }
+        ("chatContent_", Some("::before" | ":before"))
+            if seg.has_arg.is_none() && seg.not_arg.is_none() =>
+        {
+            Some((Panel::ChatCard, rest, 11))
+        }
+        ("subtitleContainer_", None) if seg.has_arg.is_none() && seg.not_arg.is_none() => {
+            Some((Panel::ChatHeader, rest, 10))
+        }
+        ("membersWrap_", None) if seg.has_arg.is_none() && seg.not_arg.is_none() => {
+            Some((Panel::Members, rest, 10))
+        }
+        ("members_", None)
+            if seg.has_arg.is_none()
+                && seg.not_arg.is_none()
+                && rest.last().is_some_and(|s| {
+                    parse_attr_class_seg(s).is_some_and(|a| a.prefix == "membersWrap_")
+                }) =>
+        {
+            Some((Panel::Members, rest, 20))
+        }
+        ("channelTextArea_", None) if seg.has_arg.is_none() && seg.not_arg.is_none() => {
+            Some((Panel::Composer, rest, 10))
+        }
+        ("channelTextArea_", Some("::before" | ":before"))
+            if seg.has_arg.is_none() && seg.not_arg.is_none() =>
+        {
+            Some((Panel::ComposerBackdrop, rest, 11))
+        }
+        ("scrollableContainer_", None) if seg.has_arg.is_none() && seg.not_arg.is_none() => {
+            Some((Panel::ComposerInner, rest, 10))
+        }
+        ("searchBar_", None)
+            if seg.has_arg.is_none()
+                && seg.not_arg.is_none()
+                && rest.last().is_some_and(|s| {
+                    parse_attr_class_seg(s).is_some_and(|a| a.prefix == "search_")
+                }) =>
+        {
+            Some((Panel::SearchBar, rest, 20))
+        }
+        ("guildSeparator", None) if seg.has_arg.is_none() && seg.not_arg.is_none() => {
+            Some((Panel::RailDivider, rest, 10))
+        }
+        ("tutorialContainer_", Some("::after" | ":after" | "::before" | ":before"))
+            if seg.has_arg.is_some_and(|h| h.contains("guildsnav___home")) =>
+        {
+            Some((Panel::RailDivider, rest, 25))
+        }
+        ("buttons_", None)
+            if rest.iter().any(|s| {
+                parse_attr_class_seg(s).is_some_and(|a| a.prefix == "panels_")
+                    || *s == ".panels_pog62O"
+            }) && seg
+                .has_arg
+                .is_none_or(|h| h.contains("audioButtonParent_")) =>
+        {
+            Some((Panel::UserButtons, rest, 20))
+        }
+        ("accountPopoutButtonWrapper_", None) if seg.has_arg.is_none() && seg.not_arg.is_none() => {
+            Some((Panel::AccountButton, rest, 10))
+        }
+        ("panelSubtextContainer_", None)
+            if rest.last().is_some_and(|s| {
+                parse_attr_class_seg(s)
+                    .is_some_and(|a| a.prefix == "accountPopoutButtonWrapper_")
+            }) =>
+        {
+            Some((Panel::AccountSubtext, &rest[..rest.len() - 1], 20))
+        }
+        ("iconWrapper_", None)
+            if seg.has_arg.is_none()
+                && seg.not_arg.is_none_or(|n| n.eq_ignore_ascii_case(":hover"))
+                && rest.last().is_some_and(|s| {
+                    parse_attr_class_seg(s).is_some_and(|a| a.prefix == "toolbar_")
+                }) =>
+        {
+            Some((Panel::Icon(IconBox::HeaderBar, IconPart::Box), rest, 20))
+        }
+        _ => None,
+    }
+}
+
 /// The main-window panels a selector list styles (`layout::Panel`), each with its specificity: a selector counts when
-/// its last compound names a known panel or message edge and everything before it is a root scope.
+/// its last compound names a known panel or message edge and everything before it is a root scope or known structural
+/// layout ancestor of that panel.
 fn match_panel_selectors(selector_list: &str, base_theme: Theme) -> Vec<(Panel, u16)> {
     let mut out: Vec<(Panel, u16)> = Vec::new();
     for raw_sel in selector_branches(selector_list) {
-        let segments: Vec<&str> = raw_sel
-            .split(|c: char| c.is_ascii_whitespace() || c == '>')
-            .filter(|s| !s.is_empty())
-            .collect();
+        let segments = split_selector_segments(&raw_sel);
         if let Some(found) = timestamp_panels(&segments, base_theme) {
             for (panel, specificity) in found {
                 match out.iter_mut().find(|(p, _)| *p == panel) {
@@ -1522,6 +1949,8 @@ fn match_panel_selectors(selector_list: &str, base_theme: Theme) -> Vec<(Panel, 
                 )
             } else if let Some((panel, count, specificity)) = icon_selector(&segments) {
                 (panel, &segments[..segments.len() - count], specificity)
+            } else if let Some((panel, scopes, specificity)) = attr_panel_selector(&segments) {
+                (panel, scopes, specificity)
             } else {
                 let Some((last, scopes)) = segments.split_last() else {
                     continue;
@@ -1539,12 +1968,13 @@ fn match_panel_selectors(selector_list: &str, base_theme: Theme) -> Vec<(Panel, 
         let mut scoped = true;
         let mut scope_specificity = 0u16;
         for seg in scopes {
-            match match_single_selector(seg, base_theme) {
-                Some(m) => scope_specificity = scope_specificity.saturating_add(m.specificity),
-                None => {
-                    scoped = false;
-                    break;
-                }
+            if let Some(m) = match_single_selector(seg, base_theme) {
+                scope_specificity = scope_specificity.saturating_add(m.specificity);
+            } else if is_structural_ancestor(panel, seg) {
+                scope_specificity = scope_specificity.saturating_add(10);
+            } else {
+                scoped = false;
+                break;
             }
         }
         if !scoped {
@@ -1804,12 +2234,21 @@ fn match_compounds(sel: &str, base_theme: Theme) -> Option<ScopeMatch> {
                 if arg == ".theme-dark" && is_dark_family {
                     return None;
                 }
+                if (arg == ".platform-win" && cfg!(target_os = "windows"))
+                    || (arg == ".platform-osx" && cfg!(target_os = "macos"))
+                    || (arg == ".platform-linux" && cfg!(target_os = "linux"))
+                {
+                    return None;
+                }
                 if arg.contains(".wrapper_xpiuhy")
                     || arg.contains(".avatar_2i8bfm")
                     || arg.contains(".container_pfdcf-")
                     || arg.contains(".replyavatar_2i8bfm")
                 {
                     excludes_avatars = true;
+                }
+                if arg.starts_with('.') {
+                    specificity = specificity.saturating_add(10);
                 }
                 // `.theme-dark:not(.custom-user-profile-theme)` matches the main app!
                 cursor = rest.get(close + 1..).unwrap_or("");
@@ -1889,9 +2328,29 @@ fn match_compounds(sel: &str, base_theme: Theme) -> Option<ScopeMatch> {
                         saw_root_or_theme = true;
                         specificity = specificity.saturating_add(20);
                     }
+                    "platform-win" => {
+                        if !cfg!(target_os = "windows") {
+                            return None;
+                        }
+                        saw_root_or_theme = true;
+                        specificity = specificity.saturating_add(12);
+                    }
+                    "platform-osx" => {
+                        if !cfg!(target_os = "macos") {
+                            return None;
+                        }
+                        saw_root_or_theme = true;
+                        specificity = specificity.saturating_add(12);
+                    }
+                    "platform-linux" => {
+                        if !cfg!(target_os = "linux") {
+                            return None;
+                        }
+                        saw_root_or_theme = true;
+                        specificity = specificity.saturating_add(12);
+                    }
                     "visual-refresh" | "custom-theme-background" | "app-focused" | "full-motion"
-                    | "platform-win" | "platform-osx" | "platform-linux" | "density-default"
-                    | "density-cozy" | "density-compact" => {
+                    | "density-default" | "density-cozy" | "density-compact" => {
                         saw_root_or_theme = true;
                         specificity = specificity.saturating_add(12);
                     }
@@ -2330,12 +2789,34 @@ fn resolve_all_vars(raw: &HashMap<String, String>, base_theme: Theme) -> HashMap
     resolved
 }
 
-/// Each panel's winning box properties, `var()` expanded against the theme's variables.
+/// Each panel's winning box properties, `var()` expanded against the theme's global variables
+/// plus any custom properties declared on the panel itself (or its originating element for
+/// `::before` pseudo-elements).
 fn panel_props(
     decls: &[PanelDecl],
+    var_decls: &[PanelDecl],
     vars: &HashMap<String, String>,
     base_theme: Theme,
 ) -> HashMap<(Panel, String), String> {
+    let mut best_vars: HashMap<(Panel, &str), &RawDecl> = HashMap::new();
+    for PanelDecl { panel, decl } in var_decls {
+        let key = (*panel, decl.name.as_str());
+        let replace = best_vars.get(&key).is_none_or(|prev| {
+            (decl.important, decl.specificity, decl.order)
+                >= (prev.important, prev.specificity, prev.order)
+        });
+        if replace {
+            best_vars.insert(key, decl);
+        }
+    }
+    let mut scoped_vars: HashMap<Panel, HashMap<String, String>> = HashMap::new();
+    for ((panel, name), decl) in best_vars {
+        scoped_vars
+            .entry(panel)
+            .or_default()
+            .insert(name.to_owned(), decl.value.clone());
+    }
+
     let mut best: HashMap<(Panel, &str), &RawDecl> = HashMap::new();
     for PanelDecl { panel, decl } in decls {
         let key = (*panel, decl.name.as_str());
@@ -2347,15 +2828,43 @@ fn panel_props(
             best.insert(key, decl);
         }
     }
+    let parent_panel = |panel: Panel| match panel {
+        Panel::ChatCard => Some(Panel::ChatContent),
+        Panel::ComposerBackdrop => Some(Panel::Composer),
+        _ => None,
+    };
     best.into_iter()
         .map(|((panel, name), decl)| {
-            let value = expand_var_expr(
-                &decl.value,
-                vars,
-                &mut HashMap::new(),
-                &mut HashSet::new(),
-                base_theme,
-            );
+            let own = scoped_vars.get(&panel);
+            let inherited = parent_panel(panel).and_then(|p| scoped_vars.get(&p));
+            let value = if own.is_some() || inherited.is_some() {
+                let mut merged = vars.clone();
+                if let Some(p) = inherited {
+                    for (k, v) in p {
+                        merged.insert(k.clone(), v.clone());
+                    }
+                }
+                if let Some(o) = own {
+                    for (k, v) in o {
+                        merged.insert(k.clone(), v.clone());
+                    }
+                }
+                expand_var_expr(
+                    &decl.value,
+                    &merged,
+                    &mut HashMap::new(),
+                    &mut HashSet::new(),
+                    base_theme,
+                )
+            } else {
+                expand_var_expr(
+                    &decl.value,
+                    vars,
+                    &mut HashMap::new(),
+                    &mut HashSet::new(),
+                    base_theme,
+                )
+            };
             ((panel, name.to_owned()), value)
         })
         .collect()
@@ -4741,5 +5250,215 @@ body {
         let classes = ":root".repeat(66_000);
         let found = super::timestamp_panels(&[classes.as_str(), ".timestamp_2i8Bfm"], Theme::Darker);
         assert!(found.is_some_and(|panels| panels.len() == 2 && panels.iter().all(|(_, s)| *s == u16::MAX)));
+    }
+
+    #[test]
+    fn platform_classes_match_only_the_current_platform() {
+        let css = r#"
+            :root { --plat-val: 10px; --not-osx: 0px; }
+            :root.platform-win { --plat-val: 20px; }
+            :root.platform-osx { --plat-val: 30px; }
+            :root.platform-linux { --plat-val: 40px; }
+            html:not(.platform-osx) { --not-osx: 5px; }
+        "#;
+        let resolved = compile_stylesheets(&[css], Theme::Darker);
+        let expected = if cfg!(target_os = "windows") {
+            "20px"
+        } else if cfg!(target_os = "macos") {
+            "30px"
+        } else if cfg!(target_os = "linux") {
+            "40px"
+        } else {
+            "10px"
+        };
+        assert_eq!(resolved.vars.get("--plat-val").map(String::as_str), Some(expected));
+        assert_eq!(
+            resolved.vars.get("--not-osx").map(String::as_str),
+            Some(if cfg!(target_os = "macos") { "0px" } else { "5px" })
+        );
+    }
+
+    #[test]
+    fn attribute_selectors_extract_chat_card_user_dock_composer_pill_and_rail_divider() {
+        let css = r#"
+            :root {
+                --ink: 255 255 255;
+                --base: 31 31 31;
+                --card: 43 43 43;
+                --bubble: 65 65 65;
+                --border: rgba(255, 255, 255, 0.07);
+                --safe-zone: 12px;
+                --divider-toggle: on;
+                --custom-app-top-bar-height: calc(calc(40px * 1.25) + 24px);
+            }
+            .theme-light {
+                --ink: 22 22 30;
+                --base: 242 243 245;
+                --card: 255 255 255;
+                --bubble: 238 238 242;
+                --border: rgba(20, 20, 28, 0.10);
+            }
+            .theme-dark, .theme-darker {
+                --app-frame-border: transparent !important;
+            }
+            #app-mount nav:is([class^="guilds_"], [class*=" guilds_"]) {
+                position: fixed !important;
+                transform: rotate(-90deg);
+                background: transparent !important;
+            }
+            [data-list-id="guildsnav"] > [class*="scroller_"] > [class*="tutorialContainer_"]:has([data-list-item-id="guildsnav___home"])::after {
+                content: "";
+                background: rgb(var(--ink) / 0.2);
+            }
+            @container style(--divider-toggle: off) {
+                [data-list-id="guildsnav"] > [class*="scroller_"] > [class*="tutorialContainer_"]:has([data-list-item-id="guildsnav___home"])::after {
+                    display: none !important;
+                }
+            }
+            .theme-light :is([class^="base_"], [class*=" base_"]) > :is([class^="content_"], [class*=" content_"]) > :is([class^="sidebar_"], [class*=" sidebar_"]) > :is([class^="sidebarList_"], [class*=" sidebarList_"]) {
+                background: rgb(var(--base)) !important;
+                border-top: 0 !important;
+            }
+            :is([class^="chat_"], [class*=" chat_"]),
+            :is([class^="chat_"], [class*=" chat_"]) .container_86es0b {
+                background: rgb(var(--base)) !important;
+            }
+            :is([class^="chat_"], [class*=" chat_"]) > :is([class^="subtitleContainer_"], [class*=" subtitleContainer_"]) > section,
+            :is([class^="chat_"], [class*=" chat_"]) .container_86es0b {
+                border: 0 !important;
+            }
+            :is([class^="chat_"], [class*=" chat_"]) main[class*="chatContent_"] {
+                background: transparent !important;
+                --card-gap: 8px;
+                --card-side: 0px;
+                --card-rb: 12px;
+            }
+            :is([class^="chat_"], [class*=" chat_"]) main[class*="chatContent_"]::before {
+                content: "";
+                left: var(--card-side) !important;
+                right: var(--card-side) !important;
+                bottom: var(--card-gap) !important;
+                border-radius: 12px 12px var(--card-rb) var(--card-rb) !important;
+                background: rgb(var(--card));
+                box-shadow: 0 6px 24px rgba(0, 0, 0, 0.3);
+            }
+            :is([class^="sidebar_"], [class*=" sidebar_"]) > :is([class^="panels_"], [class*=" panels_"]) {
+                background: transparent !important;
+                border: 0 !important;
+                border-radius: 0 !important;
+                bottom: var(--safe-zone) !important;
+            }
+            :is([class^="panels_"], [class*=" panels_"]) [class*="buttons_"]:has(> .audioButtonParent_gKpIZP) {
+                height: 44px;
+                border-radius: 22px;
+                background: rgb(18 18 18 / 0.35) !important;
+                border: 1px solid var(--border);
+                box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+            }
+            :is([class^="accountPopoutButtonWrapper_"], [class*=" accountPopoutButtonWrapper_"]) {
+                position: fixed !important;
+                top: 12px !important;
+                height: 38px !important;
+                border-radius: 19px !important;
+                background: rgb(var(--ink) / 0.05) !important;
+                border: 1px solid var(--border);
+            }
+            :is([class^="accountPopoutButtonWrapper_"], [class*=" accountPopoutButtonWrapper_"]) [class*="panelSubtextContainer_"] {
+                display: none !important;
+            }
+            main[class*="chatContent_"] > form [class*="channelTextArea_"]::before {
+                content: "";
+                border-radius: 22px;
+                background-color: rgb(var(--bubble) / max(0.94, var(--fl-live, 0)));
+                box-shadow: inset 0 0 0 1px var(--border);
+            }
+            main[class*="chatContent_"] > form [class*="channelTextArea_"] > :is([class*="scrollableContainer_"], [class*="stackedBars_"]) {
+                background-color: transparent !important;
+            }
+            /* Unrelated container must not leak into main composer */
+            .user-profile-popout [class*="footer_"] [class*="channelTextArea_"] {
+                border-radius: 2px !important;
+                background: #ff0000 !important;
+            }
+            [class*="search_"] > [class*="searchBar_"] {
+                border-radius: 999px !important;
+            }
+            :is([class^="chat_"], [class*=" chat_"]) > [class*="subtitleContainer_"] [class*="toolbar_"] > [class*="iconWrapper_"]:not(:hover) {
+                color: rgb(var(--ink) / .88) !important;
+            }
+            form [class*="channelTextArea_"] :is([class*="buttons_"], [class*="attachWrapper_"]) :is(button, [role="button"]) {
+                color: rgb(var(--ink) / .88) !important;
+            }
+        "#;
+
+        let dark = compile_stylesheets(&[css], Theme::Darker);
+        assert!(dark.layout.is_none());
+        assert!(dark.horizontal_guilds);
+        assert!(
+            crate::layout::HorizontalServerList::resolve_with_rotated(
+                &dark.vars,
+                dark.diagnostics.import_urls.iter().map(String::as_str),
+                dark.horizontal_guilds,
+            )
+            .is_some()
+        );
+        assert_eq!(dark.top_bar_height, None);
+        assert_eq!(
+            dark.chat_card,
+            Some(crate::ChatCard {
+                background: 0x2b2b_2bff,
+                radii: [12., 12., 12., 12.],
+                inset_left: 0.,
+                inset_right: 0.,
+                inset_bottom: 8.,
+                has_shadow: true,
+            })
+        );
+        let dock = dark.user_dock.expect("floating user dock");
+        assert_eq!(dock.bottom, 12.);
+        assert_eq!(dock.pill_bg, 0x1212_1259);
+        assert_eq!(dock.pill_radius, 22.);
+        assert_eq!(dock.pill_border_color, Some(0xffff_ff12));
+        assert!(dock.account_in_top_bar);
+        assert_eq!(dock.account_pill_bg, Some(0xffff_ff0d));
+        assert_eq!(dock.account_pill_radius, 19.);
+        assert!(dock.account_hide_status);
+        assert_eq!(dark.surfaces.chat_bg, Some(0x1f1f_1fff));
+        assert_eq!(dark.surfaces.members_bg, Some(0x1f1f_1fff));
+        assert!(dark.surfaces.members_border_none);
+        assert!(dark.surfaces.chat_header_border_none);
+        assert_eq!(dark.surfaces.composer_bg, Some(0x4141_41f0));
+        assert_eq!(dark.surfaces.composer_inner_bg, Some(0));
+        assert_eq!(dark.surfaces.composer_radius, Some(22.));
+        assert_eq!(dark.surfaces.composer_border_color, Some(0xffff_ff12));
+        assert_eq!(dark.surfaces.search_bar_radius, Some(32.));
+        assert_eq!(dark.surfaces.rail_divider_color, Some(0xffff_ff33));
+        assert!(!dark.surfaces.rail_divider_hidden);
+        assert_eq!(dark.icons.header_bar_box, Some(0xffff_ffe0));
+        assert_eq!(dark.icons.composer_button_box, Some(0xffff_ffe0));
+
+        // Toggling the divider off hides it cleanly.
+        let hidden_div = compile_stylesheets(&[css, ":root { --divider-toggle: off; }"], Theme::Darker);
+        assert!(hidden_div.surfaces.rail_divider_hidden);
+        assert_eq!(hidden_div.surfaces.rail_divider_color, None);
+
+        // Light mode picks up the light base and white chat card.
+        let light = compile_stylesheets(&[css], Theme::Light);
+        assert_eq!(light.chat_card.map(|c| c.background), Some(0xffff_ffff));
+        assert_eq!(light.surfaces.chat_bg, Some(0xf2f3_f5ff));
+        assert_eq!(light.surfaces.members_bg, Some(0xf2f3_f5ff));
+        assert_eq!(light.frame.sidebar_list.background, Some(0xf2f3_f5ff));
+        assert_eq!(light.surfaces.composer_bg, Some(0xeeee_f2f0));
+        assert_eq!(light.surfaces.rail_divider_color, Some(0x1616_1e33));
+
+        // A text border label on chatContent::before is not mistaken for a ChatCard.
+        let label_css = r#"
+            main[class*="chatContent_"]::before {
+                content: "chat";
+                background: #2b2b2b;
+                border-radius: 12px;
+            }
+        "#;
+        assert_eq!(compile_stylesheets(&[label_css], Theme::Darker).chat_card, None);
     }
 }

@@ -18,7 +18,7 @@ use crate::inline::{
 };
 use dc_markdown::highlight::{Token, highlight};
 use dc_state::Id;
-use gpui::{AnyElement, Font, ListAlignment, ListState, div, font, prelude::*, px};
+use gpui::{AnyElement, Font, ListAlignment, ListItemInit, ListState, div, font, prelude::*, px};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -28,6 +28,15 @@ pub(super) const PREVIEW_BYTES: usize = 50_001;
 
 /// `.codeView_BOOBu-`: `font-size: .875rem; line-height: 1rem`.
 pub(super) const LINE_HEIGHT: f32 = 16.;
+
+/// Minimum height of the expanded text-file viewport (`file_actions.rs`).
+pub(super) const VIEWER_MIN_HEIGHT: f32 = 122.;
+
+/// Inner padding on each side of the expanded text-file viewport (`file_actions.rs`).
+pub(super) const VIEWER_PADDING: f32 = 8.;
+
+/// Conservative monospace advance (14px code font plus word-wrap slack) for estimating wrapped line height.
+const ESTIMATED_CHAR_WIDTH: f32 = 9.;
 
 /// `sJ` of module 417964: format characters, line and paragraph separators, controls other than `\n` and `\t`,
 /// spaces other than U+0020, and six invisible fillers.
@@ -262,39 +271,117 @@ pub(super) fn spans(id: Id, language: Option<&str>, text: &str) -> Spans {
     made
 }
 
+/// Layout inputs for the expanded dialog's virtualized line list.
+#[derive(Clone, Copy)]
+pub(super) struct ViewerLayout {
+    pub(super) inner_width: f32,
+    pub(super) max_height: f32,
+    pub(super) wrap: bool,
+    pub(super) tail_chars: usize,
+}
+
+/// Estimated pixel height of a single logical line at `inner_width`, used for initial virtualized list hints
+/// and viewport height calculation before items are measured in `prepaint`.
+pub(super) fn estimated_line_height(
+    line: &str,
+    extra_chars: usize,
+    inner_width: f32,
+    wrap: bool,
+) -> f32 {
+    if !wrap {
+        return LINE_HEIGHT;
+    }
+    let chars_per_line = (inner_width / ESTIMATED_CHAR_WIDTH).floor().max(1.) as usize;
+    let chars = line.chars().count() + extra_chars;
+    chars.max(1).div_ceil(chars_per_line) as f32 * LINE_HEIGHT
+}
+
+/// Explicit height for the expanded viewer's virtualized `List` (`ListSizingBehavior::Auto`), clamped between
+/// [`VIEWER_MIN_HEIGHT`] and `layout.max_height`. Prefers measured item heights where available and stops once
+/// `max_height` is reached so large files stay O(1) per frame.
+pub(super) fn viewer_list_height(
+    state: &ListState,
+    text: &str,
+    ranges: &[(usize, usize)],
+    layout: ViewerLayout,
+) -> f32 {
+    let min_height = VIEWER_MIN_HEIGHT.min(layout.max_height);
+    let mut total = VIEWER_PADDING * 2.;
+    let count = ranges.len();
+    for (index, &(start, end)) in ranges.iter().enumerate() {
+        let height = state
+            .measured_size(index)
+            .map(|size| f32::from(size.height))
+            .unwrap_or_else(|| {
+                let extra = if index + 1 == count {
+                    layout.tail_chars
+                } else {
+                    0
+                };
+                estimated_line_height(&text[start..end], extra, layout.inner_width, layout.wrap)
+            });
+        total += height;
+        if total >= layout.max_height {
+            return layout.max_height;
+        }
+    }
+    total.clamp(min_height, layout.max_height)
+}
+
 /// The dialog's list of lines: drawn as they scroll into view, measured as drawn.
 pub(super) struct ViewerList {
     id: Id,
     lines: usize,
+    text_hash: u64,
+    tail_chars: usize,
     wrap: bool,
     language: String,
     pub(super) state: ListState,
 }
 
 impl Root {
-    /// The list of the dialog's lines, made again when the file, its wrapping or its language changes.
+    /// The list of the dialog's lines, made again when the file, its text, its wrapping or its language changes.
     pub(super) fn file_viewer_list(
         &self,
         id: Id,
-        lines: usize,
-        wrap: bool,
+        text: &str,
+        ranges: &[(usize, usize)],
         language: &str,
+        layout: ViewerLayout,
     ) -> ListState {
+        let hash = text_hash(text);
         let mut held = self.file_viewer.borrow_mut();
         if let Some(list) = held.as_ref()
             && list.id == id
-            && list.lines == lines
-            && list.wrap == wrap
+            && list.lines == ranges.len()
+            && list.text_hash == hash
+            && list.tail_chars == layout.tail_chars
+            && list.wrap == layout.wrap
             && list.language == language
         {
             return list.state.clone();
         }
-        let state = ListState::new(lines, ListAlignment::Top, px(400.))
-            .with_uniform_item_height(px(LINE_HEIGHT));
+        let state = ListState::new(0, ListAlignment::Top, px(400.));
+        let count = ranges.len();
+        state.reset_with_items(ranges.iter().enumerate().map(|(index, &(start, end))| {
+            let extra = if index + 1 == count {
+                layout.tail_chars
+            } else {
+                0
+            };
+            ListItemInit::Estimated(px(estimated_line_height(
+                &text[start..end],
+                extra,
+                layout.inner_width,
+                layout.wrap,
+            )))
+        }));
         *held = Some(ViewerList {
             id,
-            lines,
-            wrap,
+            lines: count,
+            text_hash: hash,
+            tail_chars: layout.tail_chars,
+            wrap: layout.wrap,
             language: language.to_owned(),
             state: state.clone(),
         });
@@ -435,5 +522,394 @@ mod tests {
     fn notice_reads_what_is_left() {
         assert_eq!(bytes_left_notice(0), None);
         assert!(bytes_left_notice(7_000).is_some_and(|notice| notice.starts_with("... (")));
+    }
+
+    #[test]
+    fn viewer_height_accounts_for_wrapping_padding_and_bounds() {
+        let short = "single line";
+        let short_ranges = [(0, short.len())];
+        let short_state = ListState::new(1, ListAlignment::Top, px(400.));
+        assert_eq!(
+            viewer_list_height(
+                &short_state,
+                short,
+                &short_ranges,
+                ViewerLayout {
+                    inner_width: 1006.,
+                    max_height: 560.,
+                    wrap: true,
+                    tail_chars: 0,
+                },
+            ),
+            VIEWER_MIN_HEIGHT
+        );
+
+        let wrapped_line = "x".repeat(250);
+        assert!(estimated_line_height(&wrapped_line, 0, 1006., true) >= LINE_HEIGHT * 3.);
+        assert_eq!(
+            estimated_line_height(&wrapped_line, 0, 1006., false),
+            LINE_HEIGHT
+        );
+
+        // 15 long wrapped lines exceed 560px even though 15 unwrapped lines are only 240px.
+        let many_wrapped = vec![wrapped_line; 15].join("\n");
+        let ranges: Vec<(usize, usize)> = lines(&many_wrapped)
+            .iter()
+            .scan(0usize, |at, line| {
+                let start = *at;
+                *at += line.len() + 1;
+                Some((start, start + line.len()))
+            })
+            .collect();
+        let state = ListState::new(ranges.len(), ListAlignment::Top, px(400.));
+        assert_eq!(
+            viewer_list_height(
+                &state,
+                &many_wrapped,
+                &ranges,
+                ViewerLayout {
+                    inner_width: 1006.,
+                    max_height: 560.,
+                    wrap: true,
+                    tail_chars: 0,
+                },
+            ),
+            560.
+        );
+        assert_eq!(
+            viewer_list_height(
+                &state,
+                &many_wrapped,
+                &ranges,
+                ViewerLayout {
+                    inner_width: 1006.,
+                    max_height: 560.,
+                    wrap: false,
+                    tail_chars: 0,
+                },
+            ),
+            15. * LINE_HEIGHT + VIEWER_PADDING * 2.
+        );
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod window_tests {
+    use super::{
+        FILE_VIEWER_BLOCK_OFFSET, Root, VIEWER_MIN_HEIGHT, VIEWER_PADDING, bytes_left_notice,
+    };
+    use crate::net::request_channel;
+    use dc_state::Attachment;
+    use gpui::{
+        Entity, Modifiers, ScrollDelta, ScrollEvent, ScrollSource, TestAppContext, TouchPhase,
+        VisualContext, VisualTestContext, point, px, size,
+    };
+    use serde_json::json;
+
+    fn run_on_big_stack(test: fn(&mut TestAppContext)) {
+        std::thread::Builder::new()
+            .stack_size(128 << 20)
+            .spawn(move || {
+                let mut app = TestAppContext::single();
+                test(&mut app);
+                app.run_until_parked();
+                app.update(|cx| cx.quit());
+                app.run_until_parked();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn setup_viewer(
+        cx: &mut TestAppContext,
+        attachment: Attachment,
+        text: String,
+        bytes_left: u64,
+    ) -> (Entity<Root>, &mut VisualTestContext) {
+        crate::ui::motion::reset_for_tests();
+        crate::ui::motion::set_window_active(true);
+        crate::ui::motion::freeze(Some(1000.));
+        crate::ui::motion::begin_frame(true);
+
+        let (requests, _rx) = request_channel();
+        let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+        let (root, cx) = cx.add_window_view(|_, cx| Root::new(requests, updates, cx));
+        let win = cx.window_handle();
+        cx.simulate_window_resize(win, size(px(1280.), px(720.)));
+
+        let key = crate::ui::files::text_key(&attachment);
+        root.update(cx, |root, cx| {
+            root.setting_choices
+                .insert("sync_reduced_motion", crate::ui::settings::Choice::On(false));
+            root.setting_choices
+                .insert("reduced_motion", crate::ui::settings::Choice::On(true));
+            root.stores.dispatch(
+                "READY",
+                &json!({
+                    "user": {"id": "1", "username": "viewer_test"},
+                    "guilds": [],
+                    "private_channels": []
+                }),
+            );
+            root.ready = true;
+            root.texts.insert(key.clone(), text);
+            if bytes_left > 0 {
+                root.text_bytes_left.insert(key, bytes_left);
+            }
+            root.file_expanded = Some(attachment);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        root.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        (root, cx)
+    }
+
+    fn synthetic_wrapped_log(line_count: usize, last_marker: &str) -> String {
+        (0..line_count)
+            .map(|i| {
+                if i + 1 == line_count {
+                    format!(
+                        "2026-01-01T00:02:{:02}.000000Z DEBUG {last_marker} synthetic::transport: final wrapped entry for https://example.invalid/api/v9/channels/100000000000000000/messages/{i:04} retrying after simulated timeout alpha beta gamma delta epsilon zeta eta theta iota kappa",
+                        i % 60
+                    )
+                } else {
+                    format!(
+                        "2026-01-01T00:00:{:02}.000000Z DEBUG synthetic::transport: request attempt {i:03} failed early for https://example.invalid/api/v9/channels/100000000000000000/messages/{i:04} retrying on fresh connection alpha beta gamma delta epsilon zeta eta theta iota kappa",
+                        i % 60
+                    )
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn expanded_wrapped_log_scrolls_to_last_line_with_footer_clearance() {
+        run_on_big_stack(|app| {
+            const ATTACHMENT_ID: u64 = 9001;
+            const LINE_COUNT: usize = 120;
+            const BYTES_LEFT: u64 = 683_000;
+            const LAST_MARKER: &str = "FINAL-SYNTHETIC-LOG-LINE-MARKER";
+
+            let attachment = Attachment {
+                id: ATTACHMENT_ID,
+                filename: "synthetic-worker.log".to_owned(),
+                content_type: Some("text/plain".to_owned()),
+                size: 733_000,
+                ..Attachment::default()
+            };
+            let text = synthetic_wrapped_log(LINE_COUNT, LAST_MARKER);
+            let (root, cx) = setup_viewer(app, attachment, text, BYTES_LEFT);
+
+            let state = root.read_with(cx, |root, _| {
+                root.file_viewer
+                    .borrow()
+                    .as_ref()
+                    .expect("file viewer list state initialized")
+                    .state
+                    .clone()
+            });
+            let first_key = (ATTACHMENT_ID, FILE_VIEWER_BLOCK_OFFSET);
+            let last_ix = LINE_COUNT - 1;
+            let last_key = (ATTACHMENT_ID, FILE_VIEWER_BLOCK_OFFSET + last_ix as u32);
+
+            // Virtualization: off-screen lines near the end stay unmeasured until scrolled to.
+            assert!(
+                state.measured_size(last_ix).is_none(),
+                "last line should remain unmeasured while scrolled to top"
+            );
+            assert!(
+                root.read_with(cx, |root, _| root.selection.borrow().drawn_bounds(last_key))
+                    .is_none(),
+                "last line should not be painted while scrolled to top"
+            );
+
+            // Confirm the synthetic log lines actually wrap at the modal width.
+            let first_lines = root
+                .read_with(cx, |root, _| root.selection.borrow().drawn_lines(first_key))
+                .expect("first line drawn");
+            assert!(
+                first_lines.len() >= 2,
+                "synthetic log line should wrap across multiple visual lines, got {first_lines:?}"
+            );
+
+            // Scroll down via wheel events until reaching the end of the file.
+            let list_bounds = state.viewport_bounds();
+            let center = list_bounds.center();
+            cx.simulate_mouse_move(center, None, Modifiers::none());
+            for _ in 0..40 {
+                let reached = root.read_with(cx, |root, _| {
+                    state.is_scrolled_to_end() == Some(true)
+                        && root.selection.borrow().drawn_bounds(last_key).is_some()
+                });
+                if reached {
+                    break;
+                }
+                cx.simulate_event(ScrollEvent {
+                    position: center,
+                    delta: ScrollDelta::Pixels(point(px(0.), px(-400.))),
+                    modifiers: Modifiers::none(),
+                    touch_phase: TouchPhase::Moved,
+                    source: ScrollSource::Pointer,
+                });
+                cx.run_until_parked();
+            }
+
+            // Scrolling further past the bottom and redrawing must stay pinned at the end.
+            cx.simulate_event(ScrollEvent {
+                position: center,
+                delta: ScrollDelta::Pixels(point(px(0.), px(-400.))),
+                modifiers: Modifiers::none(),
+                touch_phase: TouchPhase::Moved,
+                source: ScrollSource::Pointer,
+            });
+            cx.run_until_parked();
+            root.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+
+            assert_eq!(
+                state.is_scrolled_to_end(),
+                Some(true),
+                "wrapped log viewer should reach the end of the file"
+            );
+            let last_bounds = root
+                .read_with(cx, |root, _| root.selection.borrow().drawn_bounds(last_key))
+                .expect("last line must be rendered when scrolled to bottom");
+            let last_lines = root
+                .read_with(cx, |root, _| root.selection.borrow().drawn_lines(last_key))
+                .expect("last line fragments recorded");
+            let normalized: String = last_lines
+                .join(" ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let expected_notice = bytes_left_notice(BYTES_LEFT).expect("bytes-left notice");
+            assert!(
+                normalized.contains(LAST_MARKER),
+                "last rendered line should contain final marker, got: {normalized}"
+            );
+            assert!(
+                normalized.contains(&expected_notice),
+                "last rendered line should include bytes-left notice ({expected_notice}), got: {normalized}"
+            );
+
+            let list_bounds = state.viewport_bounds();
+            let footer = cx
+                .debug_bounds("file-expanded-footer")
+                .expect("expanded file modal footer should be drawn");
+            assert!(
+                footer.top() >= list_bounds.bottom() - px(0.5),
+                "footer must sit below the scrollable text viewport: list={list_bounds:?}, footer={footer:?}"
+            );
+            assert!(
+                last_bounds.top() >= list_bounds.top(),
+                "last line must start inside the viewport: list={list_bounds:?}, last={last_bounds:?}"
+            );
+            assert!(
+                last_bounds.bottom() <= list_bounds.bottom() - px(VIEWER_PADDING - 0.5),
+                "last line must clear list bottom padding: list={list_bounds:?}, last={last_bounds:?}"
+            );
+            assert!(
+                last_bounds.bottom() <= footer.top() - px(VIEWER_PADDING - 0.5),
+                "last line must stay cleanly above the footer: footer={footer:?}, last={last_bounds:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn expanded_short_files_keep_minimum_height_and_medium_wrapped_files_scroll_to_end() {
+        run_on_big_stack(|app| {
+            let short = Attachment {
+                id: 9002,
+                filename: "short.txt".to_owned(),
+                content_type: Some("text/plain".to_owned()),
+                size: 24,
+                ..Attachment::default()
+            };
+            let (root, cx) = setup_viewer(app, short, "synthetic single line".to_owned(), 0);
+            let short_height = root.read_with(cx, |root, _| {
+                f32::from(
+                    root.file_viewer
+                        .borrow()
+                        .as_ref()
+                        .expect("short viewer state")
+                        .state
+                        .viewport_bounds()
+                        .size
+                        .height,
+                )
+            });
+            assert!(
+                (short_height - VIEWER_MIN_HEIGHT).abs() < 1.0,
+                "single-line file should keep minimum viewport height {VIEWER_MIN_HEIGHT}, got {short_height}"
+            );
+
+            // 15 wrapped lines (~720px wrapped vs 240px unwrapped) must use the full max viewport height
+            // and scroll cleanly to the last line above the footer.
+            const MEDIUM_ID: u64 = 9003;
+            const MEDIUM_LINES: usize = 15;
+            const MARKER: &str = "MEDIUM-WRAPPED-END-MARKER";
+            let medium = Attachment {
+                id: MEDIUM_ID,
+                filename: "medium.log".to_owned(),
+                content_type: Some("text/plain".to_owned()),
+                size: 4_000,
+                ..Attachment::default()
+            };
+            let key = crate::ui::files::text_key(&medium);
+            let text = synthetic_wrapped_log(MEDIUM_LINES, MARKER);
+            root.update(cx, |root, cx| {
+                root.texts.insert(key, text);
+                root.file_expanded = Some(medium);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            root.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+
+            let state = root.read_with(cx, |root, _| {
+                root.file_viewer
+                    .borrow()
+                    .as_ref()
+                    .expect("medium viewer state")
+                    .state
+                    .clone()
+            });
+            let list_bounds = state.viewport_bounds();
+            assert!(
+                f32::from(list_bounds.size.height) >= 559.,
+                "15 wrapped lines should expand to max viewport height, got {list_bounds:?}"
+            );
+
+            let last_key = (
+                MEDIUM_ID,
+                FILE_VIEWER_BLOCK_OFFSET + (MEDIUM_LINES - 1) as u32,
+            );
+            let center = list_bounds.center();
+            cx.simulate_mouse_move(center, None, Modifiers::none());
+            for _ in 0..10 {
+                cx.simulate_event(ScrollEvent {
+                    position: center,
+                    delta: ScrollDelta::Pixels(point(px(0.), px(-400.))),
+                    modifiers: Modifiers::none(),
+                    touch_phase: TouchPhase::Moved,
+                    source: ScrollSource::Pointer,
+                });
+                cx.run_until_parked();
+            }
+
+            let last_bounds = root
+                .read_with(cx, |root, _| root.selection.borrow().drawn_bounds(last_key))
+                .expect("last line of medium wrapped file must be visible at bottom");
+            let footer = cx
+                .debug_bounds("file-expanded-footer")
+                .expect("footer drawn");
+            assert!(
+                last_bounds.bottom() <= footer.top() - px(VIEWER_PADDING - 0.5),
+                "last line must clear footer: footer={footer:?}, last={last_bounds:?}"
+            );
+        });
     }
 }

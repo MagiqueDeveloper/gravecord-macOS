@@ -433,20 +433,21 @@ impl Root {
         language: &str,
         wrap: bool,
         markdown: bool,
+        dialog_width: f32,
     ) -> AnyElement {
         let key = super::files::text_key(attachment);
         let text = self.texts.get(&key).cloned().unwrap_or_default();
         let notice = super::file_text::bytes_left_notice(
             self.text_bytes_left.get(&key).copied().unwrap_or(0),
         );
-        let max_height = px((self.viewport.1 - 150.).clamp(160., 560.));
+        let max_height = (self.viewport.1 - 150.).clamp(160., 560.);
         if markdown {
             return div()
                 .id("file-expanded-text")
-                .max_h(max_height)
-                .min_h(px(122.))
+                .max_h(px(max_height))
+                .min_h(px(super::file_text::VIEWER_MIN_HEIGHT))
                 .overflow_y_scroll()
-                .p(px(8.))
+                .p(px(super::file_text::VIEWER_PADDING))
                 .child(self.markdown_preview(attachment, &text, notice))
                 .into_any_element();
         }
@@ -462,17 +463,31 @@ impl Root {
                 })
                 .collect(),
         );
+        // Inner line width: dialog minus 2px border and 8px padding on each side.
+        let inner_width = (dialog_width - 2. - super::file_text::VIEWER_PADDING * 2.).max(1.);
+        let tail_chars = notice.as_deref().map_or(0, |tail| tail.chars().count());
+        let layout = super::file_text::ViewerLayout {
+            inner_width,
+            max_height,
+            wrap,
+            tail_chars,
+        };
         let state = self.file_viewer_list(
             attachment.id,
-            ranges.len(),
-            wrap,
+            &text,
+            &ranges,
             language.unwrap_or_default(),
+            layout,
         );
+        let list_height = super::file_text::viewer_list_height(&state, &text, &ranges, layout);
         let style = super::file_text::LineStyle::new(language, wrap);
         let selection = self.selection.clone();
         let id = attachment.id;
         let text = Rc::new(text);
         let count = ranges.len();
+        // Keep default `ListSizingBehavior::Auto` with an explicit height: `ListSizingBehavior::Infer`
+        // lays out items with `AvailableSpace::MaxContent` on every frame, measuring wrapped lines as
+        // single unwrapped rows and pulling `scroll_anchor` back away from the bottom.
         gpui::list(state, move |index, _, _| {
             let (start, end) = ranges[index];
             let tail = if index + 1 == count {
@@ -488,11 +503,9 @@ impl Root {
                 selection.clone(),
             )
         })
-        .with_sizing_behavior(gpui::ListSizingBehavior::Infer)
         .w_full()
-        .max_h(max_height)
-        .min_h(px(122.))
-        .p(px(8.))
+        .h(px(list_height))
+        .p(px(super::file_text::VIEWER_PADDING))
         .into_any_element()
     }
 
@@ -510,6 +523,7 @@ impl Root {
         let for_language = attachment.clone();
         let for_more = attachment.clone();
         let pose = crate::ui::motion::modal_pose("file-expanded");
+        let dialog_width = (self.viewport.0 - 48.).clamp(320., 1024.);
         Some(
             deferred(
                 div()
@@ -530,7 +544,7 @@ impl Root {
                             .posed(pose)
                             .id("file-expanded")
                             .occlude()
-                            .w(px((self.viewport.0 - 48.).clamp(320., 1024.)))
+                            .w(px(dialog_width))
                             .rounded(px(8.))
                             .border_1()
                             .border_color(color("--border-subtle"))
@@ -542,9 +556,11 @@ impl Root {
                                 &resolved_lang,
                                 wrap,
                                 markdown,
+                                dialog_width,
                             ))
                             .child(
                                 div()
+                                    .debug_selector(|| "file-expanded-footer".to_owned())
                                     .h(px(67.))
                                     .px(px(16.))
                                     .border_t_1()

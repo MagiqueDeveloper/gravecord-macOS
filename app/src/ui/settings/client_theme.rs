@@ -446,7 +446,9 @@ pub(in crate::ui) fn header_bar_background() -> Rgba {
             header_bar_opacity(custom_mix_amount().unwrap_or(1.)),
             is_light(swatch),
         ),
-        None => crate::ui::theme_header_bar_bg().unwrap_or_else(|| color("--background-base-lower")),
+        None => crate::ui::theme_header_bar_bg()
+            .or_else(|| crate::ui::theme_chat_card().and_then(|_| crate::ui::theme_chat_bg()))
+            .unwrap_or_else(|| color("--background-base-lower")),
     }
 }
 

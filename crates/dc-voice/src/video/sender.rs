@@ -170,6 +170,8 @@ pub(crate) struct VideoSender {
     /// When the next picture is taken.
     gate: Gate,
     next_keyframe: Instant,
+    last_fir: Option<(u32, u8)>,
+    recovery_asked: Option<Instant>,
     /// The server's `keyframe_interval` (voice op 4 or 14), in milliseconds; 0 leaves keyframes to the encoder and the
     /// viewers' requests.
     keyframe_every: Option<Duration>,
@@ -247,6 +249,7 @@ pub(crate) struct VideoSender {
 pub(crate) struct KeyframeTally {
     /// PLIs received, and NACKed packets no longer in the history (each such request asks for a keyframe).
     pub plis: u64,
+    pub firs: u64,
     pub rtx_not_in_history: u64,
     /// Requests that asked the encoder for a keyframe; held back because one was still leaving or had just left; held
     /// back by the 300 ms rate limit.
@@ -262,6 +265,7 @@ impl KeyframeTally {
     pub fn since(&self, earlier: &Self) -> Self {
         Self {
             plis: self.plis.saturating_sub(earlier.plis),
+            firs: self.firs.saturating_sub(earlier.firs),
             rtx_not_in_history: self
                 .rtx_not_in_history
                 .saturating_sub(earlier.rtx_not_in_history),
@@ -355,6 +359,8 @@ impl VideoSender {
             fps: 30,
             gate: Gate::Intervals(GATE_INTERVALS),
             next_keyframe: now,
+            last_fir: None,
+            recovery_asked: None,
             keyframe_every: None,
             last_keyframe: None,
             keyframe_queued: None,
@@ -488,7 +494,13 @@ impl VideoSender {
     /// Updates resolution/FPS rate bounds for an in-place source reconfigure without resetting the learned bandwidth
     /// estimate, drops stale packets from the previous encoder session, triggers an allocation probe when `maximum`
     /// grows, and returns the payload bitrate the replacement encoder should open at.
-    pub fn reconfigure_limits(&mut self, minimum: u32, maximum: u32, fps: u32, now: Instant) -> u32 {
+    pub fn reconfigure_limits(
+        &mut self,
+        minimum: u32,
+        maximum: u32,
+        fps: u32,
+        now: Instant,
+    ) -> u32 {
         let minimum = minimum.min(maximum);
         self.minimum = minimum;
         self.maximum = maximum;
@@ -498,9 +510,7 @@ impl VideoSender {
         self.clear();
         self.capture_offset = None;
         if self.started.is_some() {
-            let allocated = self
-                .probes
-                .on_max_total_allocated(f64::from(maximum), now);
+            let allocated = self.probes.on_max_total_allocated(f64::from(maximum), now);
             self.add_probes(&allocated, now);
         }
         self.reported_network = None;
@@ -657,6 +667,23 @@ impl VideoSender {
             (Some(every), Some(last)) => now.saturating_duration_since(last) >= every,
             _ => false,
         }
+    }
+
+    /// A lost first picture can leave an entire Go Live session waiting if the
+    /// relay never forwards PLI. Bound the gap without requesting on each tick.
+    pub fn recovery_keyframe_due(&mut self, now: Instant) -> bool {
+        const GAP: Duration = Duration::from_secs(5);
+        if self.keyframe_every.is_some()
+            || self.keyframe_queued.is_some()
+            || self.since_keyframe(now).is_none_or(|age| age < GAP)
+            || self
+                .recovery_asked
+                .is_some_and(|at| now.saturating_duration_since(at) < GAP)
+        {
+            return false;
+        }
+        self.recovery_asked = Some(now);
+        true
     }
 
     pub fn video_ssrc(&self) -> u32 {
@@ -1094,7 +1121,12 @@ impl VideoSender {
         let missing = self.history.request(&feedback.nacks, now);
         self.keyframes.plis += u64::from(feedback.keyframe);
         self.keyframes.rtx_not_in_history += u64::from(missing);
-        if !(feedback.keyframe || missing) {
+        self.keyframes.firs += u64::from(feedback.fir.is_some());
+        let new_fir = feedback.fir.is_some() && feedback.fir != self.last_fir;
+        if new_fir {
+            self.last_fir = feedback.fir;
+        }
+        if !(feedback.keyframe || missing || new_fir) {
             return false;
         }
         // A keyframe still leaving, or one that left too recently for the viewer to have seen it, already answers. On a
@@ -1410,6 +1442,40 @@ mod tests {
         // with the next burst, within one burst interval and one packet (16 ms at 75 kB/s).
         assert!(took <= Duration::from_millis(60), "{took:?}");
         assert!(!sender.idle());
+    }
+
+    #[test]
+    fn fir_repeats_are_ignored_and_sequence_wrap_is_a_new_request() {
+        let mut sender = VideoSender::new(10, 11, 500_000, CALL_START_BITRATE, 9_000_000);
+        let start = Instant::now();
+        let mut fir = Feedback {
+            fir: Some((9, 255)),
+            ..Feedback::default()
+        };
+        assert!(sender.feedback_resolved(&fir, &[], start));
+        assert!(!sender.feedback_resolved(&fir, &[], start + Duration::from_secs(2)));
+        fir.fir = Some((9, 0));
+        assert!(sender.feedback_resolved(&fir, &[], start + Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn stream_recovery_bounds_keyframe_gaps_without_duplicate_requests() {
+        let mut sender = VideoSender::new(10, 11, 500_000, CALL_START_BITRATE, 9_000_000);
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        assert!(!sender.recovery_keyframe_due(at(0)));
+        sender.last_keyframe = Some(start);
+        assert!(!sender.recovery_keyframe_due(at(4)));
+        sender.keyframe_queued = Some(10);
+        assert!(!sender.recovery_keyframe_due(at(5)));
+        sender.keyframe_queued = None;
+        assert!(sender.recovery_keyframe_due(at(6)));
+        assert!(!sender.recovery_keyframe_due(at(7)));
+        sender.last_keyframe = Some(at(8));
+        assert!(!sender.recovery_keyframe_due(at(12)));
+        assert!(sender.recovery_keyframe_due(at(13)));
+        sender.set_keyframe_interval(30_000);
+        assert!(!sender.recovery_keyframe_due(at(20)));
     }
 
     /// A viewer asks again and again while a large keyframe drains at a low rate; the sender answers once.

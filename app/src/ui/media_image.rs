@@ -545,6 +545,28 @@ impl Root {
         )
     }
 
+    /// Whether a media tile's picture is ready to paint on screen, matching Discord's `Image`
+    /// (`module 251843` / `774702`): `.imageWrapperBackground_W6wEGA` (`b.LF`) is only applied
+    /// while `readyState !== READY`, so loaded transparent PNGs and static/animated GIFs never
+    /// get an opaque backing behind them.
+    pub(super) fn media_tile_ready(
+        &self,
+        picture: Option<&Image>,
+        key: &str,
+        uses_gif_tile: bool,
+    ) -> bool {
+        let Some(picture) = picture else {
+            return false;
+        };
+        if uses_gif_tile && super::gif_tiles::animated(picture.bytes()) {
+            self.gif_tiles
+                .borrow()
+                .has_frame(&format!("media-{key}"))
+        } else {
+            true
+        }
+    }
+
     /// The picture of an attachment `size` points large in a box with `radius` corners; `cover` crops it to the box
     /// (the mosaic). The box must be positioned (an animation fills it absolutely).
     pub(super) fn media_image(
@@ -918,11 +940,6 @@ impl Root {
         let (url, media_key) = (attachment.url.clone(), key.clone());
         let (w, h) = size;
         let id_prefix = if mosaic_cell { "mosaic" } else { "attachment" };
-        let base_bg = if hidden {
-            color("--spoiler-hidden-background")
-        } else {
-            color("--background-base-low")
-        };
 
         let animated_gif = !hidden
             && attachment.is_image()
@@ -947,15 +964,23 @@ impl Root {
         });
         let failed = image.is_none() && attachment.is_image() && self.image_has_failed(&key);
         let radius = super::theme_radii().sm_or(8.);
+        let rendered_media = image.as_ref().map(|image| {
+            self.media_image_frozen(image.clone(), &key, (w, h), radius, (mosaic_cell, hidden), cx)
+        });
+        let tile_bg = if hidden {
+            Some(color("--spoiler-hidden-background"))
+        } else if attachment.is_video() || !self.media_tile_ready(image.as_deref(), &key, true) {
+            Some(color("--background-base-low"))
+        } else {
+            None
+        };
         let inner_media = div()
             .relative()
             .size_full()
             .rounded(px(radius))
             .overflow_hidden()
             .when(cfg!(target_os = "macos") && hidden, |this| this.invisible())
-            .children(image.map(|image| {
-                self.media_image_frozen(image, &key, (w, h), radius, (mosaic_cell, hidden), cx)
-            }))
+            .children(rendered_media)
             .when(failed && !hidden, |this| this.child(self.image_failed(cx)))
             .when(!hidden && attachment.is_clip(), |this| {
                 this.child(self.clip_embed_overlay_header(attachment, cx))
@@ -1012,7 +1037,7 @@ impl Root {
             .rounded(px(radius))
             .overflow_hidden()
             .when(!hidden, |this| this.cursor_pointer())
-            .bg(base_bg)
+            .when_some(tile_bg, |this, bg| this.bg(bg))
             .child(inner_media)
             .when(!hidden, |this| {
                 let open_key = key.clone();
@@ -2164,5 +2189,488 @@ mod tests {
         let mut untitled = att;
         untitled.title = Some("   ".into());
         assert_eq!(clip_display_title(&untitled), dc_intl::t("Cyxddp"));
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod tile_backing_tests {
+    use super::*;
+    use gpui::{Bounds, ImageFormat, TestAppContext, VisualContext, size};
+    use image::ImageEncoder as _;
+    use serde_json::json;
+
+    fn run_on_big_stack(body: impl FnOnce(&mut TestAppContext) + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(128 << 20)
+            .spawn(move || {
+                let mut app = TestAppContext::single();
+                body(&mut app);
+                app.update(|cx| cx.quit());
+                app.run_until_parked();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn transparent_png(width: u32, height: u32) -> Arc<Image> {
+        let mut rgba = image::RgbaImage::from_pixel(width, height, image::Rgba([0, 0, 0, 0]));
+        for y in 0..(height / 4).max(1) {
+            for x in 0..width {
+                rgba.put_pixel(x, y, image::Rgba([255, 255, 255, 255]));
+            }
+        }
+        let mut bytes = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut bytes)
+            .write_image(&rgba, width, height, image::ExtendedColorType::Rgba8)
+            .expect("encode png");
+        Arc::new(Image::from_bytes(ImageFormat::Png, bytes))
+    }
+
+    fn transparent_gif(width: u32, height: u32, frames: usize) -> Arc<Image> {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut bytes);
+            if frames > 1 {
+                encoder
+                    .set_repeat(image::codecs::gif::Repeat::Infinite)
+                    .expect("gif repeat");
+            }
+            for frame_idx in 0..frames {
+                let mut rgba =
+                    image::RgbaImage::from_pixel(width, height, image::Rgba([0, 0, 0, 0]));
+                let shade = if frame_idx % 2 == 0 { 255 } else { 200 };
+                for y in 0..(height / 4).max(1) {
+                    for x in 0..width {
+                        rgba.put_pixel(x, y, image::Rgba([shade, shade, shade, 255]));
+                    }
+                }
+                let frame = image::Frame::from_parts(
+                    rgba,
+                    0,
+                    0,
+                    image::Delay::from_numer_denom_ms(100, 1),
+                );
+                encoder.encode_frame(frame).expect("encode gif frame");
+            }
+        }
+        Arc::new(Image::from_bytes(ImageFormat::Gif, bytes))
+    }
+
+    fn open_channel_with_messages(
+        app: &mut TestAppContext,
+        messages: Vec<serde_json::Value>,
+    ) -> (gpui::Entity<Root>, &mut gpui::VisualTestContext) {
+        let (requests, _queue) = crate::net::request_channel();
+        let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+        let (root, cx) = app.add_window_view(|_, cx| Root::new(requests, updates, cx));
+        root.update(cx, |root, cx| {
+            root.stores.dispatch(
+                "READY",
+                &json!({
+                    "user": {"id": "1", "username": "me", "global_name": "Me"},
+                    "guilds": [{
+                        "id": "10",
+                        "name": "Guild",
+                        "channels": [
+                            {"id": "20", "type": 0, "name": "general", "position": 0}
+                        ]
+                    }]
+                }),
+            );
+            root.ready = true;
+            root.guild = Some(10);
+            root.channel = Some(20);
+            let page = serde_json::Value::Array(messages.into_iter().rev().collect());
+            root.stores.load_messages(20, &page);
+            root.rebuild_rows();
+            cx.notify();
+        });
+        let win = cx.window_handle();
+        cx.simulate_window_resize(win, size(px(1280.), px(720.)));
+        root.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        (root, cx)
+    }
+
+    fn settle_frames(root: &gpui::Entity<Root>, cx: &mut gpui::VisualTestContext) {
+        for _ in 0..4 {
+            root.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+        }
+    }
+
+    fn near_rgba(a: gpui::Rgba, b: gpui::Rgba) -> bool {
+        [(a.r, b.r), (a.g, b.g), (a.b, b.b), (a.a, b.a)]
+            .iter()
+            .all(|(lhs, rhs)| (lhs - rhs).abs() < 2. / 255.)
+    }
+
+    fn solid_quad_at(
+        quads: &[gpui::Quad],
+        scale: f32,
+        bounds: Bounds<Pixels>,
+        expected: gpui::Rgba,
+    ) -> bool {
+        let target = [
+            f32::from(bounds.origin.x),
+            f32::from(bounds.origin.y),
+            f32::from(bounds.size.width),
+            f32::from(bounds.size.height),
+        ];
+        quads.iter().any(|quad| {
+            let b = quad.bounds;
+            let matches_bounds = (b.origin.x.as_f32() / scale - target[0]).abs() < 1.5
+                && (b.origin.y.as_f32() / scale - target[1]).abs() < 1.5
+                && (b.size.width.as_f32() / scale - target[2]).abs() < 1.5
+                && (b.size.height.as_f32() / scale - target[3]).abs() < 1.5;
+            matches_bounds
+                && !quad.background.is_transparent()
+                && quad
+                    .background
+                    .as_solid()
+                    .is_some_and(|solid| near_rgba(gpui::Rgba::from(solid), expected))
+        })
+    }
+
+    fn anchor_bounds(
+        root: &gpui::Entity<Root>,
+        key: &str,
+        cx: &mut gpui::VisualTestContext,
+    ) -> Bounds<Pixels> {
+        let anchor_key = super::super::lightbox::source_key(key);
+        root.read_with(cx, |root, _| {
+            *root
+                .tip_anchors
+                .borrow()
+                .get(anchor_key.as_str())
+                .unwrap_or_else(|| panic!("missing anchor for {key}"))
+        })
+    }
+
+    #[test]
+    fn embed_picture_drops_opaque_backing_when_loaded_and_keeps_placeholder_and_spoiler() {
+        run_on_big_stack(|app| {
+            let embed_key = super::super::embed::image_key(101, 0, "image");
+            let spoiler_key = super::super::embed::image_key(102, 0, "image");
+            let messages = vec![
+                json!({
+                    "id": "101",
+                    "channel_id": "20",
+                    "type": 0,
+                    "content": "https://cdn.discordapp.com/attachments/1/2/caption.gif",
+                    "timestamp": "2026-12-16T12:02:00+00:00",
+                    "author": {"id": "2", "username": "alice"},
+                    "embeds": [{
+                        "type": "image",
+                        "url": "https://cdn.discordapp.com/attachments/1/2/caption.gif",
+                        "thumbnail": {
+                            "url": "https://cdn.discordapp.com/attachments/1/2/caption.gif",
+                            "proxy_url": "https://media.discordapp.net/attachments/1/2/caption.gif",
+                            "width": 468,
+                            "height": 735
+                        }
+                    }]
+                }),
+                json!({
+                    "id": "102",
+                    "channel_id": "20",
+                    "type": 0,
+                    "content": "||https://cdn.discordapp.com/attachments/1/3/secret.png||",
+                    "timestamp": "2026-12-16T12:03:00+00:00",
+                    "author": {"id": "2", "username": "alice"},
+                    "embeds": [{
+                        "type": "image",
+                        "url": "https://cdn.discordapp.com/attachments/1/3/secret.png",
+                        "thumbnail": {
+                            "url": "https://cdn.discordapp.com/attachments/1/3/secret.png",
+                            "proxy_url": "https://media.discordapp.net/attachments/1/3/secret.png",
+                            "width": 200,
+                            "height": 150
+                        }
+                    }]
+                }),
+            ];
+            let (root, cx) = open_channel_with_messages(app, messages);
+            let placeholder_bg = color("--background-base-low");
+            let spoiler_bg = color("--spoiler-hidden-background");
+
+            // 1. Unloaded embed image preserves its 191x300 box and placeholder backing.
+            let bounds = anchor_bounds(&root, &embed_key, cx);
+            assert!((f32::from(bounds.size.width) - 191.).abs() < 1.5);
+            assert!((f32::from(bounds.size.height) - 300.).abs() < 1.5);
+            let (quads, scale) =
+                cx.update(|window, _| (window.painted_quads(), window.scale_factor()));
+            assert!(
+                solid_quad_at(&quads, scale, bounds, placeholder_bg),
+                "unloaded embed should paint placeholder backing"
+            );
+
+            // 2. Loaded transparent PNG drops the opaque backing and keeps exact bounds.
+            root.update(cx, |root, cx| {
+                root.images
+                    .insert(embed_key.clone(), transparent_png(191, 300));
+                root.images
+                    .insert(spoiler_key.clone(), transparent_png(200, 150));
+                cx.notify();
+            });
+            settle_frames(&root, cx);
+            let bounds = anchor_bounds(&root, &embed_key, cx);
+            assert!((f32::from(bounds.size.width) - 191.).abs() < 1.5);
+            assert!((f32::from(bounds.size.height) - 300.).abs() < 1.5);
+            let (quads, scale) =
+                cx.update(|window, _| (window.painted_quads(), window.scale_factor()));
+            assert!(
+                !solid_quad_at(&quads, scale, bounds, placeholder_bg),
+                "loaded transparent PNG embed must not paint opaque backing"
+            );
+            // Hidden spoiler inline embed keeps its spoiler backing quad (200x150).
+            assert!(
+                quads.iter().any(|q| {
+                    let b = q.bounds;
+                    (b.size.width.as_f32() / scale - 200.).abs() < 1.5
+                        && (b.size.height.as_f32() / scale - 150.).abs() < 1.5
+                        && q.background
+                            .as_solid()
+                            .is_some_and(|solid| near_rgba(gpui::Rgba::from(solid), spoiler_bg))
+                }),
+                "hidden spoiler inline embed must preserve spoiler backing"
+            );
+
+            // 3. Loaded static single-frame transparent GIF drops opaque backing once decoded.
+            let tile_key = format!("media-{embed_key}");
+            root.update(cx, |root, cx| {
+                root.images
+                    .insert(embed_key.clone(), transparent_gif(64, 100, 1));
+                cx.notify();
+            });
+            settle_frames(&root, cx);
+            root.read_with(cx, |root, _| {
+                assert!(
+                    root.gif_tiles.borrow().has_frame(&tile_key),
+                    "static GIF poster should decode"
+                );
+            });
+            let (quads, scale) =
+                cx.update(|window, _| (window.painted_quads(), window.scale_factor()));
+            assert!(
+                !solid_quad_at(&quads, scale, bounds, placeholder_bg),
+                "loaded static transparent GIF embed must not paint opaque backing"
+            );
+
+            // 4. Loaded animated multi-frame transparent GIF also drops opaque backing once decoded.
+            root.update(cx, |root, cx| {
+                root.images
+                    .insert(embed_key.clone(), transparent_gif(64, 100, 2));
+                cx.notify();
+            });
+            settle_frames(&root, cx);
+            root.read_with(cx, |root, _| {
+                assert!(
+                    root.gif_tiles.borrow().has_frame(&tile_key),
+                    "animated GIF poster should decode"
+                );
+            });
+            let (quads, scale) =
+                cx.update(|window, _| (window.painted_quads(), window.scale_factor()));
+            assert!(
+                !solid_quad_at(&quads, scale, bounds, placeholder_bg),
+                "loaded animated transparent GIF embed must not paint opaque backing"
+            );
+        });
+    }
+
+    #[test]
+    fn attachment_and_mosaic_tiles_drop_backing_for_loaded_images_and_preserve_video_and_spoiler() {
+        run_on_big_stack(|app| {
+            let messages = vec![
+                json!({
+                    "id": "201",
+                    "channel_id": "20",
+                    "type": 0,
+                    "content": "",
+                    "timestamp": "2026-12-16T12:04:00+00:00",
+                    "author": {"id": "2", "username": "alice"},
+                    "attachments": [{
+                        "id": "2001",
+                        "filename": "alpha.png",
+                        "size": 1000,
+                        "url": "https://cdn.discordapp.com/attachments/20/2001/alpha.png",
+                        "proxy_url": "https://media.discordapp.net/attachments/20/2001/alpha.png",
+                        "content_type": "image/png",
+                        "width": 200,
+                        "height": 150
+                    }]
+                }),
+                json!({
+                    "id": "202",
+                    "channel_id": "20",
+                    "type": 0,
+                    "content": "",
+                    "timestamp": "2026-12-16T12:05:00+00:00",
+                    "author": {"id": "2", "username": "alice"},
+                    "attachments": [
+                        {
+                            "id": "3001",
+                            "filename": "mosaic.png",
+                            "size": 1000,
+                            "url": "https://cdn.discordapp.com/attachments/20/3001/mosaic.png",
+                            "proxy_url": "https://media.discordapp.net/attachments/20/3001/mosaic.png",
+                            "content_type": "image/png",
+                            "width": 240,
+                            "height": 240
+                        },
+                        {
+                            "id": "3002",
+                            "filename": "mosaic.gif",
+                            "size": 1000,
+                            "url": "https://cdn.discordapp.com/attachments/20/3002/mosaic.gif",
+                            "proxy_url": "https://media.discordapp.net/attachments/20/3002/mosaic.gif",
+                            "content_type": "image/gif",
+                            "width": 240,
+                            "height": 240
+                        },
+                        {
+                            "id": "3003",
+                            "filename": "clip.mp4",
+                            "size": 1000,
+                            "url": "https://cdn.discordapp.com/attachments/20/3003/clip.mp4",
+                            "proxy_url": "https://media.discordapp.net/attachments/20/3003/clip.mp4",
+                            "content_type": "video/mp4",
+                            "width": 240,
+                            "height": 240
+                        }
+                    ]
+                }),
+                json!({
+                    "id": "203",
+                    "channel_id": "20",
+                    "type": 0,
+                    "content": "",
+                    "timestamp": "2026-12-16T12:06:00+00:00",
+                    "author": {"id": "2", "username": "alice"},
+                    "attachments": [{
+                        "id": "4001",
+                        "filename": "SPOILER_alpha.png",
+                        "size": 1000,
+                        "url": "https://cdn.discordapp.com/attachments/20/4001/SPOILER_alpha.png",
+                        "proxy_url": "https://media.discordapp.net/attachments/20/4001/SPOILER_alpha.png",
+                        "content_type": "image/png",
+                        "width": 180,
+                        "height": 120,
+                        "flags": ATTACHMENT_FLAG_SPOILER
+                    }]
+                }),
+            ];
+            let (root, cx) = open_channel_with_messages(app, messages);
+            let placeholder_bg = color("--background-base-low");
+            let spoiler_bg = color("--spoiler-hidden-background");
+
+            // 1. Unloaded single image attachment keeps placeholder backing at 200x150.
+            let single_bounds = anchor_bounds(&root, "attachment:2001", cx);
+            assert!((f32::from(single_bounds.size.width) - 200.).abs() < 1.5);
+            assert!((f32::from(single_bounds.size.height) - 150.).abs() < 1.5);
+            let (quads, scale) =
+                cx.update(|window, _| (window.painted_quads(), window.scale_factor()));
+            assert!(
+                solid_quad_at(&quads, scale, single_bounds, placeholder_bg),
+                "unloaded attachment should paint placeholder backing"
+            );
+
+            // 2. Load images across single attachment, mosaic (PNG + GIF + video poster), and spoiler.
+            root.update(cx, |root, cx| {
+                root.images
+                    .insert("attachment:2001".into(), transparent_png(200, 150));
+                root.images
+                    .insert("attachment:3001".into(), transparent_png(120, 120));
+                root.images
+                    .insert("attachment:3002".into(), transparent_gif(64, 64, 1));
+                root.images
+                    .insert("attachment:3003".into(), transparent_png(120, 120));
+                root.images
+                    .insert("attachment:4001".into(), transparent_png(180, 120));
+                cx.notify();
+            });
+            settle_frames(&root, cx);
+
+            let single_bounds = anchor_bounds(&root, "attachment:2001", cx);
+            let mosaic_png = anchor_bounds(&root, "attachment:3001", cx);
+            let mosaic_gif = anchor_bounds(&root, "attachment:3002", cx);
+            let mosaic_video = anchor_bounds(&root, "attachment:3003", cx);
+            root.read_with(cx, |root, _| {
+                assert!(
+                    root.gif_tiles.borrow().has_frame("media-attachment:3002"),
+                    "mosaic GIF poster should decode"
+                );
+            });
+            let (quads, scale) =
+                cx.update(|window, _| (window.painted_quads(), window.scale_factor()));
+            assert!(
+                !solid_quad_at(&quads, scale, single_bounds, placeholder_bg),
+                "loaded single transparent PNG attachment must not paint opaque backing"
+            );
+            assert!(
+                !solid_quad_at(&quads, scale, mosaic_png, placeholder_bg),
+                "loaded mosaic transparent PNG must not paint opaque backing"
+            );
+            assert!(
+                !solid_quad_at(&quads, scale, mosaic_gif, placeholder_bg),
+                "loaded mosaic transparent GIF must not paint opaque backing"
+            );
+            assert!(
+                solid_quad_at(&quads, scale, mosaic_video, placeholder_bg),
+                "mosaic video cell must preserve its backing"
+            );
+            // Hidden spoiler attachment keeps `--spoiler-hidden-background` at 180x120.
+            assert!(
+                quads.iter().any(|q| {
+                    let b = q.bounds;
+                    (b.size.width.as_f32() / scale - 180.).abs() < 1.5
+                        && (b.size.height.as_f32() / scale - 120.).abs() < 1.5
+                        && q.background
+                            .as_solid()
+                            .is_some_and(|solid| near_rgba(gpui::Rgba::from(solid), spoiler_bg))
+                }),
+                "hidden spoiler attachment must preserve spoiler backing"
+            );
+
+            // 3. Single animated GIF attachment + hover preserves hover state and omits opaque backing.
+            root.update(cx, |root, cx| {
+                root.images
+                    .insert("attachment:2001".into(), transparent_gif(64, 48, 2));
+                root.media_hover("attachment:2001", true, cx);
+                cx.notify();
+            });
+            settle_frames(&root, cx);
+            root.read_with(cx, |root, _| {
+                assert_eq!(root.hovered_media.as_deref(), Some("attachment:2001"));
+                assert!(root.gif_tiles.borrow().has_frame("media-attachment:2001"));
+            });
+            let (quads, scale) =
+                cx.update(|window, _| (window.painted_quads(), window.scale_factor()));
+            assert!(
+                !solid_quad_at(&quads, scale, single_bounds, placeholder_bg),
+                "loaded animated GIF attachment must not paint opaque backing"
+            );
+
+            // 4. Revealing the spoiler attachment removes both spoiler and placeholder backings.
+            root.update(cx, |root, cx| {
+                root.reveal_spoiler_attachment(4001, cx);
+            });
+            settle_frames(&root, cx);
+            let revealed_bounds = anchor_bounds(&root, "attachment:4001", cx);
+            assert!((f32::from(revealed_bounds.size.width) - 180.).abs() < 1.5);
+            assert!((f32::from(revealed_bounds.size.height) - 120.).abs() < 1.5);
+            let (quads, scale) =
+                cx.update(|window, _| (window.painted_quads(), window.scale_factor()));
+            assert!(
+                !solid_quad_at(&quads, scale, revealed_bounds, placeholder_bg),
+                "revealed transparent spoiler attachment must not paint placeholder backing"
+            );
+            assert!(
+                !solid_quad_at(&quads, scale, revealed_bounds, spoiler_bg),
+                "revealed transparent spoiler attachment must not paint spoiler backing"
+            );
+        });
     }
 }

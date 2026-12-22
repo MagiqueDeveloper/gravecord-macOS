@@ -1008,7 +1008,9 @@ impl Root {
             .rounded_tr(tr)
             .rounded_br(br)
             .rounded_bl(bl)
-            .bg(color("--background-base-low"))
+            .when(shown.is_none() || video, |this| {
+                this.bg(color("--background-base-low"))
+            })
             .when_some(shown, |this, image| {
                 this.child(
                     img(image)

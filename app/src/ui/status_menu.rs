@@ -1413,7 +1413,17 @@ impl Root {
                     this.press_outside(super::keyboard::Layer::StatusPopout, cx);
                 }),
             )
-            .child(
+            .child(if super::account_pill_in_rail().is_some() {
+                div()
+                    .absolute()
+                    .right(px(12.))
+                    .top(px(super::top_bar_height() + super::themed_rail_width() + 4.))
+                    .bottom(px(8.))
+                    .flex()
+                    .flex_col()
+                    .justify_start()
+                    .child(card)
+            } else {
                 div()
                     .absolute()
                     .left(px(8.))
@@ -1422,8 +1432,8 @@ impl Root {
                     .flex()
                     .flex_col()
                     .justify_end()
-                    .child(card),
-            )
+                    .child(card)
+            })
             .children(self.status_submenu(popout.submenu, cx));
         Some(deferred(layer).with_priority(1).into_any_element())
     }

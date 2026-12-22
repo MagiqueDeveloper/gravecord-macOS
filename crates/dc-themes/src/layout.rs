@@ -25,6 +25,8 @@ pub(crate) enum Panel {
     Panels,
     /// `.page_pog62O`: everything right of the sidebar.
     Page,
+    /// `.chat_z_gUBg`: the chat column and member list together (module 264141).
+    Chat,
     /// `.subtitleContainer_z_gUBg`: the chat's title bar.
     ChatHeader,
     /// `.container_ybUK7Z.themed_ybUK7Z`: a header bar, the chat's or a page's such as Friends (436803).
@@ -34,6 +36,8 @@ pub(crate) enum Panel {
     HeaderBarWeak,
     /// `.chatContent_z_gUBg`: the messages and the composer.
     ChatContent,
+    /// `.chatContent_z_gUBg::before`: an inset rounded chat card painted behind messages (264141).
+    ChatCard,
     /// `.name_TNyK-N`: a channel's name in the channel list, as strong as official's `--channels-default` rule
     /// (f4b2f93f).
     ChannelName,
@@ -58,8 +62,20 @@ pub(crate) enum Panel {
     /// `.channelTextArea_z_gUBg` / `.channelTextArea_2x8-Qn`, both on one element (264141, 962953): the message
     /// composer's box.
     Composer,
+    /// `.channelTextArea_z_gUBg::before` / `.channelTextArea_2x8-Qn::before`: glass/pill backdrop behind the composer.
+    ComposerBackdrop,
     /// `.scrollableContainer_2x8-Qn` (962953): the text area box inside the composer.
     ComposerInner,
+    /// `.searchBar_i16Ad0` (599618): the chat header's search bar.
+    SearchBar,
+    /// `.guildSeparator_3WHVfy` (504129) or a custom Home-tile divider `::after` in `guildsnav`.
+    RailDivider,
+    /// `.panels_pog62O .buttons_g6VwXp` (993382): the mic/deafen/settings controls group in the user panel.
+    UserButtons,
+    /// `.accountPopoutButtonWrapper_g6VwXp` (993382): the avatar/username button in the user panel.
+    AccountButton,
+    /// `.accountPopoutButtonWrapper_g6VwXp .panelSubtextContainer_*` (993382): the status subtext under the username.
+    AccountSubtext,
     /// `.messageContent_2i8Bfm` (738015): a message's text.
     MessageContent,
     /// `.container_zrUwGA > .container_ybUK7Z`: the Friends page header (module 415017).
@@ -177,6 +193,8 @@ pub struct IconTints {
     pub account_button: Option<u32>,
     pub message_toolbar: Option<u32>,
     pub channel_action: Option<u32>,
+    /// `.iconWrapper_ybUK7Z { color }` at rest (436803).
+    pub header_bar_box: Option<u32>,
     /// `.clickable_fErCLM { color }`, which official's own rule for the box (687828) lets through.
     pub title_bar_button_box: Option<u32>,
     /// `.button_hfM7yP { color }` (799357).
@@ -203,6 +221,7 @@ impl IconTints {
     /// rules for the box are stronger, and an `svg` or `path` colour (`get`) wins over what the box passes down.
     pub fn box_color(&self, icon_box: IconBox) -> Option<u32> {
         match icon_box {
+            IconBox::HeaderBar => self.header_bar_box,
             IconBox::TitleBarButton => self.title_bar_button_box,
             IconBox::ComposerButton => self.composer_button_box,
             IconBox::AccountButton => self.account_button_box,
@@ -233,6 +252,7 @@ pub(crate) fn derive_icon_tints(props: &HashMap<(Panel, String), String>) -> Ico
         account_button: tint(IconBox::AccountButton),
         message_toolbar: tint(IconBox::MessageToolbar),
         channel_action: tint(IconBox::ChannelAction),
+        header_bar_box: get(IconBox::HeaderBar, IconPart::Box, "color"),
         title_bar_button_box: get(IconBox::TitleBarButton, IconPart::Box, "color"),
         composer_button_box: get(IconBox::ComposerButton, IconPart::Box, "color"),
         account_button_box: get(IconBox::AccountButton, IconPart::Box, "color"),
@@ -259,9 +279,13 @@ pub(crate) fn panel_of_class(class: &str) -> Option<Panel> {
         "sidebarList_pog62O" => Panel::SidebarList,
         "panels_pog62O" => Panel::Panels,
         "page_pog62O" => Panel::Page,
+        "chat_z_gUBg" => Panel::Chat,
         "subtitleContainer_z_gUBg" => Panel::ChatHeader,
         "container_ybUK7Z.themed_ybUK7Z" | "themed_ybUK7Z.container_ybUK7Z" => Panel::HeaderBar,
         "chatContent_z_gUBg" => Panel::ChatContent,
+        "guildSeparator_3WHVfy" => Panel::RailDivider,
+        "searchBar_i16Ad0" => Panel::SearchBar,
+        "accountPopoutButtonWrapper_g6VwXp" => Panel::AccountButton,
         "name_TNyK-N" => Panel::ChannelName,
         "messagesWrapper_8AE1Qq" => Panel::Messages,
         "container_86es0b" | "membersWrap_86es0b" => Panel::Members,
@@ -311,12 +335,23 @@ pub(crate) const PANEL_PROPS: &[&str] = &[
     "padding-bottom",
     "padding-left",
     "border",
+    "border-top",
+    "border-bottom",
     "border-width",
     "border-color",
     "border-radius",
     "border-top-left-radius",
     "border-start-start-radius",
+    "box-shadow",
+    "position",
+    "top",
+    "right",
+    "bottom",
+    "left",
+    "height",
     "max-width",
+    "transform",
+    "content",
     "color",
     "background-color",
     "fill",
@@ -498,7 +533,7 @@ impl PanelLabels {
 
 /// Component-level surface and text colour overrides extracted from class rules
 /// (e.g. `.sidebar_cR4ic2`, `.fixedContent_cR4ic2 .wrapper_UcGqzv`, `.item_xyJHva`, `.interactive_zln_tS`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ThemeSurfaces {
     pub settings_sidebar_bg: Option<u32>,
     pub settings_search_bg: Option<u32>,
@@ -510,8 +545,16 @@ pub struct ThemeSurfaces {
     pub dm_item_selected_bg: Option<u32>,
     /// The fill of a header bar (`.container_ybUK7Z.themed_ybUK7Z`, 436803).
     pub header_bar_bg: Option<u32>,
+    /// Whether the chat header bar explicitly removes its bottom border (`border: 0` / `border-bottom: 0`).
+    pub chat_header_border_none: bool,
+    /// The fill of the outer chat column (`.chat_z_gUBg`, 264141).
+    pub chat_bg: Option<u32>,
     /// The fill of the chat's messages and composer (`.chatContent_z_gUBg`, 264141).
     pub chat_content_bg: Option<u32>,
+    /// The fill of the member list (`.container_86es0b`, 831130).
+    pub members_bg: Option<u32>,
+    /// Whether the member list explicitly removes its border (`border: 0` / `border: none`).
+    pub members_border_none: bool,
     /// The colour of a channel's name in the channel list at rest, selected and hovered (f4b2f93f).
     pub channel_name_color: Option<u32>,
     pub channel_name_selected_color: Option<u32>,
@@ -520,24 +563,92 @@ pub struct ThemeSurfaces {
     /// (`.scrollableContainer_2x8-Qn`, 962953).
     pub composer_bg: Option<u32>,
     pub composer_inner_bg: Option<u32>,
+    /// Corner radius and border colour of the composer box or its `::before` backdrop.
+    pub composer_radius: Option<f32>,
+    pub composer_border_color: Option<u32>,
+    /// Corner radius of the chat header search bar (`.searchBar_i16Ad0`, 599618).
+    pub search_bar_radius: Option<f32>,
+    /// Explicit colour of the server rail separator (`.guildSeparator_3WHVfy`, 504129, or a Home-tile `::after`).
+    pub rail_divider_color: Option<u32>,
+    /// Whether the server rail separator is explicitly hidden (`display: none`).
+    pub rail_divider_hidden: bool,
     /// The colour of a message's header timestamp and of the time a grouped message shows on hover (738015).
     pub timestamp_color: Option<u32>,
     pub timestamp_alt_color: Option<u32>,
 }
 
+fn border_is_none(props: &HashMap<(Panel, String), String>, panel: Panel, side_prop: Option<&str>) -> bool {
+    let check = |prop: &str| {
+        props.get(&(panel, prop.to_owned())).is_some_and(|v| {
+            let (w, _) = parse_border_shorthand(v);
+            w == Some(0.)
+        })
+    };
+    check("border")
+        || props
+            .get(&(panel, "border-width".to_owned()))
+            .and_then(|v| eval_length(v))
+            == Some(0.)
+        || side_prop.is_some_and(check)
+}
+
+fn parse_inset_border_shadow(value: &str) -> Option<u32> {
+    for layer in split_top_level(value, ',') {
+        let tokens = crate::color::split_ws_top_level(layer.trim());
+        if !tokens.iter().any(|tok| tok.eq_ignore_ascii_case("inset")) {
+            continue;
+        }
+        let lengths: Vec<f32> = tokens
+            .iter()
+            .filter_map(|tok| eval_length(tok))
+            .collect();
+        // `inset 0 0 0 1px <color>`: an inset spread-only border ring.
+        if lengths.len() >= 4
+            && lengths[0].abs() < 0.5
+            && lengths[1].abs() < 0.5
+            && lengths[2].abs() < 0.5
+            && lengths[3] > 0.
+            && let Some(color) = tokens.iter().rev().find_map(|tok| parse_color(tok))
+        {
+            return Some(color);
+        }
+    }
+    None
+}
+
 pub(crate) fn derive_surfaces(props: &HashMap<(Panel, String), String>) -> ThemeSurfaces {
-    let color = |panel: Panel, prop: &str| {
-        props
-            .get(&(panel, prop.to_owned()))
-            .and_then(|v| parse_color(v))
+    let get = |panel: Panel, prop: &str| props.get(&(panel, prop.to_owned())).map(String::as_str);
+    let color = |panel: Panel, prop: &str| get(panel, prop).and_then(parse_color);
+    let first_length = |panel: Panel, prop: &str| {
+        get(panel, prop)
+            .and_then(|v| split_top_level(v.trim(), ' ').first().copied())
+            .and_then(eval_length)
     };
     // A `background` shorthand without a colour (`0 0`, `none`), like a value that resolves to nothing, leaves the
     // box transparent.
-    let fill = |panel: Panel| {
-        props
-            .get(&(panel, "background-color".to_owned()))
-            .map(|v| crate::parser::shorthand_fill(v))
+    let fill = |panel: Panel| get(panel, "background-color").map(crate::parser::shorthand_fill);
+    let backdrop_bg = fill(Panel::ComposerBackdrop).filter(|c| c & 0xff != 0);
+    let composer_bg = match fill(Panel::Composer) {
+        Some(c) if c & 0xff != 0 => Some(c),
+        _ if backdrop_bg.is_some() => backdrop_bg,
+        other => other,
     };
+    let composer_radius = first_length(Panel::ComposerBackdrop, "border-radius")
+        .or_else(|| first_length(Panel::Composer, "border-radius"))
+        .map(|r| r.clamp(0., 32.));
+    let composer_border_color = get(Panel::ComposerBackdrop, "box-shadow")
+        .and_then(parse_inset_border_shadow)
+        .or_else(|| {
+            get(Panel::Composer, "border")
+                .map(parse_border_shorthand)
+                .and_then(|(_, c)| c)
+        })
+        .or_else(|| color(Panel::Composer, "border-color"));
+    let rail_divider_hidden = get(Panel::RailDivider, "display")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("none"));
+    let rail_divider_color = (!rail_divider_hidden)
+        .then(|| fill(Panel::RailDivider).filter(|c| c & 0xff != 0))
+        .flatten();
     ThemeSurfaces {
         settings_sidebar_bg: color(Panel::SettingsSidebar, "background-color"),
         settings_search_bg: color(Panel::SettingsSearch, "background-color"),
@@ -549,15 +660,191 @@ pub(crate) fn derive_surfaces(props: &HashMap<(Panel, String), String>) -> Theme
         dm_item_selected_bg: fill(Panel::DmItemSelected)
             .filter(|_| !props.contains_key(&(Panel::DmItemSelectedBefore, "background-color".to_owned()))),
         header_bar_bg: fill(Panel::HeaderBar),
+        chat_header_border_none: border_is_none(props, Panel::ChatHeader, Some("border-bottom")),
+        chat_bg: fill(Panel::Chat).filter(|c| c & 0xff != 0),
         chat_content_bg: fill(Panel::ChatContent),
+        members_bg: fill(Panel::Members).filter(|c| c & 0xff != 0),
+        members_border_none: border_is_none(props, Panel::Members, None),
         channel_name_color: color(Panel::ChannelName, "color"),
         channel_name_selected_color: color(Panel::ChannelNameSelected, "color"),
         channel_name_hover_color: color(Panel::ChannelNameHover, "color"),
-        composer_bg: fill(Panel::Composer),
+        composer_bg,
         composer_inner_bg: fill(Panel::ComposerInner),
+        composer_radius,
+        composer_border_color,
+        search_bar_radius: first_length(Panel::SearchBar, "border-radius").map(|r| r.clamp(0., 32.)),
+        rail_divider_color,
+        rail_divider_hidden,
         timestamp_color: color(Panel::Timestamp, "color"),
         timestamp_alt_color: color(Panel::TimestampAlt, "color"),
     }
+}
+
+/// An inset rounded chat panel drawn behind messages by a `chatContent_*::before` backdrop rule.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ChatCard {
+    pub background: u32,
+    /// Corner radii: `[top_left, top_right, bottom_right, bottom_left]`.
+    pub radii: [f32; 4],
+    pub inset_left: f32,
+    pub inset_right: f32,
+    pub inset_bottom: f32,
+    pub has_shadow: bool,
+}
+
+fn parse_four_radii(raw: &str) -> Option<[f32; 4]> {
+    let parts: Vec<f32> = split_top_level(raw.trim(), ' ')
+        .into_iter()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .filter_map(eval_length)
+        .map(|n| n.clamp(0., 64.))
+        .collect();
+    Some(match parts.as_slice() {
+        [a] => [*a, *a, *a, *a],
+        [a, b] => [*a, *b, *a, *b],
+        [a, b, c] => [*a, *b, *c, *b],
+        [a, b, c, d, ..] => [*a, *b, *c, *d],
+        [] => return None,
+    })
+}
+
+pub(crate) fn derive_chat_card(props: &HashMap<(Panel, String), String>) -> Option<ChatCard> {
+    let get = |prop: &str| props.get(&(Panel::ChatCard, prop.to_owned())).map(String::as_str);
+    // Only an empty decorative backdrop (`content: ""`), never a text border label.
+    let content = get("content")?.trim();
+    if content != "\"\"" && content != "''" {
+        return None;
+    }
+    let background = get("background-color")
+        .map(crate::parser::shorthand_fill)
+        .filter(|fill| fill & 0xff != 0)?;
+    let radii = get("border-radius").and_then(parse_four_radii)?;
+    if !radii.iter().any(|r| *r > 0.) {
+        return None;
+    }
+    let side = |name: &str| get(name).and_then(eval_length).unwrap_or(0.).clamp(0., 64.);
+    let has_shadow = get("box-shadow")
+        .map(str::trim)
+        .is_some_and(|v| !v.is_empty() && !v.eq_ignore_ascii_case("none"));
+    Some(ChatCard {
+        background,
+        radii,
+        inset_left: side("left"),
+        inset_right: side("right"),
+        inset_bottom: side("bottom"),
+        has_shadow,
+    })
+}
+
+/// Floating user-controls dock: `.panels_*` made transparent and borderless while its `.buttons_*`
+/// controls group is styled as a floating pill, optionally with `.accountPopoutButtonWrapper_*`
+/// fixed into the top bar.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct UserDock {
+    pub bottom: f32,
+    pub pill_bg: u32,
+    pub pill_radius: f32,
+    pub pill_border_color: Option<u32>,
+    pub pill_height: f32,
+    pub pill_has_shadow: bool,
+    pub account_in_top_bar: bool,
+    pub account_pill_bg: Option<u32>,
+    pub account_pill_border: Option<u32>,
+    pub account_pill_radius: f32,
+    pub account_pill_height: f32,
+    pub account_hide_status: bool,
+}
+
+pub(crate) fn derive_user_dock(props: &HashMap<(Panel, String), String>) -> Option<UserDock> {
+    let get = |panel: Panel, prop: &str| props.get(&(panel, prop.to_owned())).map(String::as_str);
+    let panels_transparent = get(Panel::Panels, "background-color")
+        .map(crate::parser::shorthand_fill)
+        .is_some_and(|c| c & 0xff == 0);
+    if !panels_transparent || !border_is_none(props, Panel::Panels, None) {
+        return None;
+    }
+    let pill_bg = get(Panel::UserButtons, "background-color")
+        .map(crate::parser::shorthand_fill)
+        .filter(|c| c & 0xff != 0)?;
+    let pill_radius = get(Panel::UserButtons, "border-radius")
+        .and_then(|v| split_top_level(v.trim(), ' ').first().copied())
+        .and_then(eval_length)
+        .filter(|r| *r > 0.)?
+        .clamp(0., 32.);
+    let (_, pill_border_shorthand) = get(Panel::UserButtons, "border")
+        .map_or((None, None), parse_border_shorthand);
+    let pill_border_color = pill_border_shorthand
+        .or_else(|| get(Panel::UserButtons, "border-color").and_then(parse_color))
+        .or_else(|| get(Panel::UserButtons, "box-shadow").and_then(parse_inset_border_shadow));
+    let pill_height = get(Panel::UserButtons, "height")
+        .and_then(eval_length)
+        .unwrap_or(44.)
+        .clamp(36., 56.);
+    let pill_has_shadow = get(Panel::UserButtons, "box-shadow")
+        .map(str::trim)
+        .is_some_and(|v| !v.is_empty() && !v.eq_ignore_ascii_case("none"));
+    let bottom = get(Panel::Panels, "bottom")
+        .and_then(eval_length)
+        .unwrap_or(8.)
+        .clamp(0., 32.);
+
+    let account_in_top_bar = get(Panel::AccountButton, "position")
+        .is_some_and(|p| p.trim().eq_ignore_ascii_case("fixed"))
+        && get(Panel::AccountButton, "top")
+            .is_some_and(|t| !t.trim().eq_ignore_ascii_case("auto"));
+    let account_pill_bg = get(Panel::AccountButton, "background-color")
+        .map(crate::parser::shorthand_fill)
+        .filter(|c| c & 0xff != 0);
+    let (_, acc_border_shorthand) = get(Panel::AccountButton, "border")
+        .map_or((None, None), parse_border_shorthand);
+    let account_pill_border = acc_border_shorthand
+        .or_else(|| get(Panel::AccountButton, "border-color").and_then(parse_color));
+    let account_pill_height = get(Panel::AccountButton, "height")
+        .and_then(eval_length)
+        .unwrap_or(38.)
+        .clamp(28., 48.);
+    let account_pill_radius = get(Panel::AccountButton, "border-radius")
+        .and_then(|v| split_top_level(v.trim(), ' ').first().copied())
+        .and_then(eval_length)
+        .unwrap_or(account_pill_height / 2.)
+        .clamp(0., 32.);
+    let account_hide_status = get(Panel::AccountSubtext, "display")
+        .is_some_and(|d| d.trim().eq_ignore_ascii_case("none"));
+
+    Some(UserDock {
+        bottom,
+        pill_bg,
+        pill_radius,
+        pill_border_color,
+        pill_height,
+        pill_has_shadow,
+        account_in_top_bar,
+        account_pill_bg,
+        account_pill_border,
+        account_pill_radius,
+        account_pill_height,
+        account_hide_status,
+    })
+}
+
+/// Whether `.guilds_*` is rotated into a horizontal top bar (`transform: rotate(-90deg)`).
+pub(crate) fn guilds_rotated_horizontal(props: &HashMap<(Panel, String), String>) -> bool {
+    props
+        .get(&(Panel::Guilds, "transform".to_owned()))
+        .is_some_and(|v| {
+            let lower = v.to_ascii_lowercase();
+            lower.contains("rotate(-90deg)") || lower.contains("rotate(270deg)")
+        })
+}
+
+/// Whether `.guilds_*` is both rotated horizontal and `position: fixed`, meaning a theme's
+/// `--custom-app-top-bar-height` reserves space for the overlaid rail inside the top bar.
+pub(crate) fn guilds_overlay_top_bar(props: &HashMap<(Panel, String), String>) -> bool {
+    guilds_rotated_horizontal(props)
+        && props
+            .get(&(Panel::Guilds, "position".to_owned()))
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("fixed"))
 }
 
 /// Fill, top-start corner and border a theme gives one box of the main window's frame through its class rule.
@@ -592,7 +879,10 @@ pub(crate) fn derive_frame(props: &HashMap<(Panel, String), String>) -> ThemeFra
     let frame_box = |panel: Panel| {
         // The shorthand first, then its longhands, as `derive_layout` reads a floating panel's border.
         let (width, color) = get(panel, "border").map_or((None, None), parse_border_shorthand);
-        let border_width = width.or_else(|| get(panel, "border-width").and_then(first_length));
+        let (top_width, _) = get(panel, "border-top").map_or((None, None), parse_border_shorthand);
+        let border_width = width
+            .or_else(|| get(panel, "border-width").and_then(first_length))
+            .or(top_width);
         let border_color = color.or_else(|| get(panel, "border-color").and_then(parse_color));
         let radius = get(panel, "border-top-left-radius")
             .or_else(|| get(panel, "border-start-start-radius"))
@@ -1240,14 +1530,23 @@ pub enum RailAlignment {
 }
 
 impl HorizontalServerList {
-    /// Only parsed imports and cascaded settings count. The upstream file
+    /// Only parsed imports, rotated `.guilds_*` rules and cascaded settings count. The upstream file
     /// ships the bottom add-on as a commented-out example.
     pub fn resolve<'a>(
         vars: &HashMap<String, String>,
         sources: impl IntoIterator<Item = &'a str>,
     ) -> Option<Self> {
-        let mut enabled = vars.contains_key("--HSL-server-direction")
-            || vars.contains_key("--HSL-server-alignment");
+        Self::resolve_with_rotated(vars, sources, false)
+    }
+
+    pub fn resolve_with_rotated<'a>(
+        vars: &HashMap<String, String>,
+        sources: impl IntoIterator<Item = &'a str>,
+        rotated_guilds: bool,
+    ) -> Option<Self> {
+        let mut enabled = rotated_guilds
+            || vars.get("--HSL-server-direction").is_some_and(|v| !v.trim().is_empty())
+            || vars.get("--HSL-server-alignment").is_some_and(|v| !v.trim().is_empty());
         let mut bottom = false;
         for url in sources {
             let path = url.trim().split(['?', '#']).next().unwrap_or_default();
