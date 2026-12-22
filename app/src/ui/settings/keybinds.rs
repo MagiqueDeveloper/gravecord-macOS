@@ -10,7 +10,7 @@ use super::client_theme::solid;
 use super::model::Choice;
 use super::render::{plain_switch, select_field_open};
 use super::voice::{
-    KEYBOARD_KEY, MOUSE_BUTTON, RawModifierTrack, WINDOWS, push_recorded_part,
+    KEYBOARD_KEY, MOUSE_BUTTON, RawModifierTrack, WINDOWS, keystroke_modifiers, push_recorded_part,
     release_recorded_part, resolved_key_down_parts, resolved_key_up_parts, resolved_modifier_codes,
     shortcut_down, shortcut_text, windows_code,
 };
@@ -1229,11 +1229,10 @@ impl Root {
             return false;
         }
         // The modifiers held with the key count as pressed before it.
-        let current_mods = resolved_modifier_codes(&keystroke.modifiers);
-        if keystroke.modifiers != self.voice_modifiers_now()
-            || current_mods != self.voice_held_modifiers()
-        {
-            self.voice_modifiers(keystroke.modifiers, cx);
+        let modifiers = keystroke_modifiers(keystroke);
+        let current_mods = resolved_modifier_codes(&modifiers);
+        if modifiers != self.voice_modifiers_now() || current_mods != self.voice_held_modifiers() {
+            self.voice_modifiers(modifiers, cx);
         }
         if keystroke.key == "escape" {
             self.kb_stop_recording();

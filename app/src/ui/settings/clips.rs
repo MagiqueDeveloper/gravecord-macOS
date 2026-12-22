@@ -14,9 +14,9 @@ pub(in crate::ui) mod engine;
 use super::model::{ButtonKind, Choice, Runs};
 use super::render::{self, PANEL};
 use super::voice::{
-    KEYBOARD_KEY, MOUSE_BUTTON, RawModifierTrack, push_recorded_part, release_recorded_part,
-    resolved_key_down_parts, resolved_key_up_parts, resolved_modifier_codes, shortcut_text,
-    windows_code,
+    KEYBOARD_KEY, MOUSE_BUTTON, RawModifierTrack, keystroke_modifiers, push_recorded_part,
+    release_recorded_part, resolved_key_down_parts, resolved_key_up_parts, resolved_modifier_codes,
+    shortcut_text, windows_code,
 };
 use super::{Page, Root, button, color, divider, mask_icon};
 use crate::parity::Parity;
@@ -871,7 +871,11 @@ const ENABLE_DESCRIPTION: Runs = &[(
     false,
 )];
 const KEYBIND_DESCRIPTION: Runs = &[(
-    "Set up your keybind to capture clips. The default is ALT + C.",
+    if cfg!(target_os = "macos") {
+        "Set up your keybind to capture clips. The default is OPTION + C."
+    } else {
+        "Set up your keybind to capture clips. The default is ALT + C."
+    },
     false,
 )];
 const DECOUPLED_DESCRIPTION: Runs = &[(
@@ -2076,7 +2080,8 @@ impl Root {
         }
         // The modifiers held with the key count as pressed before it.
         let raw = self.active_raw_modifiers();
-        let current_mods = resolved_modifier_codes(&keystroke.modifiers);
+        let modifiers = keystroke_modifiers(keystroke);
+        let current_mods = resolved_modifier_codes(&modifiers);
         self.clips_modifiers_codes(&current_mods, raw, cx);
         let key = keystroke.key.as_str();
         if key == "escape" {
@@ -2108,7 +2113,8 @@ impl Root {
             self.clips_release(KEYBOARD_KEY, code);
         }
         let raw = self.active_raw_modifiers();
-        let current_mods = resolved_modifier_codes(&keystroke.modifiers);
+        let modifiers = keystroke_modifiers(keystroke);
+        let current_mods = resolved_modifier_codes(&modifiers);
         self.clips_modifiers_codes(&current_mods, raw, cx);
         cx.notify();
     }
@@ -2566,7 +2572,14 @@ mod tests {
     #[test]
     fn the_keybind_defaults_to_alt_c() {
         let keybind = default_keybind();
-        assert_eq!(shortcut_text(&keybind), "ALT + C");
+        assert_eq!(
+            shortcut_text(&keybind),
+            if cfg!(target_os = "macos") {
+                "OPTION + C"
+            } else {
+                "ALT + C"
+            }
+        );
         assert_eq!(keybind_from_value(&json!(keybind)), Some(keybind));
         assert_eq!(keybind_from_value(&json!("alt+c")), None);
         assert_eq!(keybind_from_value(&json!([[0, 1]])), None);
@@ -2603,7 +2616,14 @@ mod tests {
         );
         assert!(state.apply_recorded_part(KEYBOARD_KEY, 67));
         assert_eq!(state.keybind, vec![[0, 165, 1], [0, 67, 1]]);
-        assert_eq!(state.keybind_label().as_deref(), Some("RIGHT ALT + C"));
+        assert_eq!(
+            state.keybind_label().as_deref(),
+            Some(if cfg!(target_os = "macos") {
+                "RIGHT OPTION + C"
+            } else {
+                "RIGHT ALT + C"
+            })
+        );
         assert_eq!(
             keybind_from_value(&json!(state.keybind)),
             Some(state.keybind.clone())

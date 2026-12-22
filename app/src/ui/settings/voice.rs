@@ -613,7 +613,16 @@ pub(super) const WINDOWS: u32 = 1;
 
 /// 350535's `f = invert(u.Nu)` with `f["223"] = "`"`: lodash keeps the last name a code appears under.
 /// Windows emits `92` (`VK_RWIN`) for the right Windows key whereas `u.Nu` stores `93` as `"right meta"`.
-fn windows_key_name(code: u32) -> Option<&'static str> {
+fn windows_key_name_for(is_macos: bool, code: u32) -> Option<&'static str> {
+    if is_macos {
+        match code {
+            91 => return Some("cmd"),
+            92 | 93 => return Some("right cmd"),
+            164 => return Some("option"),
+            165 => return Some("right option"),
+            _ => {}
+        }
+    }
     match code {
         223 => return Some("`"),
         92 => return Some("right meta"),
@@ -624,6 +633,10 @@ fn windows_key_name(code: u32) -> Option<&'static str> {
         .rev()
         .find(|(_, value)| *value == code)
         .map(|(name, _)| *name)
+}
+
+fn windows_key_name(code: u32) -> Option<&'static str> {
+    windows_key_name_for(cfg!(target_os = "macos"), code)
 }
 
 /// 350535 `dI(shortcut, true)`: each key's name, `mouseN`, `gamepadN` or `UNKn`, joined with " + " and upper-cased.
@@ -781,12 +794,53 @@ pub(super) fn shortcut_down(shortcut: &[[u32; 3]], held: &[u32]) -> bool {
         })
 }
 
+/// Symbols that macOS GPUI folds `Shift` into (`modifiers.shift = false`) and [`windows_code`]
+/// un-shifts back to their base key.
+fn is_shifted_symbol(key: &str) -> bool {
+    matches!(
+        key,
+        "!" | "@"
+            | "#"
+            | "$"
+            | "%"
+            | "^"
+            | "&"
+            | "*"
+            | "("
+            | ")"
+            | "_"
+            | "+"
+            | "{"
+            | "}"
+            | ":"
+            | "\""
+            | "<"
+            | ">"
+            | "?"
+            | "~"
+            | "|"
+    )
+}
+
+/// Restores `modifiers.shift = true` on macOS when GPUI folded Shift into a shifted symbol key.
+pub(super) fn keystroke_modifiers(keystroke: &gpui::Keystroke) -> Modifiers {
+    keystroke_modifiers_for(cfg!(target_os = "macos"), keystroke)
+}
+
+fn keystroke_modifiers_for(is_macos: bool, keystroke: &gpui::Keystroke) -> Modifiers {
+    let mut modifiers = keystroke.modifiers;
+    if is_macos && is_shifted_symbol(&keystroke.key) {
+        modifiers.shift = true;
+    }
+    modifiers
+}
+
 /// The system-wide hook saw the shortcut let go: its keys other than the modifiers leave the keys the window holds, so
 /// a key that went up where the window did not see it (another window of the client had the keys) does not keep
 /// holding the shortcut there. The modifiers stay, as gpui reports them as the set held.
 pub(super) fn forget_shortcut_keys(shortcut: &[[u32; 3]], held: &mut Vec<u32>) {
     held.retain(|code| {
-        matches!(*code, 16..=18 | 91 | 92 | 160..=165)
+        matches!(*code, 16..=18 | 91..=93 | 160..=165)
             || !shortcut.iter().any(|[_, part, _]| part == code)
     });
 }
@@ -1631,10 +1685,10 @@ impl Root {
         }
         // Refresh modifiers before the key so side switches (e.g. Left Alt -> Right Alt while `alt`
         // stays true) and missed modifier-change events reach `voice.held` and fallback recording.
-        let current_mods = resolved_modifier_codes(&keystroke.modifiers);
-        if keystroke.modifiers != self.voice.modifiers || current_mods != self.voice.held_modifiers
-        {
-            self.voice_modifiers(keystroke.modifiers, cx);
+        let modifiers = keystroke_modifiers(keystroke);
+        let current_mods = resolved_modifier_codes(&modifiers);
+        if modifiers != self.voice.modifiers || current_mods != self.voice.held_modifiers {
+            self.voice_modifiers(modifiers, cx);
         }
         let key = keystroke.key.as_str();
         if self.voice.recording {
@@ -1682,10 +1736,10 @@ impl Root {
             self.voice.held.retain(|held| *held != code);
         }
         // Modifiers let go or switched with the key (their own change may never come).
-        let current_mods = resolved_modifier_codes(&keystroke.modifiers);
-        if keystroke.modifiers != self.voice.modifiers || current_mods != self.voice.held_modifiers
-        {
-            self.voice_modifiers(keystroke.modifiers, cx);
+        let modifiers = keystroke_modifiers(keystroke);
+        let current_mods = resolved_modifier_codes(&modifiers);
+        if modifiers != self.voice.modifiers || current_mods != self.voice.held_modifiers {
+            self.voice_modifiers(modifiers, cx);
         }
         self.update_push_to_talk();
         self.kb_window_keys(cx);
@@ -3864,25 +3918,101 @@ mod tests {
 
     #[test]
     fn side_specific_modifier_names_and_shortcut_text() {
-        assert_eq!(windows_key_name(92), Some("right meta"));
-        assert_eq!(windows_key_name(93), Some("right meta"));
+        assert_eq!(windows_key_name_for(false, 91), Some("meta"));
+        assert_eq!(windows_key_name_for(false, 92), Some("right meta"));
+        assert_eq!(windows_key_name_for(false, 93), Some("right meta"));
+        assert_eq!(windows_key_name_for(false, 164), Some("alt"));
+        assert_eq!(windows_key_name_for(false, 165), Some("right alt"));
+        assert_eq!(windows_key_name_for(true, 91), Some("cmd"));
+        assert_eq!(windows_key_name_for(true, 92), Some("right cmd"));
+        assert_eq!(windows_key_name_for(true, 93), Some("right cmd"));
+        assert_eq!(windows_key_name_for(true, 164), Some("option"));
+        assert_eq!(windows_key_name_for(true, 165), Some("right option"));
         assert_eq!(windows_code("right meta"), Some(93));
-        for (code, label) in [
-            (160, "SHIFT"),
-            (161, "RIGHT SHIFT"),
-            (162, "CTRL"),
-            (163, "RIGHT CTRL"),
-            (164, "ALT"),
-            (165, "RIGHT ALT"),
-            (91, "META"),
-            (92, "RIGHT META"),
-            (93, "RIGHT META"),
-        ] {
+        let expected: &[(u32, &str)] = if cfg!(target_os = "macos") {
+            &[
+                (160, "SHIFT"),
+                (161, "RIGHT SHIFT"),
+                (162, "CTRL"),
+                (163, "RIGHT CTRL"),
+                (164, "OPTION"),
+                (165, "RIGHT OPTION"),
+                (91, "CMD"),
+                (92, "RIGHT CMD"),
+                (93, "RIGHT CMD"),
+            ]
+        } else {
+            &[
+                (160, "SHIFT"),
+                (161, "RIGHT SHIFT"),
+                (162, "CTRL"),
+                (163, "RIGHT CTRL"),
+                (164, "ALT"),
+                (165, "RIGHT ALT"),
+                (91, "META"),
+                (92, "RIGHT META"),
+                (93, "RIGHT META"),
+            ]
+        };
+        for &(code, label) in expected {
             assert_eq!(shortcut_text(&[[KEYBOARD_KEY, code, WINDOWS]]), label);
         }
         assert_eq!(
             shortcut_text(&[[KEYBOARD_KEY, 163, WINDOWS], [KEYBOARD_KEY, 161, WINDOWS]]),
             "RIGHT CTRL + RIGHT SHIFT"
+        );
+    }
+
+    #[test]
+    fn macos_folded_shifted_symbols_restore_shift_for_recording_and_matching() {
+        for sym in [
+            "!", "@", "#", "$", "%", "^", "&", "*", "(", ")", "_", "+", "{", "}", ":", "\"", "<",
+            ">", "?", "~", "|",
+        ] {
+            let folded = gpui::Keystroke {
+                modifiers: Modifiers::default(),
+                key: sym.to_owned(),
+                key_char: Some(sym.to_owned()),
+            };
+            assert!(
+                keystroke_modifiers_for(true, &folded).shift,
+                "macOS must restore Shift for folded symbol {sym:?}"
+            );
+            assert!(
+                !keystroke_modifiers_for(false, &folded).shift,
+                "non-macOS leaves modifiers untouched for {sym:?}"
+            );
+        }
+        // Recording Shift+` on macOS: Shift down, then folded `~` (shift=false) keeps Shift held
+        // instead of aborting recording before backquote (192) is added.
+        let mut voice = VoiceState::restore();
+        voice.recording = true;
+        let idle = RawModifierTrack::default();
+        let shift_mod = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(
+            voice.apply_modifier_codes(shift_mod, &[160], idle),
+            (Vec::new(), true, false)
+        );
+        let tilde = gpui::Keystroke {
+            modifiers: Modifiers::default(),
+            key: "~".to_owned(),
+            key_char: Some("~".to_owned()),
+        };
+        let restored = keystroke_modifiers_for(true, &tilde);
+        let codes = modifier_codes(&restored);
+        assert_eq!(codes, vec![160]);
+        assert_eq!(
+            voice.apply_modifier_codes(restored, &codes, idle),
+            (vec![160], false, false)
+        );
+        assert!(voice.recording);
+        assert!(voice.apply_recorded_part(KEYBOARD_KEY, windows_code("~").unwrap()));
+        assert_eq!(
+            voice.stored.shortcut,
+            vec![[KEYBOARD_KEY, 160, WINDOWS], [KEYBOARD_KEY, 192, WINDOWS]]
         );
     }
 
