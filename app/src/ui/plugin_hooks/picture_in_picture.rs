@@ -158,6 +158,10 @@ impl PiPWindow {
     }
 }
 
+fn pip_top_bar_left_inset(is_macos: bool, fullscreen: bool) -> f32 {
+    8. + super::super::macos_traffic_light_inset(is_macos, fullscreen)
+}
+
 impl Render for PiPWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_frame_pump(cx);
@@ -179,6 +183,7 @@ impl Render for PiPWindow {
         PIP_PLAYING.set(playing);
         let muted = self.muted;
         let looping = loop_enabled();
+        let top_left = pip_top_bar_left_inset(cfg!(target_os = "macos"), window.is_fullscreen());
 
         div()
             .id("pip-video-window")
@@ -213,7 +218,7 @@ impl Render for PiPWindow {
                 div()
                     .absolute()
                     .top(px(8.))
-                    .left(px(8.))
+                    .left(px(top_left))
                     .right(px(8.))
                     .flex()
                     .items_center()
@@ -468,5 +473,15 @@ mod tests {
         assert!(s.value(ID, "loop") != Value::Bool(false));
         s.set_value(ID, "loop", &json!(false));
         assert_eq!(s.value(ID, "loop"), Value::Bool(false));
+    }
+
+    #[test]
+    fn pip_top_bar_clears_macos_traffic_lights_when_windowed() {
+        assert_eq!(
+            pip_top_bar_left_inset(true, false),
+            8. + super::super::super::MACOS_TRAFFIC_LIGHT_INSET
+        );
+        assert_eq!(pip_top_bar_left_inset(true, true), 8.);
+        assert_eq!(pip_top_bar_left_inset(false, false), 8.);
     }
 }

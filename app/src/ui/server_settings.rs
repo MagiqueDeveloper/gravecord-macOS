@@ -1870,6 +1870,18 @@ impl Root {
                             .children(notice)
                             .children(self.onboarding_notice(open.guild, cx)),
                     )
+                    .child({
+                        let bar = div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .w_full()
+                            .h(px(32.))
+                            .window_control_area(gpui::WindowControlArea::Drag);
+                        #[cfg(target_os = "macos")]
+                        let bar = bar.child(crate::mac_titlebar::fill_target());
+                        bar
+                    })
                     .children(self.settings_impersonate_bar(open.guild, cx))
                     .child(div().absolute().top_0().right_0().child(window_controls())),
             )

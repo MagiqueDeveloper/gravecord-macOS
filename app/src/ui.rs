@@ -3635,7 +3635,7 @@ impl Root {
     }
 
     pub(super) fn call_column_height(&self, window: &Window, cx: &mut Context<Self>) -> f32 {
-        let title_h = if plugin_hooks::collapsible_ui::title_bar_collapsed() {
+        let title_h = if self.titlebar_collapsed() {
             0.
         } else {
             32.
@@ -3687,7 +3687,7 @@ impl Root {
     fn sidebar_resize_handle(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let dragging = self.sidebar_resizing.is_some();
         let rail_w = Self::side_rail_width();
-        let top_h = if plugin_hooks::collapsible_ui::title_bar_collapsed() {
+        let top_h = if self.titlebar_collapsed() {
             0.
         } else {
             self.chat_title_gap().unwrap_or(32.)
@@ -10592,7 +10592,7 @@ impl Root {
             && !self.in_favorites();
         if !layout.shell.chat_header_bar
             || (self.desktop_tabs_enabled && self.channel_tabs.tabs.len() > 1)
-            || plugin_hooks::collapsible_ui::title_bar_collapsed()
+            || self.titlebar_collapsed()
             || (!self.composer_reachable() && !friends_page)
             || self.library_active()
             || self.message_requests_active()
@@ -10765,9 +10765,25 @@ pub(super) fn macos_traffic_light_inset(is_macos: bool, fullscreen: bool) -> f32
     }
 }
 
+fn exited_native_fullscreen(was_fullscreen: bool, now_fullscreen: bool) -> bool {
+    was_fullscreen && !now_fullscreen
+}
+
+fn titlebar_collapsed_for(is_macos: bool, window_fullscreen: bool, plugin_collapsed: bool) -> bool {
+    plugin_collapsed && (!is_macos || window_fullscreen)
+}
+
 impl Root {
     pub(super) fn traffic_light_inset(&self) -> f32 {
         macos_traffic_light_inset(cfg!(target_os = "macos"), self.window_fullscreen)
+    }
+
+    fn titlebar_collapsed(&self) -> bool {
+        titlebar_collapsed_for(
+            cfg!(target_os = "macos"),
+            self.window_fullscreen,
+            plugin_hooks::collapsible_ui::title_bar_collapsed(),
+        )
     }
 
     /// Title-bar height clamped to at least 32px while macOS traffic lights are visible so narrow custom
@@ -21212,6 +21228,20 @@ impl Render for Root {
             focused.as_ref(),
             top.item_ix + usize::from(top.offset_in_item > px(0.)),
         );
+        let was_fullscreen = self.window_fullscreen;
+        let now_fullscreen = window.is_fullscreen() || window.is_simple_fullscreen();
+        self.window_fullscreen = now_fullscreen;
+        if exited_native_fullscreen(was_fullscreen, now_fullscreen) {
+            // Exiting native Full Screen (e.g. via macOS green traffic light or Ctrl+Cmd+F)
+            // must also leave app fullscreen layers so they do not cover windowed traffic lights.
+            if self.vv.fullscreen {
+                self.vv.fullscreen = false;
+                self.vv.menu = None;
+                self.vv.quality_open = false;
+                self.call_controls_moved();
+            }
+            self.video_hub.borrow_mut().fullscreen = None;
+        }
         self.sync_focus(window, cx);
         self.composer_focus
             .set(self.composer.read(cx).focus_handle(cx).is_focused(window));
@@ -21379,7 +21409,6 @@ impl Render for Root {
             f32::from(window.viewport_size().width),
             f32::from(window.viewport_size().height),
         );
-        self.window_fullscreen = window.is_fullscreen() || window.is_simple_fullscreen();
         if self.checkpoint_2026.is_some() {
             self.note_checkpoint_viewport(cx);
         }
@@ -22880,37 +22909,35 @@ impl Render for Root {
                 this.child(div().flex_1())
             })
             .when(!(self.vv.fullscreen && self.call.is_some()), |this| {
-                this.child(
-                    div()
-                        .flex_none()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .children(self.discord_dev_banner())
-                        .when(!plugin_hooks::collapsible_ui::title_bar_collapsed(), |this| {
-                            if let Some(height) = self.chat_title_gap() {
-                                let spacer = div()
-                                    .parity("titlebar")
-                                    .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
-                                    .relative()
-                                    .flex_none()
-                                    .w_full()
-                                    .h(px(height))
-                                    .window_control_area(WindowControlArea::Drag);
-                                #[cfg(target_os = "macos")]
-                                let spacer = spacer.child(crate::mac_titlebar::fill_target());
-                                return this.child(spacer);
-                            }
-                            this.child(motion::layers::faded(
-                                self.regions.place(
-                                    regions::Kind::Titlebar,
-                                    regions::style_of(regions::Kind::Titlebar)
-                                        .h(px(self.effective_top_bar_height())),
-                                ),
-                                base_opacity,
-                            ))
-                        }),
-                )
+                let top_stack = div().flex_none().w_full().flex().flex_col();
+                #[cfg(not(target_os = "macos"))]
+                let top_stack = top_stack.children(self.discord_dev_banner());
+                let top_stack = top_stack.when(!self.titlebar_collapsed(), |this| {
+                    if let Some(height) = self.chat_title_gap() {
+                        let spacer = div()
+                            .parity("titlebar")
+                            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                            .relative()
+                            .flex_none()
+                            .w_full()
+                            .h(px(height))
+                            .window_control_area(WindowControlArea::Drag);
+                        #[cfg(target_os = "macos")]
+                        let spacer = spacer.child(crate::mac_titlebar::fill_target());
+                        return this.child(spacer);
+                    }
+                    this.child(motion::layers::faded(
+                        self.regions.place(
+                            regions::Kind::Titlebar,
+                            regions::style_of(regions::Kind::Titlebar)
+                                .h(px(self.effective_top_bar_height())),
+                        ),
+                        base_opacity,
+                    ))
+                });
+                #[cfg(target_os = "macos")]
+                let top_stack = top_stack.children(self.discord_dev_banner());
+                this.child(top_stack)
                 .child({
                     let rail = self.regions.place(
                         regions::Kind::Rail,
@@ -24960,6 +24987,20 @@ mod tests {
         ] {
             assert!(dc_intl::has_key(key), "missing 307069 key {key}");
         }
+    }
+
+    #[test]
+    fn macos_secondary_modifier_fullscreen_exit_and_titlebar_collapse_guards() {
+        assert!(super::exited_native_fullscreen(true, false));
+        assert!(!super::exited_native_fullscreen(false, false));
+        assert!(!super::exited_native_fullscreen(false, true));
+        assert!(!super::exited_native_fullscreen(true, true));
+
+        // Windowed macOS never collapses the titlebar into the traffic lights.
+        assert!(!super::titlebar_collapsed_for(true, false, true));
+        assert!(super::titlebar_collapsed_for(true, true, true));
+        assert!(!super::titlebar_collapsed_for(true, true, false));
+        assert!(super::titlebar_collapsed_for(false, false, true));
     }
 
     #[test]
